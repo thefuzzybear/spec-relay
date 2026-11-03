@@ -1,5 +1,5 @@
 interface:
-  display_name: "UB Execute"
+  display_name: "Spec Relay"
   short_description: "Execute reviewed specs with native Codex agents"
   default_prompt: "Use $ub-execute to implement the reviewed specification with native sub-agents and verified evidence."
 dependencies:

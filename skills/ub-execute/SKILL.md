@@ -43,7 +43,7 @@ For each ready task:
 
 Workers must not spawn additional implementation workers. Limit concurrent workers to the host capacity and run policy. Assign dependent tasks after their dependencies integrate. Assign independent tasks in parallel when their contracts permit it.
 
-For Backkr, read and follow the repository's staging skills. Use `backkr-agents` for app servers, ports, and databases. The runtime creates Git worktrees, but does not create Backkr databases or services.
+Follow the target repository's instructions for staging, app servers, ports, and databases. The runtime creates Git worktrees. Use the repository's tools to start and stop its services.
 
 ## Worker procedure
 

@@ -1,17 +1,20 @@
-# UB Execute
+# Spec Relay
 
-Execute a reviewed specification through native Codex sub-agents and a local Python MCP runtime.
+Turn a reviewed specification into tested commits with native Codex sub-agents and a local Python MCP runtime.
+
+Spec Relay builds on a fork of [Robert C. Martin’s UBMode](https://github.com/unclebob/ub-mode). It adds a Codex skill, durable execution state, and structured adapters for Crapper, Dryer, and Mutator. The skill and MCP server use the name `ub-execute`.
 
 The global skill directs implementation and fresh-context review. The runtime preserves task ownership, worktrees, check jobs, source fingerprints, and an ordered event record.
 
-## Install from this checkout
+## Install
 
 Use Python 3.11 or later on macOS or Linux. Keep this checkout at its installed location.
 
 ```sh
+git clone https://github.com/thefuzzybear/spec-relay.git
+cd spec-relay
 python3 -m venv .venv
-.venv/bin/pip install -e '.[quality]'
-.venv/bin/python -m ub_execute quality-setup python typescript tsx javascript java go rust clojure
+.venv/bin/pip install -e .
 .venv/bin/python scripts/install.py
 .venv/bin/python scripts/install.py --apply
 ```
@@ -25,6 +28,8 @@ Use $ub-execute to implement /absolute/path/to/reviewed-spec.md in this reposito
 ```
 
 For native Goal continuation, explicitly request a Goal in the invocation. For bounded App Server continuation, read the skill's [supervisor instructions](skills/ub-execute/references/supervisor.md).
+
+Try the [first run guide](docs/quickstart.md) on a disposable repository.
 
 ## Execution
 
@@ -52,6 +57,13 @@ Pinned upstream sources and licenses live in `vendor/`. Revisions appear in `ups
 
 The runtime has no third-party Python dependencies. The optional quality tools use Tree-sitter. Parser installation is explicit and uses this checkout's `.parser-cache`. Analysis does not install target-project dependencies or download parsers.
 
+```sh
+.venv/bin/pip install -e '.[quality]'
+.venv/bin/python -m ub_execute quality-setup python
+```
+
+Add the parsers your repository needs. The available parser names include `typescript`, `tsx`, `javascript`, `java`, `go`, `rust`, and `clojure`.
+
 Adapters produce versioned JSON. Crapper requires fresh coverage and `CRAP < 10`. Dryer reports structural candidates at similarity `>= 0.8`. Mutator separates uncovered sites, survivors, invalid mutations, timeouts, and errors. The adapter reruns all selected mutants, so old results cannot hide changed tests.
 
 Commands, scope, and required checks come from the intake bundle. Missing or unsupported checks cannot count as passing evidence. Analyzer limitations can require a documented scope decision. Do not enlarge code to satisfy a metric.
@@ -70,7 +82,8 @@ Agents with shell access can bypass procedures and edit state. Agent IDs are aud
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
-python3 /Users/fuzzybear/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/ub-execute
 ```
 
 Tests cover the execution lifecycle, concurrent claims, stale evidence, review binding, recovery, MCP messages, and continuation policy. Quality integration tests require the optional dependencies and selected parsers.
+
+See the [verification record](docs/verification.md) for test results and limits. Spec Relay uses the [MIT license](LICENSE). The pinned upstream copies retain their own [licenses and attribution](docs/fork-notes.md).

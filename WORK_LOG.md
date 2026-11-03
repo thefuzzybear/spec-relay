@@ -3,7 +3,7 @@
 Date: 2026-11-03.
 
 1. Read project instructions, skill guidance, installed EGM standards, and official protocol documentation. Check the saved memory store before implementation.
-2. Inspect the existing Rust harness. Create a separate Python project for the requested global skill and native Codex workflow.
+2. Create a Python project for the global skill and native Codex workflow.
 3. Pin UBMode, Crapper, Dryer, and Mutator source revisions. Preserve their licenses and record local fork changes.
 4. Write lifecycle tests before the runtime implementation. Observe the missing implementation fail, then implement transactional state and isolated worktrees.
 5. Add detached checks, TDD evidence, candidate review, ordered integration, and final spec review. Preserve logs and interrupted work.
@@ -13,4 +13,4 @@ Date: 2026-11-03.
 9. Apply Crapper and Dryer to the runtime. Split complex functions and test uncovered failure paths. Test the process-lock code with Mutator.
 10. Run compatibility tests and the skill validator. Check the new English instructions. Record the evidence in `docs/verification.md`.
 
-Native execution evidence and reasons appear in the private forward-test transcript and runtime event record. Runtime operations record their reasons. Workers can record shell actions through `action_record`.
+Runtime operations record their reasons. Workers can record shell actions through `action_record`.

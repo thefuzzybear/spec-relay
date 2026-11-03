@@ -1,5 +1,7 @@
 # Pinned upstream tools
 
+Spec Relay builds on Robert C. Martin's [UBMode](https://github.com/unclebob/ub-mode). See the [original principles](../vendor/ub-mode/SKILL.md) and [license](../vendor/ub-mode/LICENSE). The companion tools come from [Crapper](https://github.com/unclebob/crapper), [Dryer](https://github.com/unclebob/dryer), and [Mutator](https://github.com/unclebob/mutator).
+
 `upstream.lock.json` records the source revision for each vendored repository. The original licenses remain beside their sources.
 
 The runtime adds structured adapters in `src/ub_execute/quality.py`. The adapters preserve the upstream analysis APIs. They generate versioned JSON, require explicit fresh coverage commands, and keep policy decisions separate from CLI exit codes.
