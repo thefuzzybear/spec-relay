@@ -128,6 +128,8 @@ def _run_job_locked(state, job_id):
         current = store.get(db, "job", job_id)
         if current["status"] == "cancelled":
             job["status"] = "cancelled"
+        if job['status'] == 'passed':
+            manager.attest_check(db,run,job)
         manager.release_check(db, job)
         store.put(db, "job", job)
         store.event(db, job["run_id"], "check_finished", "The check worker recorded its result.",
@@ -139,6 +141,8 @@ def _invalid_reason(store, manager, run, job):
     with store.transaction() as db:
         if any(item.get('active') for item in store.list(db, 'cleanup_lease', run['id'])):
             return 'A cleanup lease blocks this check'
+        if not manager.check_lease(db,run,job):
+            return 'The environment lease changed'
         if not manager.validate_evidence(db, run, job.get('environment')):
             return 'The parent environment changed'
     if runner_fingerprint() != job.get('runner_fingerprint'):

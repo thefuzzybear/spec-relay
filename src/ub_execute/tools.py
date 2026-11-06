@@ -14,7 +14,7 @@ DESCRIPTIONS = {
     "cleanup_plan": "Inspect completed owned worktrees and return a removal plan with blocked conditions.",
     "cleanup_authorize": "Authorize cleanup for one exact reviewed plan digest.",
     "cleanup_apply": "Start authorized cleanup. Archive and restore-check each eligible worktree before removal.",
-    "cleanup_status": "Read cleanup progress, retained archives, and blocked conditions.",
+    "cleanup_status": "Inspect cleanup progress and reconcile released child resources.",
     "cleanup_restore": "Restore checked Git history and files into a new destination.",
     "writer_release": "Attest that native writers, reviewers, and owned services released an exact resource revision.",
     "artifact_register": "Register exact generated file hashes after an owned producing operation.",
@@ -42,7 +42,7 @@ DESCRIPTIONS = {
     "integration_reconcile": "Reconcile a recorded integration intent after a completed or aborted cherry-pick. Preserve unresolved conflicts.",
     "run_review_record": "Record a fresh final review of all requirements against the combined integration revision.",
 }
-READ_ONLY = {"plan_validate", "run_status", "run_events", "task_context", "workspace_context", "cleanup_status"}
+READ_ONLY = {"plan_validate", "run_status", "run_events", "task_context", "workspace_context"}
 INTEGER = {"after", "limit", "tail_bytes"}
 OBJECT = {"bundle", "details", "config", "proposal", "service"}
 ARRAY = {"findings", "verified_requirements", "paths"}

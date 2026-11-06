@@ -6,7 +6,7 @@ Previous release verification: 2026-11-03.
 
 Date: 2026-11-06. Platform: macOS, Python 3.14, PostgreSQL 16.
 
-All 130 runtime tests passed with the PostgreSQL test configuration enabled.
+All 145 runtime tests passed with the PostgreSQL test configuration enabled.
 Ten tests used a disposable PostgreSQL server. No feature or staging database supplied test data.
 The offline suite skips those ten tests when `UB_PARENT_TEST_ADMIN_DSN` is absent.
 
@@ -14,22 +14,25 @@ Seventeen combined lifecycle tests exercise the public Runtime operations.
 They cover parent integration, child source resolution, private environments, service leases, schema-only tasks, and stale evidence.
 They also check schema staging recovery, exact artifact registration, cleanup leases, private restoration, and parent retention.
 A supervisor regression checks cleanup dispatch after controller release.
+Queued checks reject lost or changed lease ownership. Completed evidence requires a saved dispatch and result verification receipt.
 
 Cleanup tests preserve ignored secrets, binary data, symlink targets, extended attributes, empty directories, executable modes, and timestamps.
 They reject hidden index flags, unknown files, stale plans, unsupported metadata, and foreign resources.
 Process-death tests check interrupted removal and exact generated-file recovery.
+Archive tests reject valid foreign archives, retained-record mismatches, malformed manifests, and truncated tar data.
 
 The PostgreSQL tests check worker role restrictions and inherited owner hazards.
 They also check schema fingerprint changes for row security, policies, views, triggers, and sequences.
 Separate tests reject conflicting coordinator URLs and a stale baseline before privileged dispatch.
 Shared data generations invalidate evidence across local state stores.
+Node tests bind the actual executable, version, and repository declarations to dependency evidence and child refresh.
 
-Crapper measured 332 runtime functions below CRAP 10.
+Crapper measured 363 runtime functions below CRAP 10.
 Dryer found no duplicate candidates at similarity 0.8 or higher.
-The behavior tests killed all 23 selected shared-lease mutants and all four selected process-lock mutants.
+The behavior tests killed every selected mutant in the shared-lease and process-lock scopes.
 Mutation checks use selected source files. This release does not claim a full-runtime mutation score.
 
-Native independent reviews found defects in hidden-index handling, interrupted cleanup, shared data invalidation, connection settings, and schema fingerprints.
+Native independent reviews found defects in cleanup recovery, archive binding, lease ownership, connection settings, and schema fingerprints.
 Each defect received a focused regression and a checked fix before acceptance.
 
 The skill validator and documentation linter passed.

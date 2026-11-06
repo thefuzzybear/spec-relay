@@ -36,6 +36,28 @@ class ParentLeases:
                 db.execute('INSERT INTO leases VALUES(?,?,?,?)', (lease_id + ':' + resource, resource, mode, json.dumps(owner)))
         return lease_id
 
+    def owns(self, lease_id, resources, owner):
+        if not lease_id:
+            return False
+        with self.transaction() as db:
+            rows = db.execute('SELECT resource,mode,owner FROM leases WHERE id LIKE ?', (lease_id + ':%',)).fetchall()
+        try:
+            actual = {resource:(mode,json.loads(actor)) for resource,mode,actor in rows}
+        except (ValueError,TypeError):
+            return False
+        expected = {resource:(mode,owner) for resource,mode in resources}
+        return actual == expected
+
+    def invalidate_data(self, resource):
+        """Advance the data epoch when a writer loses its ownership proof."""
+        with self.transaction() as db:
+            return self._advance_data(db, resource)
+
+    @staticmethod
+    def _advance_data(db, resource):
+        db.execute('INSERT INTO generations VALUES (?,1) ON CONFLICT(resource) DO UPDATE SET value=value+1',(resource,))
+        return db.execute('SELECT value FROM generations WHERE resource=?',(resource,)).fetchone()[0]
+
     def release(self, lease_id):
         if lease_id:
             with self.transaction() as db:
@@ -61,8 +83,7 @@ class ParentLeases:
             lease = db.execute('SELECT mode FROM leases WHERE id=? AND resource=?',(lease_id + ':' + resource,resource)).fetchone()
             if not lease or lease[0] != 'exclusive':
                 raise WorkflowError('An exclusive database lease is required to finish a data writer.')
-            db.execute('INSERT INTO generations VALUES (?,1) ON CONFLICT(resource) DO UPDATE SET value=value+1',(resource,))
-            generation = db.execute('SELECT value FROM generations WHERE resource=?',(resource,)).fetchone()[0]
+            generation = self._advance_data(db,resource)
             db.execute('INSERT INTO completed_writers VALUES (?,?,?)',(lease_id,resource,generation))
             db.execute('DELETE FROM leases WHERE id LIKE ?',(lease_id + ':%',))
             return generation

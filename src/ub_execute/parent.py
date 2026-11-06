@@ -13,6 +13,7 @@ from .workspace import git, require_clean, relative_path, selected, fingerprint
 from .parent_database import (DATABASE_KEYS, database_identity, inspect_database, private_write,
                               provision, read_environment, refresh_grants, sanitized_environment, schema_command)
 from .parent_leases import ParentLeases
+from .node_runtime import inspect_node, VERSION_FILES
 
 
 def require(condition, message):
@@ -71,9 +72,10 @@ class ParentManager:
         database = self._attachment_database(path,config,directory)
         probe = inspect_database(database,path)
         manifests = digest_files(path,config['manifest_paths'])
+        node = inspect_node(path,resolved_dependency)
         with self.store.transaction() as db:
-            old = self._previous_attachment(db,workspace_id,probe,manifests)
-            workspace = self._attachment_record(workspace_id,path,identity,branch,resolved_dependency,manifests,old,probe,database)
+            old = self._previous_attachment(db,workspace_id,probe,manifests,node)
+            workspace = self._attachment_record(workspace_id,path,identity,branch,resolved_dependency,manifests,old,probe,database,node)
             self._save_attachment_config(directory,config)
             self.store.put(db,'parent_workspace',workspace)
             self.store.event(db,workspace_id,'workspace_attached',reason,{'workspace_id':workspace_id})
@@ -83,7 +85,7 @@ class ParentManager:
         config = dict(config)
         config.setdefault('adapter','generic')
         require(config['adapter'] in {'generic','backkr'}, 'Use the generic or Backkr parent adapter.')
-        paths = config.get('manifest_paths', [name for name in ('package.json','package-lock.json','yarn.lock','pnpm-lock.yaml') if (Path(path)/name).is_file()])
+        paths = config.get('manifest_paths', [name for name in ('package.json','package-lock.json','yarn.lock','pnpm-lock.yaml',*VERSION_FILES) if (Path(path)/name).is_file()])
         require(isinstance(paths,list), 'Use relative dependency manifest paths.')
         require(all(self._valid_manifest_path(name) for name in paths), 'Use relative dependency manifest paths.')
         config['manifest_paths'] = paths
@@ -129,14 +131,14 @@ class ParentManager:
         config['database'] = database
         return database
 
-    def _previous_attachment(self,db,workspace_id,probe,manifests):
+    def _previous_attachment(self,db,workspace_id,probe,manifests,node):
         try:
             old = self._workspace(db,workspace_id)
         except WorkflowError:
             return None
         require(old['status'] == 'ready', 'Reconcile the parent before attachment.')
         require(old['database_identity'] == (probe['identity'] if probe else None), 'The attached database identity changed.')
-        if old['manifest_digests'] != manifests:
+        if self._dependency_changed(old,manifests,node):
             lease = self.leases.acquire([(self._dependency_resource(old),'exclusive')],{'workspace_id':workspace_id,'operation':'dependency_update'})
             self.leases.release(lease)
         if probe and old['schema_fingerprint'] != probe['schema_fingerprint']:
@@ -144,19 +146,23 @@ class ParentManager:
         return old
 
     @staticmethod
-    def _attachment_generations(old,probe,manifests):
+    def _attachment_generations(old,probe,manifests,node):
         if old:
-            return {'dependency_generation':old['dependency_generation'] + (old['manifest_digests'] != manifests),
+            return {'dependency_generation':old['dependency_generation'] + ParentManager._dependency_changed(old,manifests,node),
                     'schema_generation':old['schema_generation'],'data_generation':old.get('data_generation',0)}
         return {'dependency_generation':1,'schema_generation':1 if probe else 0,'data_generation':0}
 
-    def _attachment_record(self,workspace_id,path,identity,branch,target,manifests,old,probe,database):
+    @staticmethod
+    def _dependency_changed(old,manifests,node):
+        return old['manifest_digests'] != manifests or old.get('node_runtime') != node
+
+    def _attachment_record(self,workspace_id,path,identity,branch,target,manifests,old,probe,database,node):
         enforcement = 'none'
         if database:
             enforcement = 'custom_probe' if database.get('probe_argv') else 'postgres_role'
         return {'id':workspace_id,'run_id':workspace_id,'parent_path':path,'common_dir':identity,'branch':branch,
                 'source_commit':git(path,'rev-parse','HEAD'),'dependency_target':target,
-                'manifest_digests':manifests,**self._attachment_generations(old,probe,manifests),
+                'manifest_digests':manifests,'node_runtime':node,**self._attachment_generations(old,probe,manifests,node),
                 'schema_fingerprint':probe['schema_fingerprint'] if probe else None,
                 'database_identity':probe['identity'] if probe else None,
                 'capability_level':'cooperative','database_enforcement':enforcement,'status':'ready'}
@@ -205,13 +211,14 @@ class ParentManager:
         environment_file = private_dir/'worker.env.json'
         require(not environment_file.exists() or attempt.get('parent_environment',{}).get('workspace_id') == workspace['id'], 'Do not overwrite an existing private child environment.')
         private_write(environment_file,values)
-        attempt['parent_environment'] = {'workspace_id':workspace['id'],'dependency_generation':workspace['dependency_generation'],'schema_generation':workspace['schema_generation'],'source_commit':workspace['source_commit'],'links':links,'ownership':'borrowed','released':False,'app':app}
+        attempt['parent_environment'] = {'workspace_id':workspace['id'],'dependency_generation':workspace['dependency_generation'],'schema_generation':workspace['schema_generation'],'source_commit':workspace['source_commit'],'links':links,'ownership':'borrowed','released':False,'app':app,'node_runtime':workspace.get('node_runtime')}
         return attempt['parent_environment']
 
     @staticmethod
     def _check_child_identity(child,workspace,config):
         require(common_dir(child) == workspace['common_dir'], 'The child belongs to another Git repository.')
         require(child != Path(workspace['parent_path']), 'The parent cannot be its own child.')
+        require(inspect_node(workspace['parent_path'],workspace['dependency_target']) == workspace.get('node_runtime'), 'Reattach the changed Node runtime before preparing a child.')
         require(digest_files(child,config['manifest_paths']) == workspace['manifest_digests'], 'The child dependency manifests differ from the prepared installation.')
         require(digest_files(workspace['parent_path'],config['manifest_paths']) == workspace['manifest_digests'], 'The parent dependency manifest generation changed.')
 
@@ -322,6 +329,7 @@ class ParentManager:
     @staticmethod
     def _check_dependency_generation(workspace,config,attempt):
         require(digest_files(workspace['parent_path'],config['manifest_paths']) == workspace['manifest_digests'], 'The actual dependency generation changed. Attach the updated installation.')
+        require(inspect_node(workspace['parent_path'],workspace['dependency_target']) == workspace.get('node_runtime'), 'The actual Node runtime changed. Reattach the parent environment.')
         if workspace['dependency_target']:
             require(str((Path(workspace['parent_path'])/config.get('dependency_dir','node_modules')).resolve()) == workspace['dependency_target'], 'The shared dependency target changed.')
             if attempt:
@@ -344,7 +352,7 @@ class ParentManager:
 
     @staticmethod
     def _capture_environment(workspace,dependencies,actual_source):
-        fields = {'source':['source_commit'],'dependencies':['dependency_generation','manifest_digests','dependency_target'],
+        fields = {'source':['source_commit'],'dependencies':['dependency_generation','manifest_digests','dependency_target','node_runtime'],
                   'database':['database_identity','schema_generation','schema_fingerprint'],'data':['data_generation','schema_generation'], 'http':['source_commit']}
         evidence = {'workspace_id':workspace['id'],'dependencies':dependencies}
         for dependency in dependencies:
@@ -380,25 +388,90 @@ class ParentManager:
         workspace = self._workspace(db,run['workspace_id'])
         dependencies = job['check'].get('environment_dependencies')
         job['environment'] = self.environment_evidence(db,run,attempt,dependencies)
+        resources = self._check_resources(workspace,job['environment']['dependencies'])
+        owner = self._lease_owner(job)
+        lease_id = self.leases.acquire(resources,owner)
+        job['environment_lease_id'] = lease_id
+        job['environment_lease_claim'] = {'id':lease_id,'resources':[list(item) for item in resources],'owner':owner}
+        job['environment_lease_verified'] = False
+
+    def _check_resources(self,workspace,names):
         resources = []
-        names = job['environment']['dependencies']
         if 'dependencies' in names:
             resources.append((self._dependency_resource(workspace),'shared'))
         if set(names) & {'database','data'}:
             resources.append((self._database_resource(workspace),'exclusive' if 'data' in names else 'shared'))
-        job['environment_lease_id'] = self.leases.acquire(resources,{'job_id':job['id'],'run_id':run['id'],'state':str(self.store.root)})
+        return resources
+
+    def _lease_owner(self,job):
+        return {'job_id':job['id'],'run_id':job['run_id'],'state':str(self.store.root)}
+
+    def _owns_claim(self,job):
+        claim = job.get('environment_lease_claim') or {}
+        if claim.get('owner') != self._lease_owner(job):
+            return False
+        if claim.get('id') != job.get('environment_lease_id'):
+            return False
+        return self.leases.owns(claim['id'],claim['resources'],claim['owner'])
+
+    def check_lease(self,db,run,job):
+        if not run.get('workspace_id'):
+            return True
+        if not self._owns_claim(job):
+            return False
+        workspace = self._workspace(db,run['workspace_id'])
+        evidence = job.get('environment') or {}
+        resources = self._check_resources(workspace,evidence.get('dependencies',[]))
+        return job['environment_lease_claim']['resources'] == [list(item) for item in resources]
+
+    def attest_check(self,db,run,job):
+        if not run.get('workspace_id'):
+            return
+        if not self.check_lease(db,run,job) or not self.validate_evidence(db,run,job.get('environment')):
+            job.update(status='invalidated',environment_lease_verified=False,error='The environment lease or evidence changed before result recording.')
+            return
+        job['environment_lease_verified'] = True
+        job['environment_lease_receipt'] = json.loads(json.dumps(job['environment_lease_claim']))
+
+    def accepts_check(self,db,run,job):
+        if not self.validate_evidence(db,run,job.get('environment')):
+            return False
+        if not run.get('workspace_id'):
+            return True
+        claim = job.get('environment_lease_claim') or {}
+        return (job.get('environment_lease_verified') is True and job.get('environment_lease_receipt') == claim
+                and claim.get('owner') == self._lease_owner(job))
 
     def release_check(self, db, job):
         lease_id = job.get('environment_lease_id')
+        if not lease_id:
+            return
         evidence = job.get('environment') or {}
-        if lease_id and 'data' in evidence.get('dependencies',[]):
+        if not self._owns_claim(job):
+            self._lost_check_lease(job,evidence)
+            return
+        if 'data' in evidence.get('dependencies',[]):
             workspace = self._workspace(db,evidence['workspace_id'])
             workspace['data_generation'] = self.leases.finish_data_writer(lease_id,self._database_resource(workspace))
             self.store.put(db,'parent_workspace',workspace)
-            # Every writer can change data, including a failed or interrupted writer.
             evidence['data_generation'] = workspace['data_generation']
         self.leases.release(lease_id)
         job['environment_lease_id'] = None
+
+    def _lost_check_lease(self,job,evidence):
+        job['environment_lease_verified'] = False
+        job['error'] = 'The recorded environment lease is missing or has another owner.'
+        if job.get('status') not in {'cancelled','interrupted'}:
+            job['status'] = 'invalidated'
+        if 'data' in evidence.get('dependencies',[]) and job.get('started_at'):
+            self._invalidate_lost_data(job,evidence)
+        job['environment_lease_id'] = None
+
+    def _invalidate_lost_data(self,job,evidence):
+        claim = job.get('environment_lease_claim') or {}
+        for resource,mode in claim.get('resources',[]):
+            if resource.startswith('database:') and mode == 'exclusive':
+                evidence['data_generation'] = self.leases.invalidate_data(resource)
 
     def worker_environment(self, job, inherited=None):
         with self.store.transaction() as db:

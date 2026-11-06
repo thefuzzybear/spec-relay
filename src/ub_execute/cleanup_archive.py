@@ -1,5 +1,6 @@
 """Private checked archives and independent restoration."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -10,6 +11,16 @@ import tempfile
 
 from .cleanup_inventory import digest, file_hash, inventory, restore_attributes, git
 from .store import WorkflowError, encode, identifier
+
+
+@contextmanager
+def archive_data_errors():
+    try:
+        yield
+    except WorkflowError:
+        raise
+    except (ValueError, UnicodeError, TypeError, KeyError, AttributeError, tarfile.TarError) as error:
+        raise WorkflowError('The recovery archive is malformed.') from error
 
 
 def flush_file(path):
@@ -60,7 +71,7 @@ def retain_existing(path, missing_only):
 
 def restore_files(directory, manifest, destination, missing_only=False, selected_paths=None):
     entries = manifest['inventory']
-    with tarfile.open(directory / 'files.tar', 'r') as archive:
+    with archive_data_errors(), tarfile.open(directory / 'files.tar', 'r') as archive:
         require_archive_members(archive, entries)
         restored = []
         for entry in entries:
@@ -87,31 +98,61 @@ def restore_metadata(destination, entries):
         os.utime(path, ns=(entry['mtime_ns'], entry['mtime_ns']), follow_symlinks=False)
 
 
-def read_archive(directory):
-    directory = Path(directory)
-    manifest = json.loads((directory / 'manifest.json').read_text())
-    checksum = manifest.pop('manifest_digest')
-    if digest(manifest) != checksum:
-        raise WorkflowError('The archive manifest checksum does not match.')
-    manifest['manifest_digest'] = checksum
+def require_retained_manifest(manifest, expected_record):
+    fields = ('id', 'run_id', 'resource_id', 'head', 'branch', 'inventory',
+              'source_identity', 'checksums', 'manifest_digest')
+    for field in fields:
+        if manifest[field] != expected_record[field]:
+            raise WorkflowError('The recovery archive differs from its retained record: ' + field)
+
+
+def require_planned_manifest(manifest, expected_snapshot):
+    expected = {'head': expected_snapshot['identity']['head'], 'branch': expected_snapshot['identity']['branch'],
+                'inventory': expected_snapshot['inventory'], 'source_identity': expected_snapshot['identity']}
+    for field, value in expected.items():
+        if manifest[field] != value:
+            raise WorkflowError('The recovery archive differs from its cleanup plan: ' + field)
+
+
+def require_archive_checksums(directory, manifest):
     for filename, expected in manifest['checksums'].items():
         if filename not in {'files.tar', 'history.bundle'} or file_hash(directory / filename) != expected:
             raise WorkflowError('An archive checksum does not match.')
     if set(manifest['checksums']) != {'files.tar', 'history.bundle'}:
         raise WorkflowError('The archive is incomplete.')
-    for entry in manifest['inventory']:
-        safe_name(entry['path'])
-    return manifest
 
 
-def restore_archive(directory, destination):
+def read_archive(directory, expected_record=None, expected_snapshot=None):
+    with archive_data_errors():
+        directory = Path(directory)
+        manifest = json.loads((directory / 'manifest.json').read_text())
+        checksum = manifest.pop('manifest_digest')
+        if digest(manifest) != checksum:
+            raise WorkflowError('The archive manifest checksum does not match.')
+        manifest['manifest_digest'] = checksum
+        require_archive_checksums(directory, manifest)
+        for entry in manifest['inventory']:
+            safe_name(entry['path'])
+        if expected_record is not None:
+            require_retained_manifest(manifest, expected_record)
+        if expected_snapshot is not None:
+            require_planned_manifest(manifest, expected_snapshot)
+        return manifest
+
+
+def restore_archive(directory, destination, expected_record=None, expected_snapshot=None):
+    with archive_data_errors():
+        return _restore_archive(directory, destination, expected_record, expected_snapshot)
+
+
+def _restore_archive(directory, destination, expected_record, expected_snapshot):
     directory = Path(directory).resolve()
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise WorkflowError('Restore requires an absent destination.')
     if destination.parent.resolve() != destination.parent:
         raise WorkflowError('The restore destination crosses a symbolic link.')
-    manifest = read_archive(directory)
+    manifest = read_archive(directory, expected_record, expected_snapshot)
     destination.mkdir(mode=0o700, parents=True)
     try:
         git(destination, 'init')
@@ -163,7 +204,7 @@ def create_archive(root, archive_root, snapshot, resource_id, run_id):
         (pending / 'manifest.json').chmod(0o600)
         flush_file(pending / 'manifest.json')
         with tempfile.TemporaryDirectory(prefix='.verify-', dir=archive_root) as check:
-            restore_archive(pending, Path(check) / 'restored')
+            restore_archive(pending, Path(check) / 'restored', manifest, snapshot)
         if inventory(root) != snapshot['inventory']:
             raise WorkflowError('The source changed during archival.')
         descriptor = os.open(pending, os.O_RDONLY)

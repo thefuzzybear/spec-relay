@@ -346,7 +346,7 @@ class Runtime(Lifecycle):
         jobs = [job for job in self.store.list(db, "job", run["id"]) if job["attempt_id"] == attempt["id"]]
         for check_id in task["checks"]:
             good = [job for job in jobs if self._current_task_check(job, check_id, digest, runner)
-                    and ParentManager(self).validate_evidence(db, run, job.get("environment"))]
+                    and ParentManager(self).accepts_check(db, run, job)]
             need(bool(good), f"Current passing evidence is missing for check {check_id}.")
         if not task.get("tdd_exception"):
             self._require_red_cycle(jobs, fingerprint(tree, task["test_paths"]), digest)
@@ -535,7 +535,7 @@ class Runtime(Lifecycle):
             runner = runner_fingerprint()
             for check_id in run["bundle"]["final_checks"]:
                 need(any(self._current_final_check(job, check_id, digest, runner)
-                         and ParentManager(self).validate_evidence(db, run, job.get("environment")) for job in jobs),
+                         and ParentManager(self).accepts_check(db, run, job) for job in jobs),
                      f"Current final evidence is missing for check {check_id}.")
             reviews = self.store.list(db, "final_review", run_id)
             need(reviews and reviews[-1]["fingerprint"] == digest and reviews[-1]["commit"] == run["integration_commit"] and not reviews[-1]["findings"],

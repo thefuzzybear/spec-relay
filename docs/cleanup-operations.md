@@ -40,6 +40,10 @@ For each eligible worktree, cleanup performs these checks:
 6. Remove the checked worktree through ordinary `git worktree remove`.
 7. Reconcile the absent directory and registration with the archive record.
 
+Every removal and restore checks the archive against its retained record and exact cleanup plan.
+An internally valid archive from another worktree cannot satisfy that check.
+Malformed recovery data records a blocked condition and preserves available source work.
+
 Cleanup retains branches, archives, run state, and logs without automatic expiry.
 Archive contents can include credentials. Archives stay local and private.
 Reported archive bytes remain allocated. Reclaimed worktree bytes do not represent net disk savings.

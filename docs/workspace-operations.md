@@ -70,6 +70,9 @@ Without these fields, standalone execution retains its separate integration work
 
 Children link `node_modules` to the parent's resolved installation.
 The runtime records dependency manifests and checks each dependency generation.
+For Node dependencies, it records the actual executable, version, engine declaration, `.nvmrc`, and `.node-version`.
+A runtime identity change invalidates dependency evidence and requires parent attachment and child refresh.
+Repository preparation must select a compatible Node version. The runtime records declared constraints without evaluating semver ranges.
 It rejects linked workspace packages that can resolve application code from the parent.
 Such repositories require a specific source adapter.
 
@@ -100,6 +103,9 @@ Declare `environment_dependencies` on checks:
 
 Attached checks default to dependencies and the configured database.
 Use `[]` for pure unit checks that do not consume the shared environment.
+Workers check exact lease ownership before dispatch, after execution, and before result recording.
+Completed evidence retains the verification receipt after normal lease release.
+A lost data writer advances the data epoch without releasing another owner.
 Data writers advance the shared data generation, including failed and interrupted writers.
 An earlier data result cannot satisfy acceptance after another writer changes that generation.
 

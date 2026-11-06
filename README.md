@@ -90,6 +90,7 @@ Agents with shell access can bypass procedures and edit state. Agent IDs are aud
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Tests cover execution, parent environments, schema application, cleanup restoration, concurrent claims, stale evidence, recovery, MCP messages, and continuation policy. Quality integration tests require the optional dependencies and selected parsers.
+Tests cover execution, parent environments, schema application, cleanup restoration, concurrent claims, stale evidence, recovery, MCP messages, and continuation policy.
+Node source-resolution fixtures require an available Node.js runtime. PostgreSQL tests require a disposable test server. Quality integration tests require the optional dependencies and selected parsers.
 
 See the [verification record](docs/verification.md) for test results and limits. Spec Relay uses the [MIT license](LICENSE). The pinned upstream copies retain their own [licenses and attribution](docs/fork-notes.md).

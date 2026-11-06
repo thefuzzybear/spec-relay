@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import time
 from pathlib import Path
 
 from .contracts import names, need, text
@@ -42,7 +43,7 @@ def register_service(runtime, attempt_id, service, reason):
         need(service.get('origin') == app.get('origin') and service.get('port') == app.get('port') and app, 'Use the assigned child port and origin.')
         need(_alive(service['pid']), 'The owned service process is not running.')
         need(not attempt.get('app_server'), 'Release the previous child server first.')
-        record = {'id':identifier('service'), 'run_id':run['id'], 'resource_id':attempt_id, 'attempt_id':attempt_id, 'status':'running', **service,
+        record = {'id':identifier('service'), 'run_id':run['id'], 'resource_id':attempt_id, 'attempt_id':attempt_id, 'status':'running', 'started_at':time.time(), **service,
                   'worktree':attempt['worktree'], 'commit':git(attempt['worktree'],'rev-parse','HEAD'), 'fingerprint':fingerprint(attempt['worktree'])}
         attempt['app_server'] = {key:record[key] for key in ('id','pid','origin','port','commit','fingerprint')}
         runtime.store.put(db, 'attempt', attempt)

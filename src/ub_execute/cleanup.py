@@ -261,6 +261,7 @@ class CleanupManager:
 
     def _archive(self, job, item, snapshot):
         archive = create_archive(item['path'], self.store.root / 'cleanup-archives', snapshot, item['resource_id'], job['run_id'])
+        archive['plan_id'] = job['plan_id']
         with self.store.transaction() as db:
             self.store.put(db, 'cleanup_archive', archive)
         item.update(archive_id=archive['id'], stage='restore_verified', archive_bytes=archive['archive_bytes'],
@@ -268,14 +269,12 @@ class CleanupManager:
         self._save(job)
         return archive
 
-    def _reconcile(self, job, item, resource):
+    def _reconcile(self, job, item, resource, snapshot):
         if Path(item['path']).exists() or Path(item['path']).is_symlink():
             return False
         if item['stage'] not in {'removal_started', 'removed', 'reconciled'} or not item.get('archive_id'):
             raise WorkflowError('The worktree disappeared without a checked removal record.')
-        with self.store.transaction() as db:
-            archive = self.store.get(db, 'cleanup_archive', item['archive_id'])
-        read_archive(archive['directory'])
+        archive = self._checked_archive(job, item, snapshot)
         if any(record.get('worktree') == item['path'] for record in registrations(resource['repository'])):
             raise WorkflowError('The removed path still has a Git worktree registration.')
         item['stage'] = 'reconciled'
@@ -307,7 +306,7 @@ class CleanupManager:
         removed = item.get('removed_generated', [])
         if not removed:
             raise WorkflowError('The interrupted output state has no checked removal record.')
-        manifest = read_archive(archive['directory'])
+        manifest = read_archive(archive['directory'], archive, snapshot)
         restore_files(Path(archive['directory']), manifest, Path(item['path']), missing_only=True, selected_paths=removed)
         ancestors = [entry for entry in snapshot['inventory'] if entry['type'] == 'directory'
                      and any(name.startswith(entry['path'] + '/') for name in removed)]
@@ -321,9 +320,9 @@ class CleanupManager:
         with self.store.transaction() as db:
             run = self.store.get(db, 'run', job['run_id'])
             resource = self.store.get(db, 'cleanup_resource', item['resource_id'])
-        if self._reconcile(job, item, resource):
-            return
         snapshot = planned['snapshot']
+        if self._reconcile(job, item, resource, snapshot):
+            return
         self._resume_generated(job, item, snapshot)
         with self.store.transaction() as db:
             self._require_plan_match(db, run, resource, job, planned, 'The cleanup plan is stale. The source changed.')
@@ -333,21 +332,34 @@ class CleanupManager:
         self._remove_worktree(job, item, planned, resource, archive)
         item['stage'] = 'removed'
         self._save(job)
-        self._reconcile(job, item, resource)
+        self._reconcile(job, item, resource, snapshot)
 
     def _resume_generated(self, job, item, snapshot):
         if item['stage'] == 'removal_started' and snapshot['generated_paths']:
-            with self.store.transaction() as db:
-                prior = self.store.get(db, 'cleanup_archive', item['archive_id'])
+            prior = self._checked_archive(job, item, snapshot)
             self._rollback_generated(job, item, snapshot, prior)
 
+    @staticmethod
+    def _require_archive_context(archive, job, item):
+        expected = {'id': item['archive_id'], 'resource_id': item['resource_id'],
+                    'run_id': job['run_id'], 'plan_id': job['plan_id']}
+        for field, value in expected.items():
+            if archive[field] != value:
+                raise WorkflowError('The retained archive belongs to another cleanup context: ' + field)
+        if archive.get('restore_verified') is not True:
+            raise WorkflowError('The recovery archive has no retained restoration proof.')
+
+    def _checked_archive(self, job, item, snapshot):
+        with self.store.transaction() as db:
+            archive = self.store.get(db, 'cleanup_archive', item['archive_id'])
+        self._require_archive_context(archive, job, item)
+        read_archive(archive['directory'], archive, snapshot)
+        return archive
+
     def _recovery_archive(self, job, item, snapshot):
-        if item.get('archive_id'):
-            with self.store.transaction() as db:
-                archive = self.store.get(db, 'cleanup_archive', item['archive_id'])
-            read_archive(archive['directory'])
-            return archive
-        return self._archive(job, item, snapshot)
+        if not item.get('archive_id'):
+            self._archive(job, item, snapshot)
+        return self._checked_archive(job, item, snapshot)
 
     def _require_plan_match(self, db, run, resource, job, planned, message):
         current = self._inspect(db, run, resource, job['id'])
@@ -382,7 +394,9 @@ class CleanupManager:
         snapshot = planned['snapshot']
         try:
             self._recheck_plan(job, resource, planned, 'The source changed immediately before removal.')
+            self._checked_archive(job, item, snapshot)
             self._unlink_generated(job, item, snapshot)
+            self._checked_archive(job, item, snapshot)
             git(resource['repository'], 'worktree', 'remove', item['path'])
         except BaseException:
             if Path(item['path']).is_dir() and snapshot['generated_paths']:
@@ -418,10 +432,26 @@ class CleanupManager:
             self._save(job)
             return job
 
+    def _archive_snapshot(self, db, archive):
+        plan = self.store.get(db, 'cleanup_plan', archive['plan_id'])
+        if digest({key: value for key, value in plan.items() if key != 'digest'}) != plan['digest']:
+            raise WorkflowError('The retained cleanup plan digest changed.')
+        if plan['run_id'] != archive['run_id']:
+            raise WorkflowError('The retained archive belongs to another cleanup plan.')
+        for candidate in plan['candidates']:
+            if candidate['resource_id'] == archive['resource_id']:
+                if digest(candidate['snapshot']) != candidate['digest']:
+                    raise WorkflowError('The retained candidate snapshot digest changed.')
+                return candidate['snapshot']
+        raise WorkflowError('The retained archive has no candidate in its cleanup plan.')
+
     def restore(self, archive_id, destination):
         with self.store.transaction() as db:
             archive = self.store.get(db, 'cleanup_archive', archive_id)
-        result = restore_archive(archive['directory'], destination)
+            snapshot = self._archive_snapshot(db, archive)
+        if archive['id'] != archive_id or archive.get('restore_verified') is not True:
+            raise WorkflowError('The recovery archive has no matching retained restoration proof.')
+        result = restore_archive(archive['directory'], destination, archive, snapshot)
         with self.store.transaction() as db:
             self.store.event(db, archive['run_id'], 'cleanup_restored', 'Restore checked files into an absent destination.', result)
         return result
