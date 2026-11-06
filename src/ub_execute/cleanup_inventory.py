@@ -98,9 +98,8 @@ def unsupported_metadata(path, info):
     if not acl:
         raise OSError(ctypes.get_errno(), 'Cannot inspect file access controls.')
     try:
-        entry = ctypes.c_void_p()
-        library.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-        return library.acl_get_entry(acl, 0, ctypes.byref(entry)) == 1
+        # The archive does not support ACLs. Preserve any resource with an ACL object.
+        return True
     finally:
         library.acl_free.argtypes = [ctypes.c_void_p]
         library.acl_free(acl)

@@ -2,6 +2,9 @@
 
 import importlib.util
 import os
+import pwd
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import time
@@ -240,6 +243,16 @@ class CleanupTests(unittest.TestCase):
             manager.execute(job['id'])
         self.assertEqual(manager.status(job['id'])['status'], 'blocked')
         self.assertEqual(output.read_bytes(), b'generated data')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'The fixture uses macOS file access controls.')
+    def test_macos_access_controls_block_removal(self):
+        manager = self.manager()
+        self.release(manager)
+        user = pwd.getpwuid(os.getuid()).pw_name
+        subprocess.run(['chmod', '+a', 'user:' + user + ' allow read', str(self.tree / 'source')], check=True)
+        plan = manager.plan(self.run['id'])
+        self.assertTrue(plan['blocked'], 'Cleanup must preserve files with unsupported access controls.')
+        self.assertFalse(plan['candidates'])
 
     def test_absent_authorization_does_not_remove(self):
         manager = self.manager()
