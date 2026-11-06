@@ -47,16 +47,25 @@ class CleanupManager:
         return run['integration_commit']
 
     def _writers(self, db, run, resource, head):
+        self._require_revision_release(db, run, resource, head)
+        self._require_idle_jobs(db, run)
+        directory = self.store.root / 'runs' / run['id']
+        if is_locked(directory / 'controller.lock'):
+            raise WorkflowError('A supervisor controller still owns this run.')
+        self._require_service_release(db, run, resource)
+
+    def _require_revision_release(self, db, run, resource, head):
         releases = self.store.list(db, 'cleanup_release', run['id'])
         if not any(item['resource_id'] == resource['id'] and item['head'] == head for item in releases):
             raise WorkflowError('The coordinator did not release writers and owned services for this revision.')
+
+    def _require_idle_jobs(self, db, run):
         for job in self.store.list(db, 'job', run['id']):
             directory = Path(job['directory'])
             if job['status'] in {'queued', 'running'} or any(is_locked(directory / name) for name in ('worker.lock', 'command.lock')):
                 raise WorkflowError('A detached check or command still owns this run.')
-        directory = self.store.root / 'runs' / run['id']
-        if is_locked(directory / 'controller.lock'):
-            raise WorkflowError('A supervisor controller still owns this run.')
+
+    def _require_service_release(self, db, run, resource):
         for service in self.store.list(db, 'service', run['id']):
             if service.get('resource_id') in {None, resource['id']} and service.get('status') != 'released':
                 raise WorkflowError('An owned service has no release record.')
@@ -73,6 +82,21 @@ class CleanupManager:
             raise WorkflowError('Only complete runs permit cleanup.')
         if resource.get('ownership') != 'owned':
             raise WorkflowError('The runtime does not own this worktree.')
+        path = self._protected_path(run, resource)
+        identity = git_identity(path)
+        require_supported_git(path)
+        self._require_recorded_identity(resource, identity)
+        current = self._registered_worktree(run, path)
+        expected = self._expected_head(db, run, resource)
+        self._require_candidate_revision(path, identity, current, expected)
+        self._writers(db, run, resource, expected)
+        self._require_cleanup_lease(db, run, resource, cleanup_id)
+        files = inventory(path)
+        untracked = self._registered_outputs(db, run, resource, path, files)
+        return {'identity': identity, 'inventory': files, 'generated_paths': untracked,
+                'reclaim_bytes': sum(item.get('size', 0) for item in files)}
+
+    def _protected_path(self, run, resource):
         path = exact_path(resource['path'])
         if path == Path(run['repository']).resolve():
             raise WorkflowError('The primary repository is protected.')
@@ -82,27 +106,37 @@ class CleanupManager:
         archives = state / 'cleanup-archives'
         if archives.is_relative_to(path):
             raise WorkflowError('The cleanup target contains recovery archives.')
-        identity = git_identity(path)
-        require_supported_git(path)
+        return path
+
+    @staticmethod
+    def _require_recorded_identity(resource, identity):
         for key in ('path', 'git_dir', 'common_dir', 'common_identity', 'path_identity', 'branch'):
             if identity[key] != resource[key]:
                 raise WorkflowError('The recorded worktree identity changed.')
+
+    @staticmethod
+    def _registered_worktree(run, path):
         registered = registrations(run['repository'])
         current = next((item for item in registered if item.get('worktree') == str(path)), None)
         if not current or registered[0] == current:
             raise WorkflowError('The candidate is not a registered secondary worktree.')
         if 'locked' in current or 'prunable' in current:
             raise WorkflowError('Git locked this worktree or marked its registration invalid.')
-        expected = self._expected_head(db, run, resource)
+        return current
+
+    @staticmethod
+    def _require_candidate_revision(path, identity, current, expected):
         if identity['head'] != expected or current.get('HEAD') != expected:
             raise WorkflowError('The candidate contains an unexpected commit.')
         if git(path, 'status', '--porcelain', '--untracked-files=no'):
             raise WorkflowError('The candidate contains tracked, staged, or conflicted changes.')
-        self._writers(db, run, resource, expected)
+
+    def _require_cleanup_lease(self, db, run, resource, cleanup_id):
         for lease in self.store.list(db, 'cleanup_lease', run['id']):
             if lease['id'] == resource['id'] and lease.get('active') and lease['cleanup_id'] != cleanup_id:
                 raise WorkflowError('Another cleanup job owns this worktree.')
-        files = inventory(path)
+
+    def _registered_outputs(self, db, run, resource, path, files):
         generated = self._generated(db, run, resource)
         untracked = unknown_files(path)
         indexed = {item['path']: item for item in files}
@@ -110,8 +144,7 @@ class CleanupManager:
             entry = indexed.get(name, {})
             if entry.get('type') != 'file' or generated.get(name) != entry.get('sha256'):
                 raise WorkflowError('An unknown untracked file blocks cleanup: ' + name)
-        return {'identity': identity, 'inventory': files, 'generated_paths': untracked,
-                'reclaim_bytes': sum(item.get('size', 0) for item in files)}
+        return untracked
 
     def release(self, run_id, resource_id, agent_id, reason):
         if not isinstance(agent_id, str) or not agent_id.strip():
@@ -166,28 +199,38 @@ class CleanupManager:
             if digest({key: value for key, value in plan.items() if key != 'digest'}) != plan['digest']:
                 raise WorkflowError('The persisted plan digest changed.')
             existing = [item for item in self.store.list(db, 'cleanup', plan['run_id']) if item['plan_id'] == plan_id]
-            if existing:
-                job = existing[0]
-            else:
-                run = self.store.get(db, 'run', plan['run_id'])
-                policy = run['bundle'].get('cleanup_policy', {})
-                authorized = policy.get('authorized') is True and policy.get('on_complete') is True
-                approvals = self.store.list(db, 'cleanup_authorization', run['id'])
-                if not authorized and not any(item['id'] == plan_id and item['digest'] == plan['digest'] for item in approvals):
-                    raise WorkflowError('Cleanup requires policy authorization or approval of this exact plan.')
-                job = {'id': identifier('cleanup'), 'run_id': run['id'], 'plan_id': plan_id,
-                       'status': 'queued', 'created_at': time.time(), 'resources': [
-                           {'resource_id': item['resource_id'], 'path': item['path'], 'stage': 'inspected'} for item in plan['candidates']] + [
-                           {'resource_id': item['resource_id'], 'path': item['path'], 'stage': 'blocked', 'reason': item['reason']} for item in plan['blocked']]}
-                for item in plan['candidates']:
-                    self._inspect(db, run, self.store.get(db, 'cleanup_resource', item['resource_id']))
-                for item in plan['candidates']:
-                    self.store.put(db, 'cleanup_lease', {'id': item['resource_id'], 'run_id': run['id'],
-                                                       'cleanup_id': job['id'], 'active': True})
-                self.store.event(db, run['id'], 'cleanup_started', reason, {'cleanup_id': job['id'], 'plan_id': plan_id})
-                self.store.put(db, 'cleanup', job)
+            job = existing[0] if existing else self._create_cleanup_job(db, plan, reason)
         if job['status'] not in {'complete', 'blocked'}:
             self._launch(job['id'])
+        return job
+
+    def _require_authorization(self, db, run, plan):
+        policy = run['bundle'].get('cleanup_policy', {})
+        authorized = policy.get('authorized') is True and policy.get('on_complete') is True
+        approvals = self.store.list(db, 'cleanup_authorization', run['id'])
+        if not authorized and not any(item['id'] == plan['id'] and item['digest'] == plan['digest'] for item in approvals):
+            raise WorkflowError('Cleanup requires policy authorization or approval of this exact plan.')
+
+    @staticmethod
+    def _job_resources(plan):
+        candidates = [{'resource_id': item['resource_id'], 'path': item['path'], 'stage': 'inspected'}
+                      for item in plan['candidates']]
+        blocked = [{'resource_id': item['resource_id'], 'path': item['path'], 'stage': 'blocked', 'reason': item['reason']}
+                   for item in plan['blocked']]
+        return candidates + blocked
+
+    def _create_cleanup_job(self, db, plan, reason):
+        run = self.store.get(db, 'run', plan['run_id'])
+        self._require_authorization(db, run, plan)
+        job = {'id': identifier('cleanup'), 'run_id': run['id'], 'plan_id': plan['id'],
+               'status': 'queued', 'created_at': time.time(), 'resources': self._job_resources(plan)}
+        for item in plan['candidates']:
+            self._inspect(db, run, self.store.get(db, 'cleanup_resource', item['resource_id']))
+        for item in plan['candidates']:
+            self.store.put(db, 'cleanup_lease', {'id': item['resource_id'], 'run_id': run['id'],
+                                               'cleanup_id': job['id'], 'active': True})
+        self.store.event(db, run['id'], 'cleanup_started', reason, {'cleanup_id': job['id'], 'plan_id': plan['id']})
+        self.store.put(db, 'cleanup', job)
         return job
 
     def _launch(self, cleanup_id):
@@ -281,53 +324,70 @@ class CleanupManager:
         if self._reconcile(job, item, resource):
             return
         snapshot = planned['snapshot']
+        self._resume_generated(job, item, snapshot)
+        with self.store.transaction() as db:
+            self._require_plan_match(db, run, resource, job, planned, 'The cleanup plan is stale. The source changed.')
+        archive = self._recovery_archive(job, item, snapshot)
+        self._recheck_plan(job, resource, planned, 'The cleanup plan changed after archive verification.')
+        self._start_removal(job, item)
+        self._remove_worktree(job, item, planned, resource, archive)
+        item['stage'] = 'removed'
+        self._save(job)
+        self._reconcile(job, item, resource)
+
+    def _resume_generated(self, job, item, snapshot):
         if item['stage'] == 'removal_started' and snapshot['generated_paths']:
             with self.store.transaction() as db:
                 prior = self.store.get(db, 'cleanup_archive', item['archive_id'])
             self._rollback_generated(job, item, snapshot, prior)
-        with self.store.transaction() as db:
-            current = self._inspect(db, run, resource, job['id'])
-        if digest(current) != planned['digest']:
-            raise WorkflowError('The cleanup plan is stale. The source changed.')
+
+    def _recovery_archive(self, job, item, snapshot):
         if item.get('archive_id'):
             with self.store.transaction() as db:
                 archive = self.store.get(db, 'cleanup_archive', item['archive_id'])
             read_archive(archive['directory'])
-        else:
-            archive = self._archive(job, item, snapshot)
+            return archive
+        return self._archive(job, item, snapshot)
+
+    def _require_plan_match(self, db, run, resource, job, planned, message):
+        current = self._inspect(db, run, resource, job['id'])
+        if digest(current) != planned['digest']:
+            raise WorkflowError(message)
+
+    def _recheck_plan(self, job, resource, planned, message):
         with self.store.transaction() as db:
             run = self.store.get(db, 'run', job['run_id'])
-            final = self._inspect(db, run, resource, job['id'])
-            if digest(final) != planned['digest']:
-                raise WorkflowError('The cleanup plan changed after archive verification.')
+            self._require_plan_match(db, run, resource, job, planned, message)
+
+    def _start_removal(self, job, item):
         item['stage'] = 'removal_authorized'
         self._save(job)
         item['stage'] = 'removal_started'
         self._save(job)
-        try:
-            with self.store.transaction() as db:
-                latest_run = self.store.get(db, 'run', job['run_id'])
-                if digest(self._inspect(db, latest_run, resource, job['id'])) != planned['digest']:
-                    raise WorkflowError('The source changed immediately before removal.')
-            item.update(removal_inventory=snapshot['inventory'], removed_generated=[])
+
+    def _unlink_generated(self, job, item, snapshot):
+        item.update(removal_inventory=snapshot['inventory'], removed_generated=[])
+        self._save(job)
+        for name in snapshot['generated_paths']:
+            (Path(item['path']) / name).unlink()
+            removed = item['removed_generated'] + [name]
+            intermediate = inventory(Path(item['path']))
+            self._check_owned_unlinks(snapshot, intermediate, removed)
+            item.update(removal_inventory=intermediate, removed_generated=removed)
             self._save(job)
-            for name in snapshot['generated_paths']:
-                (Path(item['path']) / name).unlink()
-                removed = item['removed_generated'] + [name]
-                intermediate = inventory(Path(item['path']))
-                self._check_owned_unlinks(snapshot, intermediate, removed)
-                item.update(removal_inventory=intermediate, removed_generated=removed)
-                self._save(job)
-            if inventory(Path(item['path'])) != item['removal_inventory']:
-                raise WorkflowError('The source changed before ordinary Git removal.')
+        if inventory(Path(item['path'])) != item['removal_inventory']:
+            raise WorkflowError('The source changed before ordinary Git removal.')
+
+    def _remove_worktree(self, job, item, planned, resource, archive):
+        snapshot = planned['snapshot']
+        try:
+            self._recheck_plan(job, resource, planned, 'The source changed immediately before removal.')
+            self._unlink_generated(job, item, snapshot)
             git(resource['repository'], 'worktree', 'remove', item['path'])
         except BaseException:
             if Path(item['path']).is_dir() and snapshot['generated_paths']:
                 self._rollback_generated(job, item, snapshot, archive)
             raise
-        item['stage'] = 'removed'
-        self._save(job)
-        self._reconcile(job, item, resource)
 
     def execute(self, cleanup_id):
         directory = self.store.root / 'cleanup-jobs' / cleanup_id

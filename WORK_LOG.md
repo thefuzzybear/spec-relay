@@ -14,3 +14,24 @@ Date: 2026-11-03.
 10. Run compatibility tests and the skill validator. Check the new English instructions. Record the evidence in `docs/verification.md`.
 
 Runtime operations record their reasons. Workers can record shell actions through `action_record`.
+
+
+## 2026-11-06: Cleanup and prepared parent workspaces
+
+- Implemented the two approved designs through native implementation workers and independent reviews.
+- Added resource creation manifests, exact writer release, private archives, independent restoration checks, and ordinary Git worktree removal.
+- Added durable removal checkpoints and recovery after process death. Protected historical worktrees without creation manifests.
+- Added prepared parent integration, dependency links, restricted child environments, service leases, and environment evidence.
+- Added schema-only proposals, independent schema review, CLI coordinator application, Git staging recovery, and refreshed child lineage.
+- Serialized shared database access and propagated mutable data generations across local state stores.
+- Reproduced and fixed hidden tracked edits, nested-output interruption, conflicting database settings, incomplete schema fingerprints, and stale schema dispatch.
+- Reproduced and fixed schema-only task completion, stale HTTP source evidence, dependency symlink tracking, and supervisor cleanup timing.
+- Fixed task branch creation when a task uses the ID `integration`.
+- Preserved the implementation run after its pending task ID encountered the old reserved branch namespace. Recorded that task ID change in its event log.
+- Verified all 130 tests with a disposable PostgreSQL server, including ten live database tests.
+- Measured 332 runtime functions below CRAP 10. Dryer found no duplicate candidates. The tests killed all 23 selected shared-lease mutants and all four process-lock mutants.
+- Updated the global skill source, runtime catalog, operator guides, accepted design status, and version metadata for Spec Relay 0.2.0.
+- Kept execution logs, local archives, database credentials, and test state outside the public source snapshot.
+
+The durable implementation event log records task ownership, red assertions, checks, reviews, integration, and action reasons.
+The public verification record states the tested behavior and capability limits.

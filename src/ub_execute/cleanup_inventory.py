@@ -43,57 +43,83 @@ def exact_path(value):
     return path
 
 
-def extended_attributes(path):
-    if hasattr(os, 'listxattr'):
-        return {name: base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode()
-                for name in os.listxattr(path, follow_symlinks=False)}
-    if sys.platform != 'darwin':
-        raise WorkflowError('This platform cannot inspect extended file metadata.')
-    library = ctypes.CDLL(None, use_errno=True)
+def _os_extended_attributes(path):
+    return {name: base64.b64encode(os.getxattr(path, name, follow_symlinks=False)).decode()
+            for name in os.listxattr(path, follow_symlinks=False)}
+
+
+def _darwin_attribute_names(path, library):
     size = library.listxattr(os.fsencode(path), None, 0, 1)
     if size < 0:
         raise OSError(ctypes.get_errno(), 'Cannot inspect extended file metadata.')
     buffer = ctypes.create_string_buffer(size)
     if library.listxattr(os.fsencode(path), buffer, size, 1) != size:
         raise WorkflowError('Extended file metadata changed during inventory.')
-    result = {}
-    for name in buffer.raw.split(b'\0'):
-        if not name:
-            continue
-        length = library.getxattr(os.fsencode(path), name, None, 0, 0, 1)
-        if length < 0:
-            raise OSError(ctypes.get_errno(), 'Cannot read extended file metadata.')
-        value = ctypes.create_string_buffer(length)
-        if library.getxattr(os.fsencode(path), name, value, length, 0, 1) != length:
-            raise WorkflowError('Extended file metadata changed during inventory.')
-        result[os.fsdecode(name)] = base64.b64encode(value.raw).decode()
-    return result
+    return buffer.raw.split(b'\0')
+
+
+def _darwin_attribute_value(path, name, library):
+    length = library.getxattr(os.fsencode(path), name, None, 0, 0, 1)
+    if length < 0:
+        raise OSError(ctypes.get_errno(), 'Cannot read extended file metadata.')
+    value = ctypes.create_string_buffer(length)
+    if library.getxattr(os.fsencode(path), name, value, length, 0, 1) != length:
+        raise WorkflowError('Extended file metadata changed during inventory.')
+    return base64.b64encode(value.raw).decode()
+
+
+def extended_attributes(path):
+    if hasattr(os, 'listxattr'):
+        return _os_extended_attributes(path)
+    if sys.platform != 'darwin':
+        raise WorkflowError('This platform cannot inspect extended file metadata.')
+    library = ctypes.CDLL(None, use_errno=True)
+    return {os.fsdecode(name): _darwin_attribute_value(path, name, library)
+            for name in _darwin_attribute_names(path, library) if name}
+
+
+def _darwin_remove_attribute(path, name):
+    if ctypes.CDLL(None, use_errno=True).removexattr(os.fsencode(path), os.fsencode(name), 1):
+        raise WorkflowError('Cannot restore extended file metadata.')
+
+
+def _remove_attribute(path, name):
+    if hasattr(os, 'removexattr'):
+        os.removexattr(path, name, follow_symlinks=False)
+    else:
+        _darwin_remove_attribute(path, name)
+
+
+def _darwin_set_attribute(path, name, value):
+    if ctypes.CDLL(None, use_errno=True).setxattr(os.fsencode(path), os.fsencode(name), value, len(value), 0, 1):
+        raise WorkflowError('Cannot restore extended file metadata.')
+
+
+def _set_attribute(path, name, value):
+    if hasattr(os, 'setxattr'):
+        os.setxattr(path, name, value, follow_symlinks=False)
+    else:
+        _darwin_set_attribute(path, name, value)
 
 
 def restore_attributes(path, attributes):
     current = extended_attributes(path)
     for name in current.keys() - attributes.keys():
-        if hasattr(os, 'removexattr'):
-            os.removexattr(path, name, follow_symlinks=False)
-        elif ctypes.CDLL(None, use_errno=True).removexattr(os.fsencode(path), os.fsencode(name), 1):
-            raise WorkflowError('Cannot restore extended file metadata.')
+        _remove_attribute(path, name)
     for name, encoded in attributes.items():
         value = base64.b64decode(encoded, validate=True)
-        if hasattr(os, 'setxattr'):
-            os.setxattr(path, name, value, follow_symlinks=False)
-        elif ctypes.CDLL(None, use_errno=True).setxattr(os.fsencode(path), os.fsencode(name), value, len(value), 0, 1):
-            raise WorkflowError('Cannot restore extended file metadata.')
+        _set_attribute(path, name, value)
 
 
-def unsupported_metadata(path, info):
-    if getattr(info, 'st_flags', 0):
-        return True
-    if sys.platform != 'darwin':
-        return any(name in extended_attributes(path) for name in ('system.posix_acl_access', 'system.posix_acl_default'))
+def _missing_acl_supported(info, error):
+    return error == 2 or (stat.S_ISLNK(info.st_mode) and error == 45)
+
+
+def _darwin_has_acl(path, info):
     library = ctypes.CDLL(None, use_errno=True)
     library.acl_get_link_np.restype = ctypes.c_void_p
     acl = library.acl_get_link_np(os.fsencode(path), 0x100)
-    if not acl and (ctypes.get_errno() == 2 or (stat.S_ISLNK(info.st_mode) and ctypes.get_errno() == 45)):
+    if not acl and _missing_acl_supported(info, ctypes.get_errno()):
         return False
     if not acl:
         raise OSError(ctypes.get_errno(), 'Cannot inspect file access controls.')
@@ -105,49 +131,82 @@ def unsupported_metadata(path, info):
         library.acl_free(acl)
 
 
+def _posix_has_acl(path):
+    return any(name in extended_attributes(path) for name in ('system.posix_acl_access', 'system.posix_acl_default'))
+
+
+def unsupported_metadata(path, info):
+    if getattr(info, 'st_flags', 0):
+        return True
+    if sys.platform != 'darwin':
+        return _posix_has_acl(path)
+    return _darwin_has_acl(path, info)
+
+
+def require_supported_metadata(path, info):
+    if unsupported_metadata(path, info):
+        raise WorkflowError('Extended file metadata requires a cleanup adapter.')
+    if info.st_uid != os.getuid() or info.st_gid not in {*os.getgroups(), os.getgid()}:
+        raise WorkflowError('Foreign file ownership requires a cleanup adapter.')
+    if stat.S_IMODE(info.st_mode) & 0o7000:
+        raise WorkflowError('Special permission bits require a cleanup adapter.')
+
+
+def inventory_type(path, info):
+    if stat.S_ISLNK(info.st_mode):
+        return {'type': 'symlink', 'target': os.readlink(path)}
+    if stat.S_ISDIR(info.st_mode):
+        require_no_bare_repository(path)
+        return {'type': 'directory'}
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return {'type': 'file', 'size': info.st_size, 'sha256': file_hash(path)}
+    raise WorkflowError('A special file or hard link blocks cleanup.')
+
+
+def require_no_bare_repository(path):
+    if (path / 'HEAD').is_file() and (path / 'objects').is_dir() and (path / 'refs').is_dir():
+        raise WorkflowError('A nested bare repository blocks cleanup.')
+
+
+def require_stable_file(path, before):
+    after = path.lstat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise WorkflowError('A file changed during inventory.')
+
+
+def inventory_entry(path, root):
+    before = path.lstat()
+    require_supported_metadata(path, before)
+    record = {'path': str(path.relative_to(root)), 'mode': stat.S_IMODE(before.st_mode),
+              'mtime_ns': before.st_mtime_ns, 'xattrs': extended_attributes(path),
+              'uid': before.st_uid, 'gid': before.st_gid}
+    record.update(inventory_type(path, before))
+    require_stable_file(path, before)
+    return record, before.st_ino
+
+
+def inventory_directory(directory, root, result):
+    for entry in sorted(os.scandir(directory), key=lambda item: item.name):
+        path = Path(entry.path)
+        if str(path.relative_to(root)) == '.git':
+            continue
+        if entry.name == '.git':
+            raise WorkflowError('A nested repository blocks cleanup.')
+        record, inode = inventory_entry(path, root)
+        result.append(record)
+        if record['type'] == 'directory':
+            exact_path(str(path))
+            inventory_directory(path, root, result)
+            if path.lstat().st_ino != inode:
+                raise WorkflowError('A directory changed during inventory.')
+
+
 def inventory(root):
     root = exact_path(str(root))
+    require_supported_metadata(root, root.lstat())
     result = []
-
-    def visit(directory):
-        for entry in sorted(os.scandir(directory), key=lambda item: item.name):
-            name = str(Path(entry.path).relative_to(root))
-            if name == '.git':
-                continue
-            if entry.name == '.git':
-                raise WorkflowError('A nested repository blocks cleanup.')
-            path = Path(entry.path)
-            before = path.lstat()
-            if unsupported_metadata(path, before):
-                raise WorkflowError('Extended file metadata requires a cleanup adapter.')
-            if before.st_uid != os.getuid() or before.st_gid not in {*os.getgroups(), os.getgid()}:
-                raise WorkflowError('Foreign file ownership requires a cleanup adapter.')
-            mode = stat.S_IMODE(before.st_mode)
-            if mode & 0o7000:
-                raise WorkflowError('Special permission bits require a cleanup adapter.')
-            record = {'path': name, 'mode': mode, 'mtime_ns': before.st_mtime_ns, 'xattrs': extended_attributes(path),
-                      'uid': before.st_uid, 'gid': before.st_gid}
-            if stat.S_ISLNK(before.st_mode):
-                record.update(type='symlink', target=os.readlink(path))
-            elif stat.S_ISDIR(before.st_mode):
-                if (path / 'HEAD').is_file() and (path / 'objects').is_dir() and (path / 'refs').is_dir():
-                    raise WorkflowError('A nested bare repository blocks cleanup.')
-                record.update(type='directory')
-            elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
-                record.update(type='file', size=before.st_size, sha256=file_hash(path))
-            else:
-                raise WorkflowError('A special file or hard link blocks cleanup.')
-            after = path.lstat()
-            if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                    after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                raise WorkflowError('A file changed during inventory.')
-            result.append(record)
-            if record['type'] == 'directory':
-                exact_path(str(path))
-                visit(path)
-                if path.lstat().st_ino != before.st_ino:
-                    raise WorkflowError('A directory changed during inventory.')
-    visit(root)
+    inventory_directory(root, root, result)
     return result
 
 
@@ -174,15 +233,14 @@ def require_visible_index(root):
                 raise WorkflowError('An index flag can hide tracked changes. Preserve this worktree.')
 
 
-def require_supported_git(root):
-    root = Path(root)
-    require_visible_index(root)
-    identity = git_identity(root)
-    common = Path(identity['common_dir'])
+def require_complete_git_storage(root, common):
     if any((common / name).exists() for name in ('objects/info/alternates', 'shallow', 'info/grafts')):
         raise WorkflowError('External or incomplete Git object storage blocks cleanup.')
     if git(root, 'for-each-ref', '--format=%(refname)', 'refs/replace'):
         raise WorkflowError('Git replacement objects require a cleanup adapter.')
+
+
+def require_supported_tracked_content(root):
     if '160000 ' in git(root, 'ls-files', '--stage'):
         raise WorkflowError('Submodules require a cleanup adapter.')
     if (root / '.gitmodules').exists():
@@ -192,16 +250,33 @@ def require_supported_git(root):
                                 input=tracked, capture_output=True, env=git_environment(), check=True).stdout.split(b'\0')
     if b'lfs' in attributes[2::3]:
         raise WorkflowError('Git LFS requires a cleanup adapter.')
+
+
+def require_no_partial_clone(root, common):
     partial = subprocess.run(['git', '-C', str(root), 'config', '--get', 'extensions.partialClone'],
                              capture_output=True, env=git_environment())
     if partial.returncode == 0 or list((common / 'objects' / 'pack').glob('*.promisor')):
         raise WorkflowError('Partial Git repositories require a cleanup adapter.')
+
+
+def require_idle_git_linkage(root):
     linkage = root / '.git'
     if not linkage.is_file() or linkage.is_symlink():
         raise WorkflowError('The candidate has unsupported Git linkage.')
     metadata = Path(git(root, 'rev-parse', '--absolute-git-dir'))
     if any((metadata / name).exists() for name in ('index.lock', 'HEAD.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'rebase-merge', 'rebase-apply')):
         raise WorkflowError('An unfinished Git operation blocks cleanup.')
+
+
+def require_supported_git(root):
+    root = Path(root)
+    require_visible_index(root)
+    identity = git_identity(root)
+    common = Path(identity['common_dir'])
+    require_complete_git_storage(root, common)
+    require_supported_tracked_content(root)
+    require_no_partial_clone(root, common)
+    require_idle_git_linkage(root)
 
 
 def registrations(repository):

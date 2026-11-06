@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from .store import WorkflowError, identifier
-from .workspace import git, require_clean, relative_path, selected
+from .workspace import git, require_clean, relative_path, selected, fingerprint
 from .parent_database import (DATABASE_KEYS, database_identity, inspect_database, private_write,
                               provision, read_environment, refresh_grants, sanitized_environment, schema_command)
 from .parent_leases import ParentLeases
@@ -66,65 +66,108 @@ class ParentManager:
         directory = self._directory(workspace_id)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory,0o700)
+        config = self._attachment_config(path,config)
+        resolved_dependency = self._attachment_dependencies(path,config)
+        database = self._attachment_database(path,config,directory)
+        probe = inspect_database(database,path)
+        manifests = digest_files(path,config['manifest_paths'])
+        with self.store.transaction() as db:
+            old = self._previous_attachment(db,workspace_id,probe,manifests)
+            workspace = self._attachment_record(workspace_id,path,identity,branch,resolved_dependency,manifests,old,probe,database)
+            self._save_attachment_config(directory,config)
+            self.store.put(db,'parent_workspace',workspace)
+            self.store.event(db,workspace_id,'workspace_attached',reason,{'workspace_id':workspace_id})
+        return self.context(workspace_id)
+
+    def _attachment_config(self,path,config):
         config = dict(config)
         config.setdefault('adapter','generic')
         require(config['adapter'] in {'generic','backkr'}, 'Use the generic or Backkr parent adapter.')
         paths = config.get('manifest_paths', [name for name in ('package.json','package-lock.json','yarn.lock','pnpm-lock.yaml') if (Path(path)/name).is_file()])
-        require(isinstance(paths,list) and all(isinstance(name,str) and not Path(name).is_absolute() and '..' not in Path(name).parts for name in paths), 'Use relative dependency manifest paths.')
+        require(isinstance(paths,list), 'Use relative dependency manifest paths.')
+        require(all(self._valid_manifest_path(name) for name in paths), 'Use relative dependency manifest paths.')
         config['manifest_paths'] = paths
-        if (Path(path)/'package.json').exists():
-            manifest = json.loads((Path(path)/'package.json').read_text())
-            require(not manifest.get('workspaces'), 'Linked workspace packages require a child source adapter.')
-            for group in ('dependencies','devDependencies','optionalDependencies'):
-                require(all(not str(value).startswith(('file:','link:','workspace:')) for value in manifest.get(group,{}).values()), 'A linked local package requires a child source adapter.')
+        self._check_local_packages(path)
+        return config
+
+    @staticmethod
+    def _valid_manifest_path(name):
+        return isinstance(name,str) and not Path(name).is_absolute() and '..' not in Path(name).parts
+
+    @staticmethod
+    def _check_local_packages(path):
+        package = Path(path)/'package.json'
+        if not package.exists():
+            return
+        manifest = json.loads(package.read_text())
+        require(not manifest.get('workspaces'), 'Linked workspace packages require a child source adapter.')
+        for group in ('dependencies','devDependencies','optionalDependencies'):
+            require(all(not str(value).startswith(('file:','link:','workspace:')) for value in manifest.get(group,{}).values()), 'A linked local package requires a child source adapter.')
+
+    @staticmethod
+    def _attachment_dependencies(path,config):
         dependency = Path(path) / config.get('dependency_dir','node_modules')
-        require(dependency.is_dir() or not paths, 'The prepared parent dependency installation is missing.')
-        resolved_dependency = str(dependency.resolve()) if dependency.is_dir() else None
-        if dependency.is_dir():
-            for entry in dependency.rglob('*'):
-                if entry.is_symlink():
-                    require(entry.resolve().is_relative_to(dependency.resolve()), 'A local package resolves outside the dependency installation.')
+        require(dependency.is_dir() or not config['manifest_paths'], 'The prepared parent dependency installation is missing.')
+        if not dependency.is_dir():
+            return None
+        for entry in dependency.rglob('*'):
+            if entry.is_symlink():
+                require(entry.resolve().is_relative_to(dependency.resolve()), 'A local package resolves outside the dependency installation.')
+        return str(dependency.resolve())
+
+    @staticmethod
+    def _attachment_database(path,config,directory):
         database = config.get('database')
+        if not database:
+            return database
+        database = dict(database)
+        database.setdefault('admin_env_file',str(Path(path)/'.env'))
+        if not database.get('expected_identity'):
+            admin = read_environment(database['admin_env_file'])
+            database['expected_identity'] = database_identity(admin.get('DATABASE_URL'))
+        database = provision(database,directory)
+        config['database'] = database
+        return database
+
+    def _previous_attachment(self,db,workspace_id,probe,manifests):
+        try:
+            old = self._workspace(db,workspace_id)
+        except WorkflowError:
+            return None
+        require(old['status'] == 'ready', 'Reconcile the parent before attachment.')
+        require(old['database_identity'] == (probe['identity'] if probe else None), 'The attached database identity changed.')
+        if old['manifest_digests'] != manifests:
+            lease = self.leases.acquire([(self._dependency_resource(old),'exclusive')],{'workspace_id':workspace_id,'operation':'dependency_update'})
+            self.leases.release(lease)
+        if probe and old['schema_fingerprint'] != probe['schema_fingerprint']:
+            raise WorkflowError('The actual schema changed outside the coordinator. Reconcile the parent.')
+        return old
+
+    @staticmethod
+    def _attachment_generations(old,probe,manifests):
+        if old:
+            return {'dependency_generation':old['dependency_generation'] + (old['manifest_digests'] != manifests),
+                    'schema_generation':old['schema_generation'],'data_generation':old.get('data_generation',0)}
+        return {'dependency_generation':1,'schema_generation':1 if probe else 0,'data_generation':0}
+
+    def _attachment_record(self,workspace_id,path,identity,branch,target,manifests,old,probe,database):
+        enforcement = 'none'
         if database:
-            database = dict(database)
-            database.setdefault('admin_env_file',str(Path(path)/'.env'))
-            if not database.get('expected_identity'):
-                admin = read_environment(database['admin_env_file'])
-                database['expected_identity'] = database_identity(admin.get('DATABASE_URL'))
-            database = provision(database,directory)
-            config['database'] = database
-        probe = inspect_database(database,path)
-        manifests = digest_files(path,paths)
-        with self.store.transaction() as db:
-            try:
-                old = self._workspace(db,workspace_id)
-            except WorkflowError:
-                old = None
-            if old:
-                require(old['status'] == 'ready', 'Reconcile the parent before attachment.')
-                require(old['database_identity'] == (probe['identity'] if probe else None), 'The attached database identity changed.')
-                if old['manifest_digests'] != manifests:
-                    lease = self.leases.acquire([(self._dependency_resource(old),'exclusive')],{'workspace_id':workspace_id,'operation':'dependency_update'})
-                    self.leases.release(lease)
-                if probe and old['schema_fingerprint'] != probe['schema_fingerprint']:
-                    raise WorkflowError('The actual schema changed outside the coordinator. Reconcile the parent.')
-            workspace = {'id':workspace_id,'run_id':workspace_id,'parent_path':path,'common_dir':identity,'branch':branch,
-                         'source_commit':git(path,'rev-parse','HEAD'),'dependency_target':resolved_dependency,
-                         'manifest_digests':manifests,'dependency_generation':(old['dependency_generation'] + (old['manifest_digests'] != manifests)) if old else 1,
-                         'schema_generation':old['schema_generation'] if old else (1 if probe else 0),
-                         'data_generation':old.get('data_generation',0) if old else 0,
-                         'schema_fingerprint':probe['schema_fingerprint'] if probe else None,
-                         'database_identity':probe['identity'] if probe else None,
-                         'capability_level':'cooperative','database_enforcement':('custom_probe' if database.get('probe_argv') else 'postgres_role') if database else 'none',
-                         'status':'ready'}
-            private_write(directory/'config.json',config)
-            if not (directory/'coordinator.capability').exists():
-                private_write(directory/'coordinator.capability',secrets.token_urlsafe(48))
-                capability_file = directory/'coordinator.capability'
-                capability_file.write_text(json.loads(capability_file.read_text()))
-            self.store.put(db,'parent_workspace',workspace)
-            self.store.event(db,workspace_id,'workspace_attached',reason,{'workspace_id':workspace_id})
-        return self.context(workspace_id)
+            enforcement = 'custom_probe' if database.get('probe_argv') else 'postgres_role'
+        return {'id':workspace_id,'run_id':workspace_id,'parent_path':path,'common_dir':identity,'branch':branch,
+                'source_commit':git(path,'rev-parse','HEAD'),'dependency_target':target,
+                'manifest_digests':manifests,**self._attachment_generations(old,probe,manifests),
+                'schema_fingerprint':probe['schema_fingerprint'] if probe else None,
+                'database_identity':probe['identity'] if probe else None,
+                'capability_level':'cooperative','database_enforcement':enforcement,'status':'ready'}
+
+    @staticmethod
+    def _save_attachment_config(directory,config):
+        private_write(directory/'config.json',config)
+        capability_file = directory/'coordinator.capability'
+        if not capability_file.exists():
+            private_write(capability_file,secrets.token_urlsafe(48))
+            capability_file.write_text(json.loads(capability_file.read_text()))
 
     def _dependency_resource(self, workspace):
         return 'dependency:' + str(workspace['dependency_target'] or workspace['parent_path'])
@@ -151,40 +194,10 @@ class ParentManager:
         require(workspace['status'] == 'ready', 'The parent environment requires reconciliation.')
         config = self._config(workspace)
         child = Path(attempt['worktree']).resolve()
-        require(common_dir(child) == workspace['common_dir'], 'The child belongs to another Git repository.')
-        require(child != Path(workspace['parent_path']), 'The parent cannot be its own child.')
-        require(digest_files(child,config['manifest_paths']) == workspace['manifest_digests'], 'The child dependency manifests differ from the prepared installation.')
-        require(digest_files(workspace['parent_path'],config['manifest_paths']) == workspace['manifest_digests'], 'The parent dependency manifest generation changed.')
-        links = []
-        if workspace['dependency_target']:
-            link = child / config.get('dependency_dir','node_modules')
-            require(link.parent.resolve().is_relative_to(child), 'The dependency link escapes the child.')
-            if link.is_symlink():
-                require(str(link.resolve()) == workspace['dependency_target'], 'Do not overwrite an existing dependency link.')
-            else:
-                require(not link.exists(), 'Do not overwrite an existing dependency target.')
-                link.symlink_to(workspace['dependency_target'],target_is_directory=True)
-            links.append({'path':str(link),'target':workspace['dependency_target'],'ownership':'borrowed'})
-        private_dir = child / '.ub-parent'
-        require(not private_dir.is_symlink(), 'The child private directory must not be a symlink.')
-        private_dir.mkdir(exist_ok=True,mode=0o700)
-        os.chmod(private_dir,0o700)
-        # The per-worktree info exclude also applies to the other worktrees. It contains no private values.
-        exclude = Path(git(child,'rev-parse','--git-path','info/exclude'))
-        if not exclude.is_absolute():
-            exclude = child / exclude
-        exclude.parent.mkdir(parents=True,exist_ok=True)
-        existing = exclude.read_text() if exclude.exists() else ''
-        ignores = ['.ub-parent/','node_modules/','.next/']
-        with exclude.open('a') as stream:
-            for pattern in ignores:
-                if pattern not in existing.splitlines():
-                    stream.write('\n' + pattern + '\n')
-        values = {}
-        if config.get('database'):
-            inspect_database(config['database'],workspace['parent_path'])
-            supplied = read_environment(config['database']['worker_env_file'])
-            values = {key:value for key,value in supplied.items() if key in DATABASE_KEYS or key.endswith('DATABASE_URL')}
+        self._check_child_identity(child,workspace,config)
+        links = self._child_links(child,workspace,config)
+        private_dir = self._child_private_directory(child,config)
+        values = self._child_database_values(config,workspace)
         app = self._child_app(config,attempt)
         if app:
             values.update({'PORT':str(app['port']),'NEXT_PUBLIC_APP_URL':app['origin'],'APP_URL':app['origin']})
@@ -195,6 +208,56 @@ class ParentManager:
         attempt['parent_environment'] = {'workspace_id':workspace['id'],'dependency_generation':workspace['dependency_generation'],'schema_generation':workspace['schema_generation'],'source_commit':workspace['source_commit'],'links':links,'ownership':'borrowed','released':False,'app':app}
         return attempt['parent_environment']
 
+    @staticmethod
+    def _check_child_identity(child,workspace,config):
+        require(common_dir(child) == workspace['common_dir'], 'The child belongs to another Git repository.')
+        require(child != Path(workspace['parent_path']), 'The parent cannot be its own child.')
+        require(digest_files(child,config['manifest_paths']) == workspace['manifest_digests'], 'The child dependency manifests differ from the prepared installation.')
+        require(digest_files(workspace['parent_path'],config['manifest_paths']) == workspace['manifest_digests'], 'The parent dependency manifest generation changed.')
+
+    @staticmethod
+    def _child_links(child,workspace,config):
+        if not workspace['dependency_target']:
+            return []
+        link = child / config.get('dependency_dir','node_modules')
+        require(link.parent.resolve().is_relative_to(child), 'The dependency link escapes the child.')
+        if link.is_symlink():
+            require(str(link.resolve()) == workspace['dependency_target'], 'Do not overwrite an existing dependency link.')
+        else:
+            require(not link.exists(), 'Do not overwrite an existing dependency target.')
+            link.symlink_to(workspace['dependency_target'],target_is_directory=True)
+        return [{'path':str(link),'target':workspace['dependency_target'],'ownership':'borrowed'}]
+
+    def _child_private_directory(self,child,config):
+        private_dir = child / '.ub-parent'
+        require(not private_dir.is_symlink(), 'The child private directory must not be a symlink.')
+        private_dir.mkdir(exist_ok=True,mode=0o700)
+        os.chmod(private_dir,0o700)
+        self._ignore_child_outputs(child,config)
+        return private_dir
+
+    @staticmethod
+    def _ignore_child_outputs(child,config):
+        # The shared info exclude contains output paths without private values.
+        exclude = Path(git(child,'rev-parse','--git-path','info/exclude'))
+        if not exclude.is_absolute():
+            exclude = child / exclude
+        exclude.parent.mkdir(parents=True,exist_ok=True)
+        existing = exclude.read_text() if exclude.exists() else ''
+        ignores = ['.ub-parent/',config.get('dependency_dir','node_modules'),'.next/']
+        with exclude.open('a') as stream:
+            for pattern in ignores:
+                if pattern not in existing.splitlines():
+                    stream.write('\n' + pattern + '\n')
+
+    @staticmethod
+    def _child_database_values(config,workspace):
+        if not config.get('database'):
+            return {}
+        inspect_database(config['database'],workspace['parent_path'])
+        supplied = read_environment(config['database']['worker_env_file'])
+        return {key:value for key,value in supplied.items() if key in DATABASE_KEYS or key.endswith('DATABASE_URL')}
+
     def _child_app(self,config,attempt):
         app = config.get('app',{})
         if not app:
@@ -202,11 +265,24 @@ class ParentManager:
         prior = attempt.get('parent_environment',{}).get('app')
         if prior:
             return prior
+        base,count = self._child_port_range(app)
+        parsed = self._child_origin(app)
+        return self._lease_child_port(attempt,base,count,parsed)
+
+    @staticmethod
+    def _child_port_range(app):
         base = app.get('port',3000)
         count = app.get('port_count',1000)
         require(isinstance(base,int) and isinstance(count,int) and base > 0 and count > 0 and base + count <= 65536, 'Assign a valid child app port range.')
+        return base,count
+
+    @staticmethod
+    def _child_origin(app):
         parsed = urlsplit(app.get('origin','http://127.0.0.1'))
         require(parsed.scheme == 'http' and parsed.hostname in {'localhost','127.0.0.1','::1'} and not parsed.username, 'Assign a local child app origin.')
+        return parsed
+
+    def _lease_child_port(self,attempt,base,count,parsed):
         offset = int(hashlib.sha256(attempt['id'].encode()).hexdigest()[:8],16) % count
         for index in range(count):
             port = base + (offset + index) % count
@@ -232,35 +308,58 @@ class ParentManager:
         config = self._config(workspace)
         actual_source = git(workspace['parent_path'],'rev-parse','HEAD')
         if 'dependencies' in dependencies:
-            require(digest_files(workspace['parent_path'],config['manifest_paths']) == workspace['manifest_digests'], 'The actual dependency generation changed. Attach the updated installation.')
-            if workspace['dependency_target']:
-                require(str((Path(workspace['parent_path'])/config.get('dependency_dir','node_modules')).resolve()) == workspace['dependency_target'], 'The shared dependency target changed.')
-                if attempt:
-                    child_link = Path(attempt['worktree'])/config.get('dependency_dir','node_modules')
-                    require(child_link.is_symlink() and str(child_link.resolve()) == workspace['dependency_target'], 'The child dependency link changed.')
+            self._check_dependency_generation(workspace,config,attempt)
         if set(dependencies) & {'database','data'}:
-            require(workspace['database_identity'] is not None,'This check requires an attached database.')
-            probe = inspect_database(config['database'],workspace['parent_path'])
-            require(probe['schema_fingerprint'] == workspace['schema_fingerprint'], 'The actual database schema changed. Reconcile the parent.')
+            self._check_database_generation(workspace,config)
+        self._check_child_generations(workspace,attempt,dependencies)
+        if 'data' in dependencies:
+            workspace['data_generation'] = self.leases.data_generation(self._database_resource(workspace))
+        evidence = self._capture_environment(workspace,dependencies,actual_source)
+        if 'http' in dependencies:
+            evidence.update(self._capture_http(attempt))
+        return evidence
+
+    @staticmethod
+    def _check_dependency_generation(workspace,config,attempt):
+        require(digest_files(workspace['parent_path'],config['manifest_paths']) == workspace['manifest_digests'], 'The actual dependency generation changed. Attach the updated installation.')
+        if workspace['dependency_target']:
+            require(str((Path(workspace['parent_path'])/config.get('dependency_dir','node_modules')).resolve()) == workspace['dependency_target'], 'The shared dependency target changed.')
+            if attempt:
+                child_link = Path(attempt['worktree'])/config.get('dependency_dir','node_modules')
+                require(child_link.is_symlink() and str(child_link.resolve()) == workspace['dependency_target'], 'The child dependency link changed.')
+
+    @staticmethod
+    def _check_database_generation(workspace,config):
+        require(workspace['database_identity'] is not None,'This check requires an attached database.')
+        probe = inspect_database(config['database'],workspace['parent_path'])
+        require(probe['schema_fingerprint'] == workspace['schema_fingerprint'], 'The actual database schema changed. Reconcile the parent.')
+
+    @staticmethod
+    def _check_child_generations(workspace,attempt,dependencies):
         child_context = attempt.get('parent_environment') if attempt else None
         if child_context:
             for name,key in [('dependencies','dependency_generation'),('database','schema_generation'),('data','schema_generation')]:
                 if name in dependencies:
                     require(child_context[key] == workspace[key], 'Refresh the stale child environment before this check.')
-        if 'data' in dependencies:
-            workspace['data_generation'] = self.leases.data_generation(self._database_resource(workspace))
+
+    @staticmethod
+    def _capture_environment(workspace,dependencies,actual_source):
         fields = {'source':['source_commit'],'dependencies':['dependency_generation','manifest_digests','dependency_target'],
                   'database':['database_identity','schema_generation','schema_fingerprint'],'data':['data_generation','schema_generation'], 'http':['source_commit']}
         evidence = {'workspace_id':workspace['id'],'dependencies':dependencies}
         for dependency in dependencies:
             for key in fields[dependency]:
                 evidence[key] = actual_source if key == 'source_commit' else workspace[key]
-        if 'http' in dependencies:
-            require(attempt is not None and attempt.get('app_server'), 'HTTP evidence requires an owned child app server.')
-            evidence['attempt_id'] = attempt['id']
-            evidence['app_server'] = json.loads(json.dumps(attempt['app_server']))
-            evidence['child_commit'] = git(attempt['worktree'],'rev-parse','HEAD')
         return evidence
+
+    @staticmethod
+    def _capture_http(attempt):
+        require(attempt is not None and attempt.get('app_server'), 'HTTP evidence requires an owned child app server.')
+        server = attempt['app_server']
+        if 'fingerprint' in server:
+            require(server['fingerprint'] == fingerprint(attempt['worktree']) and server['commit'] == git(attempt['worktree'],'rev-parse','HEAD'), 'Restart the child server after its source revision changes.')
+        return {'attempt_id':attempt['id'],'app_server':json.loads(json.dumps(server)),
+                'child_commit':git(attempt['worktree'],'rev-parse','HEAD')}
 
     def validate_evidence(self, db, run, evidence):
         if evidence is None:

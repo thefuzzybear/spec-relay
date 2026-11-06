@@ -373,6 +373,16 @@ with patch('ub_execute.cleanup.git', side_effect=stop):
             manager.apply(plan['id'], 'No policy authorizes this removal.')
         self.assertTrue(self.tree.exists())
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'The fixture uses macOS directory access controls.')
+    def test_worktree_directory_access_controls_block_removal(self):
+        manager = self.manager()
+        self.release(manager)
+        user = pwd.getpwuid(os.getuid()).pw_name
+        subprocess.run(['chmod','+a','user:' + user + ' allow read',str(self.tree)],check=True)
+        plan = manager.plan(self.run['id'])
+        self.assertFalse(plan['candidates'], 'Cleanup must preserve unsupported access controls on the worktree directory.')
+        self.assertTrue(self.tree.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

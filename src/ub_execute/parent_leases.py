@@ -1,14 +1,12 @@
 """Serialize access to shared parent resources across runtime stores."""
 
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import sqlite3
 import tempfile
 import uuid
 
-from .store import WorkflowError
+from .store import WorkflowError, sqlite_transaction
 
 
 class ParentLeases:
@@ -24,18 +22,8 @@ class ParentLeases:
             db.execute('CREATE TABLE IF NOT EXISTS generations (resource TEXT PRIMARY KEY, value INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS completed_writers (lease_id TEXT PRIMARY KEY, resource TEXT NOT NULL, generation INTEGER NOT NULL)')
 
-    @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        db.execute('BEGIN IMMEDIATE')
-        try:
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        return sqlite_transaction(self.path)
 
     def acquire(self, resources, owner):
         lease_id = 'lease-' + uuid.uuid4().hex

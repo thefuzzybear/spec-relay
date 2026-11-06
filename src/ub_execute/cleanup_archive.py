@@ -24,36 +24,53 @@ def safe_name(name):
     return path
 
 
+def require_archive_members(archive, entries):
+    members = archive.getmembers()
+    files = {item['path']: item for item in entries if item['type'] == 'file'}
+    if {member.name for member in members} != set(files) or len(members) != len(files):
+        raise WorkflowError('The archive file list does not match its manifest.')
+    for member in members:
+        if not member.isfile() or member.size != files[member.name]['size']:
+            raise WorkflowError('The archive contains an unsupported entry.')
+
+
+def restore_destination(destination, entry):
+    relative = safe_name(entry['path'])
+    path = destination.joinpath(*relative.parts)
+    if any(parent.is_symlink() for parent in path.parents if parent != destination.parent):
+        raise WorkflowError('A restored path crosses a symbolic link.')
+    return path
+
+
+def restore_entry(archive, entry, path):
+    if entry['type'] == 'directory':
+        path.mkdir(exist_ok=True)
+    elif entry['type'] == 'symlink':
+        path.symlink_to(entry['target'])
+    elif entry['type'] == 'file':
+        with archive.extractfile(entry['path']) as source, path.open('xb') as target:
+            shutil.copyfileobj(source, target)
+    else:
+        raise WorkflowError('The archive contains an unsupported entry.')
+
+
+def retain_existing(path, missing_only):
+    return missing_only and (path.exists() or path.is_symlink())
+
+
 def restore_files(directory, manifest, destination, missing_only=False, selected_paths=None):
     entries = manifest['inventory']
     with tarfile.open(directory / 'files.tar', 'r') as archive:
-        members = archive.getmembers()
-        files = {item['path']: item for item in entries if item['type'] == 'file'}
-        if {member.name for member in members} != set(files) or len(members) != len(files):
-            raise WorkflowError('The archive file list does not match its manifest.')
-        for member in members:
-            if not member.isfile() or member.size != files[member.name]['size']:
-                raise WorkflowError('The archive contains an unsupported entry.')
+        require_archive_members(archive, entries)
         restored = []
         for entry in entries:
             if selected_paths is not None and entry['path'] not in selected_paths:
                 continue
-            relative = safe_name(entry['path'])
-            path = destination.joinpath(*relative.parts)
-            if any(parent.is_symlink() for parent in path.parents if parent != destination.parent):
-                raise WorkflowError('A restored path crosses a symbolic link.')
-            if missing_only and (path.exists() or path.is_symlink()):
+            path = restore_destination(destination, entry)
+            if retain_existing(path, missing_only):
                 continue
             restored.append(entry)
-            if entry['type'] == 'directory':
-                path.mkdir(exist_ok=True)
-            elif entry['type'] == 'symlink':
-                path.symlink_to(entry['target'])
-            elif entry['type'] == 'file':
-                with archive.extractfile(entry['path']) as source, path.open('xb') as target:
-                    shutil.copyfileobj(source, target)
-            else:
-                raise WorkflowError('The archive contains an unsupported entry.')
+            restore_entry(archive, entry, path)
         restore_metadata(destination, restored)
 
 

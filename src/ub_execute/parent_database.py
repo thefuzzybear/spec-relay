@@ -30,22 +30,27 @@ def read_environment(path):
     if source.stat().st_mode & 0o077:
         raise WorkflowError('A database credential file must have mode 600.')
     content = source.read_text()
-    if content.lstrip().startswith('{'):
-        value = json.loads(content)
-    else:
-        value = {}
-        for line in content.splitlines():
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-            if line.startswith('export '):
-                line = line[7:]
-            key, separator, item = line.partition('=')
-            if separator:
-                value[key.strip()] = item.strip().strip('\"\'')
-    if not isinstance(value, dict) or any(not isinstance(k,str) or not isinstance(v,str) for k,v in value.items()):
+    value = json.loads(content) if content.lstrip().startswith('{') else _dotenv_environment(content)
+    if not isinstance(value,dict) or any(not _environment_entry(key,item) for key,item in value.items()):
         raise WorkflowError('A private environment must contain string keys and values.')
     return value
+
+
+def _environment_entry(key,value):
+    return isinstance(key,str) and isinstance(value,str)
+
+
+def _dotenv_environment(content):
+    assignments = map(_dotenv_assignment,content.splitlines())
+    return dict(filter(None,assignments))
+
+
+def _dotenv_assignment(line):
+    line = line.strip()
+    if line.startswith('#'):
+        return None
+    key, separator, item = line.removeprefix('export ').partition('=')
+    return (key.strip(),item.strip().strip('"\'')) if separator else None
 
 
 def database_identity(url):
@@ -179,30 +184,10 @@ def postgres_probe(config):
     environment = read_environment(config['worker_env_file'])
     url = environment.get('DATABASE_URL')
     identity = database_identity(url)
-    hazards = []
     try:
         with connect(url) as connection:
-            actual_database, actual_port = connection.execute('SELECT current_database(), inet_server_port()').fetchone()
-            # NAT can map a different local port. The URL and current database define the external endpoint.
-            if actual_database != identity['database'] or not actual_port:
-                raise WorkflowError('The actual database identity differs from the configured identity.')
-            flags = connection.execute('SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
-            if any(flags):
-                hazards.append('privileged role attributes')
-            if connection.execute("SELECT has_database_privilege(current_database(),'CREATE')").fetchone()[0]:
-                hazards.append('database CREATE privilege')
-            schemas = connection.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND has_schema_privilege(oid,'CREATE')").fetchall()
-            if schemas:
-                hazards.append('permanent schema CREATE privilege')
-            owners = connection.execute("SELECT 1 FROM pg_shdepend WHERE refclassid='pg_authid'::regclass AND deptype='o' AND pg_has_role(refobjid,'MEMBER') LIMIT 1").fetchall()
-            if owners:
-                hazards.append('object ownership or inherited owner membership')
-            privileged_roles = connection.execute("SELECT 1 FROM pg_roles WHERE oid<>(SELECT oid FROM pg_roles WHERE rolname=current_user) AND pg_has_role(oid,'MEMBER') AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolname LIKE 'pg_%') LIMIT 1").fetchall()
-            if privileged_roles:
-                hazards.append('privileged role membership')
-            functions = connection.execute("SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND has_function_privilege(p.oid,'EXECUTE') LIMIT 1").fetchall()
-            if functions:
-                hazards.append('callable privileged function')
+            _check_server_identity(connection,identity)
+            hazards = _role_hazards(connection)
             schema = {name:connection.execute(query).fetchall() for name,query in SCHEMA_QUERIES.items()}
     except WorkflowError:
         raise
@@ -211,35 +196,76 @@ def postgres_probe(config):
     return {'identity':identity, 'schema_fingerprint':hashlib.sha256(json.dumps(schema,sort_keys=True).encode()).hexdigest(), 'worker_restricted':not hazards, 'hazards':hazards}
 
 
+def _check_server_identity(connection,identity):
+    actual_database, actual_port = connection.execute('SELECT current_database(), inet_server_port()').fetchone()
+    # NAT can map a different local port. The URL identifies the external endpoint.
+    if actual_database != identity['database'] or not actual_port:
+        raise WorkflowError('The actual database identity differs from the configured identity.')
+
+
+def _role_hazards(connection):
+    hazards = []
+    flags = connection.execute('SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
+    if any(flags):
+        hazards.append('privileged role attributes')
+    if connection.execute("SELECT has_database_privilege(current_database(),'CREATE')").fetchone()[0]:
+        hazards.append('database CREATE privilege')
+    for label,query in ROLE_HAZARD_QUERIES:
+        if connection.execute(query).fetchall():
+            hazards.append(label)
+    return hazards
+
+
+ROLE_HAZARD_QUERIES = [
+    ('permanent schema CREATE privilege', "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND has_schema_privilege(oid,'CREATE')"),
+    ('object ownership or inherited owner membership', "SELECT 1 FROM pg_shdepend WHERE refclassid='pg_authid'::regclass AND deptype='o' AND pg_has_role(refobjid,'MEMBER') LIMIT 1"),
+    ('privileged role membership', "SELECT 1 FROM pg_roles WHERE oid<>(SELECT oid FROM pg_roles WHERE rolname=current_user) AND pg_has_role(oid,'MEMBER') AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolname LIKE 'pg_%') LIMIT 1"),
+    ('callable privileged function', "SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND has_function_privilege(p.oid,'EXECUTE') LIMIT 1"),
+]
+
 def inspect_database(config, parent):
     if not config:
         return None
     environment = read_environment(config['worker_env_file'])
-    urls = [value for key,value in environment.items() if key.endswith('DATABASE_URL') or key in {'DIRECT_URL','POSTGRES_URL','POSTGRES_URL_NON_POOLING'}]
+    _check_worker_credentials(environment,config.get('expected_identity'))
+    if config.get('probe_argv'):
+        probe = _command_probe(config,parent,environment)
+    else:
+        probe = postgres_probe(config)
+    _check_probe(probe,config.get('expected_identity'))
+    return probe
+
+
+def _worker_url_key(key):
+    return key.endswith('DATABASE_URL') or key in {'DIRECT_URL','POSTGRES_URL','POSTGRES_URL_NON_POOLING'}
+
+
+def _check_worker_credentials(environment,expected):
+    urls = [value for key,value in environment.items() if _worker_url_key(key)]
     if not environment.get('DATABASE_URL') or any(value != environment['DATABASE_URL'] for value in urls) or any(key.startswith('PG') for key in environment):
         raise WorkflowError('The worker environment contains conflicting database credentials or connection overrides.')
     identities = [database_identity(value) for value in urls]
-    expected = config.get('expected_identity')
     if not identities or any(value != expected for value in identities):
         raise WorkflowError('The worker database identity differs from the expected identity.')
-    if config.get('probe_argv'):
-        result = subprocess.run(config['probe_argv'], cwd=parent, env=sanitized_environment(environment), capture_output=True, text=True, timeout=30)
-        if result.returncode:
-            raise WorkflowError('The configured private database probe failed.')
-        try:
-            probe = json.loads(result.stdout)
-        except (ValueError, TypeError):
-            raise WorkflowError('The configured database probe returned invalid evidence.') from None
-    else:
-        probe = postgres_probe(config)
+
+
+def _command_probe(config,parent,environment):
+    result = subprocess.run(config['probe_argv'], cwd=parent, env=sanitized_environment(environment), capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise WorkflowError('The configured private database probe failed.')
+    try:
+        return json.loads(result.stdout)
+    except (ValueError,TypeError):
+        raise WorkflowError('The configured database probe returned invalid evidence.') from None
+
+
+def _check_probe(probe,expected):
     if probe.get('identity') != expected:
         raise WorkflowError('The actual database identity differs from the expected identity.')
     if probe.get('worker_restricted') is not True or probe.get('hazards'):
         raise WorkflowError('The worker role has unsafe privileges. Supply a restricted worker role.')
     if not isinstance(probe.get('schema_fingerprint'),str) or not probe['schema_fingerprint']:
         raise WorkflowError('The database probe did not return a schema fingerprint.')
-    return probe
-
 
 def sanitized_environment(private=None, inherited=None):
     inherited = os.environ if inherited is None else inherited
@@ -252,38 +278,70 @@ def sanitized_environment(private=None, inherited=None):
 
 
 def schema_command(config, parent):
+    argv = _schema_argv(config)
+    environment = _coordinator_environment(config['database'])
+    result = subprocess.run(argv, cwd=parent, env=environment, capture_output=True, timeout=600)
+    if result.returncode:
+        raise WorkflowError('The coordinator schema command failed. Reconcile the recorded intent before retrying.')
+
+
+def _schema_argv(config):
     argv = ['npm','run','db:push'] if config.get('adapter') == 'backkr' else config.get('database',{}).get('schema_apply_argv')
     if not isinstance(argv,list) or not argv or any(not isinstance(value,str) for value in argv):
         raise WorkflowError('Configure a coordinator schema command.')
-    database = config['database']
+    return argv
+
+
+def _coordinator_url_key(key):
+    return key.endswith('DATABASE_URL') or ('URL' in key and ('POSTGRES' in key or 'DATABASE' in key)) or key in {'DIRECT_URL','DB_URL'}
+
+
+def _coordinator_environment(database):
     environment = read_environment(database['admin_env_file'])
-    aliases = [value for key,value in environment.items() if key.endswith('DATABASE_URL') or ('URL' in key and ('POSTGRES' in key or 'DATABASE' in key)) or key in {'DIRECT_URL','DB_URL'}]
+    aliases = [value for key,value in environment.items() if _coordinator_url_key(key)]
     if any(key.startswith('PG') for key in environment):
         raise WorkflowError('The coordinator environment contains conflicting PostgreSQL connection overrides.')
     if not environment.get('DATABASE_URL') or any(database_identity(value) != database['expected_identity'] for value in aliases):
         raise WorkflowError('The coordinator database identity differs from the attached database.')
-    result = subprocess.run(argv, cwd=parent, env={key:value for key,value in sanitized_environment(environment).items() if key != 'UB_PARENT_WORKER'}, capture_output=True, timeout=600)
-    if result.returncode:
-        raise WorkflowError('The coordinator schema command failed. Reconcile the recorded intent before retrying.')
-
+    return {key:value for key,value in sanitized_environment(environment).items() if key != 'UB_PARENT_WORKER'}
 
 def refresh_grants(config):
     """Grant data access to new objects without granting schema ownership."""
     if not config or config.get('probe_argv'):
         return
+    _refresh_worker_grants(config)
+
+
+def _refresh_worker_grants(config):
     worker = read_environment(config['worker_env_file'])
     role = unquote(urlsplit(worker['DATABASE_URL']).username)
     admin = read_environment(config['admin_env_file'])
     from psycopg import sql
     try:
-        with connect(admin['DATABASE_URL']) as connection:
-            for schema, in connection.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'"):
-                connection.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema),sql.Identifier(role)))
-                privileges = 'SELECT,INSERT,UPDATE,DELETE' if config.get('data_write') else 'SELECT'
-                connection.execute(sql.SQL('GRANT ' + privileges + ' ON ALL TABLES IN SCHEMA {} TO {}').format(sql.Identifier(schema),sql.Identifier(role)))
-                if config.get('data_write'):
-                    connection.execute(sql.SQL('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(sql.Identifier(schema),sql.Identifier(role)))
-    except WorkflowError:
-        raise
-    except Exception:
-        raise WorkflowError('The coordinator could not refresh the worker data grants.') from None
+        _grant_database_schemas(admin['DATABASE_URL'],sql,role,config)
+    except Exception as error:
+        _raise_grant_failure(error)
+
+
+def _raise_grant_failure(error):
+    if isinstance(error,WorkflowError):
+        raise error
+    raise WorkflowError('The coordinator could not refresh the worker data grants.') from None
+
+
+def _grant_database_schemas(url,sql,role,config):
+    with connect(url) as connection:
+        for schema, in connection.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'"):
+            _grant_schema_access(connection,sql,schema,role,config)
+
+
+def _grant_schema_access(connection,sql,schema,role,config):
+    connection.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema),sql.Identifier(role)))
+    privileges = _worker_table_privileges(config)
+    connection.execute(sql.SQL('GRANT ' + privileges + ' ON ALL TABLES IN SCHEMA {} TO {}').format(sql.Identifier(schema),sql.Identifier(role)))
+    if config.get('data_write'):
+        connection.execute(sql.SQL('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(sql.Identifier(schema),sql.Identifier(role)))
+
+
+def _worker_table_privileges(config):
+    return 'SELECT,INSERT,UPDATE,DELETE' if config.get('data_write') else 'SELECT'

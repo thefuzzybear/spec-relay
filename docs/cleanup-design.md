@@ -1,6 +1,6 @@
 # Cleanup lifecycle proposal
 
-Status: proposed design. No cleanup operation exists in this revision.
+Status: accepted design, implemented in version 0.2.0. See the operator guide for supported behavior and recovery limits.
 Date: 2026-11-06.
 
 ## Outcome
@@ -11,7 +11,7 @@ Use a Python cleanup coordinator for filesystem and Git operations. A native cle
 
 Keep execution status separate from cleanup status. A run can be complete while cleanup remains blocked. Cleanup failure must preserve the completed result.
 
-## Findings in the current implementation
+## Findings before version 0.2.0
 
 - `Runtime.run_create` creates an integration worktree. `Runtime.task_claim` creates one worktree for each attempt.
 - `Runtime.task_abandon` preserves the attempt directory. Completed runs retain both integration and attempt worktrees.
@@ -105,7 +105,7 @@ After removal, check that the directory and its Git worktree registration are ab
 
 If the process stops after Git removal but before the database update, reconciliation must record the observed removal. It must not repeat a filesystem removal.
 
-## Proposed tools
+## Runtime tools
 
 | Tool | Contract |
 | --- | --- |

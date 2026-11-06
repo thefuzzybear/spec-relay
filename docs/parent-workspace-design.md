@@ -1,6 +1,6 @@
 # Parent workspace and shared environment proposal
 
-Status: proposed design. The current runtime does not attach shared environments.
+Status: accepted design, implemented in version 0.2.0. See the operator guide for supported behavior and recovery limits.
 Date: 2026-11-06.
 
 ## Outcome
@@ -19,7 +19,7 @@ Prepared feature worktree and main agent
 
 The hierarchy describes ownership. It does not require nested Git repositories on disk. Managed child directories can remain in the runtime state area.
 
-## Existing behavior and workflow
+## Original behavior and workflow
 
 The staging PR workflow already prepares a feature branch and local database. Its database helper records a private schema baseline for the feature worktree. UB Execute should attach to that existing environment.
 
@@ -158,14 +158,14 @@ UB Execute borrows the prepared parent from the PR workflow. Automatic run clean
 
 Removing a child directory does not authorize database removal. Parent database retention remains governed by the PR workflow and explicit ownership decisions.
 
-## Proposed runtime interface
+## Runtime interface
 
 | Operation | Purpose |
 | --- | --- |
-| `workspace_attach(parent_path, mode)` | Adopt a prepared parent after checking repository, environment, and coordinator ownership |
+| `workspace_attach(parent_path, config, reason)` | Adopt a prepared parent after checking repository, environment, and coordinator ownership |
 | `workspace_context(workspace_id)` | Return resource references, environment generations, and current leases without credentials |
-| `schema_change_request(attempt_id, proposal)` | Queue a worker's schema proposal for parent review and application |
-| `workspace_refresh(attempt_id)` | Reconcile a child with current parent code and environment generations |
+| `schema_change_request(attempt_id, proposal, reason)` | Queue a worker's schema proposal for parent review and application |
+| `workspace_refresh(run_id, attempt_id, reason)` | Reconcile a child with current parent code and environment generations |
 
 Keep schema application behind the coordinator capability and repository adapter. Do not expose an unrestricted apply tool to every agent sharing the same MCP server.
 
