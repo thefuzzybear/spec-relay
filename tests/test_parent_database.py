@@ -91,6 +91,31 @@ class ParentDatabaseTest(ParentTest):
             self.assertFalse(self.manager.validate_evidence(db,run,before))
         self.assertEqual(self.manager.schema_apply(proposal['id'],capability,'Retry the recorded result.')['status'],'applied')
 
+    def test_schema_apply_rejects_changed_database_before_privileged_dispatch(self):
+        config = self.config()
+        marker = self.root / 'privileged-command-ran'
+        config['database']['schema_apply_argv'] = [sys.executable,'-c','from pathlib import Path; import sys; Path(sys.argv[1]).touch()',str(marker)]
+        workspace = self.attach(**config)
+        run, attempt, child = self.child(workspace)
+        proposal = self.manager.schema_request(attempt['id'],{'commit':git(child,'rev-parse','HEAD'),'expected_fingerprint':'schema-2'},'Request the schema change.')
+        self.manager.schema_review(proposal['id'],'reviewer','Approve the schema proposal.')
+        value = json.loads(self.probe_state.read_text())
+        value['schema_fingerprint'] = 'schema-other-parent'
+        self.probe_state.write_text(json.dumps(value))
+        capability = (self.runtime.store.root / 'parents' / workspace['id'] / 'coordinator.capability').read_text().strip()
+        staged = []
+        def stage(record, parent):
+            staged.append(record['id'])
+        try:
+            with self.assertRaisesRegex(WorkflowError,'fingerprint|schema|baseline'):
+                self.manager.schema_apply(proposal['id'],capability,'Apply the reviewed schema.',stage=stage)
+        finally:
+            with self.runtime.store.transaction() as db:
+                current = self.runtime.store.get(db,'schema_proposal',proposal['id'])
+            self.manager.leases.release(current.get('lease_id'))
+        self.assertFalse(marker.exists(),'The privileged schema command ran against an unreviewed database baseline.')
+        self.assertEqual(staged,[],'Source staging ran before checking the actual database baseline.')
+
     def test_two_runtime_instances_serialize_database_leases(self):
         workspace = self.attach(**self.config())
         run, attempt, child = self.child(workspace)

@@ -371,6 +371,13 @@ class ParentManager:
             require(workspace['status'] == 'ready', 'Reconcile the previous schema intent before application.')
             require(record['schema_generation'] == workspace['schema_generation'], 'The proposal schema generation is stale.')
             lease = self.leases.acquire([(self._database_resource(workspace),'exclusive')], {'proposal_id':proposal_id,'operation':'schema_apply'})
+            try:
+                probe = inspect_database(self._config(workspace)['database'],workspace['parent_path'])
+                require(probe['schema_fingerprint'] == record['prior_fingerprint'] == workspace['schema_fingerprint'], 'The actual schema fingerprint differs from the reviewed baseline. Reconcile the parent before application.')
+            except BaseException:
+                # No source staging or schema command ran. The reviewed proposal remains unchanged.
+                self.leases.release(lease)
+                raise
             record.update(status='applying',lease_id=lease, prior_fingerprint=workspace['schema_fingerprint'],intent_at=time.time())
             workspace['status'] = 'reconciliation_required'
             self.store.put(db,'schema_proposal',record)
