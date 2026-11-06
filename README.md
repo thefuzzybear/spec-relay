@@ -72,6 +72,8 @@ Commands, scope, and required checks come from the intake bundle. Missing or uns
 
 Use `run_recover` to inspect unfinished attempts, check workers, and integration state. Abandoned attempts keep their files. Replacements receive new worktrees. No cleanup tool deletes worktrees.
 
+The [cleanup lifecycle proposal](docs/cleanup-design.md) defines verified preservation and automatic removal for completed run worktrees. It is a design for a future implementation.
+
 Integration records its intent before changing Git state. `integration_reconcile` checks completed or aborted cherry-picks after interruption. Unresolved conflicts require inspection. The runtime never discards them automatically.
 
 The optional supervisor resumes a supplied Codex thread through `codex app-server`. Its transport and continuation policy have offline tests. Desktop attachment still requires testing against the user's installed Codex session. The supervisor does not install a daemon or start automatically after machine shutdown.
