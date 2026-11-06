@@ -8,7 +8,7 @@ import sys
 import time
 import threading
 
-from .cleanup_archive import create_archive, read_archive, restore_archive, restore_files
+from .cleanup_archive import create_archive, read_archive, restore_archive, restore_files, restore_metadata
 from .cleanup_inventory import digest, exact_path, git_identity, inventory, registrations, unknown_files, require_supported_git, git
 from .processes import is_locked
 from .store import WorkflowError, identifier
@@ -242,6 +242,38 @@ class CleanupManager:
         self._save(job, item)
         return True
 
+    @staticmethod
+    def _check_owned_unlinks(snapshot, current, removed):
+        expected = {item['path']: item for item in snapshot['inventory'] if item['path'] not in removed}
+        observed = {item['path']: item for item in current}
+        if expected.keys() != observed.keys():
+            raise WorkflowError('The source changed during registered output removal.')
+        for name, original in expected.items():
+            allowed = original
+            if original['type'] == 'directory' and any(path.startswith(name + '/') for path in removed):
+                allowed = {**original, 'mtime_ns': observed[name]['mtime_ns']}
+            if observed[name] != allowed:
+                raise WorkflowError('The source changed during registered output removal.')
+
+    def _rollback_generated(self, job, item, snapshot, archive):
+        current = inventory(Path(item['path']))
+        if current == snapshot['inventory']:
+            return
+        if current != item.get('removal_inventory'):
+            raise WorkflowError('The source changed after owned output removal. Preserve it for recovery.')
+        removed = item.get('removed_generated', [])
+        if not removed:
+            raise WorkflowError('The interrupted output state has no checked removal record.')
+        manifest = read_archive(archive['directory'])
+        restore_files(Path(archive['directory']), manifest, Path(item['path']), missing_only=True, selected_paths=removed)
+        ancestors = [entry for entry in snapshot['inventory'] if entry['type'] == 'directory'
+                     and any(name.startswith(entry['path'] + '/') for name in removed)]
+        restore_metadata(Path(item['path']), ancestors)
+        if inventory(Path(item['path'])) != snapshot['inventory']:
+            raise WorkflowError('Owned output recovery did not restore the checked inventory.')
+        item.update(removal_inventory=snapshot['inventory'], removed_generated=[])
+        self._save(job)
+
     def _execute_resource(self, job, item, planned):
         with self.store.transaction() as db:
             run = self.store.get(db, 'run', job['run_id'])
@@ -252,8 +284,7 @@ class CleanupManager:
         if item['stage'] == 'removal_started' and snapshot['generated_paths']:
             with self.store.transaction() as db:
                 prior = self.store.get(db, 'cleanup_archive', item['archive_id'])
-            manifest = read_archive(prior['directory'])
-            restore_files(Path(prior['directory']), manifest, Path(item['path']), missing_only=True, selected_paths=snapshot['generated_paths'])
+            self._rollback_generated(job, item, snapshot, prior)
         with self.store.transaction() as db:
             current = self._inspect(db, run, resource, job['id'])
         if digest(current) != planned['digest']:
@@ -278,12 +309,21 @@ class CleanupManager:
                 latest_run = self.store.get(db, 'run', job['run_id'])
                 if digest(self._inspect(db, latest_run, resource, job['id'])) != planned['digest']:
                     raise WorkflowError('The source changed immediately before removal.')
+            item.update(removal_inventory=snapshot['inventory'], removed_generated=[])
+            self._save(job)
             for name in snapshot['generated_paths']:
                 (Path(item['path']) / name).unlink()
+                removed = item['removed_generated'] + [name]
+                intermediate = inventory(Path(item['path']))
+                self._check_owned_unlinks(snapshot, intermediate, removed)
+                item.update(removal_inventory=intermediate, removed_generated=removed)
+                self._save(job)
+            if inventory(Path(item['path'])) != item['removal_inventory']:
+                raise WorkflowError('The source changed before ordinary Git removal.')
             git(resource['repository'], 'worktree', 'remove', item['path'])
         except BaseException:
             if Path(item['path']).is_dir() and snapshot['generated_paths']:
-                restore_files(Path(archive['directory']), read_archive(archive['directory']), Path(item['path']), missing_only=True, selected_paths=snapshot['generated_paths'])
+                self._rollback_generated(job, item, snapshot, archive)
             raise
         item['stage'] = 'removed'
         self._save(job)

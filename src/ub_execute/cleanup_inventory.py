@@ -165,8 +165,18 @@ def git_identity(root):
             'branch': git(root, 'symbolic-ref', '--short', 'HEAD'), 'head': git(root, 'rev-parse', 'HEAD')}
 
 
+def require_visible_index(root):
+    for option in ('-v', '-f'):
+        output = subprocess.check_output(['git', '-C', str(root), 'ls-files', option, '-z'], env=git_environment())
+        for entry in output.split(b'\0'):
+            tag = entry[:1]
+            if tag and (tag.islower() or tag == b'S'):
+                raise WorkflowError('An index flag can hide tracked changes. Preserve this worktree.')
+
+
 def require_supported_git(root):
     root = Path(root)
+    require_visible_index(root)
     identity = git_identity(root)
     common = Path(identity['common_dir'])
     if any((common / name).exists() for name in ('objects/info/alternates', 'shallow', 'info/grafts')):

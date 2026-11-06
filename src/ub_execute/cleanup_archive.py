@@ -54,16 +54,20 @@ def restore_files(directory, manifest, destination, missing_only=False, selected
                     shutil.copyfileobj(source, target)
             else:
                 raise WorkflowError('The archive contains an unsupported entry.')
-        for entry in reversed(restored):
-            path = destination / entry['path']
-            if path.is_symlink():
-                if hasattr(os, 'lchmod'):
-                    os.lchmod(path, entry['mode'])
-            else:
-                path.chmod(entry['mode'])
-            os.chown(path, entry['uid'], entry['gid'], follow_symlinks=False)
-            restore_attributes(path, entry['xattrs'])
-            os.utime(path, ns=(entry['mtime_ns'], entry['mtime_ns']), follow_symlinks=False)
+        restore_metadata(destination, restored)
+
+
+def restore_metadata(destination, entries):
+    for entry in reversed(entries):
+        path = destination / entry['path']
+        if path.is_symlink():
+            if hasattr(os, 'lchmod'):
+                os.lchmod(path, entry['mode'])
+        else:
+            path.chmod(entry['mode'])
+        os.chown(path, entry['uid'], entry['gid'], follow_symlinks=False)
+        restore_attributes(path, entry['xattrs'])
+        os.utime(path, ns=(entry['mtime_ns'], entry['mtime_ns']), follow_symlinks=False)
 
 
 def read_archive(directory):
