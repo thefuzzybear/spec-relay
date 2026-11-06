@@ -25,7 +25,8 @@ Keep execution status separate from cleanup status. A run can be complete while 
 | Candidate | Automatic action |
 | --- | --- |
 | Completed run, released writers, unchanged task worktree, checked recovery copy | Remove the eligible task worktree |
-| Completed run, unchanged integration worktree, retained delivery branch, checked recovery copy | Remove the integration worktree |
+| Completed run, unchanged runtime-created integration worktree, retained delivery branch, checked recovery copy | Remove the integration worktree |
+| Borrowed prepared parent from the PR workflow | Preserve it for that workflow's delivery and release rules |
 | Active, paused, or attention-required run | Preserve the worktree |
 | Cancelled or abandoned attempt | Preserve it pending a recovery decision |
 | Tracked edits, staged edits, conflicts, unexpected commits, or unknown untracked files | Preserve the worktree and report the difference |
@@ -39,6 +40,8 @@ Retain spec snapshots, check logs, reviews, action records, archive manifests, a
 Preserve the integration branch when the requested delivery is a local branch. Worktree removal does not require a merge, push, or branch removal.
 
 ## Ownership and writer release
+
+For runs attached to a prepared parent, apply the [parent workspace ownership contract](parent-workspace-design.md). Child resource leases protect borrowed dependencies and databases. Child removal must not remove or traverse a borrowed target.
 
 Record a resource manifest when the runtime creates a worktree. Include the run ID, attempt ID, canonical path, Git common directory, expected branch, and base commit. Record the repository's primary worktree separately as protected.
 
