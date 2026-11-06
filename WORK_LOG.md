@@ -28,7 +28,7 @@ Runtime operations record their reasons. Workers can record shell actions throug
 - Reproduced and fixed schema-only task completion, stale HTTP source evidence, dependency symlink tracking, and supervisor cleanup timing.
 - Fixed task branch creation when a task uses the ID `integration`.
 - Preserved the implementation run after its pending task ID encountered the old reserved branch namespace. Recorded that task ID change in its event log.
-- Verified all 145 tests with a disposable PostgreSQL server, including ten live database tests.
+- Verified all 145 tests with a disposable PostgreSQL server, including two direct live SQL cases and ten PostgreSQL-gated cases.
 - Measured 363 runtime functions below CRAP 10. Dryer found no duplicate candidates. The tests killed all selected mutants in the shared-lease and process-lock scopes.
 - Updated the global skill source, runtime catalog, operator guides, accepted design status, and version metadata for Spec Relay 0.2.0.
 - Kept execution logs, local archives, database credentials, and test state outside the public source snapshot.
@@ -41,3 +41,5 @@ Final independent review added archive-record binding, malformed-archive recover
 Completed checks retain lease receipts. Lost writers invalidate data evidence without releasing a foreign owner.
 Prepared Node environments now record runtime identity and declarations. Runtime changes require refreshed dependency evidence.
 The cleanup status tool declares its reconciliation mutations.
+
+Release preparation clarified the live SQL case count and the cache adapter requirements. No runtime code changed in that correction.

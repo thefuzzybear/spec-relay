@@ -33,6 +33,7 @@ When execution starts in a prepared feature worktree, read [parent workspace ope
 Attach that worktree with `workspace_attach`. Select `attached_parent` in the bundle and use the returned workspace ID.
 
 Children borrow the parent's dependencies and restricted database credential. Run checks through `check_start` to use the generated environment and leases.
+Configure each tool's outputs and caches inside its child. Require an adapter before checks can write into borrowed dependencies.
 Keep schema pushes and dependency installation with the parent coordinator. Do not run the repository's environment preparation command for each child.
 
 Require independent review of schema-only proposals. Apply them through the coordinator CLI before affected database checks.

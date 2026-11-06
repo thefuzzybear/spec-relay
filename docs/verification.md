@@ -7,7 +7,9 @@ Previous release verification: 2026-11-03.
 Date: 2026-11-06. Platform: macOS, Python 3.14, PostgreSQL 16.
 
 All 145 runtime tests passed with the PostgreSQL test configuration enabled.
-Ten tests used a disposable PostgreSQL server. No feature or staging database supplied test data.
+Two integration cases directly used a disposable PostgreSQL server.
+The PostgreSQL-gated class contains ten cases, including inherited parent checks.
+No feature or staging database supplied test data.
 The offline suite skips those ten tests when `UB_PARENT_TEST_ADMIN_DSN` is absent.
 
 Seventeen combined lifecycle tests exercise the public Runtime operations.

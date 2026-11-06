@@ -78,7 +78,10 @@ Such repositories require a specific source adapter.
 
 Children receive private `.ub-parent/worker.env.json` files.
 Checks clear inherited secrets and conflicting database settings before they read that file.
-Build directories and caches remain inside the child. Child cron jobs remain disabled by default.
+The generated environment assigns child paths for supported build outputs and caches.
+Configure repository tools to honor those paths.
+Tools that write inside shared `node_modules` require an adapter before worker execution.
+Child cron jobs remain disabled by default.
 
 The optional app configuration allocates distinct child ports.
 Start and stop apps through your repository's service workflow.
