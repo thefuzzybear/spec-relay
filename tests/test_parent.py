@@ -145,3 +145,18 @@ class ParentTest(unittest.TestCase):
             first['app_server']['id'] = 'replacement'
             self.runtime.store.put(db,'attempt',first)
             self.assertFalse(self.manager.validate_evidence(db,run,evidence))
+
+    def test_refresh_updates_integration_base_after_clean_git_reconciliation(self):
+        workspace = self.attach()
+        run, attempt, child = self.child(workspace)
+        original = attempt['base_commit']
+        (self.repo / 'integrated.js').write_text('module.exports = 1;')
+        git(self.repo,'add','integrated.js')
+        git(self.repo,'commit','-qm','Integrate another task')
+        parent_head = git(self.repo,'rev-parse','HEAD')
+        git(child,'merge','--ff-only',parent_head)
+        self.manager.refresh(run['id'],attempt['id'],'Adopt the reconciled parent commit.')
+        with self.runtime.store.transaction() as db:
+            refreshed = self.runtime.store.get(db,'attempt',attempt['id'])
+        self.assertEqual(refreshed['base_commit'],parent_head)
+        self.assertEqual(refreshed['original_base_commit'],original)

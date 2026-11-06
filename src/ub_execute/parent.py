@@ -138,6 +138,8 @@ class ParentManager:
     def context(self, workspace_id):
         with self.store.transaction() as db:
             workspace = self._workspace(db,workspace_id)
+        if workspace['database_identity']:
+            workspace['data_generation'] = self.leases.data_generation(self._database_resource(workspace))
         resources = [self._dependency_resource(workspace),self._database_resource(workspace)]
         return {**workspace,'leases':self.leases.active(resources), 'isolation_notice':'Native agents share operating system access. Database roles restrict the supplied worker credential. A separate sandbox or broker is required for hard isolation.'}
 
@@ -245,6 +247,8 @@ class ParentManager:
             for name,key in [('dependencies','dependency_generation'),('database','schema_generation'),('data','schema_generation')]:
                 if name in dependencies:
                     require(child_context[key] == workspace[key], 'Refresh the stale child environment before this check.')
+        if 'data' in dependencies:
+            workspace['data_generation'] = self.leases.data_generation(self._database_resource(workspace))
         fields = {'source':['source_commit'],'dependencies':['dependency_generation','manifest_digests','dependency_target'],
                   'database':['database_identity','schema_generation','schema_fingerprint'],'data':['data_generation','schema_generation'], 'http':['source_commit']}
         evidence = {'workspace_id':workspace['id'],'dependencies':dependencies}
@@ -290,7 +294,7 @@ class ParentManager:
         evidence = job.get('environment') or {}
         if lease_id and 'data' in evidence.get('dependencies',[]):
             workspace = self._workspace(db,evidence['workspace_id'])
-            workspace['data_generation'] += 1
+            workspace['data_generation'] = self.leases.finish_data_writer(lease_id,self._database_resource(workspace))
             self.store.put(db,'parent_workspace',workspace)
             # Every writer can change data, including a failed or interrupted writer.
             evidence['data_generation'] = workspace['data_generation']
@@ -438,6 +442,11 @@ class ParentManager:
             self._identity(workspace)
             require(workspace['status'] == 'ready','Reconcile the parent environment before refresh.')
             require(git(attempt['worktree'],'merge-base','--is-ancestor',git(workspace['parent_path'],'rev-parse','HEAD'),'HEAD') == '', 'Reconcile the child with the current parent commit before refresh.')
+            parent_head = git(workspace['parent_path'],'rev-parse','HEAD')
+            attempt.setdefault('original_base_commit',attempt['base_commit'])
+            attempt['base_commit'] = parent_head
+            workspace['source_commit'] = parent_head
+            self.store.put(db,'parent_workspace',workspace)
             self.prepare_child(db,run,attempt)
             self.store.put(db,'attempt',attempt)
             self.store.event(db,run_id,'workspace_refreshed',reason,{'attempt_id':attempt_id,'workspace_id':workspace['id']})

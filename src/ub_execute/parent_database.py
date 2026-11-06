@@ -102,18 +102,77 @@ def provision(config, directory):
     return {**config, 'worker_env_file':str(destination), 'provisioned_role':role}
 
 
-SCHEMA_QUERY = """
-SELECT json_build_object(
- 'relations', (SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.schema,t.name,t.attnum),'[]') FROM
-   (SELECT n.nspname schema,c.relname name,c.relkind,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) type,a.attnotnull,pg_get_expr(d.adbin,d.adrelid) default_value
-    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-    LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-    LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
-    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema') t),
- 'constraints', (SELECT coalesce(json_agg(pg_get_constraintdef(co.oid) ORDER BY co.oid),'[]') FROM pg_constraint co JOIN pg_namespace n ON n.oid=co.connamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'),
- 'functions', (SELECT coalesce(json_agg(pg_get_functiondef(p.oid) ORDER BY p.oid),'[]') FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND p.prokind<>'a'),
- 'enums', (SELECT coalesce(json_agg(row_to_json(e) ORDER BY e.enumtypid,e.enumsortorder),'[]') FROM pg_enum e))
-"""
+SCHEMA_QUERIES = {
+    'schemas': """SELECT nspname,pg_get_userbyid(nspowner) FROM pg_namespace
+        WHERE nspname !~ '^pg_' AND nspname<>'information_schema' ORDER BY nspname""",
+    'relations': """SELECT n.nspname,c.relname,c.relkind,c.relpersistence,c.relrowsecurity,
+        c.relforcerowsecurity,c.reloptions,pg_get_userbyid(c.relowner),
+        CASE WHEN c.relkind='p' THEN pg_get_partkeydef(c.oid) END,
+        pg_get_expr(c.relpartbound,c.oid)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname""",
+    'columns': """SELECT n.nspname,c.relname,a.attnum,a.attname,
+        format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attidentity,a.attgenerated,
+        co.collname,pg_get_expr(d.adbin,d.adrelid)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+        LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+        LEFT JOIN pg_collation co ON co.oid=a.attcollation
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname,a.attnum""",
+    'constraints': """SELECT n.nspname,c.relname,t.typname,co.conname,
+        pg_get_constraintdef(co.oid,true),co.convalidated,co.condeferrable,co.condeferred
+        FROM pg_constraint co JOIN pg_namespace n ON n.oid=co.connamespace
+        LEFT JOIN pg_class c ON c.oid=co.conrelid LEFT JOIN pg_type t ON t.oid=co.contypid
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname,t.typname,co.conname""",
+    'indexes': """SELECT n.nspname,c.relname,i.relname,pg_get_indexdef(i.oid),
+        x.indisvalid,x.indisready,x.indisreplident
+        FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid
+        JOIN pg_class i ON i.oid=x.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname,i.relname""",
+    'views': """SELECT n.nspname,c.relname,pg_get_viewdef(c.oid,true)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE c.relkind IN ('v','m') AND n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname""",
+    'triggers': """SELECT n.nspname,c.relname,t.tgname,pg_get_triggerdef(t.oid,true),t.tgenabled
+        FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE NOT t.tgisinternal AND n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname,t.tgname""",
+    'rules': """SELECT n.nspname,c.relname,r.rulename,pg_get_ruledef(r.oid,true),r.ev_enabled
+        FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname,r.rulename""",
+    'sequences': """SELECT n.nspname,c.relname,format_type(s.seqtypid,NULL),s.seqstart,
+        s.seqincrement,s.seqmax,s.seqmin,s.seqcache,s.seqcycle
+        FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname""",
+    'policies': """SELECT n.nspname,c.relname,p.polname,p.polpermissive,p.polcmd,
+        ARRAY(SELECT CASE WHEN r=0 THEN 'PUBLIC' ELSE pg_get_userbyid(r)::text END
+            FROM unnest(p.polroles) r ORDER BY 1),
+        pg_get_expr(p.polqual,p.polrelid),pg_get_expr(p.polwithcheck,p.polrelid)
+        FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,c.relname,p.polname""",
+    'functions': """SELECT n.nspname,p.proname,pg_get_function_identity_arguments(p.oid),
+        pg_get_functiondef(p.oid),pg_get_userbyid(p.proowner)
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND p.prokind<>'a'
+        ORDER BY n.nspname,p.proname,pg_get_function_identity_arguments(p.oid)""",
+    'types': """SELECT n.nspname,t.typname,t.typtype,t.typnotnull,t.typdefault,
+        CASE WHEN t.typbasetype<>0 THEN format_type(t.typbasetype,t.typtypmod) END
+        FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND t.typtype IN ('d','e','r','m')
+        ORDER BY n.nspname,t.typname""",
+    'enums': """SELECT n.nspname,t.typname,e.enumlabel,e.enumsortorder::text FROM pg_enum e
+        JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
+        WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        ORDER BY n.nspname,t.typname,e.enumsortorder""",
+    'extensions': 'SELECT extname,extversion FROM pg_extension ORDER BY extname',
+}
 
 
 def postgres_probe(config):
@@ -144,7 +203,7 @@ def postgres_probe(config):
             functions = connection.execute("SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND has_function_privilege(p.oid,'EXECUTE') LIMIT 1").fetchall()
             if functions:
                 hazards.append('callable privileged function')
-            schema = connection.execute(SCHEMA_QUERY).fetchone()[0]
+            schema = {name:connection.execute(query).fetchall() for name,query in SCHEMA_QUERIES.items()}
     except WorkflowError:
         raise
     except Exception:
@@ -198,8 +257,10 @@ def schema_command(config, parent):
         raise WorkflowError('Configure a coordinator schema command.')
     database = config['database']
     environment = read_environment(database['admin_env_file'])
-    actual = database_identity(environment.get('DATABASE_URL'))
-    if actual != database['expected_identity']:
+    aliases = [value for key,value in environment.items() if key.endswith('DATABASE_URL') or ('URL' in key and ('POSTGRES' in key or 'DATABASE' in key)) or key in {'DIRECT_URL','DB_URL'}]
+    if any(key.startswith('PG') for key in environment):
+        raise WorkflowError('The coordinator environment contains conflicting PostgreSQL connection overrides.')
+    if not environment.get('DATABASE_URL') or any(database_identity(value) != database['expected_identity'] for value in aliases):
         raise WorkflowError('The coordinator database identity differs from the attached database.')
     result = subprocess.run(argv, cwd=parent, env={key:value for key,value in sanitized_environment(environment).items() if key != 'UB_PARENT_WORKER'}, capture_output=True, timeout=600)
     if result.returncode:

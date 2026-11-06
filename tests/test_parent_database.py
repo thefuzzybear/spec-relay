@@ -42,6 +42,16 @@ class ParentDatabaseTest(ParentTest):
         with self.assertRaisesRegex(WorkflowError,'credential|conflicting'):
             self.attach(**config)
 
+    def test_coordinator_rejects_a_remote_secondary_database_url(self):
+        from ub_execute.parent_database import schema_command
+        config = self.config()
+        admin_file = Path(config['database']['admin_env_file'])
+        values = json.loads(admin_file.read_text())
+        values['DIRECT_URL'] = 'postgresql://owner:private@remote.invalid:5432/production'
+        admin_file.write_text(json.dumps(values))
+        with self.assertRaisesRegex(WorkflowError,'identity|local|conflicting'):
+            schema_command(config,str(self.repo))
+
     def test_rejects_privileged_worker_and_wrong_database(self):
         config = self.config()
         value = json.loads(self.probe_state.read_text())
@@ -113,6 +123,35 @@ class ParentDatabaseTest(ParentTest):
             self.assertEqual(job['environment']['data_generation'],generation)
 
 
+    def test_data_writer_invalidates_evidence_in_another_store_and_parent(self):
+        from ub_execute.parent import ParentManager
+        from ub_execute.runtime import Runtime
+        config = self.config()
+        workspace = self.attach(**config)
+        run, attempt, child = self.child(workspace)
+        with self.runtime.store.transaction() as db:
+            old = self.manager.environment_evidence(db,run,attempt,['data'])
+        other_parent = self.root / 'other-parent'
+        git(self.repo,'worktree','add','-qb','other-parent',str(other_parent),'HEAD')
+        (other_parent / 'node_modules').symlink_to(self.repo / 'node_modules',target_is_directory=True)
+        other_runtime = Runtime(self.root / 'other-state')
+        other_manager = ParentManager(other_runtime)
+        other_workspace = other_manager.attach(str(other_parent),config,'Attach the second parent to the shared database.')
+        other_run = {'id':'other-run','workspace_id':other_workspace['id'],'worktree':str(other_parent)}
+        with other_runtime.store.transaction() as db:
+            other_runtime.store.put(db,'run',other_run)
+            writer = {'id':'other-writer','run_id':'other-run','attempt_id':None,'check':{'environment_dependencies':['data']},'status':'failed'}
+            other_manager.acquire_check(db,other_run,writer)
+            self.addCleanup(other_manager.leases.release,writer['environment_lease_id'])
+            other_manager.release_check(db,writer)
+            self.assertTrue(other_manager.validate_evidence(db,other_run,writer['environment']))
+        with self.runtime.store.transaction() as db:
+            self.assertFalse(self.manager.validate_evidence(db,run,old))
+            current = self.manager.environment_evidence(db,run,attempt,['data'])
+            self.assertEqual(current['data_generation'],writer['environment']['data_generation'])
+        self.assertEqual(self.manager.context(workspace['id'])['data_generation'],writer['environment']['data_generation'])
+
+
 import os
 from urllib.parse import urlsplit, urlunsplit
 import uuid
@@ -162,6 +201,53 @@ class RealPostgresParentTest(ParentTest):
                 admin.execute(sql.SQL('GRANT {} TO {}').format(sql.Identifier(owner),sql.Identifier(role)))
             with self.assertRaisesRegex(WorkflowError,'privilege|restricted'):
                 inspect_database(config,str(self.repo))
+        finally:
+            with connect(admin_url) as admin:
+                admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
+                if role:
+                    admin.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(role)))
+
+    def test_schema_fingerprint_detects_rls_view_trigger_and_sequence_changes(self):
+        from psycopg import sql
+        from ub_execute.parent_database import connect, inspect_database
+        admin_url = os.environ['UB_PARENT_TEST_ADMIN_DSN']
+        parsed = urlsplit(admin_url)
+        self.assertIn(parsed.hostname, {'localhost','127.0.0.1','::1'})
+        name = 'ub_parent_test_' + uuid.uuid4().hex[:16]
+        with connect(admin_url) as admin:
+            admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(name)))
+        role = None
+        try:
+            database_url = urlunsplit((parsed.scheme,parsed.netloc,'/' + name,'',''))
+            with connect(database_url) as admin:
+                admin.execute('REVOKE CREATE ON SCHEMA public FROM PUBLIC')
+                admin.execute(sql.SQL('REVOKE CREATE ON DATABASE {} FROM PUBLIC').format(sql.Identifier(name)))
+                admin.execute('CREATE TABLE fixture (id integer)')
+                admin.execute('CREATE VIEW projected AS SELECT id FROM fixture')
+                admin.execute('CREATE SEQUENCE fixture_sequence')
+                admin.execute("CREATE FUNCTION fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$")
+            private = self.root / 'fingerprint-admin.json'
+            private.write_text(json.dumps({'DATABASE_URL':database_url}))
+            private.chmod(0o600)
+            workspace = self.attach(database={'admin_env_file':str(private)})
+            with self.runtime.store.transaction() as db:
+                record = self.manager._workspace(db,workspace['id'])
+            config = self.manager._config(record)['database']
+            role = config['provisioned_role']
+            previous = inspect_database(config,str(self.repo))['schema_fingerprint']
+            commands = [
+                'ALTER TABLE fixture ENABLE ROW LEVEL SECURITY',
+                'CREATE POLICY fixture_read ON fixture FOR SELECT USING (id > 0)',
+                'CREATE OR REPLACE VIEW projected AS SELECT id + 1 AS id FROM fixture',
+                'CREATE TRIGGER fixture_changed BEFORE INSERT ON fixture FOR EACH ROW EXECUTE FUNCTION fixture_trigger()',
+                'ALTER SEQUENCE fixture_sequence INCREMENT BY 2',
+            ]
+            for command in commands:
+                with connect(database_url) as admin:
+                    admin.execute(command)
+                current = inspect_database(config,str(self.repo))['schema_fingerprint']
+                self.assertNotEqual(current,previous,command)
+                previous = current
         finally:
             with connect(admin_url) as admin:
                 admin.execute(sql.SQL('DROP DATABASE {} WITH (FORCE)').format(sql.Identifier(name)))
