@@ -65,6 +65,82 @@ class ModelPolicyTest(unittest.TestCase):
             self.runtime.agent_register(run["id"], "worker", "gpt-6.1-sol", "implementation", "policy",
                                         reason="Reject a model mismatch.")
 
+    def test_registration_is_idempotent_for_one_current_assignment(self):
+        run = self.runtime.run_create(self.bundle, "Create an idempotent registration check.")
+        first = self.runtime.agent_register(run["id"], "same-worker", "gpt-6-luna", "implementation", "policy",
+                                            reason="Register the worker once.")
+        second = self.runtime.agent_register(run["id"], "same-worker", "gpt-6-luna", "implementation", "policy",
+                                             reason="Repeat the same current assignment.")
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(len(self.runtime.run_status(run["id"])["agent_assignments"]), 1)
+
+    def test_luna_agent_can_keep_its_model_across_distinct_tasks(self):
+        self.bundle["requirements"].append({"id": "R2", "text": "Keep the same model for the second task."})
+        self.bundle["tasks"].append({"id": "second", "title": "Apply the second task", "requirements": ["R2"],
+                                     "acceptance": ["The second task uses Luna."], "depends_on": [],
+                                     "scope": ["src/", "tests/"], "test_paths": ["tests/"], "checks": ["unit"]})
+        run = self.runtime.run_create(self.bundle, "Create a cross-task model identity check.")
+        self.runtime.agent_register(run["id"], "same-worker", "gpt-6-luna", "implementation", "policy",
+                                    reason="Assign Luna to the first task.")
+        first = self.runtime.task_claim(run["id"], "policy", "same-worker", "Claim the first task.")
+        self.runtime.agent_register(run["id"], "same-worker", "gpt-6-luna", "implementation", "second",
+                                    reason="Keep Luna on the second task.")
+        second = self.runtime.task_claim(run["id"], "second", "same-worker", "Claim the second task.")
+        self.assertNotEqual(first["worktree"], second["worktree"])
+
+    def test_registration_rejects_paused_run(self):
+        run = self.runtime.run_create(self.bundle, "Create a paused run validation check.")
+        self.runtime.run_control(run["id"], "pause", "Pause before model registration.")
+        with self.assertRaisesRegex(WorkflowError, "paused"):
+            self.runtime.agent_register(run["id"], "paused-worker", "gpt-6-luna", "implementation", "policy",
+                                        reason="Reject model registration while paused.")
+        with self.assertRaisesRegex(WorkflowError, "paused"):
+            self.runtime.task_escalate(run["id"], "policy", "orchestrator", "Reject escalation while paused.")
+
+    def test_host_metadata_requires_a_nonempty_reference(self):
+        run = self.runtime.run_create(self.bundle, "Create a host metadata reference check.")
+        with self.assertRaisesRegex(WorkflowError, "reference"):
+            self.runtime.agent_register(run["id"], "worker", "gpt-6-luna", "implementation", "policy",
+                                        reported_model="gpt-6-luna", model_source="host_metadata",
+                                        reason="Reject host model metadata without a reference.")
+        assignment = self.runtime.agent_register(run["id"], "worker-with-metadata", "gpt-6-luna", "implementation", "policy",
+                                                 reported_model="gpt-6-luna", model_source="host_metadata",
+                                                 model_reference="native-agent://worker-with-metadata",
+                                                 reason="Record the referenced host model metadata.")
+        self.assertEqual(assignment["model_reference"], "native-agent://worker-with-metadata")
+
+    def test_model_source_without_reported_model_is_rejected(self):
+        run = self.runtime.run_create(self.bundle, "Create a partial provenance rejection check.")
+        with self.assertRaisesRegex(WorkflowError, "source|reported model"):
+            self.runtime.agent_register(run["id"], "worker", "gpt-6-luna", "implementation", "policy",
+                                        model_source="agent_report", reason="Reject a source without a report.")
+
+    def test_old_legacy_task_without_generation_reports_zero(self):
+        run = self.runtime.run_create(self.bundle, "Create a legacy task shape check.")
+        with self.runtime.store.transaction() as db:
+            stored_run = self.runtime.store.get(db, "run", run["id"])
+            stored_run["bundle"].pop("model_policy")
+            self.runtime.store.put(db, "run", stored_run)
+            task = self.runtime.store.get(db, "task", run["id"] + "/policy")
+            task.pop("generation")
+            self.runtime.store.put(db, "task", task)
+        requirements = self.runtime.agent_requirements(run["id"], "implementation", "policy")
+        context = self.runtime.task_context(run["id"], "policy")
+        self.assertEqual(requirements["target"]["generation"], 0)
+        self.assertEqual(context["implementation_agent"]["target"]["generation"], 0)
+
+    def test_stale_registration_cannot_be_refreshed_for_same_target(self):
+        run = self.runtime.run_create(self.bundle, "Create a stale registration replacement check.")
+        self.runtime.agent_register(run["id"], "worker", "gpt-6-luna", "implementation", "policy",
+                                    reason="Assign the worker at the first generation.")
+        with self.runtime.store.transaction() as db:
+            task = self.runtime.store.get(db, "task", run["id"] + "/policy")
+            task["generation"] = 1
+            self.runtime.store.put(db, "task", task)
+        with self.assertRaisesRegex(WorkflowError, "new native agent ID"):
+            self.runtime.agent_register(run["id"], "worker", "gpt-6-luna", "implementation", "policy",
+                                        reason="Reject a stale registration refresh.")
+
     def test_registration_rejects_unknown_role_and_target(self):
         run = self.runtime.run_create(self.bundle, "Create a target validation check.")
         with self.assertRaisesRegex(WorkflowError, "role"):
@@ -176,6 +252,23 @@ class ModelPolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "stale"):
             self.runtime.schema_review(proposal["id"], "schema-reviewer", "Reject the changed schema target.")
 
+    def test_schema_registration_rejects_foreign_or_reviewed_proposal(self):
+        run = self.runtime.run_create(self.bundle, "Create a schema ownership check.")
+        proposal = {"id": "schema-one", "run_id": "another-run", "status": "requested", "author": "schema-author",
+                    "proposal": {"commit": "schema-commit-1"}}
+        with self.runtime.store.transaction() as db:
+            self.runtime.store.put(db, "schema_proposal", proposal)
+        with self.assertRaisesRegex(WorkflowError, "not reviewable"):
+            self.runtime.agent_register(run["id"], "schema-reviewer", "gpt-6.1-sol", "schema_review", proposal["id"],
+                                        reason="Reject a proposal from another run.")
+        with self.runtime.store.transaction() as db:
+            changed = self.runtime.store.get(db, "schema_proposal", proposal["id"])
+            changed.update(run_id=run["id"], status="reviewed")
+            self.runtime.store.put(db, "schema_proposal", changed)
+        with self.assertRaisesRegex(WorkflowError, "not reviewable"):
+            self.runtime.agent_register(run["id"], "schema-reviewer", "gpt-6.1-sol", "schema_review", proposal["id"],
+                                        reason="Reject a proposal that is no longer requested.")
+
     def test_final_target_change_invalidates_registered_reviewer(self):
         run = self.runtime.run_create(self.bundle, "Create a stale final review check.")
         with self.runtime.store.transaction() as db:
@@ -199,6 +292,7 @@ class ModelPolicyTest(unittest.TestCase):
         self.runtime.task_abandon(run["id"], attempt["id"], "Stop and preserve the Luna worktree.")
         escalation = self.runtime.task_escalate(run["id"], "policy", "orchestrator", "Escalate after blocked progress.")
         self.assertEqual(escalation["model"], "gpt-6.1-sol")
+        self.assertEqual(escalation["generation"], 1)
         requirements = self.runtime.agent_requirements(run["id"], "implementation", "policy")
         self.assertEqual(requirements["model"], "gpt-6.1-sol")
         with self.assertRaisesRegex(WorkflowError, "new native agent ID|replacement|model"):
