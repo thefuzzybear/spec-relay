@@ -117,11 +117,7 @@ class AgentPolicy:
         self._check_role_reuse(db, run_id, agent_id, role, same, assignments)
         need(all(item.get("requested_model") == requested_model for item in same),
              "A native agent ID cannot change its requested model within a run.")
-        if role == "implementation":
-            used = any(item["task_id"] == target_id and item["agent_id"] == agent_id
-                       for item in self.store.list(db, "attempt", run_id))
-            need(not used, "Use a new native agent ID for each replacement attempt.")
-        else:
+        if role != "implementation":
             need(not same, "Use a fresh native agent ID for each review assignment.")
         return None
 
@@ -139,22 +135,20 @@ class AgentPolicy:
             return None
         expected = self._expected_model(run, role, target_id)
         need(expected is not None, "A model assignment is required.")
-        matches = [item for item in self.store.list(db, "agent_assignment", run["id"])
-                   if item["agent_id"] == agent_id and item["role"] == role and item["target_id"] == target_id]
-        need(matches, "Register the agent model assignment first.")
-        assignment = matches[-1]
+        assignments = self.store.list(db, "agent_assignment", run["id"])
+        assignment = next((item for item in assignments if self._matches_assignment(item, agent_id, role, target_id)), None)
+        need(assignment is not None, "Register the agent model assignment first.")
         need(assignment["requested_model"] == expected, "The registered model does not match the model policy.")
         need(assignment["target"] == self._target_snapshot(db, run, role, target_id), "The registered target is stale.")
         return assignment
 
+    @staticmethod
+    def _matches_assignment(item, agent_id, role, target_id):
+        return (item["agent_id"] == agent_id and item["role"] == role
+                and item["target_id"] == target_id)
+
     def _claim_model_assignment(self, db, run, task_id, agent_id):
-        assignment = self._assignment(db, run, agent_id, "implementation", task_id)
-        if task_id not in run.get("task_escalations", {}):
-            return assignment
-        prior_ids = {item["agent_id"] for item in self.store.list(db, "attempt", run["id"])
-                     if item["task_id"] == task_id}
-        need(agent_id not in prior_ids, "Use a new native agent ID after escalation.")
-        return assignment
+        return self._assignment(db, run, agent_id, "implementation", task_id)
 
     def _implementation_context(self, run, task):
         model = self._expected_model(run, "implementation", task["task_id"])
@@ -180,7 +174,7 @@ class AgentPolicy:
             need(all(item["status"] == "abandoned" for item in attempts), "Stop and abandon every prior attempt before escalation.")
             record = {"task_id": task_id, "from_model": DEFAULT_MODEL_POLICY["implementation"],
                       "model": "gpt-6.1-sol", "orchestrator_id": orchestrator_id, "reason": reason,
-                      "attempt_ids": list(task["attempts"]), "generation": task.get("generation", 0)}
+                      "attempt_ids": list(task["attempts"]), "generation": task["generation"]}
             escalations[task_id] = record
             self.store.put(db, "run", run)
             self.store.event(db, run_id, "task_escalated", reason, record)
