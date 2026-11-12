@@ -10,6 +10,7 @@ from .errors import ValidationError
 
 
 IDENTITY_VERSION = 1
+SERIALIZATION_PROFILE = "spec-relay-json-v1"
 _ENVELOPE_ONLY_FIELDS = frozenset({
     "envelope", "freeze_approval",
     "frozen_bundle_sha256", "report_set", "report_set_sha256",
@@ -69,13 +70,14 @@ def frozen_bundle_sha256(
     values = (review_content_sha, report_set_sha, approval_sha, policy_sha)
     _require_full_digests(values)
     _validate_metadata(metadata)
+    normalized_metadata = _normalize_metadata(metadata)
     envelope = {
         "identity_version": IDENTITY_VERSION,
         "review_content_sha256": review_content_sha,
         "report_set_sha256": report_set_sha,
         "approval_sha256": approval_sha,
         "policy_sha256": policy_sha,
-        "metadata": dict(metadata or {}),
+        "metadata": normalized_metadata,
     }
     return sha256_json(envelope)
 
@@ -88,6 +90,12 @@ def _require_full_digests(values):
 def _validate_metadata(metadata):
     if metadata is not None and not isinstance(metadata, Mapping):
         raise ValidationError("Bundle metadata must be an object.")
+
+
+def _normalize_metadata(metadata):
+    if metadata is None:
+        return {}
+    return dict(metadata)
 
 
 def bundle_identity(

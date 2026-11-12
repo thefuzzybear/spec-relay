@@ -30,12 +30,20 @@ class BundleHead:
         yield self.digest
 
 
+def _ensure_parent_directory(path: Path) -> None:
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+
+
 class BundleStore:
     """Store content-addressed bytes and append-only events in a separate database."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser().resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_directory(self.path.parent)
         with self._connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS bundle_artifacts (
@@ -71,7 +79,6 @@ class BundleStore:
                 CREATE TRIGGER IF NOT EXISTS bundle_authority_revocations_no_delete
                     BEFORE DELETE ON bundle_authority_revocations BEGIN SELECT RAISE(ABORT, 'authority revocations are append-only'); END;
             """)
-
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         db.execute("PRAGMA busy_timeout=30000")
@@ -137,12 +144,7 @@ class BundleStore:
                 "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events "
                 "WHERE stream=? ORDER BY revision", (stream,),
             ).fetchall()
-        events = [
-            {"stream": stream, "revision": row[0], "event_type": row[1], "payload": json.loads(row[2]),
-             "idempotency_key": row[3], "created_at": row[4],
-             "event_sha256": row[5], "parent_sha256": row[6]}
-            for row in rows
-        ]
+        events = [_event_from_row(stream, row) for row in rows]
         prior_digest = None
         for event in events:
             if event["parent_sha256"] != prior_digest:
@@ -177,7 +179,7 @@ class BundleStore:
                 "SELECT receipt_id,principal_id,request_digest FROM bundle_authority_grants WHERE idempotency_key=?",
                 (idempotency_key,),
             ).fetchone()
-        return ({"receipt_id": row[0], "principal_id": row[1], "request_digest": row[2]} if row else None)
+        return _grant_from_row(row)
 
     def resolve_authority_grant(self, idempotency_key: str, receipt_id: str, principal_id: str, request_digest: str) -> dict[str, str]:
         """Atomically check revocation and reuse or append one exact grant."""
@@ -251,14 +253,36 @@ def _event_parent(db, stream, expected_revision):
 
 
 def _event_identity(stream, expected_revision, event_type, payload_text, parent_digest):
+    next_revision = expected_revision + 1
     identity = {
         "identity_version": "bundle-event-v1", "stream": stream,
-        "revision": expected_revision + 1, "event_type": event_type,
+        "revision": next_revision, "event_type": event_type,
         "payload": json.loads(payload_text), "parent_sha256": parent_digest,
     }
     event_sha256 = sha256_json(identity)
     request_digest = sha256_json({**identity, "expected_revision": expected_revision})
     return identity, event_sha256, request_digest
+
+
+def _event_from_row(stream, row):
+    revision, event_type, payload_text, key, created_at, event_sha, parent_sha = row
+    payload = json.loads(payload_text)
+    return {
+        "stream": stream, "revision": revision, "event_type": event_type,
+        "payload": payload, "idempotency_key": key, "created_at": created_at,
+        "event_sha256": event_sha, "parent_sha256": parent_sha,
+    }
+
+
+def _grant_from_row(row):
+    if row is None:
+        return None
+    receipt_id, principal_id, request_digest = row
+    return {
+        "receipt_id": receipt_id,
+        "principal_id": principal_id,
+        "request_digest": request_digest,
+    }
 
 
 def _existing_event(db, key, stream, event_type, payload_text, request_digest):

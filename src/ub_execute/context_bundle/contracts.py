@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from .errors import ValidationError
-from .identity import sha256_json
+from .identity import SERIALIZATION_PROFILE, sha256_json
 
 
 _KINDS = {
@@ -20,6 +20,70 @@ _REFERENCE_FIELDS = {
     "task_ids": {"task"}, "depends_on": {"task"}, "context_refs": None,
     "required_context": None,
 }
+
+
+@dataclass(frozen=True)
+class ContextOperation:
+    """New-profile dispatcher label; it does not authorize the operation."""
+
+    operation_id: str
+    execution_profile: str
+    state_namespace: str
+
+
+@dataclass(frozen=True)
+class ContextBundleContract:
+    """Stable P0 boundary for profile identity, legacy isolation, and capture."""
+
+    bundle_kind: str
+    contract_version: int
+    execution_profile: str
+    serialization_profile: str
+    state_namespace: str
+    legacy_record_kind: str
+    legacy_access: str
+    capture_profile: str
+    capture_unit: str
+    capture_snapshots: tuple[str, ...]
+    supplied_packet_artifact_required: bool
+    host_adapter_required_for_complete_trace: bool
+    out_of_band_policy: str
+    complete_trace_claimed_without_host_adapter: bool
+    operation_ids: tuple[str, ...]
+
+
+CONTEXT_BUNDLE_CONTRACT = ContextBundleContract(
+    bundle_kind="spec_relay_context_bundle",
+    contract_version=1,
+    execution_profile="context_acceptance_v1",
+    serialization_profile=SERIALIZATION_PROFILE,
+    state_namespace="context-v1",
+    legacy_record_kind="run",
+    legacy_access="read_only",
+    capture_profile="checkpointed_edits_v1",
+    capture_unit="durable_logical_edit",
+    capture_snapshots=("before", "after"),
+    supplied_packet_artifact_required=True,
+    host_adapter_required_for_complete_trace=True,
+    out_of_band_policy="gap_requires_reconciliation",
+    complete_trace_claimed_without_host_adapter=False,
+    operation_ids=("claim", "check", "review", "integrate", "complete"),
+)
+
+
+def require_context_operation(state_namespace: str, execution_profile: str, operation_id: str) -> ContextOperation:
+    """Resolve the new-profile operation seam and reject legacy namespace use.
+
+    Callers must derive these values from persisted admitted state and composition.
+    This guard names the state boundary; it does not authenticate the caller,
+    approve the action, or implement any operation transition.
+    """
+    contract = CONTEXT_BUNDLE_CONTRACT
+    if state_namespace != contract.state_namespace or execution_profile != contract.execution_profile:
+        raise ValidationError("This operation requires the isolated context-acceptance profile namespace.")
+    if operation_id not in contract.operation_ids:
+        raise ValidationError("The operation is not part of the context-acceptance profile contract.")
+    return ContextOperation(operation_id, execution_profile, state_namespace)
 
 
 @dataclass(frozen=True)
@@ -111,7 +175,7 @@ def _check_record_header(record_id, record, findings):
     kind = record.get("kind")
     if not isinstance(kind, str) or kind not in _KINDS:
         findings.append(Finding("record_kind", "Record kind is not supported.", record_id))
-    revision = record.get("revision", 1)
+    revision = record.get("revision")
     if type(revision) is not int or revision < 1:
         findings.append(Finding("record_revision", "Record revision must be a positive integer.", record_id))
 
@@ -136,13 +200,32 @@ def _validate_record_links(by_id, digests):
 
 
 def _check_requirement_criterion_links(by_id):
+    return _check_reciprocal_links(
+        by_id,
+        "requirement",
+        "criterion_ids",
+        "acceptance_criterion",
+        "requirement_ids",
+    ) + _check_reciprocal_links(
+        by_id,
+        "acceptance_criterion",
+        "requirement_ids",
+        "requirement",
+        "criterion_ids",
+    )
+
+
+def _check_reciprocal_links(by_id, source_kind, source_field, target_kind, target_field):
     findings = []
-    for requirement_id, requirement in by_id.items():
-        if requirement.get("kind") != "requirement":
+    for source_id, source in by_id.items():
+        if source.get("kind") != source_kind:
             continue
-        for criterion_id in _ids(requirement, "criterion_ids"):
-            criterion = by_id.get(criterion_id)
-            if criterion is not None and requirement_id not in _ids(criterion, "requirement_ids"):
+        for target_id in _ids(source, source_field):
+            target = by_id.get(target_id)
+            if target is None or target.get("kind") != target_kind:
+                continue
+            if source_id not in _ids(target, target_field):
+                criterion_id = source_id if source_kind == "acceptance_criterion" else target_id
                 findings.append(Finding("requirement_criterion_link", "Requirement and criterion links must be reciprocal.", criterion_id))
     return findings
 
@@ -175,8 +258,8 @@ def _collect_journey(record_id, record, coverage, findings, state):
     scenarios = tuple(_ids(record, "scenario_ids"))
     checks = tuple(_ids_from_coverage(coverage.get(record_id, ())))
     state.evidence[record_id] = scenarios + checks
-    if not scenarios and not checks:
-        findings.append(Finding("missing_scenario_coverage", "Every required user journey needs scenario or observable check coverage.", record_id))
+    if not scenarios:
+        findings.append(Finding("missing_scenario_coverage", "Every required user journey needs scenario coverage.", record_id))
 
 
 def _is_required(record_id, kind, record, by_id, findings):
@@ -218,11 +301,19 @@ def _collect_criterion(record_id, record, by_id, coverage, findings, state):
 
 def _collect_criterion_owner(record_id, record, by_id, findings, state):
     owner = record.get("accountable_task")
-    if not isinstance(owner, str) or not owner.strip() or owner not in by_id or by_id[owner].get("kind") != "task":
+    if not _is_accountable_task(owner, by_id):
         findings.append(Finding("missing_owner", "Every criterion needs an accountable task.", record_id))
     else:
         state.owners[record_id] = owner
         _check_task_trace(record_id, record, by_id[owner], findings)
+
+
+def _is_accountable_task(owner, by_id):
+    # Record IDs are already checked for non-blank text before graph validation.
+    if not isinstance(owner, str):
+        return False
+    task = by_id.get(owner)
+    return task is not None and task.get("kind") == "task"
 
 
 def _collect_observable_evidence(record_id, record, coverage, findings, state):
@@ -237,21 +328,45 @@ def _validate_declared_coverage(declared, by_id):
         return []
     if not isinstance(declared, Mapping):
         return [Finding("coverage_shape", "Declared coverage must map record IDs to observable check IDs.")]
+    return [
+        finding
+        for record_id, checks in declared.items()
+        for finding in _coverage_entry_findings(record_id, checks, by_id)
+    ]
+
+
+def _coverage_entry_findings(record_id, checks, by_id):
     findings = []
-    for record_id, checks in declared.items():
-        record = by_id.get(record_id) if isinstance(record_id, str) else None
-        kind = record.get("kind") if record is not None else None
-        if record is None or not isinstance(kind, str) or kind not in {"acceptance_criterion", "user_journey"}:
-            findings.append(Finding("coverage_unknown_criterion", "Declared coverage must name a known criterion or user journey.", record_id if isinstance(record_id, str) else None))
-        if not _valid_coverage_checks(checks):
-            findings.append(Finding("coverage_shape", "Coverage entries must be non-empty observable check IDs.", record_id if isinstance(record_id, str) else None))
+    normalized_id = record_id if isinstance(record_id, str) else None
+    if not _is_coverage_target(record_id, by_id):
+        findings.append(Finding("coverage_unknown_criterion", "Declared coverage must name a known criterion or user journey.", normalized_id))
+    if not _valid_coverage_checks(checks):
+        findings.append(Finding("coverage_shape", "Coverage entries must be non-empty observable check IDs.", normalized_id))
     return findings
 
 
+def _is_coverage_target(record_id, by_id):
+    if not isinstance(record_id, str):
+        return False
+    record = by_id.get(record_id)
+    if record is None:
+        return False
+    kind = record.get("kind")
+    return isinstance(kind, str) and kind in {"acceptance_criterion", "user_journey"}
+
+
 def _valid_coverage_checks(checks):
-    return isinstance(checks, Sequence) and not isinstance(checks, (str, bytes)) and bool(checks) and all(
-        isinstance(item, str) and item.strip() for item in checks
-    )
+    if not isinstance(checks, Sequence):
+        return False
+    if isinstance(checks, (str, bytes)):
+        return False
+    if not checks:
+        return False
+    return all(_is_nonblank_check(item) for item in checks)
+
+
+def _is_nonblank_check(item):
+    return isinstance(item, str) and bool(item.strip())
 
 
 def _check_task_trace(criterion_id, criterion, task, findings):
@@ -274,16 +389,31 @@ def _collect_scenario(record_id, record, targets, findings, state):
 
 def _check_coverage(required, applicable_scenarios, by_id, coverage):
     findings = []
-    for criterion_id in required:
-        criterion = by_id[criterion_id]
-        if criterion.get("kind") != "acceptance_criterion":
+    for record_id in required:
+        record = by_id[record_id]
+        kind = record.get("kind")
+        linked = _ids(record, "scenario_ids")
+        if kind == "acceptance_criterion":
+            findings.extend(_applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage, checks_can_satisfy=True))
+            findings.extend(_criterion_scenario_backlinks(record_id, linked, by_id))
             continue
-        linked = _ids(criterion, "scenario_ids")
-        if linked and not any(item in applicable_scenarios for item in linked) and not coverage.get(criterion_id):
-            findings.append(Finding("inapplicable_scenario_coverage", "No declared scenario applies to the current target.", criterion_id))
-        for scenario_id in linked:
-            if scenario_id in by_id and criterion_id not in _ids(by_id[scenario_id], "criterion_ids"):
-                findings.append(Finding("scenario_backlink", "Scenario coverage must link back to its criterion.", scenario_id))
+        if kind == "user_journey":
+            findings.extend(_applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage, checks_can_satisfy=False))
+    return findings
+
+
+def _applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage, checks_can_satisfy):
+    has_applicable_scenario = any(item in applicable_scenarios for item in linked)
+    if linked and not has_applicable_scenario and (not checks_can_satisfy or not coverage.get(record_id)):
+        return [Finding("inapplicable_scenario_coverage", "No declared scenario applies to the current target.", record_id)]
+    return []
+
+
+def _criterion_scenario_backlinks(criterion_id, linked, by_id):
+    findings = []
+    for scenario_id in linked:
+        if scenario_id in by_id and criterion_id not in _ids(by_id[scenario_id], "criterion_ids"):
+            findings.append(Finding("scenario_backlink", "Scenario coverage must link back to its criterion.", scenario_id))
     return findings
 
 
@@ -311,25 +441,32 @@ def _ids(record: Mapping[str, Any], field: str) -> tuple[str, ...]:
     value = record.get(field, ())
     if isinstance(value, str):
         return (value,)
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return tuple(ref_id for item in value if (ref_id := _reference_id(item)) is not None)
-    return ()
+    if isinstance(value, bytes) or not isinstance(value, Sequence):
+        return ()
+    return tuple(ref_id for item in value if (ref_id := _reference_id(item)) is not None)
 
 
 def _reference_id(item):
     if isinstance(item, str):
         return item
-    if isinstance(item, Mapping) and isinstance(item.get("id"), str):
-        return item["id"]
+    if not isinstance(item, Mapping):
+        return None
+    ref_id = item.get("id")
+    if isinstance(ref_id, str):
+        return ref_id
     return None
 
 
 def _ids_from_coverage(value: Any) -> tuple[str, ...]:
     if isinstance(value, str):
         return (value,)
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return tuple(item for item in value if isinstance(item, str) and item.strip())
-    return ()
+    if isinstance(value, bytes) or not isinstance(value, Sequence):
+        return ()
+    return tuple(item for item in value if _is_nonblank_text(item))
+
+
+def _is_nonblank_text(value):
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _check_references(record_id, record, by_id, record_digests):
@@ -342,7 +479,9 @@ def _check_references(record_id, record, by_id, record_digests):
 def _check_reference_field(record_id, field, raw, allowed_kinds, by_id, record_digests):
     if isinstance(raw, str):
         raw = (raw,)
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+    if isinstance(raw, bytes):
+        return [Finding("reference_shape", f"{field} must contain references.", record_id)] if raw else []
+    if not isinstance(raw, Sequence):
         return [Finding("reference_shape", f"{field} must contain references.", record_id)] if raw else []
     findings = []
     for item in raw:
@@ -367,7 +506,7 @@ def _check_reference_item(record_id, field, item, allowed_kinds, by_id, record_d
 
 def _check_reference_revision(record_id, reference, target):
     revision = reference.get("revision")
-    if revision is not None and revision != target.get("revision", 1):
+    if revision is not None and revision != target.get("revision"):
         return [Finding("stale_reference", "Reference revision does not match the target record.", record_id)]
     return []
 
@@ -380,19 +519,45 @@ def _check_reference_digest(record_id, reference, ref_id, record_digests):
 
 
 def _check_source_authority(by_id):
+    sources = _source_record_ids(by_id)
+    return _source_status_findings(by_id, sources) + _normative_source_findings(by_id, sources)
+
+
+def _source_record_ids(by_id):
+    return {record_id for record_id, record in by_id.items() if record.get("kind") == "source"}
+
+
+def _source_status_findings(by_id, sources):
     findings = []
-    sources = {record_id for record_id, record in by_id.items() if record.get("kind") == "source"}
     for source_id in sources:
         authority = by_id[source_id].get("authority")
         status = authority.get("decision_status") if isinstance(authority, Mapping) else None
-        if not isinstance(status, str) or status not in {"approved", "accepted"}:
+        if not _approved_source_status(status):
             findings.append(Finding("source_authority_status", "Source authority needs an approved or accepted decision status.", source_id))
-    for record_id, record in by_id.items():
-        kind = record.get("kind")
-        if isinstance(kind, str) and kind in {"requirement", "contract", "decision", "constraint"}:
-            if not set(_ids(record, "source_refs")) & sources:
-                findings.append(Finding("missing_source_authority", "Normative records need source authority.", record_id))
     return findings
+
+
+def _approved_source_status(status):
+    return isinstance(status, str) and status in {"approved", "accepted"}
+
+
+def _normative_source_findings(by_id, sources):
+    findings = []
+    for record_id, record in by_id.items():
+        if _needs_source_authority(record) and not _has_source_link(record, sources):
+            findings.append(Finding("missing_source_authority", "Normative records need source authority.", record_id))
+    return findings
+
+
+def _needs_source_authority(record):
+    kind = record.get("kind")
+    if not isinstance(kind, str):
+        return False
+    return kind in {"requirement", "contract", "decision", "constraint"}
+
+
+def _has_source_link(record, sources):
+    return bool(set(_ids(record, "source_refs")) & sources)
 
 
 def _is_inherited_required(record_id, kind, by_id):
@@ -404,22 +569,37 @@ def _required_parents(record_id, kind, by_id):
     if kind == "acceptance_criterion":
         return (
             parent for parent in by_id.values()
-            if parent.get("kind") == "requirement"
-            and (record_id in _ids(parent, "criterion_ids") or parent.get("id") in _ids(by_id[record_id], "requirement_ids"))
+            if _criterion_parent_links(record_id, parent, by_id)
         )
     if kind == "scenario":
         return (
             parent for parent in by_id.values()
-            if parent.get("kind") == "acceptance_criterion" and record_id in _ids(parent, "scenario_ids")
+            if _scenario_parent_links(record_id, parent)
         )
     return ()
 
 
+def _scenario_parent_links(record_id, parent):
+    parent_kind = parent.get("kind")
+    if not isinstance(parent_kind, str) or parent_kind not in {"acceptance_criterion", "user_journey"}:
+        return False
+    return record_id in _ids(parent, "scenario_ids")
+
+
+def _criterion_parent_links(record_id, parent, by_id):
+    if parent.get("kind") != "requirement":
+        return False
+    criterion = by_id[record_id]
+    parent_lists_child = record_id in _ids(parent, "criterion_ids")
+    child_lists_parent = parent.get("id") in _ids(criterion, "requirement_ids")
+    return parent_lists_child or child_lists_parent
+
+
 def _parent_is_required(parent, by_id):
     status = parent.get("obligation", "required")
-    return status == "required" or (
-        status == "informative" and _is_inherited_required(parent.get("id"), parent.get("kind"), by_id)
-    )
+    if status == "informative":
+        return _is_inherited_required(parent.get("id"), parent.get("kind"), by_id)
+    return True
 
 
 def _applicable(predicate, target_inputs):
@@ -428,7 +608,9 @@ def _applicable(predicate, target_inputs):
     if not isinstance(predicate, Mapping):
         return None
     equals = predicate.get("equals", {})
-    if not isinstance(equals, Mapping) or not equals:
+    if not isinstance(equals, Mapping):
+        return None
+    if not equals:
         return None
     return _equals_applicability(equals, target_inputs)
 

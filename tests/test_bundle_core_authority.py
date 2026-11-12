@@ -28,6 +28,11 @@ class MalformedPrincipalVerifier:
         return VerifiedPrincipal(principal_id=42, issuer=" ")
 
 
+class PartialPrincipalVerifier:
+    def verify_receipt(self, receipt):
+        return VerifiedPrincipal(principal_id="host:user-42", issuer=" ")
+
+
 class BundleAuthorityTests(unittest.TestCase):
     def setUp(self):
         self.host = HostVerifier()
@@ -110,22 +115,26 @@ class BundleAuthorityTests(unittest.TestCase):
         variants = (
             {**self.expected, "action": " "},
             {**self.expected, "policy_sha256": "not-a-sha"},
+            {**self.expected, "target": {"content_sha256": "bad", "report_set_sha256": "b" * 64}},
             {**self.expected, "target": {"content_sha256": "a" * 64}},
             {**self.expected, "scope": []},
             {**self.expected, "expected_parent_revision": -1},
+            {**self.expected, "expected_parent_revision": True},
             {key: value for key, value in self.expected.items() if key != "scope"},
         )
         for expected in variants:
+            receipt = {**self.receipt, **expected}
             with self.subTest(expected=expected), self.assertRaises(AuthorityError):
-                self.authority.verify(self.receipt, expected, idempotency_key="bad-contract")
+                self.authority.verify(receipt, expected, idempotency_key="bad-contract")
         zero_parent = {**self.expected, "expected_parent_revision": 0}
         zero_receipt = {**self.receipt, "expected_parent_revision": 0}
         self.assertEqual("host:user-42", self.authority.verify(zero_receipt, zero_parent, idempotency_key="zero-parent").principal_id)
 
     def test_host_verifier_must_return_nonempty_string_identity_fields(self):
-        malformed = AuthorityVerifier(MalformedPrincipalVerifier(), BundleStore(self.store_path))
-        with self.assertRaises(AuthorityError):
-            malformed.verify(self.receipt, self.expected, idempotency_key="malformed-principal")
+        for verifier in (MalformedPrincipalVerifier(), PartialPrincipalVerifier()):
+            malformed = AuthorityVerifier(verifier, BundleStore(self.store_path))
+            with self.subTest(verifier=verifier), self.assertRaisesRegex(AuthorityError, "did not establish a principal"):
+                malformed.verify(self.receipt, self.expected, idempotency_key="malformed-principal")
 
     def test_missing_receipt_id_and_invalid_revocation_ids_fail_closed(self):
         receipt = {key: value for key, value in self.receipt.items() if key != "receipt_id"}
@@ -141,6 +150,31 @@ class BundleAuthorityTests(unittest.TestCase):
             receipt = {**self.receipt, "scope": scope}
             with self.subTest(scope=scope), self.assertRaises(AuthorityError):
                 self.authority.verify(receipt, expected, idempotency_key="bad-scope")
+
+    def test_idempotency_key_and_receipt_id_guards_have_specific_errors(self):
+        for key in (1, ""):
+            with self.subTest(key=key), self.assertRaisesRegex(AuthorityError, "complete operation target and idempotency key"):
+                self.authority.verify(self.receipt, self.expected, idempotency_key=key)
+        missing_id = {key: value for key, value in self.receipt.items() if key != "receipt_id"}
+        with self.assertRaisesRegex(AuthorityError, "host receipt has no stable ID"):
+            self.authority.verify(missing_id, self.expected, idempotency_key="receipt-id-error")
+        numeric_id = {**self.receipt, "receipt_id": 123}
+        with self.assertRaisesRegex(AuthorityError, "host receipt has no stable ID"):
+            self.authority.verify(numeric_id, self.expected, idempotency_key="receipt-id-type-error")
+
+    def test_invalid_receipt_object_has_the_receipt_boundary_error(self):
+        with self.assertRaisesRegex(AuthorityError, "An admitted host receipt is required"):
+            self.authority.verify(["not", "a", "receipt"], self.expected, idempotency_key="bad-receipt-shape")
+
+    def test_invalid_action_and_policy_are_rejected_before_exact_claim_comparison(self):
+        invalid_targets = (
+            ({**self.expected, "action": " "}, "expected authority action is invalid"),
+            ({**self.expected, "policy_sha256": "bad"}, "expected policy identity must be a full SHA-256"),
+        )
+        for expected, message in invalid_targets:
+            receipt = {**self.receipt, **expected}
+            with self.subTest(message=message), self.assertRaisesRegex(AuthorityError, message):
+                self.authority.verify(receipt, expected, idempotency_key="invalid-contract-exact")
 
 
 if __name__ == "__main__":

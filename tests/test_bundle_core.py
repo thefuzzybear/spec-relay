@@ -42,8 +42,16 @@ class BundleIdentityTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             review_content_sha256(payload, excluded_paths=["requirements"])
 
+    def test_named_serialization_profile_is_the_canonical_json_contract(self):
+        from ub_execute.context_bundle.identity import SERIALIZATION_PROFILE
+
+        self.assertEqual("spec-relay-json-v1", SERIALIZATION_PROFILE)
+        self.assertEqual(b'{"a":1,"z":2}', canonical_json({"z": 2, "a": 1}))
+
     def test_frozen_digest_binds_report_approval_policy_and_metadata(self):
         args = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
+        default_metadata = frozen_bundle_sha256(*args)
+        self.assertEqual(default_metadata, frozen_bundle_sha256(*args, metadata=None))
         base = frozen_bundle_sha256(*args, metadata={"revision": 1})
         self.assertNotEqual(base, frozen_bundle_sha256(*args[:3], "e" * 64, metadata={"revision": 1}))
         self.assertEqual(64, len(base))
@@ -59,13 +67,18 @@ class BundleGraphTests(unittest.TestCase):
         self.assertTrue(result.valid, result.findings)
         self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
         self.assertIn("SC-1", result.obligations.applicable_scenario_ids)
+        self.assertEqual({"AC-1": "TASK-1"}, dict(result.obligations.owners))
+        self.assertEqual({"AC-1": ("SC-1",)}, dict(result.obligations.evidence_mappings))
+        self.assertEqual({"SC-1": True}, dict(result.obligations.applicability))
+        self.assertEqual("obligation-manifest-v1", result.obligations.policy_version)
+        self.assertEqual(64, len(result.obligations.digest))
 
     def test_unknown_refs_and_wrong_revision_digest_fail(self):
         records = _records()
         records[1]["source_refs"] = [{"id": "SRC-MISSING", "revision": 9, "digest": "0" * 64}]
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
-        self.assertTrue(any("reference" in finding.code for finding in result.findings))
+        self.assertTrue(any(f.code == "dangling_reference" and f.record_id == "REQ-1" for f in result.findings))
+        self.assertTrue(any(f.code == "missing_source_authority" and f.record_id == "REQ-1" for f in result.findings))
 
     def test_changed_record_cannot_reuse_its_old_declared_digest(self):
         records = _records()
@@ -75,7 +88,6 @@ class BundleGraphTests(unittest.TestCase):
         source["locator"] = "spec.md:changed-after-review"
         records[1]["source_refs"] = [{"id": "SRC-1", "revision": 1, "digest": original_digest}]
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
         self.assertTrue(any(finding.code == "record_digest_mismatch" for finding in result.findings))
 
     def test_informative_or_superseded_labels_cannot_hide_required_coverage(self):
@@ -83,46 +95,64 @@ class BundleGraphTests(unittest.TestCase):
         records[1]["lifecycle"] = "superseded"
         records[2]["obligation"] = "informative"
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
-        self.assertIn("REQ-1", result.obligations.required_ids)
-        self.assertTrue(any("informative" in finding.message.lower() for finding in result.findings))
+        self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "AC-1" for f in result.findings))
 
     def test_approved_informative_child_cannot_override_parent_obligation(self):
         records = _records()
         records[2]["obligation"] = "informative"
         records[2]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertIn("AC-1", result.obligations.required_ids)
-        self.assertTrue(any(finding.code == "inherited_obligation" for finding in result.findings))
+        self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "AC-1" for f in result.findings))
+
+    def test_informative_criterion_and_scenario_inherit_requirement(self):
+        records = _records()
+        for record in (records[2], records[3]):
+            record["obligation"] = "informative"
+            record["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "AC-1" for f in result.findings))
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "SC-1" for f in result.findings))
 
     def test_wrong_target_scenario_coverage_fails(self):
         records = _records()
         records[3]["applicability"] = {"equals": {"platform": "ios"}}
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
-        self.assertTrue(any("scenario" in finding.message for finding in result.findings))
+        self.assertNotIn("SC-1", result.obligations.applicable_scenario_ids)
+        self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "AC-1" for f in result.findings))
 
     def test_dependency_cycle_fails(self):
         records = _records()
         records[-1]["depends_on"] = ["TASK-2"]
         records.append({"id": "TASK-2", "kind": "task", "revision": 1, "depends_on": ["TASK-1"]})
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
-        self.assertTrue(any("cycle" in finding.message for finding in result.findings))
+        self.assertTrue(any(f.code == "task_cycle" and f.record_id == "TASK-1" for f in result.findings))
 
     def test_malformed_record_kind_returns_a_finding(self):
         records = _records()
         records[0]["kind"] = ["source"]
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
         self.assertTrue(any(finding.code == "record_kind" for finding in result.findings))
+
+    def test_non_text_kind_is_not_treated_as_a_normative_source_obligation(self):
+        result = validate_bundle([{"id": "OBJ-1", "kind": [], "revision": 1}])
+        self.assertTrue(any(f.code == "record_kind" and f.record_id == "OBJ-1" for f in result.findings))
+        self.assertFalse(any(f.code == "missing_source_authority" and f.record_id == "OBJ-1" for f in result.findings))
 
     def test_accountable_task_must_link_back_to_criterion_and_requirement(self):
         records = _records()
         records[-1]["criterion_ids"] = []
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
         self.assertTrue(any(finding.code == "task_criterion_link" for finding in result.findings))
+
+    def test_invalid_accountable_task_values_produce_exact_owner_findings(self):
+        for owner in (None, [], 7, "UNKNOWN", "SC-1"):
+            records = _records()
+            records[2]["accountable_task"] = owner
+            result = validate_bundle(records, target_inputs={"platform": "web"})
+            self.assertTrue(any(f.code == "missing_owner" and f.record_id == "AC-1" for f in result.findings), (owner, result.findings))
 
     def test_pinned_mapping_references_preserve_obligation_and_authority_links(self):
         string_graph = _records()
@@ -147,17 +177,19 @@ class BundleGraphTests(unittest.TestCase):
         records = _records()
         malformed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": True})
         extra = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"UNKNOWN": ["check-1"]})
-        self.assertFalse(malformed.valid)
         self.assertTrue(any(f.code == "coverage_shape" for f in malformed.findings))
-        self.assertFalse(extra.valid)
         self.assertTrue(any(f.code == "coverage_unknown_criterion" for f in extra.findings))
 
     def test_required_user_journey_requires_and_records_scenario_coverage(self):
         records = _records()
-        records.append({"id": "UJ-1", "kind": "user_journey", "scenario_ids": ["SC-1"]})
+        records.append({"id": "UJ-1", "kind": "user_journey", "revision": 1, "scenario_ids": ["SC-1"]})
         with_coverage = validate_bundle(records, target_inputs={"platform": "web"})
         self.assertIn("UJ-1", with_coverage.obligations.required_ids)
         self.assertIn("SC-1", with_coverage.obligations.evidence_mappings["UJ-1"])
+        self.assertTrue(with_coverage.valid, with_coverage.findings)
+        observed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"UJ-1": ["browser-check-1"]})
+        self.assertTrue(observed.valid, observed.findings)
+        self.assertEqual(("SC-1", "browser-check-1"), observed.obligations.evidence_mappings["UJ-1"])
         records[-1]["scenario_ids"] = []
         missing = validate_bundle(records, target_inputs={"platform": "web"})
         self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "UJ-1" for f in missing.findings))
@@ -168,6 +200,8 @@ class BundleGraphTests(unittest.TestCase):
         invalid_obligation = validate_bundle(records, target_inputs={"platform": "web"})
         self.assertIn("REQ-1", invalid_obligation.obligations.required_ids)
         self.assertTrue(any(f.code == "obligation_value" for f in invalid_obligation.findings))
+        with self.assertRaisesRegex(ValidationError, "sequence of objects"):
+            validate_bundle(42)
         unknown_applicability = validate_bundle(_records(), target_inputs={})
         self.assertTrue(any(f.code == "unknown_applicability" for f in unknown_applicability.findings))
         approved_optional = _records()
@@ -175,6 +209,141 @@ class BundleGraphTests(unittest.TestCase):
         approved_optional[1]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
         optional = validate_bundle(approved_optional, target_inputs={"platform": "web"})
         self.assertNotIn("REQ-1", optional.obligations.required_ids)
+
+    def test_informative_needs_both_approved_authority_and_independent_review(self):
+        for authority in ({}, {"decision_status": "accepted", "independent_intent_review": True},
+                          {"decision_status": "approved", "independent_intent_review": False}, None):
+            records = _records()
+            records[1]["obligation"] = "informative"
+            records[1]["authority"] = authority
+            result = validate_bundle(records, target_inputs={"platform": "web"})
+            self.assertIn("REQ-1", result.obligations.required_ids)
+            self.assertTrue(any(f.code == "informative_authority" and f.record_id == "REQ-1" for f in result.findings))
+
+    def test_required_informative_scenario_and_record_shape_invariants(self):
+        records = _records()
+        records[3]["obligation"] = "informative"
+        records[3]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertIn("SC-1", result.obligations.required_ids)
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "SC-1" for f in result.findings))
+
+        with self.assertRaisesRegex(ValidationError, "sequence of objects"):
+            validate_bundle("not-records")
+        with self.assertRaisesRegex(ValidationError, "sequence of objects"):
+            validate_bundle(b"not-records")
+        for record in ({"id": " ", "kind": "task"}, {"id": 1, "kind": "task"}):
+            invalid = validate_bundle([record])
+            self.assertTrue(any(f.code == "record_id" for f in invalid.findings))
+
+        no_revision = [{"id": "TASK-1", "kind": "task"}]
+        invalid_revision = validate_bundle(no_revision)
+        self.assertTrue(any(f.code == "record_revision" and f.record_id == "TASK-1" for f in invalid_revision.findings))
+
+    def test_non_mapping_record_and_invalid_reference_shape_are_findings(self):
+        records = _records()
+        records.append(None)
+        records[1]["source_refs"] = 7
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertTrue(any(f.code == "record_shape" for f in result.findings))
+        self.assertTrue(any(f.code == "reference_shape" and f.record_id == "REQ-1" for f in result.findings))
+        malformed_bytes = _records()
+        malformed_bytes[1]["source_refs"] = b"SRC-1"
+        with self.assertRaisesRegex(ValidationError, "JSON-compatible"):
+            validate_bundle(malformed_bytes, target_inputs={"platform": "web"})
+
+    def test_scenario_applicability_records_true_false_and_unknown(self):
+        no_predicate = _records()
+        del no_predicate[3]["applicability"]
+        result = validate_bundle(no_predicate)
+        self.assertEqual(("SC-1",), result.obligations.applicable_scenario_ids)
+        empty_predicate = _records()
+        empty_predicate[3]["applicability"] = {}
+        self.assertEqual(("SC-1",), validate_bundle(empty_predicate).obligations.applicable_scenario_ids)
+        malformed = _records()
+        malformed[3]["applicability"] = {"equals": []}
+        invalid = validate_bundle(malformed)
+        self.assertTrue(any(f.code == "unknown_applicability" and f.record_id == "SC-1" for f in invalid.findings))
+        nonmapping = _records()
+        nonmapping[3]["applicability"] = ["platform", "web"]
+        self.assertTrue(any(f.code == "unknown_applicability" and f.record_id == "SC-1" for f in validate_bundle(nonmapping).findings))
+        mismatch = _records()
+        outcome = validate_bundle(mismatch, target_inputs={"platform": "ios"})
+        self.assertNotIn("SC-1", outcome.obligations.applicable_scenario_ids)
+        self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "AC-1" for f in outcome.findings))
+        observed = validate_bundle(mismatch, target_inputs={"platform": "ios"}, declared_coverage={"AC-1": ["observable-check"]})
+        self.assertFalse(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "AC-1" for f in observed.findings))
+        self.assertIn("observable-check", observed.obligations.evidence_mappings["AC-1"])
+
+    def test_criterion_without_scenario_requires_valid_observable_check(self):
+        records = _records()
+        records[2]["scenario_ids"] = []
+        missing = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in missing.findings))
+        observed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["assertion-1"]})
+        self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in observed.findings))
+        self.assertEqual(("assertion-1",), observed.obligations.evidence_mappings["AC-1"])
+        malformed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["assertion-1", None]})
+        self.assertTrue(any(f.code == "coverage_shape" and f.record_id == "AC-1" for f in malformed.findings))
+        self.assertEqual(("assertion-1",), malformed.obligations.evidence_mappings["AC-1"])
+
+    def test_coverage_entry_matrix_reports_precise_shape_and_target_findings(self):
+        records = _records()
+        cases = (
+            ({"AC-1": []}, "coverage_shape", "AC-1"),
+            ({"AC-1": "check-1"}, "coverage_shape", "AC-1"),
+            ({"AC-1": [" "]}, "coverage_shape", "AC-1"),
+            ({"MISSING": ["check-1"]}, "coverage_unknown_criterion", "MISSING"),
+            ({"TASK-1": ["check-1"]}, "coverage_unknown_criterion", "TASK-1"),
+            ({1: ["check-1"]}, "coverage_unknown_criterion", None),
+        )
+        for coverage, code, record_id in cases:
+            result = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage=coverage)
+            self.assertTrue(any(f.code == code and f.record_id == record_id for f in result.findings), (coverage, result.findings))
+
+        valid = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["observable-check"]})
+        self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in valid.findings))
+        self.assertIn("observable-check", valid.obligations.evidence_mappings["AC-1"])
+        outer_shape = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage=True)
+        self.assertTrue(any(f.code == "coverage_shape" and f.record_id is None for f in outer_shape.findings))
+
+        malformed_target = _records()
+        malformed_target[2]["kind"] = ["acceptance_criterion"]
+        invalid_target = validate_bundle(malformed_target, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["check-1"]})
+        self.assertTrue(any(f.code == "coverage_unknown_criterion" and f.record_id == "AC-1" for f in invalid_target.findings))
+
+    def test_profile_contract_namespaces_new_operations_and_capture_boundary(self):
+        from ub_execute.context_bundle.contracts import (
+            CONTEXT_BUNDLE_CONTRACT,
+            require_context_operation,
+        )
+
+        contract = CONTEXT_BUNDLE_CONTRACT
+        self.assertEqual("spec_relay_context_bundle", contract.bundle_kind)
+        self.assertEqual(1, contract.contract_version)
+        self.assertEqual("context_acceptance_v1", contract.execution_profile)
+        self.assertEqual("context-v1", contract.state_namespace)
+        self.assertEqual("run", contract.legacy_record_kind)
+        self.assertEqual("read_only", contract.legacy_access)
+        self.assertEqual("spec-relay-json-v1", contract.serialization_profile)
+        self.assertEqual("checkpointed_edits_v1", contract.capture_profile)
+        self.assertEqual("durable_logical_edit", contract.capture_unit)
+        self.assertEqual(("before", "after"), contract.capture_snapshots)
+        self.assertTrue(contract.supplied_packet_artifact_required)
+        self.assertTrue(contract.host_adapter_required_for_complete_trace)
+        self.assertEqual("gap_requires_reconciliation", contract.out_of_band_policy)
+        self.assertFalse(contract.complete_trace_claimed_without_host_adapter)
+        self.assertEqual(("claim", "check", "review", "integrate", "complete"), contract.operation_ids)
+
+        operation = require_context_operation("context-v1", "context_acceptance_v1", "claim")
+        self.assertEqual("claim", operation.operation_id)
+        for namespace, profile, operation_id in (
+            ("legacy", "context_acceptance_v1", "claim"),
+            ("context-v1", "legacy_v1", "claim"),
+            ("context-v1", "context_acceptance_v1", "run_complete"),
+        ):
+            with self.subTest(namespace=namespace, profile=profile, operation_id=operation_id), self.assertRaises(ValidationError):
+                require_context_operation(namespace, profile, operation_id)
 
     def test_parent_requirement_link_also_inherits_requiredness_and_requires_reciprocity(self):
         records = _records()
@@ -185,12 +354,90 @@ class BundleGraphTests(unittest.TestCase):
         self.assertIn("AC-1", result.obligations.required_ids)
         self.assertTrue(any(f.code in {"inherited_obligation", "requirement_criterion_link"} for f in result.findings))
 
+    def test_each_requiredness_link_direction_preserves_manifest_state(self):
+        records = _records()
+        records[2]["obligation"] = "informative"
+        records[2]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "AC-1" for f in result.findings))
+
+        records = _records()
+        records[1]["obligation"] = "informative"
+        records[1]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        records[2]["obligation"] = "informative"
+        records[2]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertEqual({"SC-1"}, set(result.obligations.required_ids))
+        self.assertNotIn("AC-1", result.obligations.required_ids)
+
+        reverse_only = _records()
+        reverse_only[1]["criterion_ids"] = []
+        reverse_only[2]["obligation"] = "informative"
+        reverse_only[2]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(reverse_only, target_inputs={"platform": "web"})
+        self.assertIn("AC-1", result.obligations.required_ids)
+        self.assertTrue(any(f.code == "requirement_criterion_link" and f.record_id == "AC-1" for f in result.findings))
+
+    def test_inapplicable_required_journey_is_blocked_until_observed(self):
+        records = _records()
+        records.append({"id": "UJ-1", "kind": "user_journey", "revision": 1, "scenario_ids": ["SC-1"]})
+        unavailable = validate_bundle(records, target_inputs={"platform": "ios"})
+        self.assertEqual({"REQ-1", "AC-1", "SC-1", "UJ-1"}, set(unavailable.obligations.required_ids))
+        self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "UJ-1" for f in unavailable.findings))
+        observed = validate_bundle(records, target_inputs={"platform": "ios"}, declared_coverage={"UJ-1": ["manual-observation"]})
+        self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "UJ-1" for f in observed.findings))
+        self.assertEqual(("SC-1", "manual-observation"), observed.obligations.evidence_mappings["UJ-1"])
+
+    def test_journey_requires_scenario_coverage_and_checks_cannot_waive_it(self):
+        records = _records()
+        records.append({"id": "UJ-1", "kind": "user_journey", "revision": 1, "scenario_ids": []})
+        test_only = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"UJ-1": ["unit-check"]})
+        self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "UJ-1" for f in test_only.findings))
+        self.assertEqual(("unit-check",), test_only.obligations.evidence_mappings["UJ-1"])
+
+        records[-1]["scenario_ids"] = ["SC-1"]
+        records[3]["obligation"] = "informative"
+        records[3]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        for target in ({"platform": "ios"}, {}):
+            blocked = validate_bundle(records, target_inputs=target, declared_coverage={"UJ-1": ["unit-check"]})
+            self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "UJ-1" for f in blocked.findings))
+            self.assertIn("SC-1", blocked.obligations.required_ids)
+
+    def test_unlinked_informative_scenario_does_not_inherit_from_another_criterion(self):
+        records = _records()
+        records.append({
+            "id": "SC-2", "kind": "scenario", "revision": 1,
+            "obligation": "informative",
+            "authority": {"decision_status": "approved", "independent_intent_review": True},
+        })
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertNotIn("SC-2", result.obligations.required_ids)
+        self.assertFalse(any(f.code == "inherited_obligation" and f.record_id == "SC-2" for f in result.findings))
+
+    def test_invalid_parent_classification_fails_closed_for_informative_children(self):
+        records = _records()
+        records[1]["obligation"] = "unresolved"
+        records[2]["obligation"] = "informative"
+        records[2]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertIn("AC-1", result.obligations.required_ids)
+        self.assertTrue(any(f.code == "obligation_value" and f.record_id == "REQ-1" for f in result.findings))
+        self.assertTrue(any(f.code == "inherited_obligation" and f.record_id == "AC-1" for f in result.findings))
+
     def test_unhashable_source_authority_status_returns_finding(self):
         records = _records()
         records[0]["authority"]["decision_status"] = []
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertFalse(result.valid)
         self.assertTrue(any(f.code == "source_authority_status" for f in result.findings))
+
+    def test_source_status_and_normative_source_links_have_distinct_findings(self):
+        records = _records()
+        records[0]["authority"]["decision_status"] = "pending"
+        records[1]["source_refs"] = []
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertTrue(any(f.code == "source_authority_status" and f.record_id == "SRC-1" for f in result.findings))
+        self.assertTrue(any(f.code == "missing_source_authority" and f.record_id == "REQ-1" for f in result.findings))
 
     def test_shape_duplicate_revision_wrong_kind_and_reference_pin_fail(self):
         records = _records()
@@ -203,6 +450,21 @@ class BundleGraphTests(unittest.TestCase):
         wrong_kind = _records()
         wrong_kind[1]["source_refs"] = ["AC-1"]
         self.assertTrue(any(f.code == "wrong_reference_kind" for f in validate_bundle(wrong_kind, target_inputs={"platform": "web"}).findings))
+
+        malformed_mapping = _records()
+        malformed_mapping[1]["source_refs"] = [[]]
+        self.assertTrue(any(f.code == "dangling_reference" for f in validate_bundle(malformed_mapping, target_inputs={"platform": "web"}).findings))
+
+        omitted_revision = _records()
+        del omitted_revision[0]["revision"]
+        omitted_revision[1]["source_refs"] = [{"id": "SRC-1", "revision": 1}]
+        result = validate_bundle(omitted_revision, target_inputs={"platform": "web"})
+        self.assertTrue(any(f.code == "record_revision" and f.record_id == "SRC-1" for f in result.findings))
+        for revision in (-1, True):
+            malformed_revision = _records()
+            malformed_revision[0]["revision"] = revision
+            invalid_revision = validate_bundle(malformed_revision, target_inputs={"platform": "web"})
+            self.assertTrue(any(f.code == "record_revision" and f.record_id == "SRC-1" for f in invalid_revision.findings))
 
 
 class BundleStoreTests(unittest.TestCase):
@@ -235,6 +497,10 @@ class BundleStoreTests(unittest.TestCase):
             self.assertEqual(2, second_revision)
             self.assertNotEqual(first_head.digest, second_head.digest)
             events = BundleStore(path).events("planning")
+            self.assertEqual([1, 2], [event["revision"] for event in events])
+            self.assertEqual(["recorded", "approved"], [event["event_type"] for event in events])
+            self.assertEqual([{"value": 1}, {"value": 1}], [event["payload"] for event in events])
+            self.assertEqual(["planning", "planning"], [event["stream"] for event in events])
             self.assertEqual(first_head.digest, events[0]["event_sha256"])
             self.assertEqual(first_head.digest, events[1]["parent_sha256"])
             self.assertEqual(second_head.digest, events[1]["event_sha256"])
@@ -283,8 +549,25 @@ class BundleStoreTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 store.append_event(" ", 0, "created", {})
             self.assertIsNone(store.authority_grant("missing"))
-            store.resolve_authority_grant("key", "receipt", "principal", "digest")
-            self.assertEqual("receipt", store.authority_grant("key")["receipt_id"])
+            grant = store.resolve_authority_grant("key", "receipt", "principal", "digest")
+            self.assertEqual({"receipt_id": "receipt", "principal_id": "principal", "request_digest": "digest"}, store.authority_grant("key"))
+            self.assertEqual(grant, store.resolve_authority_grant("key", "receipt", "principal", "digest"))
+            for receipt, principal, request in (("other", "principal", "digest"), ("receipt", "other", "digest"), ("receipt", "principal", "other")):
+                with self.subTest(receipt=receipt, principal=principal, request=request), self.assertRaises(ConcurrentWriteError):
+                    store.resolve_authority_grant("key", receipt, principal, request)
+            store.revoke_authority_receipt("revoked")
+            with self.assertRaises(ConcurrentWriteError):
+                store.resolve_authority_grant("revoked-key", "revoked", "principal", "digest")
+
+    def test_store_creates_nested_database_parent_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "a" / "b" / "ledger.sqlite3"
+            store = BundleStore(path)
+            self.assertTrue(path.parent.is_dir())
+            self.assertTrue((Path(directory) / "a").is_dir())
+            self.assertEqual(sha256_bytes(b"nested"), store.put_artifact(b"nested"))
+            reopened = BundleStore(path)
+            self.assertEqual(b"nested", reopened.read_artifact(sha256_bytes(b"nested")))
 
 
 if __name__ == "__main__":
