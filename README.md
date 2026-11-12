@@ -1,5 +1,7 @@
 # Spec Relay
 
+Current release: **0.5.0**. See the [verification record](docs/verification.md) for release checks and limits.
+
 Turn a reviewed specification into tested commits with native Codex sub-agents and a local Python MCP runtime.
 
 Spec Relay builds on a fork of [Robert C. Martin’s UBMode](https://github.com/unclebob/ub-mode). It adds a Codex skill, durable execution state, and structured adapters for Crapper, Dryer, and Mutator. The skill and MCP server use the name `ub-execute`.
@@ -35,8 +37,8 @@ Try the [first run guide](docs/quickstart.md) on a disposable repository.
 
 The agent reads the spec and repository instructions. It builds a version 1 execution bundle, checks its structure, and creates a run. Each requirement maps to tasks and acceptance criteria.
 
-New runs assign `gpt-6-luna` to coding and `gpt-6.1-sol` to task, schema, and final reviews.
-The orchestrator keeps its selected model. Explicit coding escalation can assign a replacement Sol worker with a recorded reason.
+New runs assign `gpt-6-luna` to coding and all task, schema, and final reviews.
+The orchestrator keeps its selected model. Explicit coding escalation can assign a replacement Terra worker with a recorded reason.
 Read [native model policy](docs/model-policy.md) for assignment, provenance, and unavailable-model handling.
 
 Each worker owns a separate worktree. It records a failing behavior test, implements the behavior, refactors, runs configured checks, and commits the candidate. A fresh reviewer evaluates the candidate and evidence. The runtime accepts current evidence and integrates accepted tasks in dependency order.
@@ -53,7 +55,11 @@ Read the [execution contract](skills/ub-execute/references/execution-contract.md
 
 The default state directory is `.state` in this checkout. All clients must use the same state directory for a run. Check jobs run in detached processes and retain full logs outside the source tree. Runtime and MCP restarts do not discard their state.
 
+The runtime records start time, finish time, duration, and outcome for each public tool call. Use `tool_timing_report` to compare tools or inspect one run. It does not store tool arguments. Detached check jobs also retain their own start and finish times. Tool timing excludes MCP transport and native model generation.
+
 Intake snapshots the spec and optional `review_artifacts`. Check evidence records the repository fingerprint and the runtime source fingerprint. Runtime updates require new passing checks. Workers record shell actions and reasons with `action_record`.
+
+See the [runtime performance review](docs/workflow-performance.md) for the complete tool inventory, component benchmarks, and remaining measurements.
 
 ## Quality tools
 
@@ -68,7 +74,7 @@ The runtime has no third-party Python dependencies. The optional quality tools u
 
 Add the parsers your repository needs. The available parser names include `typescript`, `tsx`, `javascript`, `java`, `go`, `rust`, and `clojure`.
 
-Adapters produce versioned JSON. Crapper requires fresh coverage and `CRAP < 10`. Dryer reports structural candidates at similarity `>= 0.8`. Mutator separates uncovered sites, survivors, invalid mutations, timeouts, and errors. The adapter reruns all selected mutants, so old results cannot hide changed tests.
+Adapters produce versioned JSON. Crapper requires fresh coverage and `CRAP < 10`. Dryer reports structural candidates at similarity `>= 0.8`. Mutator separates uncovered sites, survivors, invalid mutations, timeouts, and errors. It can use a test command for each source file and reuses killed mutants only when the source tree, command, and worker count match. Survivors run again. Mutator allows at most two workers until each worker can use an isolated test database.
 
 Commands, scope, and required checks come from the intake bundle. Missing or unsupported checks cannot count as passing evidence. Analyzer limitations can require a documented scope decision. Do not enlarge code to satisfy a metric.
 
@@ -98,3 +104,5 @@ Tests cover execution, parent environments, schema application, cleanup restorat
 Node source-resolution fixtures require an available Node.js runtime. PostgreSQL tests require a disposable test server. Quality integration tests require the optional dependencies and selected parsers.
 
 See the [verification record](docs/verification.md) for test results and limits. Spec Relay uses the [MIT license](LICENSE). The pinned upstream copies retain their own [licenses and attribution](docs/fork-notes.md).
+
+Read [workflow coordination](docs/workflow-coordination.md) for explicit timing, current status, repeated-input advice, and guarded batches.

@@ -50,25 +50,42 @@ def file_names(root):
 
 
 def fingerprint(root, prefixes=None):
-    digest = hashlib.sha256()
+    return fingerprints(root, [prefixes])[0]
+
+
+def fingerprints(root, scopes):
+    """Hash all requested scopes in one scan, reading each file once."""
+    root = Path(root).resolve()
+    digests = [hashlib.sha256() for _ in scopes]
     for name in file_names(root):
-        if prefixes is not None and not selected(name, prefixes):
+        matching = [digest for digest, prefixes in zip(digests, scopes)
+                    if prefixes is None or selected(name, prefixes)]
+        if not matching:
             continue
-        path = inside(root, name)
-        digest.update(name.encode() + b"\0")
+        relative_path(name)
+        path = root / name
+        if not path.resolve().is_relative_to(root):
+            raise WorkflowError(f"The path escapes its worktree: {name}")
+        for digest in matching:
+            digest.update(name.encode() + b"\0")
         if path.is_symlink():
-            digest.update(b"link:" + os.fsencode(os.readlink(path)))
+            content = b"link:" + os.fsencode(os.readlink(path))
         elif path.is_file():
-            digest.update(b"exec:" if os.access(path, os.X_OK) else b"file:")
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
+            content = b"exec:" if os.access(path, os.X_OK) else b"file:"
         elif path.is_dir():
             raise WorkflowError(f"Submodules require a repository adapter: {name}")
         else:
-            digest.update(b"missing")
-        digest.update(b"\0")
-    return digest.hexdigest()
+            content = b"missing"
+        for digest in matching:
+            digest.update(content)
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    for digest in matching:
+                        digest.update(block)
+        for digest in matching:
+            digest.update(b"\0")
+    return [digest.hexdigest() for digest in digests]
 
 
 def require_clean(root):

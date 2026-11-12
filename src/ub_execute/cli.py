@@ -14,6 +14,7 @@ from .tools import call, catalog
 def build_parser():
     parser = argparse.ArgumentParser(description="Execute reviewed specs with native Codex agents.")
     parser.add_argument("--state", default=os.environ.get("UB_EXECUTE_STATE", str(Path(__file__).resolve().parents[2] / ".state")))
+    parser.add_argument("--performance-details", action="store_true", default=False)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
     sub.add_parser("tools")
@@ -29,8 +30,18 @@ def build_parser():
     quality.add_argument("--coverage-json", default="[]")
     quality.add_argument("--coverage-files", nargs="+", default=["coverage/lcov.info"])
     quality.add_argument("--test-json", default="null")
+    quality.add_argument("--test-plan-json", default="{}")
     quality.add_argument("--timeout", type=float, default=300)
     quality.add_argument("--workers", type=int, default=2)
+    suite = sub.add_parser("quality-suite")
+    suite.add_argument("--root", default=".")
+    suite.add_argument("--paths", nargs="+", required=True)
+    suite.add_argument("--coverage-json", default="[]")
+    suite.add_argument("--coverage-files", nargs="+", default=["coverage/lcov.info"])
+    suite.add_argument("--test-json", default="null")
+    suite.add_argument("--test-plan-json", default="{}")
+    suite.add_argument("--timeout", type=float, default=300)
+    suite.add_argument("--workers", type=int, default=2)
     setup = sub.add_parser("quality-setup")
     setup.add_argument("languages", nargs="+", default=["python"])
     coordinator = sub.add_parser('coordinator')
@@ -56,18 +67,24 @@ def execute(args):
         return {"tools": catalog()}
     if args.command == "call":
         raw = args.args if args.args is not None else Path(args.args_file).read_text()
-        return call(Runtime(args.state), args.name, json.loads(raw))
+        return call(Runtime(args.state, args.performance_details), args.name, json.loads(raw))
     if args.command == 'coordinator':
         return _coordinator(args)
     if args.command == "quality":
         from .quality import analyze
         return analyze(args.tool, args.root, args.paths, json.loads(args.coverage_json), args.coverage_files,
-                       json.loads(args.test_json), args.timeout, args.workers)
+                       json.loads(args.test_json), args.timeout, args.workers,
+                       json.loads(args.test_plan_json))
+    if args.command == "quality-suite":
+        from .quality import analyze_suite
+        return analyze_suite(args.root, args.paths, json.loads(args.coverage_json), args.coverage_files,
+                             json.loads(args.test_json), args.timeout, args.workers,
+                             json.loads(args.test_plan_json))
     if args.command == "quality-setup":
         from .quality import setup_parsers
         return setup_parsers(args.languages)
     from .supervisor import supervise
-    return supervise(Runtime(args.state), args.run_id, args.thread_id, args.max_turns, args.max_seconds)
+    return supervise(Runtime(args.state, args.performance_details), args.run_id, args.thread_id, args.max_turns, args.max_seconds)
 
 
 
@@ -89,11 +106,11 @@ def main():
     try:
         if args.command == "serve":
             from .mcp import serve
-            serve(Runtime(args.state))
+            serve(Runtime(args.state, args.performance_details))
             return
         result = execute(args)
         print(json.dumps(result, indent=2, ensure_ascii=False))
-        if args.command == "quality" and result["status"] != "passed":
+        if args.command in {"quality", "quality-suite"} and result["status"] != "passed":
             raise SystemExit(2)
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)

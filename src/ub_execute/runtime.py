@@ -9,21 +9,105 @@ import subprocess
 import sys
 import time
 import threading
+from datetime import datetime, timezone
 
 from .contracts import need, text, validate_bundle
 from .store import Store, WorkflowError, encode, identifier
-from .workspace import add_worktree, changed_paths, file_names, fingerprint, git, require_clean, selected
+from .workspace import add_worktree, changed_paths, file_names, fingerprint, fingerprints, git, require_clean, selected
 from .processes import is_locked
 from .provenance import runner_fingerprint
 from .lifecycle import Lifecycle
 from .agent_policy import AgentPolicy
 from .cleanup import resource_manifest
 from .parent import ParentManager
+from .telemetry import Recorder, performance_report as _performance_report
+from .diagnostics import bundle_advice as _bundle_advice, task_readiness as _task_readiness
+
+
+def _utc_timestamp(value):
+    if value is None:
+        return None
+    return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _percentile(values, percentile):
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    index = max(0, min(len(ordered) - 1, int((len(ordered) * percentile + 0.999999)) - 1))
+    return round(ordered[index], 1)
+
+
+def _tool_timing_summary(name, spans):
+    durations = [span["duration_ms"] for span in spans]
+    return {
+        "tool_name": name, "count": len(spans),
+        "succeeded": sum(span["outcome"] == "succeeded" for span in spans),
+        "failed": sum(span["outcome"] == "failed" for span in spans),
+        "running": sum(span["outcome"] == "running" for span in spans),
+        "p50_ms": _percentile(durations, 0.50),
+        "p90_ms": _percentile(durations, 0.90),
+        "max_ms": max(durations, default=None),
+    }
+
+
+def _job_status_needs_reconcile(job, worker_alive):
+    alive = worker_alive(job)
+    return _job_interrupted(job, alive) or _job_terminal_release_needed(
+        job, alive, is_locked(Path(job["directory"]) / "command.lock"))
+
+
+def _job_interrupted(job, worker_alive):
+    return (job["status"] in {"queued", "running"}
+            and time.time() - job["created_at"] > 5 and not worker_alive)
+
+
+def _job_terminal_release_needed(job, worker_alive, command_locked):
+    return job["status"] not in {"queued", "running"} and not worker_alive and not command_locked
+
+
+def _job_log_tails(job, tail_bytes):
+    tails = {}
+    for name in ("stdout.log", "stderr.log", "worker.log"):
+        path = Path(job["directory"]) / name
+        if path.exists():
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - max(0, min(tail_bytes, 65536))))
+                tails[name] = stream.read(65536).decode(errors="replace")
+    return tails
 
 
 class Runtime(AgentPolicy, Lifecycle):
-    def __init__(self, state):
+    def __init__(self, state, performance_details=False):
         self.store = Store(state)
+        self.performance_details = bool(performance_details)
+        self.recorder = Recorder(self.store, self.performance_details)
+        self.store.recorder = self.recorder
+
+    def performance_report(self, run_id=None, after=0, limit=100):
+        return _performance_report(self.store, run_id, after, limit)
+
+    def bundle_advice(self, bundle):
+        return _bundle_advice(bundle)
+
+    def task_readiness(self, run_id, attempt_id):
+        return _task_readiness(self, run_id, attempt_id)
+
+    def workflow_activity(self, run_id, agent_id, phase, action, reason, task_id=None, attempt_id=None, activity_id=None):
+        from .workflow import activity
+        return activity(self, run_id, agent_id, phase, action, reason, task_id, attempt_id, activity_id)
+
+    def workflow_report(self, run_id, after=0, limit=100):
+        from .workflow import report
+        return report(self, run_id, after, limit)
+
+    def workflow_status(self, run_id, task_id=None):
+        from .workflow import status
+        return status(self, run_id, task_id)
+
+    def coordination_batch(self, run_id, operations, reason):
+        from .workflow import batch
+        return batch(self, run_id, operations, reason)
 
     def plan_validate(self, bundle):
         bundle = validate_bundle(bundle)
@@ -100,10 +184,10 @@ class Runtime(AgentPolicy, Lifecycle):
         return {key: value for key, value in run.items() if key != "bundle"}
 
     def run_status(self, run_id):
-        with self.store.transaction() as db:
+        with self.store.read() as db:
             run = self._run(db, run_id)
             tasks = self.store.list(db, "task", run_id)
-            jobs = self.store.list(db, "job", run_id)
+            jobs = self.store.list_jobs(db, run_id)
             return {**self._summary(run), "model_policy": run.get("bundle", {}).get("model_policy"),
                     "model_policy_mode": "legacy" if "model_policy" not in run.get("bundle", {}) else "enforced", "tasks": tasks,
                     "agent_assignments": self.store.list(db, "agent_assignment", run_id),
@@ -113,12 +197,55 @@ class Runtime(AgentPolicy, Lifecycle):
                     "cleanup": self.store.list(db, "cleanup", run_id)}
 
     def run_events(self, run_id, after=0, limit=100):
-        with self.store.transaction() as db:
+        with self.store.read() as db:
             self._run(db, run_id)
             rows = db.execute("SELECT sequence,time,action,reason,data FROM events WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ?",
                               (run_id, after, max(1, min(limit, 500)))).fetchall()
         return {"events": [{"sequence": seq, "time": stamp, "action": action, "reason": reason, "data": json.loads(data)}
                            for seq, stamp, action, reason, data in rows]}
+
+    def tool_timing_report(self, run_id=None, tool_name=None):
+        """Summarize tool call start/finish spans without exposing arguments."""
+        if run_id is not None:
+            text(run_id, "a run ID")
+        if tool_name is not None:
+            text(tool_name, "a tool name")
+        clauses, values = [], []
+        if run_id is not None:
+            clauses.append("run_id=?")
+            values.append(run_id)
+        if tool_name is not None:
+            clauses.append("tool_name=?")
+            values.append(tool_name)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.store.read() as db:
+            rows = db.execute(
+                "SELECT id,tool_name,run_id,started_at,finished_at,duration_ms,outcome,error_type "
+                "FROM tool_spans" + where + " ORDER BY started_at DESC LIMIT 10000",
+                values,
+            ).fetchall()
+        now = time.time()
+        spans = []
+        for row in rows:
+            started = row[3]
+            finished = row[4]
+            duration = row[5] if row[5] is not None else max(0, (now - started) * 1000)
+            spans.append({
+                "id": row[0], "tool_name": row[1], "run_id": row[2],
+                "started_at": _utc_timestamp(started),
+                "finished_at": _utc_timestamp(finished) if finished is not None else None,
+                "duration_ms": round(duration, 1), "outcome": row[6], "error_type": row[7],
+            })
+        grouped = {}
+        for span in spans:
+            grouped.setdefault(span["tool_name"], []).append(span)
+        return {
+            "count": len(spans),
+            "running": sum(span["outcome"] == "running" for span in spans),
+            "by_tool": [_tool_timing_summary(name, group) for name, group in sorted(grouped.items())],
+            "spans": list(reversed(spans[:100])),
+            "note": "Duration covers argument validation and the runtime operation. It excludes MCP transport and model generation.",
+        }
 
     def action_record(self, run_id, agent_id, action, reason, details):
         text(agent_id, "an agent ID")
@@ -139,7 +266,7 @@ class Runtime(AgentPolicy, Lifecycle):
             run["status"] = {"pause": "paused", "resume": "active", "cancel": "cancelled"}[action]
             self.store.put(db, "run", run)
             self.store.event(db, run_id, "run_" + action, reason, {})
-            jobs = self.store.list(db, "job", run_id)
+            jobs = self.store.list_jobs(db, run_id, statuses={"queued", "running"})
         if action in {"pause", "cancel"}:
             for job in jobs:
                 if job["status"] in {"queued", "running"}:
@@ -179,7 +306,7 @@ class Runtime(AgentPolicy, Lifecycle):
             return attempt
 
     def task_context(self, run_id, task_id, attempt_id=None):
-        with self.store.transaction() as db:
+        with self.store.read() as db:
             run = self._run(db, run_id)
             task = self._task(db, run_id, task_id)
             attempt = self._attempt(db, run_id, attempt_id) if attempt_id else None
@@ -219,18 +346,19 @@ class Runtime(AgentPolicy, Lifecycle):
             need(check_id in run["bundle"]["checks"], "Unknown check ID.")
             check = run["bundle"]["checks"][check_id]
             tree, task = self._check_target(db, run, check_id, phase, attempt_id)
-            for existing in self.store.list(db, "job", run_id):
+            for existing in self.store.list_jobs(db, run_id, statuses={"queued", "running", "cancelled"}):
                 busy = existing["status"] in {"queued", "running"} or (existing["status"] == "cancelled" and self._worker_alive(existing))
                 need(existing["worktree"] != tree or not busy, "A check already owns this worktree.")
             job_id = identifier("job")
             directory = self.store.root / "jobs" / job_id
             directory.mkdir(parents=True)
+            source_digest, test_digest = fingerprints(tree, [None, task["test_paths"] if task else []])
             job = {"id": job_id, "run_id": run_id, "attempt_id": attempt_id, "check_id": check_id,
                    "phase": phase, "status": "queued", "worktree": tree, "check": check,
                    "directory": str(directory), "created_at": time.time(), "pid": None,
-                   "fingerprint": fingerprint(tree),
+                   "fingerprint": source_digest,
                    "runner_fingerprint": runner_fingerprint(),
-                   "test_fingerprint": fingerprint(tree, task["test_paths"]) if task else None}
+                   "test_fingerprint": test_digest if task else None}
             attempt = self._attempt(db, run_id, attempt_id) if attempt_id else None
             ParentManager(self).acquire_check(db, run, job, attempt)
             self.store.put(db, "job", job)
@@ -256,7 +384,10 @@ class Runtime(AgentPolicy, Lifecycle):
         environment["PYTHONPATH"] = source + os.pathsep + environment.get("PYTHONPATH", "")
         try:
             with (directory / "worker.log").open("ab") as log:
-                process = subprocess.Popen([sys.executable, "-m", "ub_execute.worker", "--state", str(self.store.root), "--job", job_id],
+                argv = [sys.executable, "-m", "ub_execute.worker", "--state", str(self.store.root), "--job", job_id]
+                if self.performance_details:
+                    argv.extend(["--performance-details", "--launched-at-monotonic", str(time.monotonic())])
+                process = subprocess.Popen(argv,
                                            env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             with self.store.transaction() as db:
                 job = self.store.get(db, "job", job_id)
@@ -276,27 +407,31 @@ class Runtime(AgentPolicy, Lifecycle):
         return is_locked(Path(job["directory"]) / "worker.lock")
 
     def job_status(self, job_id, tail_bytes=4096):
+        with self.store.read() as db:
+            job = self.store.get(db, "job", job_id)
+        if _job_status_needs_reconcile(job, self._worker_alive):
+            job = self._reconcile_job_status(job_id)
+        return {**job, "log_tails": _job_log_tails(job, tail_bytes)}
+
+    def _reconcile_job_status(self, job_id):
         with self.store.transaction() as db:
             job = self.store.get(db, "job", job_id)
-            if job["status"] in {"queued", "running"} and time.time() - job["created_at"] > 5 and not self._worker_alive(job):
-                self._stop_orphan_command(job)
-                job["status"] = "interrupted"
+            alive = self._worker_alive(job)
+            command_locked = is_locked(Path(job["directory"]) / "command.lock")
+            if _job_interrupted(job, alive):
+                self._mark_job_interrupted(db, job)
+            elif _job_terminal_release_needed(job, alive, command_locked):
                 ParentManager(self).release_check(db, job)
                 self.store.put(db, "job", job)
-                self.store.event(db, job["run_id"], "check_interrupted", "The check worker is no longer running.", {"job_id": job_id})
-        with self.store.transaction() as db:
-            job = self.store.get(db, 'job', job_id)
-            if job['status'] not in {'queued','running'} and not self._worker_alive(job) and not is_locked(Path(job['directory']) / 'command.lock'):
-                ParentManager(self).release_check(db, job)
-                self.store.put(db, 'job', job)
-        tails = {}
-        for name in ("stdout.log", "stderr.log", "worker.log"):
-            path = Path(job["directory"]) / name
-            if path.exists():
-                with path.open("rb") as stream:
-                    stream.seek(max(0, path.stat().st_size - max(0, min(tail_bytes, 65536))))
-                    tails[name] = stream.read(65536).decode(errors="replace")
-        return {**job, "log_tails": tails}
+        return job
+
+    def _mark_job_interrupted(self, db, job):
+        self._stop_orphan_command(job)
+        job["status"] = "interrupted"
+        ParentManager(self).release_check(db, job)
+        self.store.put(db, "job", job)
+        self.store.event(db, job["run_id"], "check_interrupted",
+                         "The check worker is no longer running.", {"job_id": job["id"]})
 
     def job_cancel(self, job_id, reason):
         with self.store.transaction() as db:
@@ -355,15 +490,15 @@ class Runtime(AgentPolicy, Lifecycle):
 
     def _task_evidence(self, db, run, attempt, task):
         tree = attempt["worktree"]
-        digest = fingerprint(tree)
+        digest, test_digest = fingerprints(tree, [None, task["test_paths"]])
         runner = runner_fingerprint()
-        jobs = [job for job in self.store.list(db, "job", run["id"]) if job["attempt_id"] == attempt["id"]]
+        jobs = [job for job in self.store.list_jobs(db, run["id"], attempt_id=attempt["id"])]
         for check_id in task["checks"]:
             good = [job for job in jobs if self._current_task_check(job, check_id, digest, runner)
                     and ParentManager(self).accepts_check(db, run, job)]
             need(bool(good), f"Current passing evidence is missing for check {check_id}.")
         if not task.get("tdd_exception"):
-            self._require_red_cycle(jobs, fingerprint(tree, task["test_paths"]), digest)
+            self._require_red_cycle(jobs, test_digest, digest)
         return digest
 
     @staticmethod
@@ -457,7 +592,7 @@ class Runtime(AgentPolicy, Lifecycle):
             tree = run["worktree"]
             require_clean(tree)
             need(git(tree, "rev-parse", "HEAD") == run["integration_commit"], "Reconcile the interrupted integration before continuing.")
-            need(not any(job["status"] in {"queued", "running"} and job["worktree"] == tree for job in self.store.list(db, "job", run_id)), "A final check owns the integration worktree.")
+            need(not any(job["status"] in {"queued", "running"} and job["worktree"] == tree for job in self.store.list_jobs(db, run_id, statuses={"queued", "running"})), "A final check owns the integration worktree.")
             commits = self._remaining_commits(db, run, attempt, task)
             if not commits:
                 task.update(status='integrated', integrated_commit=run['integration_commit'])
@@ -524,7 +659,7 @@ class Runtime(AgentPolicy, Lifecycle):
             task["generation"] = task.get("generation", 0) + 1
             self.store.put(db, "attempt", attempt)
             self.store.put(db, "task", task)
-            jobs = self.store.list(db, "job", run_id)
+            jobs = self.store.list_jobs(db, run_id, attempt_id=attempt_id, statuses={"queued", "running"})
             self.store.event(db, run_id, "task_abandoned", reason, {"attempt_id": attempt_id, "preserved_worktree": attempt["worktree"]})
         for job in jobs:
             if job["attempt_id"] == attempt_id and job["status"] in {"queued", "running"}:
@@ -535,7 +670,7 @@ class Runtime(AgentPolicy, Lifecycle):
         with self.store.transaction() as db:
             run = self._run(db, run_id)
             attempts = self.store.list(db, "attempt", run_id)
-            job_ids = [job["id"] for job in self.store.list(db, "job", run_id)]
+            job_ids = [job["id"] for job in self.store.list_jobs(db, run_id)]
         jobs = [self.job_status(key) for key in job_ids]
         return {"run": {**self._summary(run), "model_policy": run.get("bundle", {}).get("model_policy"),
                          "model_policy_mode": "legacy" if "model_policy" not in run.get("bundle", {}) else "enforced",
@@ -555,7 +690,7 @@ class Runtime(AgentPolicy, Lifecycle):
             require_clean(run["worktree"])
             need(git(run["worktree"], "rev-parse", "HEAD") == run["integration_commit"], "The integration revision changed.")
             digest = fingerprint(run["worktree"])
-            jobs = self.store.list(db, "job", run_id)
+            jobs = self.store.list_jobs(db, run_id)
             runner = runner_fingerprint()
             for check_id in run["bundle"]["final_checks"]:
                 need(any(self._current_final_check(job, check_id, digest, runner)

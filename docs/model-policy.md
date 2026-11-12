@@ -1,15 +1,15 @@
 # Native agent model policy
 
-New runs use GPT-6 Luna for implementation and GPT-6.1 Sol for task, schema, and final reviews.
+New runs use GPT-6 Luna for implementation and all task, schema, and final reviews.
 The orchestrator keeps the model selected for the main chat.
 Codex starts the native agents. The MCP stores assignments and checks them at workflow gates.
 
 | Role | Required model | Assignment target |
 |---|---|---|
 | Implementation | `gpt-6-luna` | Task ID |
-| Task review | `gpt-6.1-sol` | Attempt ID and candidate revision |
-| Schema review | `gpt-6.1-sol` | Proposal ID and schema revision |
-| Final review | `gpt-6.1-sol` | Run ID and integration revision |
+| Task review | `gpt-6-luna` | Attempt ID and candidate revision |
+| Schema review | `gpt-6-luna` | Proposal ID and schema revision |
+| Final review | `gpt-6-luna` | Run ID and integration revision |
 
 ## Start an assigned agent
 
@@ -25,20 +25,22 @@ Codex supports explicit per-agent models. See the [official sub-agent documentat
 If the host cannot select or access the required model, report the blocker.
 Do not substitute another model or use the main context as an independent reviewer.
 
-## Escalate coding to Sol
+## Escalate coding to Terra
 
-Escalation changes one pending coding task from Luna to Sol.
+Escalation changes one pending coding task from Luna to Terra.
+Use `gpt-6.1-terra` only when an observed Luna blocker requires a more capable coding model.
+Record the blocker and why Terra is necessary. Task size or complexity alone does not justify escalation.
 The orchestrator must record its agent ID and a specific reason.
 If a worker already owns the task, stop that native worker before abandoning its attempt.
 Check that its check jobs and owned services stopped. Preserve its worktree.
 Call `task_escalate(run_id, task_id, orchestrator_id, reason)`.
-Read the new requirements. Start and register a new Sol coding agent.
+Read the new requirements. Start and register a new Terra coding agent.
 The replacement claims a new attempt and receives a new worktree.
 Recover useful changes through deliberate inspection. Run current checks and obtain independent review again.
 
 Escalation does not reset the attempt limit.
 It does not change the model of an existing agent.
-Reviews remain on Sol. No further model fallback is implicit.
+Reviews remain on Luna. No further model fallback is implicit.
 
 ## Model provenance
 
@@ -74,7 +76,10 @@ Read assignment records through run status and recovery after an interruption.
 
 ## Existing runs
 
-Stored runs created before this policy retain their original behavior.
+Stored runs keep their saved model policy. The Luna defaults apply to new runs.
+Do not dispatch a model outside Luna and Terra.
+If a saved policy requires another model, preserve the run and create a new run with the current policy.
+Stored runs without a model policy retain their original behavior.
 They report legacy policy status and do not receive invented model assignments.
 When `agent_requirements` reports `legacy`, skip registration and escalation. Preserve the original dispatch instructions.
 Create a new run to require the default model policy.

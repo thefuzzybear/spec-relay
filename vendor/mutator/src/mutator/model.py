@@ -69,6 +69,7 @@ class History:
 
     forms: dict[tuple[str, str], PriorForm] = field(default_factory=dict)
     outcomes: dict[str, str] = field(default_factory=dict)
+    outcome_revisions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -81,3 +82,4 @@ class RunResult:
     baseline_failed: bool = False
     baseline_message: str = ""
     skipped: str = ""
+    reused_mutations: int = 0

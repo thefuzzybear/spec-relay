@@ -36,9 +36,56 @@ Use absolute paths for `spec` and `repository`. Use repository-relative paths fo
 
 The example uses only a unit check. Configure quality checks and end-to-end checks required by the target repository. Available check kinds are `test`, `command`, `crapper`, `dryer`, and `mutator`.
 
+## Baseline and task graph
+
+Before `plan_validate` and `run_create`, check that every configured final check passed on the exact base commit. Reuse current evidence when its commit matches. Otherwise, run the checks once and record the commit and results in the execution plan.
+
+If a required check already fails on the base commit, identify the cause before you create the run. Add a prerequisite task when the run must repair the failing behavior. Keep baseline failures separate from failures caused by a task. Do not hide a baseline failure by weakening a required final check.
+
+Design the task graph around coherent changes:
+
+- Keep one owner for each change that can be implemented, tested, reviewed, and integrated together.
+- Include that change's documentation and metadata in its ownership.
+- Do not split tasks solely by file, module, or execution stage.
+- Split independent deliverables when the expected saving exceeds the extra dispatch, review, and integration work.
+- Use `depends_on` only for a real prerequisite. Do not use it to impose phase order, task number order, or review order.
+- Define shared types, service contracts, and data ownership before you split work that must use them.
+- Give concurrent tasks separate file ownership. If two tasks need the same file, serialize them or add a small prerequisite task that establishes their shared contract.
+- Serialize tasks that write to the same database state or service. Allow read-only checks to run together when their environment supports it.
+- Keep each task complete enough to test, review, and integrate on its own.
+
+Estimate the dependency graph's critical path during intake.
+Include dispatch, review, repair, and integration work in that estimate.
+State which tasks can run in parallel and why.
+Set `max_parallel_tasks` for useful independent work within host and environment capacity.
+Use one worker for one coherent change.
+Do not create more tasks to fill available agent slots.
+
+Define acceptance criteria, ownership, required checks, and delivery boundaries before dispatch.
+Record optional improvements separately unless they block correctness or required acceptance.
+Honor explicit user changes through the supported workflow.
+Keep existing runs within their saved contracts.
+Do not recreate an existing run solely to change task grouping.
+
+The runtime permits independent tasks to use isolated worktrees at the same integration revision. It integrates accepted tasks one at a time. After each integration, recompute the ready tasks and dispatch newly unblocked work without waiting for unrelated active tasks to finish. A task becomes ready only after every declared dependency integrates.
+
+Keep task checks focused on the task's behavior and changed package. Put full-project checks in `final_checks`. Run a full check on a task only when its change needs that result. The combined revision must still pass every final check before run completion.
+
+Complete code, tests, documentation, and metadata before final checks and benchmarks.
+Keep the candidate unchanged during each benchmark series.
+Repeat checks when evidence becomes stale, a failure needs diagnosis, or a specific concern remains unresolved.
+Do not repeat valid checks solely because responsibility changes between agents.
+Preserve all configured checks, evidence rules, and independent review gates.
+
+Collect all observed material findings in each task review.
+Return them to the same implementation owner for a consolidated repair.
+Use a fresh reviewer after candidate changes, as required by the runtime.
+Focus that review on prior findings, changed areas, and requirement impact.
+Use the final review for combined behavior and requirement coverage.
+
 The runtime executes argument vectors without a shell. `{python}`, `{worktree}`, and `{artifacts}` expand only when they occupy a complete argument. Use the target project's interpreter when its dependencies differ from the runtime interpreter.
 
-For a quality check, execute the installed launcher with `quality`. Supply `--tool`, `--root`, and `--paths`. Crapper and Mutator require `--coverage-json`, a JSON array of command argument vectors. Those commands must regenerate every report named in `--coverage-files`. Mutator also requires `--test-json`, one test argument vector. Its default worker limit is two.
+For a quality check, execute the installed launcher with `quality`. Supply `--tool`, `--root`, and `--paths`. Crapper and Mutator require `--coverage-json`, a JSON array of command argument vectors. Those commands must regenerate every report named in `--coverage-files`. Mutator accepts `--test-json` as the fallback test command. To select a relevant subset for each source file, pass `--test-plan-json` as an object from every selected repository-relative source path to its test command argument vector. The map must cover all selected source files. Mutator reuses a killed mutation only when the full source tree, that file's test command, and the worker count match. It reruns survivors. Mutator allows at most two workers until each worker has an isolated test database. Do not benchmark a higher worker count against a shared test database.
 
 Example arguments for a Crapper adapter:
 
@@ -75,14 +122,14 @@ Existing runs without creation manifests remain protected.
 
 ## Native model policy
 
-New bundles receive this fixed default policy when `model_policy` is absent:
+New bundles receive this default policy when `model_policy` is absent:
 
 ```json
 {
   "implementation": "gpt-6-luna",
-  "task_review": "gpt-6.1-sol",
-  "schema_review": "gpt-6.1-sol",
-  "final_review": "gpt-6.1-sol"
+  "task_review": "gpt-6-luna",
+  "schema_review": "gpt-6-luna",
+  "final_review": "gpt-6-luna"
 }
 ```
 
@@ -94,9 +141,11 @@ Claims and reviews require an assignment for their current target. Changed revie
 A registration records a request. It does not authenticate native identity or establish the actual model.
 Optional model reports retain their source and reference. Missing host information stays unknown.
 
-`task_escalate` changes one pending coding task from Luna to Sol with an explicit reason.
+`task_escalate` changes one pending coding task from Luna to Terra with an explicit reason.
+The replacement uses `gpt-6.1-terra`. Record the observed Luna blocker and why Terra is necessary.
+Task size or complexity alone does not justify escalation.
 Stop and abandon any active attempt before escalation. The replacement receives a new worktree and must produce current evidence.
-Escalation preserves prior attempts and the attempt limit. Reviews remain on Sol.
+Escalation preserves prior attempts and the attempt limit. Reviews remain on Luna.
 
 Stored runs without `model_policy` retain legacy behavior. Create a new run to require model assignments.
 Read [native model operations](../../../docs/model-policy.md) for dispatch, provenance, and unavailable-model handling.

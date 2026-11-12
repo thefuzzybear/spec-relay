@@ -63,3 +63,56 @@ Release preparation clarified the live SQL case count and the cache adapter requ
 
 The durable event logs retain assignments, reasons, red and green evidence, reviews, and integration.
 Native model requests remain distinct from observed host metadata.
+
+
+## 2026-11-12: Runtime performance
+
+- Read repository instructions and the ASD-STE100 and UBMode skills. No saved memory directory was available.
+- Inspected every public tool and grouped its runtime costs. Recorded available tool timings and historical check durations.
+- Added failing regressions for duplicate parsing, unnecessary comparisons, reader contention, and combined fingerprints.
+- Parsed each Crapper file once. Pruned impossible Dryer pairs and removed union allocations.
+- Combined source and test fingerprint scans. Preserved digest bytes and repository path validation.
+- Added read transactions for four status readers and indexes for events and tool timings.
+- Recorded preflight, command, and postflight times for detached checks.
+- Added a repeatable benchmark that checks output equivalence against a Git revision.
+- Measured local component speedups of 7.21 times for Dryer, 1.98 times for Crapper, and 1.70 times for combined fingerprints.
+- Documented the complete tool inventory, measured costs, limits, and remaining work in docs/workflow-performance.md.
+- Corrected a Mutator snapshot helper compatibility failure found by the vendor regression suite.
+
+These changes preserve acceptance checks, lease validation, source invalidation, and independent review requirements.
+
+
+## 2026-11-12: Luna review defaults
+
+- Changed task, schema, and final review defaults to GPT-6 Luna. Coding already used Luna.
+- Kept saved run policies usable and preserved explicit coding escalation to Sol.
+- Kept review agents separate from coding agents, even when both request Luna.
+- Updated the workflow skill, model policy guide, README, and execution contract.
+- Observed failing policy regressions before changing the defaults.
+
+
+## 2026-11-12: Spec Relay 0.4.0
+
+- Selected a minor release for runtime efficiency features and Luna review defaults.
+- Updated package metadata, the runtime version, README, quickstart, skill, and verification record.
+- Preserved earlier verification records, design baselines, protocol versions, and pinned upstream versions.
+- Rebuilt the local editable package as 0.4.0. Package metadata, runtime imports, and a fresh MCP handshake agree.
+- The final suite passed 168 tests and five subtests. Ten PostgreSQL tests require a disposable database DSN and did not run.
+
+
+## Workflow coordination candidate, 2026-11-12
+
+Added explicit workflow activities, consolidated status, repeated-input advice, and guarded coordination batches.
+Kept the existing 42 tool definitions unchanged.
+Added focused tests before implementation and recorded failing assertions through the task runtime.
+Historical timing retains missing endpoints and separates wall estimates from measured durations.
+The batch uses the public dispatcher and retains completed operations after failure.
+Updated operator guidance and release metadata to 0.5.0.
+The 27 focused cases passed. New workflow functions score below CRAP 10 with focused branch coverage.
+Vendor checks passed 146 Crapper cases, 80 Dryer cases, and 76 Mutator cases.
+The orchestrator owns the final full runtime and disposable PostgreSQL check.
+
+Review repair records actual parent leases through a read-only snapshot.
+The regression uses a ready attached parent and a real blocking integration lease.
+Status exposes safe resource kinds and modes and preserves all lease and business records.
+Shared dependency leases do not create false integration blockers.

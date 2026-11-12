@@ -11,11 +11,13 @@ from .workspace import relative_path
 
 DEFAULT_MODEL_POLICY = {
     "implementation": "gpt-6-luna",
-    "task_review": "gpt-6.1-sol",
-    "schema_review": "gpt-6.1-sol",
-    "final_review": "gpt-6.1-sol",
+    "task_review": "gpt-6-luna",
+    "schema_review": "gpt-6-luna",
+    "final_review": "gpt-6-luna",
 }
 
+
+SUPPORTED_AGENT_MODELS = {"gpt-6-luna", "gpt-6.1-terra"}
 
 def need(condition, message):
     if not condition:
@@ -103,7 +105,7 @@ def _checks(checks):
         text(name, "a check ID")
         need(isinstance(check, dict), "Invalid check definition.")
         _command(check.get("argv"))
-        need(check.get("kind", "test") in {"test", "command", "crapper", "dryer", "mutator"}, "Unknown check kind.")
+        need(check.get("kind", "test") in {"test", "command", "crapper", "dryer", "mutator", "quality-suite"}, "Unknown check kind.")
         seconds = check.get("timeout_seconds", 300)
         need(isinstance(seconds, (float, int)) and math.isfinite(seconds) and 0 < seconds <= 86400, "Invalid check timeout.")
         check["timeout_seconds"] = seconds

@@ -97,14 +97,28 @@ def _remember_forms(history: History, data: dict, namespace: str, file_key: str)
         _remember_form(history, namespace, form, data, file_key)
 
 
-def _remember_outcomes(history: History, data: dict, file_key: str) -> None:
+def _validation_revisions(data: dict) -> dict[str, str]:
+    raw = data.get("validation-revisions")
+    if not isinstance(raw, dict):
+        return {}
+    return {key: value for key, value in raw.items() if isinstance(key, str) and isinstance(value, str)}
+
+
+def _remember_outcomes(history: History, data: dict, file_key: str, validation_key: str | None) -> None:
+    revisions = _validation_revisions(data)
     for mutation, status in _outcomes_of(data).items():
-        if mutation_file(mutation) == file_key:
-            history.outcomes[mutation] = status
+        revision = revisions.get(mutation)
+        if mutation_file(mutation) != file_key:
+            continue
+        if validation_key is not None and (revision != validation_key or status != "killed"):
+            continue
+        history.outcomes[mutation] = status
+        if revision is not None:
+            history.outcome_revisions[mutation] = revision
 
 
-def load_history(root: Path, file_key: str) -> History:
-    """Prior form hashes and outcomes recorded for `file_key`."""
+def load_history(root: Path, file_key: str, validation_key: str | None = None) -> History:
+    """Prior form hashes and compatible outcomes for `file_key`."""
 
     history = History()
     for path in _edn_files(root):
@@ -115,7 +129,7 @@ def load_history(root: Path, file_key: str) -> History:
         if not isinstance(namespace, str):
             continue
         _remember_forms(history, data, namespace, file_key)
-        _remember_outcomes(history, data, file_key)
+        _remember_outcomes(history, data, file_key, validation_key)
     return history
 
 
@@ -134,7 +148,13 @@ def _render_form(form: FormResult) -> dict:
     }
 
 
-def _render_snapshot(namespace: str, source: str, forms: list[dict], outcomes: dict[str, str]) -> str:
+def _render_snapshot(
+    namespace: str,
+    source: str,
+    forms: list[dict],
+    outcomes: dict[str, str],
+    validation_revisions: dict[str, str],
+) -> str:
     payload = {
         "version": 1,
         "tested-at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -143,6 +163,10 @@ def _render_snapshot(namespace: str, source: str, forms: list[dict], outcomes: d
         "outcomes": {key: keyword(outcomes[key]) for key in sorted(outcomes)},
         "forms": forms,
     }
+    if validation_revisions:
+        payload["validation-revisions"] = {
+            key: validation_revisions[key] for key in sorted(validation_revisions)
+        }
     text = dumps(payload)
     # Keep the file readable. dumps is one line; break after the top-level pairs
     # is unnecessary because clojure.edn reads either shape.
@@ -157,6 +181,14 @@ def _kept_outcomes(data: dict, file_key: str) -> dict[str, str]:
     return {
         mutation: status
         for mutation, status in _outcomes_of(data).items()
+        if mutation_file(mutation) != file_key
+    }
+
+
+def _kept_validation_revisions(data: dict, file_key: str) -> dict[str, str]:
+    return {
+        mutation: revision
+        for mutation, revision in _validation_revisions(data).items()
         if mutation_file(mutation) != file_key
     }
 
@@ -198,16 +230,18 @@ def _mentions_file(data: dict, file_key: str) -> bool:
 def _keep(retained: dict, namespace: str, data: dict, file_key: str) -> None:
     kept_forms = _kept_forms(data, file_key)
     kept_outcomes = _kept_outcomes(data, file_key)
+    kept_revisions = _kept_validation_revisions(data, file_key)
     if not kept_forms and not kept_outcomes:
         return
-    forms_so_far, outcomes_so_far = retained.get(namespace, ([], {}))
+    forms_so_far, outcomes_so_far, revisions_so_far = retained.get(namespace, ([], {}, {}))
     forms_so_far.extend(kept_forms)
     outcomes_so_far.update(kept_outcomes)
-    retained[namespace] = (forms_so_far, outcomes_so_far)
+    revisions_so_far.update(kept_revisions)
+    retained[namespace] = (forms_so_far, outcomes_so_far, revisions_so_far)
 
 
 def _retain(existing, file_key: str):
-    retained: dict[str, tuple[list[dict], dict[str, str]]] = {}
+    retained: dict[str, tuple[list[dict], dict[str, str], dict[str, str]]] = {}
     previous: set[str] = set()
     for _path, data in existing:
         namespace = data.get("namespace")
@@ -245,19 +279,30 @@ def _write_namespace(
     fresh: list[FormResult],
     outcomes: dict[str, str],
     file_key: str,
+    kept_revisions: dict[str, str] | None = None,
+    validation_key: str | None = None,
 ) -> Path | None:
     rendered = _dedupe(kept_forms + [_render_form(form) for form in fresh])
     rendered.sort(key=_form_order)
     merged = dict(kept_outcomes)
+    merged_revisions = dict(kept_revisions or {})
     if fresh:
-        merged.update(_outcomes_for(outcomes, namespace))
+        incoming = _outcomes_for(outcomes, namespace)
+        merged.update(incoming)
+        for mutation in incoming:
+            if validation_key is not None:
+                merged_revisions[mutation] = validation_key
+            else:
+                merged_revisions.pop(mutation, None)
     path = snapshot_path(root, namespace)
     if not rendered and not merged:
         path.unlink(missing_ok=True)
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        _render_snapshot(namespace, _snapshot_source(fresh, kept_forms, file_key), rendered, merged),
+        _render_snapshot(
+            namespace, _snapshot_source(fresh, kept_forms, file_key), rendered, merged, merged_revisions
+        ),
         encoding="utf-8",
     )
     return path
@@ -281,7 +326,11 @@ def _drop_stale(existing, touched: set[str], canonical: set[Path], file_key: str
 
 
 def write_results(
-    root: Path, file_key: str, forms: list[FormResult], outcomes: dict[str, str]
+    root: Path,
+    file_key: str,
+    forms: list[FormResult],
+    outcomes: dict[str, str],
+    validation_key: str | None = None,
 ) -> list[Path]:
     """Replace this file's forms, preserving other files that share a namespace.
 
@@ -298,7 +347,7 @@ def write_results(
     touched = set(incoming) | previous | set(retained)
     written: list[Path] = []
     for namespace in sorted(touched):
-        kept_forms, kept_outcomes = retained.get(namespace, ([], {}))
+        kept_forms, kept_outcomes, kept_revisions = retained.get(namespace, ([], {}, {}))
         path = _write_namespace(
             root,
             namespace,
@@ -307,6 +356,8 @@ def write_results(
             incoming.get(namespace, []),
             incoming_outcomes,
             file_key,
+            kept_revisions=kept_revisions,
+            validation_key=validation_key,
         )
         if path is not None:
             written.append(path)

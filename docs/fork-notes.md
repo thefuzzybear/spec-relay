@@ -11,10 +11,11 @@ Local source changes:
 - Crapper's parser helper requires an installed parser. It does not download during analysis.
 - Dryer's parser helper uses the same explicit setup rule.
 - Dryer recognizes JavaScript file extensions already supported by the other tools.
+- Dryer rejects impossible similarity pairs before comparison. Jaccard scoring avoids allocating a union set.
 - Mutator distinguishes invalid Python syntax, compilation diagnostics, timeouts, and command errors from killed mutants.
 - Mutator's runner can inherit the outer check's process group so cancellation reaches its child commands.
 
-The Mutator adapter always requests a complete run for selected files. It does not reuse a prior killed result after tests change. It limits concurrent mutation workers to two by default.
+The Mutator adapter accepts one test command per selected source file. It reuses a killed result only when the full source-tree fingerprint, test command, and worker count match; survivors always run again. It allows at most two workers until each worker can use an isolated test database. No higher-worker benchmark is valid against a shared database.
 
 Compilation diagnostics remain conservative heuristics for languages other than Python. Java line-coverage mapping is not implemented in the adapter. An explicit unsupported result prevents a false pass.
 

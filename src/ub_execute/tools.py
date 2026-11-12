@@ -1,6 +1,9 @@
 """The public MCP and CLI operation catalog."""
 
 import inspect
+import json
+import time
+from functools import lru_cache
 
 from .runtime import Runtime
 from .store import WorkflowError
@@ -8,7 +11,7 @@ from .store import WorkflowError
 DESCRIPTIONS = {
     "agent_requirements": "Read the required model, role, target revision, and native spawn settings before agent creation.",
     "agent_register": "Record a native agent ID, requested model, role, current target, and optional reported model source.",
-    "task_escalate": "Escalate one pending implementation task from Luna to Sol after prior attempts stop and remain preserved.",
+    "task_escalate": "Escalate one pending implementation task from Luna to Terra after prior attempts stop and remain preserved.",
     "workspace_attach": "Attach a prepared parent workspace and check its dependencies and local database.",
     "workspace_context": "Read parent identity, environment generations, and leases without credentials.",
     "workspace_refresh": "Refresh a clean reconciled child against its current parent environment.",
@@ -44,15 +47,28 @@ DESCRIPTIONS = {
     "run_complete": "Complete a run only after every task integrates and all final checks pass on the combined revision.",
     "integration_reconcile": "Reconcile a recorded integration intent after a completed or aborted cherry-pick. Preserve unresolved conflicts.",
     "run_review_record": "Record a fresh final review of all requirements against the combined integration revision.",
+    "tool_timing_report": "Report start times, finish times, and duration summaries for UB tool calls. No arguments are retained.",
+    "performance_report": "Read opt-in performance detail, historical gaps, and reconstructed task timing.",
+    "bundle_advice": "Check a bundle and return advisory findings without certifying test completeness.",
+    "task_readiness": "Read independent submission blockers for one current task attempt.",
+    "workflow_activity": "Record an explicit workflow phase start or finish without retaining the reason.",
+    "workflow_report": "Read phase timing, estimated action gaps, and advisory repeated-input findings.",
+    "workflow_status": "Read current evidence, blockers, and the next guarded action for one task.",
+    "coordination_batch": "Execute ordered allowed coordination calls. Stop on failure and preserve completed operations.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status"}
 INTEGER = {"after", "limit", "tail_bytes"}
 OBJECT = {"bundle", "details", "config", "proposal", "service"}
-ARRAY = {"findings", "verified_requirements", "paths"}
+ARRAY = {"findings", "verified_requirements", "paths", "operations"}
 
 
 def catalog():
-    return [_definition(name) for name in DESCRIPTIONS]
+    return [json.loads(definition) for definition in _catalog_json()]
+
+
+@lru_cache(maxsize=1)
+def _catalog_json():
+    return tuple(json.dumps(_build_definition(name)) for name in DESCRIPTIONS)
 
 
 def _parameter_schema(key, parameter):
@@ -65,16 +81,66 @@ def _parameter_schema(key, parameter):
 
 
 def _definition(name):
+    return json.loads(_definition_json(name))
+
+
+@lru_cache(maxsize=None)
+def _definition_json(name):
+    return json.dumps(_build_definition(name))
+
+
+def _build_definition(name):
     parameters = {key: value for key, value in inspect.signature(getattr(Runtime, name)).parameters.items() if key != "self"}
     properties = {key: _parameter_schema(key, value) for key, value in parameters.items()}
     required = [key for key, value in parameters.items() if value.default is inspect.Parameter.empty]
     return {"name": name, "description": DESCRIPTIONS[name],
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
             "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize"},
-                            "openWorldHint": name in {"run_create", "check_start", "workspace_attach", "cleanup_apply", "cleanup_restore"}}}
+                            "openWorldHint": name in {"run_create", "check_start", "workspace_attach", "cleanup_apply", "cleanup_restore", "coordination_batch"}}}
 
 
 def call(runtime, name, arguments):
+    safe_name = name if isinstance(name, str) else "<invalid-name>"
+    run_id = arguments.get("run_id") if isinstance(arguments, dict) else None
+    try:
+        span_id = runtime.store.start_tool_span(safe_name, run_id)
+    except Exception:
+        span_id = None
+    started_clock = time.perf_counter()
+    outcome, error_type, result = "failed", None, None
+    try:
+        result = _dispatch_call(runtime, name, arguments, run_id, span_id)
+        outcome = "succeeded"
+        return result
+    except BaseException as exc:
+        error_type = type(exc).__name__
+        raise
+    finally:
+        if span_id is not None:
+            result_run_id = result.get("run_id") if isinstance(result, dict) else None
+            try:
+                runtime.store.finish_tool_span(
+                    span_id, run_id or result_run_id, started_clock, outcome, error_type
+                )
+            except Exception:
+                pass
+
+
+def _dispatch_call(runtime, name, arguments, run_id, span_id):
+    recorder = getattr(runtime, "recorder", None)
+    validation_span = recorder.span("validation", run_id, operation="tool_arguments", phase="validation", tool=name) if recorder else _empty_span()
+    with validation_span:
+        definition = _validate_tool_arguments(name, arguments)
+        for key, value in arguments.items():
+            _validate_value(key, value, definition["properties"][key]["type"])
+    operation_span = recorder.span("operation", run_id, operation=name,
+                                   correlation_id=span_id if isinstance(span_id, str) else None,
+                                   tool=name) if recorder else _empty_span()
+    with operation_span:
+        return getattr(runtime, name)(**arguments)
+
+
+def _validate_tool_arguments(name, arguments):
     if name not in DESCRIPTIONS:
         raise WorkflowError("Unknown execution tool.")
     if not isinstance(arguments, dict):
@@ -82,9 +148,7 @@ def call(runtime, name, arguments):
     definition = _definition(name)["inputSchema"]
     if set(arguments) - set(definition["properties"]) or set(definition["required"]) - set(arguments):
         raise WorkflowError("Tool arguments contain missing or unknown fields.")
-    for key, value in arguments.items():
-        _validate_value(key, value, definition["properties"][key]["type"])
-    return getattr(runtime, name)(**arguments)
+    return definition
 
 
 def _validate_value(key, value, kind):
@@ -95,3 +159,8 @@ def _validate_value(key, value, kind):
         valid = False
     if not valid:
         raise WorkflowError(f"Invalid argument type: {key}")
+
+
+def _empty_span():
+    from contextlib import nullcontext
+    return nullcontext()

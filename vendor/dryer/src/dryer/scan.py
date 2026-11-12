@@ -71,8 +71,14 @@ def find_duplicates(entries: list[Entry], threshold: float) -> list[Duplicate]:
     found: list[Duplicate] = []
     for language, group in by_language.items():
         for index, left in enumerate(group):
-            for right in group[index + 1 :]:
+            for right_index in range(index + 1, len(group)):
+                right = group[right_index]
                 if _same_span(left, right):
+                    continue
+                smaller = min(len(left.fingerprints), len(right.fingerprints))
+                larger = max(len(left.fingerprints), len(right.fingerprints))
+                # This upper bound cannot exclude a pair that reaches the threshold.
+                if larger and smaller / larger < threshold:
                     continue
                 score = jaccard(left.fingerprints, right.fingerprints)
                 if score < threshold:

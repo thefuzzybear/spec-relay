@@ -102,7 +102,6 @@ def fingerprints(node) -> frozenset[str]:
 
 
 def jaccard(left: frozenset[str], right: frozenset[str]) -> float:
-    union = left | right
-    if not union:
-        return 0.0
-    return len(left & right) / len(union)
+    intersection = len(left & right)
+    union_size = len(left) + len(right) - intersection
+    return intersection / union_size if union_size else 0.0

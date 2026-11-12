@@ -2,7 +2,7 @@
 
 import time
 
-from .contracts import DEFAULT_MODEL_POLICY, need, text
+from .contracts import DEFAULT_MODEL_POLICY, SUPPORTED_AGENT_MODELS, need, text
 from .store import WorkflowError, identifier
 from .workspace import fingerprint
 
@@ -50,6 +50,8 @@ class AgentPolicy:
             run = self._run(db, run_id)
             snapshot = self._target_snapshot(db, run, role, target_id)
             model = self._expected_model(run, role, target_id)
+            need(model is None or model in SUPPORTED_AGENT_MODELS,
+                 "The saved model is unavailable. Preserve this run and create a new run with the current model policy.")
             spawn = {"fork_turns": "none"}
             if model:
                 spawn["model"] = model
@@ -85,12 +87,12 @@ class AgentPolicy:
     @staticmethod
     def _validate_registration(role, requested_model, reported_model, model_source, model_reference):
         need(role in AgentPolicy._model_roles(), "Unknown model role.")
-        need(requested_model in {None, *DEFAULT_MODEL_POLICY.values()}, "Unknown requested model.")
+        need(requested_model in {None, *SUPPORTED_AGENT_MODELS}, "Unknown requested model.")
         if reported_model is None:
             need(model_source is None and model_reference is None,
                  "Model source and reference need reported model metadata.")
             return
-        need(reported_model in DEFAULT_MODEL_POLICY.values(), "Unknown reported model.")
+        need(reported_model in SUPPORTED_AGENT_MODELS, "Unknown reported model.")
         need(model_source in {"host_metadata", "agent_report", "orchestrator"}, "Provide the reported model source.")
         if model_reference is not None:
             text(model_reference, "a model metadata reference")
@@ -173,7 +175,7 @@ class AgentPolicy:
             attempts = [self.store.get(db, "attempt", item) for item in task["attempts"]]
             need(all(item["status"] == "abandoned" for item in attempts), "Stop and abandon every prior attempt before escalation.")
             record = {"task_id": task_id, "from_model": DEFAULT_MODEL_POLICY["implementation"],
-                      "model": "gpt-6.1-sol", "orchestrator_id": orchestrator_id, "reason": reason,
+                      "model": "gpt-6.1-terra", "orchestrator_id": orchestrator_id, "reason": reason,
                       "attempt_ids": list(task["attempts"]), "generation": task["generation"]}
             escalations[task_id] = record
             self.store.put(db, "run", run)

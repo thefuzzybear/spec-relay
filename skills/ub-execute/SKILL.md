@@ -5,17 +5,40 @@ description: Execute a reviewed specification through native Codex sub-agents, i
 
 # Execute a reviewed specification
 
+Spec Relay release: **0.5.0**.
+
 Use this skill to implement an existing specification. Use EGM separately when the user needs to create or revise the specification.
 
 Read [UBMode principles](references/ub-principles.md). Apply Make it Work, Make it Right, and Practice to each task.
+
+## Choose the smallest execution process
+
+Use this sequence: plan, implement, review, repair, check, and deliver.
+Keep one implementation owner for each coherent change, including its tests, documentation, and release metadata.
+Do not create separate tasks solely for files, modules, or process stages.
+Split work when a real prerequisite or an independently testable deliverable justifies another owner.
+Compare the expected time saving with the extra dispatch, review, and integration work.
+Available agent slots do not create a reason to split work.
+
+Define acceptance criteria, ownership, required checks, and delivery boundaries before dispatch.
+Keep that scope unchanged during implementation.
+Record additional improvements for later unless they block correctness, required acceptance, or an explicit user instruction.
+Do not add another audit, benchmark, or smoke run without a requirement or a specific unresolved risk.
+
+Apply task grouping when planning new runs.
+Keep existing runs within their saved contracts and model policies.
+Do not recreate a run solely to apply this guidance.
 
 ## Establish the run
 
 1. Read the specification, repository instructions, and saved project preferences.
 2. Inspect the repository before selecting commands or implementation boundaries.
 3. Read [the execution contract](references/execution-contract.md).
-4. Build an execution bundle from the reviewed spec and recorded decisions.
-5. Call `plan_validate`, then `run_create`.
+4. Check the repository's current base commit with every configured final check. Record existing failures before task planning.
+5. Build an execution bundle from the reviewed spec and recorded decisions. Include a prerequisite task for any base failure that the run must repair.
+6. Group each coherent change under one owner. Define shared interfaces and true prerequisites before splitting independent deliverables.
+7. Set `max_parallel_tasks` for useful independent work within host and environment capacity. One worker is appropriate for one coherent change.
+8. Call `plan_validate`. Check that the repository still has the recorded base commit. Then call `run_create`.
 
 Use the connected `ub-execute` MCP tools. If they are unavailable, use `scripts/ub.py` through the installed interpreter. The CLI exposes identical operations:
 
@@ -49,10 +72,22 @@ Act as the orchestrator. Explicitly spawn native sub-agents for bounded implemen
 
 Keep the main context focused on requirements, decisions, task dependencies, and results. Store detailed evidence through the runtime. Record shell actions and their reasons with `action_record`. The other runtime tools record their own completed operations.
 
+Give each worker one complete task packet before implementation starts.
+Include acceptance criteria, ownership, baseline evidence, check commands, runtime location, and completion conditions.
+Let that worker complete the change and prepare the review evidence.
+Avoid intermediate handoffs for routine implementation decisions.
+Use helpers only when independent work can reduce elapsed time without duplicate ownership or repeated analysis.
+Do not create another orchestration layer for a bounded task.
+
 Read [native model policy](../../docs/model-policy.md) before dispatch.
-New runs require `gpt-6-luna` for coding and `gpt-6.1-sol` for task, schema, and final reviews.
+New runs require `gpt-6-luna` for coding and all task, schema, and final reviews.
+Use Luna for detailed specifications. Task size or complexity alone does not justify escalation.
+Use `gpt-6.1-terra` only when a documented Luna blocker requires a more capable coding model.
 Keep the orchestrator's selected model.
 For stored legacy runs, preserve their original dispatch instructions. Skip the new registration and escalation operations.
+Never dispatch a model outside Luna and Terra. Report a blocker if a saved policy requires another model.
+
+Keep a live ready queue. Start as many independent ready tasks as `max_parallel_tasks` allows. After each task integrates, recalculate the ready queue and start newly unblocked work. Do not wait for unrelated active tasks to finish. The runtime integrates accepted tasks one at a time.
 
 For each ready task:
 
@@ -67,12 +102,13 @@ For each ready task:
 Report a blocker when the host cannot select or access the required model. Do not silently substitute another model.
 Record optional reported model information only from its stated source. Do not infer actual execution from a model request.
 
-For explicit coding escalation, stop the native worker and its owned services before `task_abandon`.
+Before coding escalation, record the observed Luna blocker and why Terra is necessary.
+Stop the native worker and its owned services before `task_abandon`.
 Call `task_escalate` for the pending task with the orchestrator ID and a specific reason.
-Read the new requirements. Spawn and register a new Sol worker, then claim a new attempt.
+Read the new requirements. Spawn and register a new Terra worker, then claim a new attempt.
 Preserve prior worktrees. Require current checks and fresh review. Escalation does not reset the attempt limit.
 
-Workers must not spawn additional implementation workers. Limit concurrent workers to the host capacity and run policy. Assign dependent tasks after their dependencies integrate. Assign independent tasks in parallel when their contracts permit it.
+Workers must not spawn additional implementation workers. Limit concurrent workers to the host capacity and run policy. Assign dependent tasks after their dependencies integrate. Assign independent tasks in parallel when their contracts permit it. Keep concurrent tasks on disjoint files and isolated mutable resources. Serialize tasks that need the same file, database state, or service.
 
 Follow the target repository's instructions for staging, app servers, ports, and databases. The runtime creates Git worktrees. Use the repository's tools to start and stop its services.
 
@@ -90,16 +126,29 @@ Follow the target repository's instructions for staging, app servers, ports, and
 10. Stage only assigned source and test changes. Commit them in small ordered commits.
 11. Call `task_submit`.
 
+Define behavior tests before implementation where practical.
+Complete discovered test cases before the final green check.
 Repeat the red-to-green cycle when tests change. Existing tests and smoke tests remain required where relevant. Do not change tests to manufacture a passing result.
 
 Use the bundle's recorded TDD exception only when an honest automated test is impractical. Preserve the reason and require independent assessment of the alternative evidence.
 
 Checks return job IDs. Inspect bounded log tails while a job runs. Missing dependencies, timeouts, invalid reports, and unsupported checks do not count as passing evidence.
 
+Use focused tests during implementation and repair.
+Complete code, tests, documentation, and metadata before the final verification pass.
+Run required full checks on the stable combined candidate.
+Repeat a check when a change invalidates its evidence, a failure needs diagnosis, or a specific concern remains unresolved.
+Do not repeat a completed check solely because another agent takes responsibility.
+Preserve every configured check and runtime freshness requirement.
+Schedule benchmarks after the candidate is stable.
+Keep source files unchanged during each benchmark series.
+Choose polling intervals that match the expected job duration.
+Increase the interval after unchanged status responses.
+
 ## Review and integrate
 
 Call `agent_requirements` with role `task_review` and the submitted attempt ID.
-Spawn a `gpt-6.1-sol` reviewer with a fresh context. Use `fork_turns: "none"` when supported.
+Spawn a reviewer with the model returned by `agent_requirements` and a fresh context. Use `fork_turns: "none"` when supported.
 Register its actual native ID and returned requirements through `agent_register` before `review_record`.
 Supply the spec references, task packet, candidate revision, and evidence.
 Do not supply the worker's conversation or private reasoning. Do not reuse review agents for changed targets.
@@ -107,12 +156,28 @@ Keep each native ID on one model. Use separate IDs for coding and review roles.
 
 Require the reviewer to inspect behavior, test quality, TDD explanations or exceptions, scope, and current evidence. A reviewer must return concrete findings or an acceptance reason. Record the result with `review_record` using its actual native agent ID.
 
-Return findings to the worker. After any candidate change, require new checks, submission, and review.
+Use one reviewer for each completed task candidate.
+Ask that reviewer to complete the relevant review pass and return all observed material findings together.
+Stop the review early only when a missing prerequisite prevents reliable review of the remaining work.
+Keep task review focused on the declared acceptance criteria and affected behavior.
+Record unrelated improvements separately.
+
+Return the consolidated findings to the existing implementation owner.
+Repair related findings together before another submission.
+Do not abandon an attempt solely because an ordinary review requests an in-scope correction.
+After a candidate change, obtain current checks, submission, and a fresh independent review.
+Give the fresh reviewer the prior findings and current evidence.
+Focus the follow-up review on those findings, changed areas, and their effects on the requirements.
+Do not repeat unchanged analysis without a concrete reason.
 
 Call `task_accept` only after the latest review accepts the candidate. Integrate accepted tasks with `task_integrate`. Preserve conflicts and consult the repository's integration workflow. Use `run_recover` and `integration_reconcile` after an interrupted integration.
 
-Run configured final checks against the combined integration worktree. Use role `final_review` and the run ID to dispatch and register a fresh Sol reviewer against the spec.
+Run configured final checks against the combined integration worktree. Use role `final_review` and the run ID to dispatch and register a fresh reviewer with the returned model against the spec.
 Record its findings with `run_review_record`. Call `run_complete` only after every requirement has current evidence.
+
+Keep the runtime-required final review.
+Use it to assess combined behavior, cross-task interactions, and requirement coverage.
+Use current accepted task evidence without duplicating unchanged task reviews.
 
 Completion produces an integration branch. Perform a push, PR, merge, or deployment only within the user's authorization and repository workflow. Upstream UBMode's main-line instruction does not override those boundaries.
 
@@ -126,7 +191,43 @@ After an interruption, call `run_recover`. Inspect native agents and preserved w
 
 After two approaches fail at the same gate, record their shared premise and reconsider it. Use the attempt limit to prevent repeated replacement without diagnosis. Preserve unresolved decisions and request only the input needed to continue.
 
+Stop a repair loop after two cycles repeat the same cause, including cycles within one attempt.
+Record the shared premise and change the implementation approach before further edits or dispatch.
+Change a task contract or dependency only through the supported workflow and existing authorization.
+Preserve useful work and current evidence.
+Do not replace a worker simply to repeat the same approach.
+
 Honor user pauses and cancellations. Report completion, a failure that needs action, or a material decision. Avoid repeated updates when the state does not change.
+
+## Use optional workflow coordination
+
+Inspect the runtime catalog before using these APIs.
+When available, use `workflow_activity` to record explicit phase starts and finishes.
+Finish with the returned activity ID. Do not include private reasoning in the reason.
+Use `workflow_report` for measured intervals, historical estimates, and unknown gaps.
+Use `workflow_status` for one task's current evidence and next guarded action.
+Status advice does not replace the mutation tool's checks.
+
+Use `coordination_batch` for 1 to 20 allowed coordination calls.
+The batch invokes each public tool in order.
+It stops at the first failure and preserves completed results.
+Inspect the failed index and snapshot before selecting the next action.
+Never replay completed operations automatically.
+Native agent creation stays with the host.
+If these APIs are absent, use the existing individual calls.
+
+## Explain elapsed time
+
+Use existing runtime events, check timings, and available host records before adding measurement work.
+Separate implementation, review, repair, checks, and time between handoffs when the records support that distinction.
+Report unmeasured intervals as unknown.
+Do not infer model generation time from tool timings or unexplained gaps.
+Do not explain total elapsed time from MCP service time alone.
+
+Keep detailed logs and evidence in the task packet or evidence files.
+Use concise progress updates required by the host.
+Report completed milestones, blockers, material decisions, and the next verification step.
+Do not narrate routine tool calls or agent routing.
 
 ## Release completed worktrees
 

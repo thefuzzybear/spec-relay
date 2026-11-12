@@ -2,6 +2,46 @@
 
 The latest verification appears first. Earlier release evidence remains below.
 
+## Version 0.5.0 workflow coordination candidate
+
+Date: 2026-11-12. This candidate is not yet installed.
+
+The four optional APIs append to the previous 42 catalog entries.
+The 27 focused cases passed. They check exact catalog compatibility, phase timing, restarted clocks, historical endpoints, and read-only status.
+It also checks dependency and review gates, changed source evidence, repeated-input matching, and batch partial failures.
+Real disposable workflows retain their red-to-green behavior tests and public review gates.
+A real attached-parent case checks a live integration lease while the workspace remains ready.
+Status preserves that lease and returns a blocker before the existing integration gate rejects the operation.
+A shared dependency lease remains visible without a false integration blocker.
+
+The candidate vendor suites passed 146 Crapper tests, 80 Dryer tests, and 76 Mutator tests.
+All new workflow functions score below CRAP 10 with focused branch coverage.
+The orchestrator owns the final full runtime and disposable PostgreSQL check after integration.
+Prior analyzer benchmarks remain applicable because the analyzer source does not change.
+Workflow reports do not claim model generation time or a measured full-workflow speedup.
+
+
+## Version 0.4.0 runtime efficiency and Luna defaults
+
+Date: 2026-11-12. Platform: macOS, Python 3.14.
+
+This release adds shared Mutator baselines, explicit per-source test commands, and compatible killed-mutant caching.
+It adds single-pass Crapper analysis, bounded Dryer comparisons, combined source and test scans, and database read transactions.
+Detached checks record preflight, command, and postflight timings. Public tool calls retain start and finish records.
+
+New runs use GPT-6 Luna for coding and task, schema, and final reviews.
+Reviewers retain separate native IDs and fresh contexts. Stored runs retain their saved model assignments.
+This release retained explicit coding escalation. See the current [model policy](model-policy.md) for permitted models.
+
+The final runtime suite passed 168 tests and five subtests. It skipped ten PostgreSQL cases without a disposable database DSN.
+All 33 focused policy, MCP, and CLI tests also passed.
+Dryer passed 80 vendor tests. All 95 selected Mutator, performance, quality integration, and worker tests passed.
+The [performance review](workflow-performance.md) records reproducible component benchmarks and their limits.
+This release does not claim a full-runtime mutation score or a measured full-workflow speedup.
+
+Package metadata, runtime imports, MCP initialization, and the workflow skill identify version 0.4.0.
+Restart the MCP server to load the updated runtime and default models.
+
 ## Version 0.3.0 native model policy verification
 
 Date: 2026-11-10. Platform: macOS, Python 3.14, PostgreSQL 16.
@@ -15,7 +55,7 @@ Focused policy cases exercise fixed role defaults, unknown models, registration,
 They also exercise paused runs, idempotent registration, legacy task shapes, explicit escalation, preserved worktrees, and the attempt limit.
 Independent review reproduced and fixed native ID model changes and asymmetric coding/review role assignment.
 
-A disposable native-agent exercise requested Luna for implementation and Sol 6.1 for independent task and final reviews.
+A disposable native-agent exercise requested Luna for implementation and the historical review model for independent task and final reviews.
 The worker recorded expected red assertions, passed four behavior tests, and submitted its candidate.
 The run retained requested models and left observed models unknown. The host supplied no observed-model metadata.
 

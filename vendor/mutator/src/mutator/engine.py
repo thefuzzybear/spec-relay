@@ -274,6 +274,7 @@ def mutate_file(
     mutation_warning: int,
     baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str]],
     max_workers: int | None = None,
+    validation_key: str | None = None,
 ) -> RunResult:
     """Mutate one file and write its namespaces into `.metrics/mutate`."""
 
@@ -291,10 +292,11 @@ def mutate_file(
     found = sites_in_file(source, path, root, file_key)
     covered = _coverage_map(found, covered_lines, ignore_coverage)
     _warn_uncovered(file_key, found, covered_lines, ignore_coverage)
-    history = load_history(root, file_key)
+    history = load_history(root, file_key, validation_key)
     digests = form_digests(source, path, root)
     selected = _select(found, covered, history, digests, mutate_all, lines)
     outcomes = _carry_forward(found, covered, history, digests)
+    reused_mutations = len(outcomes) if validation_key is not None else 0
     _warn_many(file_key, selected, mutation_warning)
     failure = _apply_selected(
         path,
@@ -313,7 +315,7 @@ def mutate_file(
     if failure is not None:
         return failure
     forms = _forms(source, path, root, file_key, found, covered, outcomes, lines)
-    written = write_results(root, file_key, forms, outcomes)
+    written = write_results(root, file_key, forms, outcomes, validation_key)
     _restore_if_dirty(path, original)
     return RunResult(
         path=file_key,
@@ -321,6 +323,7 @@ def mutate_file(
         written=[item.as_posix() for item in written],
         sites=found,
         statuses=_statuses(found, covered, outcomes),
+        reused_mutations=reused_mutations,
     )
 
 
