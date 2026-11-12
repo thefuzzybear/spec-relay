@@ -108,6 +108,7 @@ Added focused tests before implementation and recorded failing assertions throug
 Historical timing retains missing endpoints and separates wall estimates from measured durations.
 The batch uses the public dispatcher and retains completed operations after failure.
 Updated operator guidance and release metadata to 0.5.0.
+
 The 27 focused cases passed. New workflow functions score below CRAP 10 with focused branch coverage.
 Vendor checks passed 146 Crapper cases, 80 Dryer cases, and 76 Mutator cases.
 The orchestrator owns the final full runtime and disposable PostgreSQL check.
@@ -116,3 +117,14 @@ Review repair records actual parent leases through a read-only snapshot.
 The regression uses a ready attached parent and a real blocking integration lease.
 Status exposes safe resource kinds and modes and preserves all lease and business records.
 Shared dependency leases do not create false integration blockers.
+
+### 2026-11-12: Audited task scope recovery
+
+Added `task_scope_amend` as an optional MCP and generic CLI operation in version 0.5.1.
+The operation adds exact authorized file paths with optimistic scope checks and an atomic audit record.
+It preserves the original bundle, task ownership, attempt, candidate, worktree, dependencies, checks, and acceptance requirements.
+Existing dependencies must order shared file ownership. Unordered ownership conflicts block amendment.
+Scope revisions invalidate prior passing checks and review without discarding valid unchanged-test red evidence.
+Updated the skill with same-attempt recovery, explicit authorization references, and fresh checks, submission, and independent review.
+The complete disposable PostgreSQL suite passed 258 tests and 27 subtests without skips.
+All 46 existing catalog entries remain unchanged. Independent review requested Luna and found no material defect.

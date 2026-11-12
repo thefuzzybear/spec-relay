@@ -231,6 +231,8 @@ def _check_signature(job, attempts):
     if task is None:
         return None
     fields = {key: job.get(key) for key in ('check_id', 'phase', *required, 'environment', 'lease', 'environment_generation')}
+    if 'scope_revision' in job:
+        fields['scope_revision'] = job['scope_revision']
     return task, json.dumps(fields, sort_keys=True)
 
 
@@ -309,7 +311,8 @@ def _candidate_evidence(runtime, run, task, attempt):
 def _review_blocker(attempt, reviews):
     current = [value for value in reviews if value.get('attempt_id') == attempt['id'] and
                value.get('candidate_commit') == attempt.get('candidate_commit') and
-               value.get('fingerprint') == attempt.get('candidate_fingerprint')]
+               value.get('fingerprint') == attempt.get('candidate_fingerprint') and
+               value.get('scope_revision') == attempt.get('scope_revision')]
     if not current or current[-1].get('decision') != 'accept':
         return [{'code': 'independent_review_missing'}]
     return []

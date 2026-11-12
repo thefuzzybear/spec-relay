@@ -2,6 +2,23 @@
 
 The latest verification appears first. Earlier release evidence remains below.
 
+## Version 0.5.1 task scope recovery
+
+Date: 2026-11-12. Platform: macOS, Python 3.14, disposable PostgreSQL.
+
+The complete runtime suite passed 258 tests and 27 subtests without skips.
+The 17 scope cases cover candidate preservation, legacy records, fresh evidence, review invalidation, exact paths, and stale concurrent amendments.
+They also cover dependency ordering, ownership conflicts, live command locks, terminal states, parent readiness, and schema boundaries.
+The new tool appends to the unchanged 46-entry catalog. A frozen digest checks every existing tool definition.
+The generic CLI exercises a real amendment against a disposable run.
+All 13 new scope functions score below CRAP 10 with fresh branch coverage. The maximum score is 6.1667.
+Independent review requested Luna and found no material defect in the implementation or recovery instructions.
+The skill validator and instruction linter passed. The disposable PostgreSQL container stopped after the checks.
+
+Amended runs require runtime 0.5.1 or later. Unamended runs retain their existing contracts and record shapes.
+Authorization references remain cooperative audit claims. They do not authenticate caller identity or user approval.
+No active bundle or candidate received an automatic amendment during release validation.
+
 ## Version 0.5.0 workflow coordination candidate
 
 Date: 2026-11-12. This candidate is not yet installed.

@@ -79,3 +79,15 @@ A snapshot failure returns its category without hiding completed results.
 Earlier operations remain committed. There is no rollback, retry, hidden polling, or automatic replay.
 The durable audit stores tool names, outcomes, result IDs, and error categories.
 It does not retain operation arguments or result payloads.
+
+## Scope recovery in version 0.5.1
+
+`task_scope_amend` adds authorized exact files to an unfinished task without replacing its run or attempt.
+Read the [scope amendment contract](../skills/ub-execute/references/execution-contract.md#audited-task-scope-amendments) before use.
+The tool is separate from `coordination_batch`. It requires an explicit authorization reference and the current scope.
+Use `task_context` for the effective scope and `run_events` for amendment history.
+The original bundle remains unchanged. Other tasks and their saved contracts remain unchanged.
+Unordered ownership conflicts block amendment. Existing dependencies can permit serialized file ownership.
+Submitted and accepted candidates return to running status. Obtain fresh checks, resubmission, and independent review.
+Timing reports retain earlier evidence without treating it as current acceptance evidence.
+Repeated-check detection distinguishes scope revisions, even when source files remain unchanged.

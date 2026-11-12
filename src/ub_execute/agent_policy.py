@@ -21,8 +21,11 @@ class AgentPolicy:
         if role == "task_review":
             attempt = self._attempt(db, run["id"], target_id)
             need(attempt["status"] == "submitted", "Submit the candidate before assigning a reviewer.")
-            return {"attempt_id": target_id, "candidate_commit": attempt["candidate_commit"],
-                    "fingerprint": attempt["candidate_fingerprint"]}
+            target = {"attempt_id": target_id, "candidate_commit": attempt["candidate_commit"],
+                      "fingerprint": attempt["candidate_fingerprint"]}
+            if 'scope_revision' in attempt:
+                target['scope_revision'] = attempt['scope_revision']
+            return target
         if role == "schema_review":
             record = self.store.get(db, "schema_proposal", target_id)
             need(record["run_id"] == run["id"] and record["status"] == "requested", "The schema proposal is not reviewable.")

@@ -149,3 +149,32 @@ Escalation preserves prior attempts and the attempt limit. Reviews remain on Lun
 
 Stored runs without `model_policy` retain legacy behavior. Create a new run to require model assignments.
 Read [native model operations](../../../docs/model-policy.md) for dispatch, provenance, and unavailable-model handling.
+
+## Audited task scope amendments
+
+Runtime 0.5.1 adds `task_scope_amend(run_id, task_id, paths, expected_scope, orchestrator_id, authorization, reason)`.
+The generic CLI exposes the same operation. Existing tool definitions remain unchanged.
+`paths` contains additional exact repository-relative file paths. `expected_scope` must equal the current task scope, including its order.
+The authorization reference identifies existing user or reviewed-spec approval. It is a cooperative audit claim, not authenticated permission.
+The operation cannot change requirements, acceptance criteria, checks, test paths, dependencies, models, or attempt limits.
+
+The run must be active, with no cleanup lease, pending schema staging, or integration intent.
+The parent environment must remain ready. The target task must be pending, running, submitted, or accepted.
+Finish or cancel task checks and reconcile surviving workers before amendment.
+Added paths cannot escape the worktree, identify directories, contain patterns, or repeat existing scope.
+Another task can share an added path only when the existing dependency graph orders both tasks.
+The operation does not transfer ownership or change dependencies.
+
+The transaction records the authorization, actor, prior scope, added paths, effective scope, revision, and candidate commit.
+It preserves the original bundle snapshot and all jobs, reviews, attempts, worktrees, and commits.
+`task_context` returns the effective scope. The saved bundle remains the original planning record.
+Submitted or accepted candidates return to running status on the same attempt.
+Each amendment requires new passing task checks and a new independent review after resubmission.
+Review assignments and passing jobs from earlier scope revisions cannot satisfy the new revision.
+Existing red evidence can remain valid when its test fingerprint still matches.
+Submission, acceptance, schema, integration, environment, lease, and final validation gates remain authoritative.
+
+Concurrent requests use `expected_scope` to prevent lost updates. A stale request fails without changing task state.
+Read `task_context` after a stale request or uncertain response. Inspect `run_events` for `task_scope_amended` before retrying.
+The audit record identifies runtime 0.5.1 as the minimum supported runtime for amended runs.
+Do not resume an amended run on an older runtime. Unamended runs retain their existing record shapes and behavior.

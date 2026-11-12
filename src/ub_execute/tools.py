@@ -55,11 +55,12 @@ DESCRIPTIONS = {
     "workflow_report": "Read phase timing, estimated action gaps, and advisory repeated-input findings.",
     "workflow_status": "Read current evidence, blockers, and the next guarded action for one task.",
     "coordination_batch": "Execute ordered allowed coordination calls. Stop on failure and preserve completed operations.",
+    "task_scope_amend": "Add authorized exact file paths to an unfinished task. Preserve its candidate and require current checks and fresh review.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status"}
 INTEGER = {"after", "limit", "tail_bytes"}
 OBJECT = {"bundle", "details", "config", "proposal", "service"}
-ARRAY = {"findings", "verified_requirements", "paths", "operations"}
+ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope"}
 
 
 def catalog():
@@ -76,7 +77,7 @@ def _parameter_schema(key, parameter):
     kind = next((label for label, keys in kinds.items() if key in keys), "string")
     schema = {"type": [kind, "null"] if parameter.default is None else kind}
     if kind == "array":
-        schema["items"] = {"type": "string" if key in {"verified_requirements", "paths"} else "object"}
+        schema["items"] = {"type": "string" if key in {"verified_requirements", "paths", "expected_scope"} else "object"}
     return schema
 
 
@@ -95,7 +96,7 @@ def _build_definition(name):
     required = [key for key, value in parameters.items() if value.default is inspect.Parameter.empty]
     return {"name": name, "description": DESCRIPTIONS[name],
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
-            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize"},
+            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend"},
                             "openWorldHint": name in {"run_create", "check_start", "workspace_attach", "cleanup_apply", "cleanup_restore", "coordination_batch"}}}
 
 

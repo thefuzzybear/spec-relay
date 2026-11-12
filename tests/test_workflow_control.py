@@ -23,11 +23,11 @@ class WorkflowControlTests(unittest.TestCase):
 
     def test_catalog_appends_four_and_preserves_old_definitions(self):
         catalog = tools.catalog()
-        self.assertEqual([x['name'] for x in catalog[-4:]],
+        self.assertEqual([x['name'] for x in catalog[42:46]],
                          ['workflow_activity', 'workflow_report', 'workflow_status', 'coordination_batch'])
-        self.assertEqual(len(catalog), 46)
-        self.assertTrue(catalog[-2]['annotations']['readOnlyHint'])
-        self.assertTrue(catalog[-1]['annotations']['openWorldHint'])
+        self.assertGreaterEqual(len(catalog), 46)
+        self.assertTrue(catalog[44]['annotations']['readOnlyHint'])
+        self.assertTrue(catalog[45]['annotations']['openWorldHint'])
 
     def test_activity_finish_is_idempotent_and_pause_safe(self):
         activity = self.call('workflow_activity', agent_id='worker', phase='coding', action='start', reason='Code.')
@@ -218,7 +218,7 @@ class WorkflowControlTests(unittest.TestCase):
         environment = {**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')}
         output = subprocess.check_output([sys.executable, '-m', 'ub_execute', 'tools'], text=True, env=environment)
         names = [item['name'] for item in json.loads(output)['tools']]
-        self.assertEqual(names[-1], 'coordination_batch')
+        self.assertEqual(names[45], 'coordination_batch')
 
     def test_historical_terminal_without_start_keeps_unknown_window(self):
         with self.runtime.store.transaction() as db:

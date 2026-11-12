@@ -7,6 +7,7 @@ from pathlib import Path
 from .parent import ParentManager
 from .provenance import runner_fingerprint
 from .workspace import changed_paths, fingerprints, git, require_clean, selected
+from .scope import allows as scope_allows, current_revision
 
 
 def _finding(code, message, task_ids=None):
@@ -205,7 +206,7 @@ def _changed_path_blockers(runtime, state, tree):
     if not changed and not _provisional_candidate(runtime, state):
         blocker = _finding("no_candidate_changes", "The candidate contains no committed changes.")
         return [blocker], changed
-    if any(not selected(path, task.get("scope", [])) for path in changed):
+    if any(not scope_allows(task, path) for path in changed):
         return [_finding("changes_outside_scope", "The candidate changes files outside the task scope.")], changed
     return [], changed
 
@@ -220,7 +221,8 @@ def _candidate_blockers(runtime, state):
 
 
 def _one_check_blocker(runtime, state, check_id, digest, runner):
-    jobs = [job for job in state["jobs"] if runtime._current_task_check(job, check_id, digest, runner)]
+    jobs = [job for job in state["jobs"] if current_revision(state['task'], job)
+            and runtime._current_task_check(job, check_id, digest, runner)]
     try:
         with runtime.store.read() as db:
             accepted = [job for job in jobs if ParentManager(runtime).accepts_check(db, state["run"], job)]

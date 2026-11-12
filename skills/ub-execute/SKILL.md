@@ -5,7 +5,7 @@ description: Execute a reviewed specification through native Codex sub-agents, i
 
 # Execute a reviewed specification
 
-Spec Relay release: **0.5.0**.
+Spec Relay release: **0.5.1**.
 
 Use this skill to implement an existing specification. Use EGM separately when the user needs to create or revise the specification.
 
@@ -196,6 +196,24 @@ Record the shared premise and change the implementation approach before further 
 Change a task contract or dependency only through the supported workflow and existing authorization.
 Preserve useful work and current evidence.
 Do not replace a worker simply to repeat the same approach.
+
+### Recover a task with incomplete file scope
+
+Use `task_scope_amend` when approved task requirements need files outside the saved task scope.
+Read `task_context` and identify the exact additional files before amendment.
+Use existing user or reviewed-spec authorization. Request input only when the work would expand the approved requirements.
+Stop candidate edits and reviews. Finish or cancel task checks and reconcile their workers before amendment.
+Keep the same run, task, attempt, owner, and worktree.
+Call `task_scope_amend` with the current `expected_scope`, added `paths`, orchestrator ID, authorization reference, and reason.
+Add exact file paths. Do not use directories, patterns, or direct state edits.
+The tool rejects unordered ownership conflicts. Existing dependencies must order any shared ownership.
+After a conflict, resolve task ownership through the approved planning process. Do not invent dependencies to pass the gate.
+Read the updated `task_context`. Complete the candidate before starting fresh required checks.
+Use `task_readiness`, resubmit, and obtain a fresh independent review before acceptance and integration.
+Prior checks and reviews remain in the audit history. They do not satisfy the amended scope.
+An unchanged test set can retain its valid red evidence. A current green check remains required.
+Do not abandon the attempt or restart the run solely to repair scope.
+Runs with scope amendments require runtime 0.5.1 or later.
 
 Honor user pauses and cancellations. Report completion, a failure that needs action, or a material decision. Avoid repeated updates when the state does not change.
 

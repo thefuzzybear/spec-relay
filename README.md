@@ -1,6 +1,6 @@
 # Spec Relay
 
-Current release: **0.5.0**. See the [verification record](docs/verification.md) for release checks and limits.
+Current release: **0.5.1**. See the [verification record](docs/verification.md) for release checks and limits.
 
 Turn a reviewed specification into tested commits with native Codex sub-agents and a local Python MCP runtime.
 

@@ -7,6 +7,7 @@ from .cleanup import CleanupManager
 from .contracts import need, text
 from .parent import ParentManager
 from .workspace import git, require_clean, selected, commit_paths
+from .scope import allows as scope_allows
 
 
 class Lifecycle:
@@ -34,7 +35,7 @@ class Lifecycle:
             need(isinstance(proposal, dict), 'Provide a schema proposal object.')
             text(proposal.get('commit'), 'the committed schema proposal')
             task = self._task(db, run['id'], attempt['task_id'])
-            need(all(selected(path, task['scope']) for path in commit_paths(attempt['worktree'], proposal['commit'])), 'The schema proposal changes files outside the task scope.')
+            need(all(scope_allows(task, path) for path in commit_paths(attempt['worktree'], proposal['commit'])), 'The schema proposal changes files outside the task scope.')
         return ParentManager(self).schema_request(attempt_id, proposal, reason)
 
     def schema_review(self, proposal_id, reviewer_id, reason):
@@ -71,7 +72,7 @@ class Lifecycle:
             need(run.get('provisional_commits', {}).get(original) == staged, 'The provisional schema mapping changed.')
             git(attempt['worktree'], 'merge-base', '--is-ancestor', staged, 'HEAD')
             git(run['worktree'], 'merge-base', '--is-ancestor', staged, 'HEAD')
-            need(all(selected(path, task['scope']) for path in commit_paths(attempt['worktree'], original)), 'The applied schema changes files outside task scope.')
+            need(all(scope_allows(task, path) for path in commit_paths(attempt['worktree'], original)), 'The applied schema changes files outside task scope.')
         return bool(records)
 
     def _remaining_commits(self, db, run, attempt, task):

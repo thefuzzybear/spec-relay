@@ -22,6 +22,7 @@ from .cleanup import resource_manifest
 from .parent import ParentManager
 from .telemetry import Recorder, performance_report as _performance_report
 from .diagnostics import bundle_advice as _bundle_advice, task_readiness as _task_readiness
+from .scope import allows as scope_allows, current_revision, require_fresh_reviewer, stamp_revision
 
 
 def _utc_timestamp(value):
@@ -108,6 +109,10 @@ class Runtime(AgentPolicy, Lifecycle):
     def coordination_batch(self, run_id, operations, reason):
         from .workflow import batch
         return batch(self, run_id, operations, reason)
+
+    def task_scope_amend(self, run_id, task_id, paths, expected_scope, orchestrator_id, authorization, reason):
+        from .scope import amend
+        return amend(self, run_id, task_id, paths, expected_scope, orchestrator_id, authorization, reason)
 
     def plan_validate(self, bundle):
         bundle = validate_bundle(bundle)
@@ -296,6 +301,7 @@ class Runtime(AgentPolicy, Lifecycle):
                        "reported_model": assignment["reported_model"] if assignment else None,
                        "model_source": assignment["model_source"] if assignment else None,
                        "model_reference": assignment["model_reference"] if assignment else None}
+            stamp_revision(task, attempt)
             ParentManager(self).prepare_child(db, run, attempt)
             self.store.put(db, "cleanup_resource", resource_manifest(run, attempt))
             task["attempts"].append(attempt_id)
@@ -359,6 +365,7 @@ class Runtime(AgentPolicy, Lifecycle):
                    "fingerprint": source_digest,
                    "runner_fingerprint": runner_fingerprint(),
                    "test_fingerprint": test_digest if task else None}
+            stamp_revision(task, job)
             attempt = self._attempt(db, run_id, attempt_id) if attempt_id else None
             ParentManager(self).acquire_check(db, run, job, attempt)
             self.store.put(db, "job", job)
@@ -494,7 +501,7 @@ class Runtime(AgentPolicy, Lifecycle):
         runner = runner_fingerprint()
         jobs = [job for job in self.store.list_jobs(db, run["id"], attempt_id=attempt["id"])]
         for check_id in task["checks"]:
-            good = [job for job in jobs if self._current_task_check(job, check_id, digest, runner)
+            good = [job for job in jobs if current_revision(task, job) and self._current_task_check(job, check_id, digest, runner)
                     and ParentManager(self).accepts_check(db, run, job)]
             need(bool(good), f"Current passing evidence is missing for check {check_id}.")
         if not task.get("tdd_exception"):
@@ -527,7 +534,7 @@ class Runtime(AgentPolicy, Lifecycle):
             need(not git(attempt["worktree"], "rev-list", "--merges", attempt["base_commit"] + "..HEAD"), "Submit ordered commits without merge commits.")
             changed = changed_paths(attempt["worktree"], attempt["base_commit"])
             need(changed or self._provisional_task(db, run, attempt, task), "The candidate contains no changes.")
-            need(all(selected(path, task["scope"]) for path in changed), "The candidate changes files outside its task scope.")
+            need(all(scope_allows(task, path) for path in changed), "The candidate changes files outside its task scope.")
             digest = self._task_evidence(db, run, attempt, task)
             attempt.update(status="submitted", candidate_commit=git(attempt["worktree"], "rev-parse", "HEAD"), candidate_fingerprint=digest)
             task["status"] = "submitted"
@@ -545,6 +552,7 @@ class Runtime(AgentPolicy, Lifecycle):
             attempt = self._attempt(db, run_id, attempt_id)
             need(attempt["status"] == "submitted", "Submit the candidate before review.")
             need(reviewer_id != attempt["agent_id"], "The worker cannot review its own candidate.")
+            require_fresh_reviewer(self, db, run_id, attempt, reviewer_id)
             assignment = self._assignment(db, self._run(db, run_id), reviewer_id, "task_review", attempt_id)
             need(decision != "accept" or not findings, "Resolve findings before accepting the candidate.")
             need(git(attempt["worktree"], "rev-parse", "HEAD") == attempt["candidate_commit"], "The reviewed candidate changed.")
@@ -557,6 +565,7 @@ class Runtime(AgentPolicy, Lifecycle):
                       "reported_model": assignment["reported_model"] if assignment else None,
                       "model_source": assignment["model_source"] if assignment else None,
                       "model_reference": assignment["model_reference"] if assignment else None}
+            stamp_revision(attempt, review)
             self.store.put(db, "review", review)
             self.store.event(db, run_id, "review_recorded", reason, review)
             return review
@@ -570,7 +579,7 @@ class Runtime(AgentPolicy, Lifecycle):
             require_clean(attempt["worktree"])
             need(git(attempt["worktree"], "rev-parse", "HEAD") == attempt["candidate_commit"], "The candidate changed after submission.")
             self._task_evidence(db, run, attempt, task)
-            reviews = [review for review in self.store.list(db, "review", run_id) if review["attempt_id"] == attempt_id and review["candidate_commit"] == attempt["candidate_commit"]]
+            reviews = [review for review in self.store.list(db, "review", run_id) if review["attempt_id"] == attempt_id and review["candidate_commit"] == attempt["candidate_commit"] and current_revision(task, review)]
             need(reviews and reviews[-1]["decision"] == "accept", "A current independent review is missing.")
             attempt["status"] = task["status"] = "accepted"
             self.store.put(db, "attempt", attempt)
@@ -638,7 +647,7 @@ class Runtime(AgentPolicy, Lifecycle):
             else:
                 messages = git(tree, "log", "--format=%B", intent["before"] + "..HEAD")
                 need(all(commit in messages for commit in intent["commits"]), "The integration history does not contain every accepted commit marker.")
-                need(all(selected(path, task["scope"]) for path in changed_paths(tree, intent["before"])), "The integration changes files outside the task scope.")
+                need(all(scope_allows(task, path) for path in changed_paths(tree, intent["before"])), "The integration changes files outside the task scope.")
                 task.update(status="integrated", integrated_commit=head)
                 self._advance_parent(db, run, intent["before"], head)
             run.pop("integrating_task")
