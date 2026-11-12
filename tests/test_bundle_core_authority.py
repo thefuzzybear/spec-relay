@@ -1,0 +1,147 @@
+import unittest
+import tempfile
+from pathlib import Path
+
+from ub_execute.context_bundle.authority import AuthorityVerifier, VerifiedPrincipal
+from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.storage import BundleStore
+
+
+class HostVerifier:
+    """Test host boundary. Production composition must supply its admitted verifier."""
+
+    def verify_receipt(self, receipt):
+        if receipt.get("host_signature") != "valid-signature":
+            raise AuthorityError("The host receipt is not valid.")
+        return VerifiedPrincipal(principal_id="host:user-42", issuer="test-host")
+
+
+class DifferentPrincipalVerifier:
+    def verify_receipt(self, receipt):
+        if receipt.get("host_signature") != "valid-signature":
+            raise AuthorityError("The host receipt is not valid.")
+        return VerifiedPrincipal(principal_id="host:user-99", issuer="other-host")
+
+
+class MalformedPrincipalVerifier:
+    def verify_receipt(self, receipt):
+        return VerifiedPrincipal(principal_id=42, issuer=" ")
+
+
+class BundleAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.host = HostVerifier()
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.store_path = Path(self._temporary.name) / "bundle.sqlite3"
+        self.authority = AuthorityVerifier(self.host, BundleStore(self.store_path))
+        self.receipt = {
+            "host_signature": "valid-signature",
+            "principal_id": "attacker-claim",
+            "action": "planning_freeze",
+            "target": {"content_sha256": "a" * 64, "report_set_sha256": "b" * 64},
+            "policy_sha256": "c" * 64,
+            "scope": ["feature:example"],
+            "expected_parent_revision": 3,
+            "receipt_id": "host-receipt-1",
+        }
+        self.expected = {
+            "action": "planning_freeze",
+            "target": {"content_sha256": "a" * 64, "report_set_sha256": "b" * 64},
+            "policy_sha256": "c" * 64,
+            "scope": ["feature:example"],
+            "expected_parent_revision": 3,
+        }
+
+    def test_admitted_host_principal_overrides_caller_claim(self):
+        grant = self.authority.verify(self.receipt, self.expected, idempotency_key="op-1")
+        self.assertEqual("host:user-42", grant.principal_id)
+        self.assertNotEqual(self.receipt["principal_id"], grant.principal_id)
+
+    def test_missing_forged_revoked_stale_and_retargeted_receipts_fail(self):
+        for receipt in (None, {**self.receipt, "host_signature": "forged"}):
+            with self.subTest(receipt=receipt), self.assertRaises(AuthorityError):
+                self.authority.verify(receipt, self.expected, idempotency_key="op-x")
+        self.authority.revoke("host-receipt-1")
+        with self.assertRaises(AuthorityError):
+            self.authority.verify(self.receipt, self.expected, idempotency_key="op-y")
+
+        stale = AuthorityVerifier(self.host, BundleStore(self.store_path))
+        with self.assertRaises(AuthorityError):
+            stale.verify(self.receipt, {**self.expected, "expected_parent_revision": 4}, idempotency_key="op-z")
+        with self.assertRaises(AuthorityError):
+            stale.verify(self.receipt, {**self.expected, "target": {"content_sha256": "d" * 64}}, idempotency_key="op-q")
+
+    def test_exact_idempotent_retry_reuses_grant_but_changed_operation_fails(self):
+        first = self.authority.verify(self.receipt, self.expected, idempotency_key="op-1")
+        retry = self.authority.verify(self.receipt, self.expected, idempotency_key="op-1")
+        self.assertEqual(first, retry)
+        with self.assertRaises(AuthorityError):
+            self.authority.verify(self.receipt, {**self.expected, "action": "task_adjust"}, idempotency_key="op-1")
+
+    def test_verifier_cannot_be_selected_in_receipt_data(self):
+        receipt = {**self.receipt, "verifier": {"principal_id": "admin", "verified": True}}
+        grant = self.authority.verify(receipt, self.expected, idempotency_key="op-1")
+        self.assertEqual("host:user-42", grant.principal_id)
+
+    def test_idempotency_key_cannot_reuse_grant_for_another_principal(self):
+        self.authority.verify(self.receipt, self.expected, idempotency_key="principal-bound")
+        other = AuthorityVerifier(DifferentPrincipalVerifier(), BundleStore(self.store_path))
+        with self.assertRaises(AuthorityError):
+            other.verify(self.receipt, self.expected, idempotency_key="principal-bound")
+
+    def test_empty_expected_target_cannot_authorize_operation(self):
+        with self.assertRaises(AuthorityError):
+            self.authority.verify(self.receipt, {}, idempotency_key="empty-target")
+
+    def test_durable_grant_retry_and_revocation_survive_new_instances(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store_path = Path(directory) / "bundle.sqlite3"
+            first = AuthorityVerifier(self.host, BundleStore(store_path))
+            grant = first.verify(self.receipt, self.expected, idempotency_key="durable-op")
+            second = AuthorityVerifier(self.host, BundleStore(store_path))
+            self.assertEqual(grant, second.verify(self.receipt, self.expected, idempotency_key="durable-op"))
+            second.revoke("host-receipt-1")
+            third = AuthorityVerifier(self.host, BundleStore(store_path))
+            with self.assertRaises(AuthorityError):
+                third.verify(self.receipt, self.expected, idempotency_key="durable-op")
+
+    def test_expected_authority_contract_rejects_each_missing_or_malformed_binding(self):
+        variants = (
+            {**self.expected, "action": " "},
+            {**self.expected, "policy_sha256": "not-a-sha"},
+            {**self.expected, "target": {"content_sha256": "a" * 64}},
+            {**self.expected, "scope": []},
+            {**self.expected, "expected_parent_revision": -1},
+            {key: value for key, value in self.expected.items() if key != "scope"},
+        )
+        for expected in variants:
+            with self.subTest(expected=expected), self.assertRaises(AuthorityError):
+                self.authority.verify(self.receipt, expected, idempotency_key="bad-contract")
+        zero_parent = {**self.expected, "expected_parent_revision": 0}
+        zero_receipt = {**self.receipt, "expected_parent_revision": 0}
+        self.assertEqual("host:user-42", self.authority.verify(zero_receipt, zero_parent, idempotency_key="zero-parent").principal_id)
+
+    def test_host_verifier_must_return_nonempty_string_identity_fields(self):
+        malformed = AuthorityVerifier(MalformedPrincipalVerifier(), BundleStore(self.store_path))
+        with self.assertRaises(AuthorityError):
+            malformed.verify(self.receipt, self.expected, idempotency_key="malformed-principal")
+
+    def test_missing_receipt_id_and_invalid_revocation_ids_fail_closed(self):
+        receipt = {key: value for key, value in self.receipt.items() if key != "receipt_id"}
+        with self.assertRaises(AuthorityError):
+            self.authority.verify(receipt, self.expected, idempotency_key="missing-receipt-id")
+        for receipt_id in (None, ""):
+            with self.subTest(receipt_id=receipt_id), self.assertRaises(AuthorityError):
+                self.authority.revoke(receipt_id)
+
+    def test_scope_type_and_blank_members_are_rejected(self):
+        for scope in ("feature:example", [" "]):
+            expected = {**self.expected, "scope": scope}
+            receipt = {**self.receipt, "scope": scope}
+            with self.subTest(scope=scope), self.assertRaises(AuthorityError):
+                self.authority.verify(receipt, expected, idempotency_key="bad-scope")
+
+
+if __name__ == "__main__":
+    unittest.main()

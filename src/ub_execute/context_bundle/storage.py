@@ -1,0 +1,306 @@
+"""Isolated, additive SQLite storage for immutable artifacts and event heads."""
+
+import json
+from pathlib import Path
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from .errors import ConcurrentWriteError, DigestMismatchError, ValidationError
+from .identity import canonical_json, sha256_bytes, sha256_json
+
+
+@dataclass(frozen=True)
+class BundleHead:
+    """Current stream head with revision and full event lineage identity."""
+
+    stream: str
+    revision: int
+    digest: str
+    parent_digest: str | None
+
+    @property
+    def event_sha256(self):
+        return self.digest
+
+    def __iter__(self):
+        # Preserve the initial two-value read_head interface for early adopters.
+        yield self.revision
+        yield self.digest
+
+
+class BundleStore:
+    """Store content-addressed bytes and append-only events in a separate database."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser().resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS bundle_artifacts (
+                    digest TEXT PRIMARY KEY, media_type TEXT NOT NULL, content BLOB NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bundle_heads (
+                    stream TEXT PRIMARY KEY, revision INTEGER NOT NULL, digest TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bundle_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL,
+                    revision INTEGER NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL,
+                    idempotency_key TEXT UNIQUE, request_digest TEXT,
+                    event_sha256 TEXT NOT NULL, parent_sha256 TEXT, created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bundle_authority_revocations (
+                    receipt_id TEXT PRIMARY KEY, created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bundle_authority_grants (
+                    idempotency_key TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL, request_digest TEXT NOT NULL, created_at REAL NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS bundle_events_no_update
+                    BEFORE UPDATE ON bundle_events BEGIN SELECT RAISE(ABORT, 'bundle events are append-only'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_events_no_delete
+                    BEFORE DELETE ON bundle_events BEGIN SELECT RAISE(ABORT, 'bundle events are append-only'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_artifacts_no_update
+                    BEFORE UPDATE ON bundle_artifacts BEGIN SELECT RAISE(ABORT, 'bundle artifacts are immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_artifacts_no_delete
+                    BEFORE DELETE ON bundle_artifacts BEGIN SELECT RAISE(ABORT, 'bundle artifacts are immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_authority_revocations_no_update
+                    BEFORE UPDATE ON bundle_authority_revocations BEGIN SELECT RAISE(ABORT, 'authority revocations are append-only'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_authority_revocations_no_delete
+                    BEFORE DELETE ON bundle_authority_revocations BEGIN SELECT RAISE(ABORT, 'authority revocations are append-only'); END;
+            """)
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        db.execute("PRAGMA busy_timeout=30000")
+        return db
+
+    def put_artifact(self, content: Any, media_type: str = "application/octet-stream") -> str:
+        _require_media_type(media_type)
+        raw = _artifact_bytes(content)
+        digest = sha256_bytes(raw)
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO bundle_artifacts VALUES (?, ?, ?, ?)", (digest, media_type, raw, time.time()))
+            row = db.execute("SELECT content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
+        _verify_artifact_row(row, digest)
+        return digest
+
+    def read_artifact(self, digest: str) -> bytes:
+        with self._connect() as db:
+            row = db.execute("SELECT content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
+        _verify_artifact_row(row, digest, missing_message="The requested artifact is unavailable.")
+        return row[0]
+
+    def read_head(self, stream: str) -> BundleHead | None:
+        history = self.events(stream)
+        if not history:
+            return None
+        last = history[-1]
+        return BundleHead(stream, last["revision"], last["event_sha256"], last["parent_sha256"])
+
+    def append_event(
+        self, stream: str, expected_revision: int, event_type: str, payload: Any,
+        *, idempotency_key: str | None = None,
+    ) -> int:
+        _validate_event_input(stream, expected_revision, event_type, idempotency_key)
+        payload_text = canonical_json(payload).decode("utf-8")
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            current, parent_digest = _event_parent(db, stream, expected_revision)
+            identity, event_sha256, request_digest = _event_identity(
+                stream, expected_revision, event_type, payload_text, parent_digest,
+            )
+            existing = _existing_event(db, idempotency_key, stream, event_type, payload_text, request_digest)
+            if existing is not None:
+                db.commit()
+                return existing
+            _require_current_revision(current, expected_revision)
+            _insert_event(db, stream, expected_revision, event_type, payload_text,
+                          idempotency_key, request_digest, event_sha256, parent_digest)
+            db.commit()
+            return expected_revision + 1
+        except sqlite3.IntegrityError as exc:
+            db.rollback()
+            raise ConcurrentWriteError("The event conflicts with an existing append-only record.") from exc
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def events(self, stream: str, after_revision: int = 0) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events "
+                "WHERE stream=? ORDER BY revision", (stream,),
+            ).fetchall()
+        events = [
+            {"stream": stream, "revision": row[0], "event_type": row[1], "payload": json.loads(row[2]),
+             "idempotency_key": row[3], "created_at": row[4],
+             "event_sha256": row[5], "parent_sha256": row[6]}
+            for row in rows
+        ]
+        prior_digest = None
+        for event in events:
+            if event["parent_sha256"] != prior_digest:
+                raise DigestMismatchError("Event parent SHA does not match its preceding event.")
+            actual = sha256_json({
+                "identity_version": "bundle-event-v1", "stream": stream,
+                "revision": event["revision"], "event_type": event["event_type"],
+                "payload": event["payload"], "parent_sha256": prior_digest,
+            })
+            if event["event_sha256"] != actual:
+                raise DigestMismatchError("Event content does not match its recorded SHA.")
+            prior_digest = actual
+        return [event for event in events if event["revision"] > after_revision]
+
+    def revoke_authority_receipt(self, receipt_id: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO bundle_authority_revocations(receipt_id,created_at) VALUES(?,?)",
+                (receipt_id, time.time()),
+            )
+
+    def authority_receipt_revoked(self, receipt_id: str) -> bool:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,),
+            ).fetchone()
+        return row is not None
+
+    def authority_grant(self, idempotency_key: str) -> dict[str, str] | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT receipt_id,principal_id,request_digest FROM bundle_authority_grants WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+        return ({"receipt_id": row[0], "principal_id": row[1], "request_digest": row[2]} if row else None)
+
+    def resolve_authority_grant(self, idempotency_key: str, receipt_id: str, principal_id: str, request_digest: str) -> dict[str, str]:
+        """Atomically check revocation and reuse or append one exact grant."""
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,)).fetchone():
+                raise ConcurrentWriteError("A revoked receipt cannot receive a grant.")
+            prior = db.execute(
+                "SELECT receipt_id,principal_id,request_digest FROM bundle_authority_grants WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+            if prior:
+                if prior[0] != receipt_id or prior[1] != principal_id or prior[2] != request_digest:
+                    raise ConcurrentWriteError("The idempotency key already names another authority grant.")
+                result = {"receipt_id": prior[0], "principal_id": prior[1], "request_digest": prior[2]}
+            else:
+                db.execute(
+                    "INSERT INTO bundle_authority_grants VALUES(?,?,?,?,?)",
+                    (idempotency_key, receipt_id, principal_id, request_digest, time.time()),
+                )
+                result = {"receipt_id": receipt_id, "principal_id": principal_id, "request_digest": request_digest}
+            db.commit()
+            return result
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+
+def _require_media_type(media_type):
+    if not isinstance(media_type, str) or not media_type.strip():
+        raise ValidationError("Provide an artifact media type.")
+
+
+def _artifact_bytes(content):
+    return content if isinstance(content, bytes) else canonical_json(content)
+
+
+def _verify_artifact_row(row, digest, missing_message="Stored artifact bytes do not match their digest."):
+    if row is None:
+        raise DigestMismatchError(missing_message)
+    if sha256_bytes(row[0]) != digest:
+        raise DigestMismatchError("Stored artifact bytes do not match their digest.")
+
+
+def _validate_event_input(stream, expected_revision, event_type, idempotency_key=None):
+    if not all(isinstance(value, str) and value.strip() for value in (stream, event_type)):
+        raise ValidationError("Provide an event stream and type.")
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValidationError("Expected revision must be a non-negative integer.")
+    if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
+        raise ValidationError("An idempotency key must be non-empty text when provided.")
+
+
+def _event_parent(db, stream, expected_revision):
+    head = db.execute("SELECT revision FROM bundle_heads WHERE stream=?", (stream,)).fetchone()
+    current = head[0] if head else 0
+    if expected_revision > current:
+        raise ConcurrentWriteError(f"Expected revision {expected_revision}, found {current}.")
+    if expected_revision == 0:
+        return current, None
+    row = db.execute(
+        "SELECT event_sha256 FROM bundle_events WHERE stream=? AND revision=?",
+        (stream, expected_revision),
+    ).fetchone()
+    if row is None:
+        raise ConcurrentWriteError("The expected parent event is unavailable.")
+    return current, row[0]
+
+
+def _event_identity(stream, expected_revision, event_type, payload_text, parent_digest):
+    identity = {
+        "identity_version": "bundle-event-v1", "stream": stream,
+        "revision": expected_revision + 1, "event_type": event_type,
+        "payload": json.loads(payload_text), "parent_sha256": parent_digest,
+    }
+    event_sha256 = sha256_json(identity)
+    request_digest = sha256_json({**identity, "expected_revision": expected_revision})
+    return identity, event_sha256, request_digest
+
+
+def _existing_event(db, key, stream, event_type, payload_text, request_digest):
+    if key is None:
+        return None
+    prior = _find_event_by_key(db, key)
+    if prior is None:
+        return None
+    if not _event_request_matches(prior, stream, event_type, payload_text, request_digest):
+        raise ConcurrentWriteError("The idempotency key names a different operation.")
+    return prior[1]
+
+
+def _find_event_by_key(db, key):
+    return db.execute(
+        "SELECT stream, revision, event_type, payload, request_digest FROM bundle_events WHERE idempotency_key=?",
+        (key,),
+    ).fetchone()
+
+
+def _event_request_matches(prior, stream, event_type, payload_text, request_digest):
+    return (
+        prior[0] == stream
+        and prior[2] == event_type
+        and prior[3] == payload_text
+        and prior[4] == request_digest
+    )
+
+
+def _require_current_revision(current, expected_revision):
+    if current != expected_revision:
+        raise ConcurrentWriteError(f"Expected revision {expected_revision}, found {current}.")
+
+
+def _insert_event(db, stream, expected_revision, event_type, payload_text, key, request_digest, event_sha256, parent_digest):
+    revision = expected_revision + 1
+    db.execute(
+        "INSERT INTO bundle_events(stream,revision,event_type,payload,idempotency_key,request_digest,event_sha256,parent_sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (stream, revision, event_type, payload_text, key, request_digest, event_sha256, parent_digest, time.time()),
+    )
+    db.execute(
+        "INSERT INTO bundle_heads(stream,revision,digest) VALUES(?,?,?) "
+        "ON CONFLICT(stream) DO UPDATE SET revision=excluded.revision,digest=excluded.digest",
+        (stream, revision, event_sha256),
+    )
