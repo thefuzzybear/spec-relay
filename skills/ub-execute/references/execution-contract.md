@@ -97,7 +97,9 @@ Configure meaningful scopes. Dryer compares the supplied source tree, so include
 
 An optional task `tdd_exception` records why an honest automated behavior test is impractical. Such a task still needs passing configured checks and independent review. Use this exception only when the spec or task plan justifies it.
 
-`max_attempts` defaults to three. `max_parallel_tasks` defaults to two. Configure these values during intake. Changes to a run's requirements or policy require a new bundle and run. Existing worktrees remain available for deliberate reuse.
+`max_attempts` defaults to three. `max_parallel_tasks` defaults to two. Configure these values during intake.
+Use the audited recovery operations below for supported task-specific amendments. Other requirement or policy changes require a new bundle and run.
+Existing worktrees remain available for deliberate reuse.
 
 Standalone execution preserves the original branch and integrates into a runtime branch. Attached execution integrates into the prepared parent branch. Each final check must pass against the current combined source. A final review must cover every requirement before completion.
 
@@ -178,3 +180,75 @@ Concurrent requests use `expected_scope` to prevent lost updates. A stale reques
 Read `task_context` after a stale request or uncertain response. Inspect `run_events` for `task_scope_amended` before retrying.
 The audit record identifies runtime 0.5.1 as the minimum supported runtime for amended runs.
 Do not resume an amended run on an older runtime. Unamended runs retain their existing record shapes and behavior.
+
+## Bounded attempt recovery
+
+Runtime 0.6.0 adds `task_attempt_extend` and the read-only `task_dispatch_ready` operation.
+Both operations use the generic CLI. Existing tool definitions remain unchanged.
+Dispatch readiness returns `ready`, `blockers`, `required_model`, and an `attempt_budget` with used, limit, and remaining counts.
+It checks pending state, dependencies, concurrency, model availability, run state, schema staging, integration, and parent readiness.
+The result is advisory. Claims recheck their authoritative gates. Inspect it before native dispatch and model escalation.
+Proceed only when `ready` is true. An unavailable or malformed preflight result blocks dispatch.
+
+`task_attempt_extend` requires `run_id`, `task_id`, `additional_attempts`, `expected_limit`, `expected_attempts`, `orchestrator_id`, `authorization`, `diagnosis`, and `reason`.
+The task must be pending with an exhausted budget. All prior attempts must be abandoned, with no surviving check commands.
+The active-run, cleanup, schema, integration, and parent environment gates apply.
+Each extension adds one to three attempts. The total cannot exceed 64.
+Expected limit and attempt IDs must match current state. Stale or concurrent duplicate requests fail without another extension.
+The transaction saves the previous limit, new limit, prior attempts, authorization claim, actor, and failed-premise diagnosis.
+The original bundle and all historical attempts remain unchanged. Only the selected task receives the additional budget.
+Models, scope, dependencies, checks, TDD, independent review, and final gates remain unchanged.
+
+## Evidence-only qualification
+
+`task_qualification_configure` requires `run_id`, `task_id`, `config`, `expected_attempts`, `orchestrator_id`, `authorization`, and `reason`.
+Use it for a pending task whose approved requirements require qualification of existing source.
+All previous attempts must be abandoned with their checks stopped. Existing requirements and acceptance criteria remain authoritative.
+For an authorized configuration refresh, supply `expected_qualification` with the current revision from `task_context`.
+The operation preserves the prior audit record and creates a new revision. A stale configuration reference fails without changes.
+The operation does not extend an exhausted budget. Use a separate authorized attempt extension when required.
+
+The configuration contains `manifest`, `milestone`, and `cases`.
+`manifest` identifies a committed repository-relative JSON file with `milestones`, each containing an `id` and `cases` list.
+The configuration must include every registered case exactly once. It cannot omit a difficult case or invent a passing result.
+Each case selects a supported test runner. Arbitrary command arguments and child-authored success reports are not accepted.
+
+```json
+{
+  "manifest": "qualification/manifest.json",
+  "milestone": "Q-00",
+  "cases": {
+    "contracts": {
+      "runner": "cargo_test",
+      "package": "spec-relay",
+      "features": ["qualification-core"],
+      "timeout_seconds": 3600
+    }
+  }
+}
+```
+
+This shortened example applies only when the selected milestone registers `contracts` as its sole case.
+Cargo runners require `tests/<case>.rs`. The runtime selects that exact target with offline and locked execution.
+It disables default features and runs tests serially. Explicit features must match the reviewed qualification plan.
+For Python, use `runner: "unittest"` and `test_path: "tests/test_<case>.py"`.
+The runtime loads only that exact committed test file through its unittest runner.
+Both runners accept `timeout_seconds` and optional existing `environment_dependencies` categories.
+Optional `cargo_home` and `cargo_target_dir` paths must remain inside the private runtime state directory.
+
+The operation retains existing checks and adds one check per case, visible through `task_context`.
+Use phase `quality` with `check_start`. Each current job binds the registered command, case, source, runtime, and environment evidence.
+The worker derives test counts from actual runner summaries and retains command, output, and error digests.
+Failed commands, zero tests, ignored tests, skipped tests, unsupported runners, and malformed summaries cannot pass.
+Independent review must still assess test meaning, approved access, and complete requirement coverage.
+Authorization references remain cooperative audit claims. They do not authenticate identity or confer additional execution permissions.
+
+The configuration records its integration revision. A changed revision requires an authorized configuration refresh before dispatch.
+The candidate must remain clean and equal the current integration revision and source fingerprint.
+The committed manifest must match its recorded digest. Source changes and stale integration revisions block qualification.
+This explicit mode replaces the source-change and red/green requirements only for the configured qualification task.
+All original passing checks, freshness checks, leases, independent reviews, submission, acceptance, and final validation remain required.
+Results from abandoned attempts cannot satisfy a current attempt. Runtime changes require current jobs.
+Integration rechecks qualification evidence and independent review before recording completion without source commits.
+The original bundle, prior attempts, and profile files remain unchanged. Evidence completion does not promote or qualify a profile.
+The complete specification and full host qualification retain their separate acceptance gates.

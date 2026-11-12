@@ -91,3 +91,16 @@ Unordered ownership conflicts block amendment. Existing dependencies can permit 
 Submitted and accepted candidates return to running status. Obtain fresh checks, resubmission, and independent review.
 Timing reports retain earlier evidence without treating it as current acceptance evidence.
 Repeated-check detection distinguishes scope revisions, even when source files remain unchanged.
+
+## Bounded recovery in version 0.6.0
+
+Use `task_dispatch_ready` before native implementation dispatch. It reports the current budget and dispatch blockers without creating an agent.
+The result must contain `ready: true` before dispatch. Claims still perform their authoritative checks.
+Consolidated status uses this preflight for pending tasks, including tasks with abandoned attempts.
+`coordination_batch` permits this read-only preflight. Retry extensions and qualification configuration require separate explicit calls.
+
+Use `task_attempt_extend` for an authorized, diagnosed recovery after a task exhausts its budget.
+Use `task_qualification_configure` for approved evidence collection on unchanged source, with every registered case and current passing checks.
+Qualification plans bind the integration revision and an immutable audit record. Changes require an authorized configuration refresh before dispatch.
+Timing and repeated-input reports distinguish qualification revisions. Historical evidence remains visible without satisfying current acceptance gates.
+Read the [recovery contract](../skills/ub-execute/references/execution-contract.md#bounded-attempt-recovery) for arguments, limits, and qualification runner requirements.

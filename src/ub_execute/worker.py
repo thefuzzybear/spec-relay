@@ -28,6 +28,8 @@ def _command_result(job, store, recorder=None):
     substitutions = {"{python}": sys.executable, "{worktree}": job["worktree"], "{artifacts}": str(directory)}
     argv = [substitutions.get(arg, arg) for arg in job["check"]["argv"]]
     environment = ParentManager(SimpleNamespace(store=store)).worker_environment(job)
+    from .qualification import command_environment
+    command_environment(job, environment)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["UB_EXECUTE_ARTIFACTS"] = str(directory)
     process = None
@@ -70,6 +72,8 @@ def _stop_process(process):
 
 def execute(job, store, recorder=None):
     job = _command_result(job, store, recorder)
+    from .qualification import command_result
+    command_result(job)
     if job["check"].get("kind", "test") in {"crapper", "dryer", "mutator", "quality-suite"}:
         _quality_result(job)
     return job

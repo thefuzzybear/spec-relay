@@ -12,10 +12,11 @@ from collections import defaultdict
 from .contracts import need, text
 from .store import WorkflowError, identifier
 from .workspace import fingerprints, git
+from . import qualification
 
 CLOCK_SESSION = uuid.uuid4().hex
 PHASES = {'dispatch', 'coding', 'review', 'repair', 'checks'}
-BATCH_TOOLS = frozenset('workflow_activity workflow_report workflow_status agent_requirements agent_register task_claim task_context check_start job_status red_confirm task_submit task_readiness review_record task_accept task_integrate run_status run_events performance_report'.split())
+BATCH_TOOLS = frozenset('workflow_activity workflow_report workflow_status agent_requirements agent_register task_claim task_context check_start job_status red_confirm task_submit task_readiness review_record task_accept task_integrate run_status run_events performance_report task_dispatch_ready'.split())
 
 
 def _clock_session():
@@ -233,6 +234,8 @@ def _check_signature(job, attempts):
     fields = {key: job.get(key) for key in ('check_id', 'phase', *required, 'environment', 'lease', 'environment_generation')}
     if 'scope_revision' in job:
         fields['scope_revision'] = job['scope_revision']
+    if 'qualification_revision' in job:
+        fields['qualification_revision'] = job['qualification_revision']
     return task, json.dumps(fields, sort_keys=True)
 
 
@@ -297,7 +300,7 @@ def _candidate_evidence(runtime, run, task, attempt):
         evidence.update(source_fingerprint=source, test_fingerprint=tests, verification='observed')
         ready = runtime.task_readiness(run['id'], attempt['id'])
         blockers = ready['blockers']
-        evidence['required_checks'] = list(task.get('checks', []))
+        evidence['required_checks'] = qualification.required_checks(task)
         evidence['check_evidence'] = 'unverified' if any(item['code'] in {'check_evidence_missing', 'evidence_unavailable'} for item in blockers) else 'current'
     except Exception as exc:
         return evidence, [{'code': 'evidence_unavailable', 'category': type(exc).__name__}]
@@ -312,7 +315,8 @@ def _review_blocker(attempt, reviews):
     current = [value for value in reviews if value.get('attempt_id') == attempt['id'] and
                value.get('candidate_commit') == attempt.get('candidate_commit') and
                value.get('fingerprint') == attempt.get('candidate_fingerprint') and
-               value.get('scope_revision') == attempt.get('scope_revision')]
+               value.get('scope_revision') == attempt.get('scope_revision') and
+               value.get('qualification_revision') == attempt.get('qualification_revision')]
     if not current or current[-1].get('decision') != 'accept':
         return [{'code': 'independent_review_missing'}]
     return []
@@ -338,6 +342,10 @@ def _task_advice(runtime, run, task, state):
     attempts = {value['id']: value for value in state['attempt']}
     attempt = attempts.get(next(iter(reversed(task.get('attempts', []))), None))
     evidence = {'verification': 'unverified'}
+    if task['status'] == 'pending':
+        ready = runtime.task_dispatch_ready(run['id'], task['task_id'])
+        action = _action('tool', 'agent_requirements', run_id=run['id'], role='implementation', target_id=task['task_id']) if ready['ready'] else _action('diagnose')
+        return {'verification': 'unverified', 'attempt_budget': ready['attempt_budget']}, ready['blockers'], action
     if blockers:
         return evidence, blockers, _action('wait')
     if not attempt:

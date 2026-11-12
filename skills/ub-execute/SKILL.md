@@ -5,7 +5,7 @@ description: Execute a reviewed specification through native Codex sub-agents, i
 
 # Execute a reviewed specification
 
-Spec Relay release: **0.5.1**.
+Spec Relay release: **0.6.0**.
 
 Use this skill to implement an existing specification. Use EGM separately when the user needs to create or revise the specification.
 
@@ -91,18 +91,20 @@ Keep a live ready queue. Start as many independent ready tasks as `max_parallel_
 
 For each ready task:
 
-1. Call `agent_requirements` with role `implementation` and the task ID.
-2. Spawn a native worker with the returned model and `fork_turns: "none"` when supported.
-3. Supply its run ID, task ID, state directory, specification references, and this skill path.
-4. Call `agent_register` with the actual returned agent ID, requested model, role, target, and reason.
-5. Tell the worker to claim the task using that native agent ID.
-6. Require the worker to read `task_context` and work only in its assigned worktree.
-7. Wait for actual completion before assigning review or integration.
+1. Call `task_dispatch_ready` before implementation dispatch. Spawn only when `ready` is true. Treat unavailable results as blockers.
+2. Call `agent_requirements` with role `implementation` and the task ID.
+3. Spawn a native worker with the returned model and `fork_turns: "none"` when supported.
+4. Supply its run ID, task ID, state directory, specification references, and this skill path.
+5. Call `agent_register` with the actual returned agent ID, requested model, role, target, and reason.
+6. Tell the worker to claim the task using that native agent ID.
+7. Require the worker to read `task_context` and work only in its assigned worktree.
+8. Wait for actual completion before assigning review or integration.
 
 Report a blocker when the host cannot select or access the required model. Do not silently substitute another model.
 Record optional reported model information only from its stated source. Do not infer actual execution from a model request.
 
 Before coding escalation, record the observed Luna blocker and why Terra is necessary.
+Check the remaining attempt budget before dispatching a Terra replacement. Model escalation does not extend that budget.
 Stop the native worker and its owned services before `task_abandon`.
 Call `task_escalate` for the pending task with the orchestrator ID and a specific reason.
 Read the new requirements. Spawn and register a new Terra worker, then claim a new attempt.
@@ -165,6 +167,7 @@ Record unrelated improvements separately.
 Return the consolidated findings to the existing implementation owner.
 Repair related findings together before another submission.
 Do not abandon an attempt solely because an ordinary review requests an in-scope correction.
+Continue ordinary review repairs in the same attempt. Submit the repaired candidate and obtain a fresh review.
 After a candidate change, obtain current checks, submission, and a fresh independent review.
 Give the fresh reviewer the prior findings and current evidence.
 Focus the follow-up review on those findings, changed areas, and their effects on the requirements.
@@ -214,6 +217,40 @@ Prior checks and reviews remain in the audit history. They do not satisfy the am
 An unchanged test set can retain its valid red evidence. A current green check remains required.
 Do not abandon the attempt or restart the run solely to repair scope.
 Runs with scope amendments require runtime 0.5.1 or later.
+
+### Recover an exhausted attempt budget
+
+Read `task_dispatch_ready` and `task_context` before requesting another implementation worker.
+At an exhausted budget, diagnose the failed premise from the preserved attempts and consolidated review findings.
+Use `task_attempt_extend` with the current limit, exact attempt IDs, a bounded increment, authorization reference, and diagnosis.
+An extension adds one to three attempts for one pending task. Its total limit cannot exceed 64.
+Use existing user authorization when it covers the diagnosed recovery. Do not grant automatic or unlimited retries.
+Prior attempts must be abandoned and their checks stopped. Preserve their worktrees and evidence.
+The operation preserves the bundle defaults, models, requirements, dependencies, and every acceptance gate.
+Read dispatch readiness again before spawning. Do not recreate tasks or runs to evade the attempt limit.
+
+### Complete an evidence-only qualification task
+
+Use `task_qualification_configure` only when approved requirements call for qualification of existing source without implementation changes.
+Keep coding tasks on their existing TDD path. Do not convert coding repairs into qualification tasks.
+Configure a pending task against its committed milestone manifest and every registered case.
+Use supported `unittest` or `cargo_test` runners. The runtime generates their commands and derives results from runner summaries.
+Declare exact test paths or Cargo package and features. Cargo runs remain offline and locked, with default features disabled.
+Use only approved Cargo caches inside the private state directory. Keep existing credential and Keychain restrictions unchanged.
+Read the [qualification contract](references/execution-contract.md#evidence-only-qualification) for configuration fields.
+
+Keep the integration revision unchanged during qualification. Complete qualification before integrating tasks that would change its recorded revision.
+Run all existing task checks and every registered case through `check_start`.
+Use phase `quality`. Complete source, runtime, environment, and lease checks at their existing boundaries.
+Abandoned-attempt results remain historical. Current qualification requires new jobs on the current attempt and runtime.
+Skipped, unsupported, empty, failed, or unexecuted cases cannot pass.
+The runtime records observed test counts, command and log digests, source identity, runtime identity, and process results.
+Reviewers must assess test meaning and complete requirement coverage. Runner summaries do not certify test completeness.
+
+Use readiness, submission, fresh independent review, acceptance, and integration as usual.
+This explicit mode requires unchanged source instead of a coding red/green cycle. It does not permit dummy source edits.
+Acceptance records evidence completion only. It does not qualify or activate a profile, satisfy full Q-00, or complete the specification.
+Keep required combined-revision checks and final review. Recovery tools and amended qualification runs require runtime 0.6.0 or later.
 
 Honor user pauses and cancellations. Report completion, a failure that needs action, or a material decision. Avoid repeated updates when the state does not change.
 

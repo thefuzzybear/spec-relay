@@ -23,6 +23,8 @@ from .parent import ParentManager
 from .telemetry import Recorder, performance_report as _performance_report
 from .diagnostics import bundle_advice as _bundle_advice, task_readiness as _task_readiness
 from .scope import allows as scope_allows, current_revision, require_fresh_reviewer, stamp_revision
+from .recovery import attempt_limit
+from . import qualification
 
 
 def _utc_timestamp(value):
@@ -113,6 +115,21 @@ class Runtime(AgentPolicy, Lifecycle):
     def task_scope_amend(self, run_id, task_id, paths, expected_scope, orchestrator_id, authorization, reason):
         from .scope import amend
         return amend(self, run_id, task_id, paths, expected_scope, orchestrator_id, authorization, reason)
+
+    def task_attempt_extend(self, run_id, task_id, additional_attempts, expected_limit, expected_attempts,
+                            orchestrator_id, authorization, diagnosis, reason):
+        from .recovery import extend
+        return extend(self, run_id, task_id, additional_attempts, expected_limit, expected_attempts,
+                      orchestrator_id, authorization, diagnosis, reason)
+
+    def task_qualification_configure(self, run_id, task_id, config, expected_attempts, orchestrator_id, authorization, reason,
+                                     expected_qualification=None):
+        return qualification.configure(self, run_id, task_id, config, expected_attempts, orchestrator_id,
+                                       authorization, reason, expected_qualification)
+
+    def task_dispatch_ready(self, run_id, task_id):
+        from .recovery import dispatch_ready
+        return dispatch_ready(self, run_id, task_id)
 
     def plan_validate(self, bundle):
         bundle = validate_bundle(bundle)
@@ -285,10 +302,11 @@ class Runtime(AgentPolicy, Lifecycle):
             run = self._run(db, run_id, active=True)
             task = self._task(db, run_id, task_id)
             need(task["status"] == "pending", "The task already has an owner or result.")
+            qualification.validate_dispatch(self, db, run, task)
             assignment = self._claim_model_assignment(db, run, task_id, agent_id)
             active = [entry for entry in self.store.list(db, "task", run_id) if entry["status"] in {"running", "submitted"}]
             need(len(active) < run["bundle"]["max_parallel_tasks"], "The run reached its concurrent task limit.")
-            need(len(task["attempts"]) < run["bundle"].get("max_attempts", 3), "The task reached its attempt limit. Review the failed premise.")
+            need(len(task["attempts"]) < attempt_limit(self, db, run, task), "The task reached its attempt limit. Review the failed premise.")
             for dependency in task["depends_on"]:
                 need(self._task(db, run_id, dependency)["status"] == "integrated", "A task dependency is not integrated.")
             attempt_id = identifier("attempt")
@@ -325,7 +343,7 @@ class Runtime(AgentPolicy, Lifecycle):
             return {"run_id": run_id, "task": task, "attempt": attempt,
                     "spec_snapshot": str(self.store.root / "runs" / run_id / "spec.md"),
                     "requirements": [entry for entry in run["bundle"]["requirements"] if entry["id"] in task["requirements"]],
-                    "checks": {key: run["bundle"]["checks"][key] for key in task["checks"]},
+                    "checks": {key: qualification.check_definition(run, task, key) for key in qualification.required_checks(task)},
                     "review_artifacts": run.get("review_artifacts", []),
                     "model_policy": run.get("bundle", {}).get("model_policy"),
                     "model_policy_mode": "legacy" if "model_policy" not in run.get("bundle", {}) else "enforced",
@@ -349,9 +367,9 @@ class Runtime(AgentPolicy, Lifecycle):
         need(phase in {"red", "green", "quality", "final"}, "Unknown check phase.")
         with self.store.transaction() as db:
             run = self._run(db, run_id, active=True)
-            need(check_id in run["bundle"]["checks"], "Unknown check ID.")
-            check = run["bundle"]["checks"][check_id]
+            check = qualification.resolve_check(self, db, run, check_id, attempt_id)
             tree, task = self._check_target(db, run, check_id, phase, attempt_id)
+            qualification.validate_registration(self, db, run, task)
             for existing in self.store.list_jobs(db, run_id, statuses={"queued", "running", "cancelled"}):
                 busy = existing["status"] in {"queued", "running"} or (existing["status"] == "cancelled" and self._worker_alive(existing))
                 need(existing["worktree"] != tree or not busy, "A check already owns this worktree.")
@@ -366,6 +384,7 @@ class Runtime(AgentPolicy, Lifecycle):
                    "runner_fingerprint": runner_fingerprint(),
                    "test_fingerprint": test_digest if task else None}
             stamp_revision(task, job)
+            qualification.stamp_case(task, job)
             attempt = self._attempt(db, run_id, attempt_id) if attempt_id else None
             ParentManager(self).acquire_check(db, run, job, attempt)
             self.store.put(db, "job", job)
@@ -379,9 +398,10 @@ class Runtime(AgentPolicy, Lifecycle):
         need(phase != "final", "Final checks use the integration worktree.")
         attempt = self._attempt(db, run["id"], attempt_id, editable=True)
         task = self._task(db, run["id"], attempt["task_id"])
-        need(check_id in task["checks"], "This check is not assigned to the task.")
+        qualification.validate_candidate(run, task, attempt)
+        need(check_id in qualification.required_checks(task), "This check is not assigned to the task.")
         if phase in {"red", "green"}:
-            need(run["bundle"]["checks"][check_id].get("kind", "test") == "test", "TDD evidence requires a test check.")
+            need(qualification.check_definition(run, task, check_id).get("kind", "test") == "test", "TDD evidence requires a test check.")
         return attempt["worktree"], task
 
     def _launch_job(self, job):
@@ -496,15 +516,16 @@ class Runtime(AgentPolicy, Lifecycle):
             return job
 
     def _task_evidence(self, db, run, attempt, task):
+        qualification.validate_registration(self, db, run, task)
         tree = attempt["worktree"]
         digest, test_digest = fingerprints(tree, [None, task["test_paths"]])
         runner = runner_fingerprint()
         jobs = [job for job in self.store.list_jobs(db, run["id"], attempt_id=attempt["id"])]
-        for check_id in task["checks"]:
+        for check_id in qualification.required_checks(task):
             good = [job for job in jobs if current_revision(task, job) and self._current_task_check(job, check_id, digest, runner)
                     and ParentManager(self).accepts_check(db, run, job)]
             need(bool(good), f"Current passing evidence is missing for check {check_id}.")
-        if not task.get("tdd_exception"):
+        if not qualification.validate_candidate(run, task, attempt) and not task.get("tdd_exception"):
             self._require_red_cycle(jobs, test_digest, digest)
         return digest
 
@@ -533,7 +554,8 @@ class Runtime(AgentPolicy, Lifecycle):
             git(attempt["worktree"], "merge-base", "--is-ancestor", attempt["base_commit"], "HEAD")
             need(not git(attempt["worktree"], "rev-list", "--merges", attempt["base_commit"] + "..HEAD"), "Submit ordered commits without merge commits.")
             changed = changed_paths(attempt["worktree"], attempt["base_commit"])
-            need(changed or self._provisional_task(db, run, attempt, task), "The candidate contains no changes.")
+            qualification.validate_candidate(run, task, attempt)
+            need(changed or qualification.evidence_only(task) or self._provisional_task(db, run, attempt, task), "The candidate contains no changes.")
             need(all(scope_allows(task, path) for path in changed), "The candidate changes files outside its task scope.")
             digest = self._task_evidence(db, run, attempt, task)
             attempt.update(status="submitted", candidate_commit=git(attempt["worktree"], "rev-parse", "HEAD"), candidate_fingerprint=digest)
@@ -606,7 +628,10 @@ class Runtime(AgentPolicy, Lifecycle):
             if not commits:
                 task.update(status='integrated', integrated_commit=run['integration_commit'])
                 self.store.put(db, 'task', task)
-                self.store.event(db, run_id, 'task_integrated', reason, {'task_id': task_id, 'provisional_only': True})
+                details = {'task_id': task_id, 'provisional_only': True}
+                if qualification.evidence_only(task):
+                    details = {'task_id': task_id, 'qualification_only': True}
+                self.store.event(db, run_id, 'task_integrated', reason, details)
                 return task
             need(not run.get("integrating_task"), "Another integration needs reconciliation.")
             run["integrating_task"] = task_id

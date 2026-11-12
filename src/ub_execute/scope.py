@@ -16,12 +16,13 @@ def allows(task, path):
 
 
 def current_revision(task, record):
-    return task.get('scope_revision') == record.get('scope_revision')
+    return all(task.get(key) == record.get(key) for key in ('scope_revision', 'qualification_revision'))
 
 
 def stamp_revision(task, record):
-    if task and 'scope_revision' in task:
-        record['scope_revision'] = task['scope_revision']
+    for key in ('scope_revision', 'qualification_revision'):
+        if task and key in task:
+            record[key] = task[key]
     return record
 
 

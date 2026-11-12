@@ -2,6 +2,23 @@
 
 The latest verification appears first. Earlier release evidence remains below.
 
+## Version 0.6.0 bounded recovery and qualification
+
+Date: 2026-11-13. Platform: macOS, Python 3.14, disposable PostgreSQL.
+
+The complete runtime suite passed 284 tests and 52 subtests without skips.
+The 26 recovery cases cover bounded retry extensions, stale requests, dispatch blockers, audit consistency, and legacy coding gates.
+They also cover current qualification evidence, source revision binding, exact case selection, and independent review before unchanged-source integration.
+Actual unittest and offline Cargo cases exercised runtime-generated commands and observed test summaries.
+Regression cases reject caller-authored success commands, nested duplicate test files, skipped tests, empty results, and stale evidence.
+All 47 existing catalog definitions remain unchanged. Three new tools append to the catalog.
+The 33 new recovery and qualification functions score below CRAP 10 with fresh branch coverage. The maximum score is 8.125.
+Independent review requested Luna. Material findings received repairs and regression coverage.
+The skill validator and instruction linter passed. The disposable PostgreSQL container stopped after validation.
+
+New recovery records require runtime 0.6.0 or later. Existing execution defaults remain unchanged.
+Evidence completion does not promote profiles or satisfy full host qualification. Existing access restrictions remain authoritative.
+
 ## Version 0.5.1 task scope recovery
 
 Date: 2026-11-12. Platform: macOS, Python 3.14, disposable PostgreSQL.

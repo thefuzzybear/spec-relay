@@ -8,6 +8,7 @@ from .parent import ParentManager
 from .provenance import runner_fingerprint
 from .workspace import changed_paths, fingerprints, git, require_clean, selected
 from .scope import allows as scope_allows, current_revision
+from . import qualification
 
 
 def _finding(code, message, task_ids=None):
@@ -203,7 +204,7 @@ def _changed_path_blockers(runtime, state, tree):
         changed = changed_paths(tree, attempt["base_commit"])
     except Exception:
         return [_finding("candidate_unavailable", "The candidate file changes could not be read.")], []
-    if not changed and not _provisional_candidate(runtime, state):
+    if not changed and not qualification.evidence_only(task) and not _provisional_candidate(runtime, state):
         blocker = _finding("no_candidate_changes", "The candidate contains no committed changes.")
         return [blocker], changed
     if any(not scope_allows(task, path) for path in changed):
@@ -234,6 +235,8 @@ def _one_check_blocker(runtime, state, check_id, digest, runner):
 
 
 def _red_cycle_blocker(runtime, state, test_digest, digest):
+    if qualification.evidence_only(state['task']):
+        return None
     if state["task"].get("tdd_exception"):
         return None
     try:
@@ -249,12 +252,13 @@ def _evidence_blockers(runtime, state):
     if not tree or not Path(tree).is_dir():
         return []
     try:
+        qualification.validate_candidate(state['run'], task, state['attempt'])
         digest, test_digest = fingerprints(tree, [None, task.get("test_paths", [])])
         runner = runner_fingerprint()
     except Exception as exc:
         return [_finding("evidence_unavailable", f"Current check evidence could not be read: {type(exc).__name__}.")]
     blockers = [_one_check_blocker(runtime, state, check_id, digest, runner)
-                for check_id in task.get("checks", [])]
+                for check_id in qualification.required_checks(task)]
     blockers = [blocker for blocker in blockers if blocker]
     red_blocker = _red_cycle_blocker(runtime, state, test_digest, digest)
     if red_blocker:

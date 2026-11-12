@@ -128,3 +128,15 @@ Scope revisions invalidate prior passing checks and review without discarding va
 Updated the skill with same-attempt recovery, explicit authorization references, and fresh checks, submission, and independent review.
 The complete disposable PostgreSQL suite passed 258 tests and 27 subtests without skips.
 All 46 existing catalog entries remain unchanged. Independent review requested Luna and found no material defect.
+
+### 2026-11-13: Bounded attempt recovery and evidence-only qualification
+
+Added audited task-specific attempt extensions with an explicit diagnosis, finite limits, and optimistic state checks.
+Added read-only dispatch preflight before native implementation creation. Consolidated status reports exhausted budgets and qualification blockers.
+Added explicit qualification configuration with a committed manifest, every registered case, and immutable revision and audit bindings.
+The runtime generates exact unittest and offline Cargo invocations and derives evidence from observed runner summaries.
+Unchanged-source submission and integration retain current checks, source and environment freshness, leases, and independent review.
+Original coding tasks retain source-change and red/green gates. Existing profiles and full host qualification gates remain unchanged.
+Updated the skill to preserve attempts during ordinary review repairs and use supported same-run recovery operations.
+The complete runtime suite passed 284 tests and 52 subtests without skips. All 47 existing tool definitions remain unchanged.
+All 33 new recovery functions score below CRAP 10. Independent review findings received repairs and regression coverage.

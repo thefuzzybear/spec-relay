@@ -25,6 +25,8 @@ class AgentPolicy:
                       "fingerprint": attempt["candidate_fingerprint"]}
             if 'scope_revision' in attempt:
                 target['scope_revision'] = attempt['scope_revision']
+            if 'qualification_revision' in attempt:
+                target['qualification_revision'] = attempt['qualification_revision']
             return target
         if role == "schema_review":
             record = self.store.get(db, "schema_proposal", target_id)

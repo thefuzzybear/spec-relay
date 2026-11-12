@@ -56,11 +56,14 @@ DESCRIPTIONS = {
     "workflow_status": "Read current evidence, blockers, and the next guarded action for one task.",
     "coordination_batch": "Execute ordered allowed coordination calls. Stop on failure and preserve completed operations.",
     "task_scope_amend": "Add authorized exact file paths to an unfinished task. Preserve its candidate and require current checks and fresh review.",
+    "task_attempt_extend": "Add a bounded task retry allowance after an authorized failed-premise diagnosis. Preserve prior attempts and validation gates.",
+    "task_qualification_configure": "Configure audited per-case qualification commands on unchanged source. Retain existing checks and require fresh evidence and independent review.",
+    "task_dispatch_ready": "Read dispatch blockers, remaining attempts, dependencies, concurrency, and required model before native agent creation.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status"}
-INTEGER = {"after", "limit", "tail_bytes"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready"}
+INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "details", "config", "proposal", "service"}
-ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope"}
+ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
 
 
 def catalog():
@@ -77,7 +80,7 @@ def _parameter_schema(key, parameter):
     kind = next((label for label, keys in kinds.items() if key in keys), "string")
     schema = {"type": [kind, "null"] if parameter.default is None else kind}
     if kind == "array":
-        schema["items"] = {"type": "string" if key in {"verified_requirements", "paths", "expected_scope"} else "object"}
+        schema["items"] = {"type": "string" if key in {"verified_requirements", "paths", "expected_scope", "expected_attempts"} else "object"}
     return schema
 
 
@@ -96,7 +99,7 @@ def _build_definition(name):
     required = [key for key, value in parameters.items() if value.default is inspect.Parameter.empty]
     return {"name": name, "description": DESCRIPTIONS[name],
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
-            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend"},
+            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend", "task_attempt_extend", "task_qualification_configure"},
                             "openWorldHint": name in {"run_create", "check_start", "workspace_attach", "cleanup_apply", "cleanup_restore", "coordination_batch"}}}
 
 

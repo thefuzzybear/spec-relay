@@ -281,7 +281,7 @@ class ScopeAmendmentTest(unittest.TestCase):
                                                'Keep the schema scope gate.')
 
     def test_catalog_and_cli_append_without_changing_existing_tools(self):
-        definitions = tools.catalog()
+        definitions = tools.catalog()[:47]
         self.assertEqual(definitions[-1]['name'], 'task_scope_amend')
         self.assertEqual(definitions[-1]['inputSchema']['properties']['expected_scope']['items'], {'type': 'string'})
         self.assertEqual(len(definitions), 47)

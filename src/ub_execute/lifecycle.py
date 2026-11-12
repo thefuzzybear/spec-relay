@@ -8,6 +8,7 @@ from .contracts import need, text
 from .parent import ParentManager
 from .workspace import git, require_clean, selected, commit_paths
 from .scope import allows as scope_allows
+from . import qualification
 
 
 class Lifecycle:
@@ -76,6 +77,13 @@ class Lifecycle:
         return bool(records)
 
     def _remaining_commits(self, db, run, attempt, task):
+        if qualification.validate_candidate(run, task, attempt):
+            self._task_evidence(db, run, attempt, task)
+            reviews = [item for item in self.store.list(db, 'review', run['id'])
+                       if item['attempt_id'] == attempt['id'] and item.get('qualification_revision') == task['qualification_revision']
+                       and item['candidate_commit'] == attempt.get('candidate_commit')]
+            need(reviews and reviews[-1]['decision'] == 'accept', 'A current independent review is missing.')
+            return []
         tree = run['worktree']
         commits = git(tree, 'rev-list', '--reverse', attempt['base_commit'] + '..' + attempt['candidate_commit']).splitlines()
         need(commits or self._provisional_task(db, run, attempt, task), 'The accepted candidate contains no commits.')
