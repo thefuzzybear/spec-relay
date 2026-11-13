@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .errors import ConcurrentWriteError, DigestMismatchError, ValidationError
-from .identity import canonical_json, sha256_bytes, sha256_json
+from .identity import _canonical_json_with_limit, canonical_json, context_identity_sha256, parse_json_strict, sha256_bytes
 
 
 _CAPTURE_TRANSITIONS = {
@@ -54,6 +54,34 @@ class BundleEvent:
     parent_sha256: str | None
 
 
+@dataclass(frozen=True)
+class EventCursor:
+    stream: str
+    revision: int
+    event_sha256: str | None
+
+    def __post_init__(self):
+        if not isinstance(self.stream, str) or not self.stream.strip() or type(self.revision) is not int or self.revision < 0:
+            raise ValidationError("Event cursors need a stream and non-negative revision.")
+        if self.revision == 0 and self.event_sha256 is not None:
+            raise ValidationError("Genesis event cursors cannot carry a digest.")
+        if self.revision and not _is_sha256_text(self.event_sha256):
+            raise ValidationError("Non-genesis event cursors need the exact predecessor SHA.")
+
+
+@dataclass(frozen=True)
+class VerifiedEventPage:
+    events: tuple[BundleEvent, ...]
+    next_cursor: EventCursor
+    has_more: bool
+    page_chain_verified: bool = True
+    start_cursor: EventCursor | None = None
+
+
+MAX_EVENT_PAGE_ROWS = 32
+MAX_EVENT_PAGE_BYTES = 4 * 1024 * 1024
+
+
 def _ensure_parent_directory(path: Path) -> None:
     try:
         path.mkdir(parents=True)
@@ -83,6 +111,8 @@ class BundleStore:
                     idempotency_key TEXT UNIQUE, request_digest TEXT,
                     event_sha256 TEXT NOT NULL, parent_sha256 TEXT, created_at REAL NOT NULL
                 );
+                CREATE UNIQUE INDEX IF NOT EXISTS bundle_events_stream_revision
+                    ON bundle_events(stream,revision);
                 CREATE TABLE IF NOT EXISTS bundle_authority_revocations (
                     receipt_id TEXT PRIMARY KEY, created_at REAL NOT NULL
                 );
@@ -97,11 +127,18 @@ class BundleStore:
                     packet_artifact_sha256 TEXT NOT NULL, after_artifact_sha256 TEXT,
                     expected_parent_sha256 TEXT, outcome TEXT NOT NULL, created_at REAL NOT NULL,
                     updated_at REAL NOT NULL, host_lease_id TEXT NOT NULL,
-                    committed_event_sha256 TEXT, actor_json TEXT NOT NULL DEFAULT '{}'
+                    committed_event_sha256 TEXT, actor_json TEXT NOT NULL DEFAULT '{}',
+                    capture_policy_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS bundle_capture_observations (
+                    operation_key TEXT NOT NULL, sequence INTEGER NOT NULL, prior_sha256 TEXT,
+                    observation_json TEXT NOT NULL, observation_sha256 TEXT NOT NULL,
+                    created_at REAL NOT NULL, PRIMARY KEY(operation_key,sequence)
                 );
                 CREATE TABLE IF NOT EXISTS bundle_capture_lease (
                     lease_id INTEGER PRIMARY KEY CHECK(lease_id=1),
-                    idempotency_key TEXT NOT NULL UNIQUE, acquired_at REAL NOT NULL
+                    idempotency_key TEXT NOT NULL UNIQUE, acquired_at REAL NOT NULL,
+                    lease_state TEXT NOT NULL DEFAULT 'active', recovery_lease_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS bundle_authority_transitions (
                     idempotency_key TEXT PRIMARY KEY, stream TEXT NOT NULL, request_digest TEXT NOT NULL,
@@ -130,10 +167,28 @@ class BundleStore:
                     BEFORE UPDATE ON bundle_authority_grants BEGIN SELECT RAISE(ABORT, 'authority grants are immutable'); END;
                 CREATE TRIGGER IF NOT EXISTS bundle_authority_grants_no_delete
                     BEFORE DELETE ON bundle_authority_grants BEGIN SELECT RAISE(ABORT, 'authority grants are immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_capture_observations_no_update
+                    BEFORE UPDATE ON bundle_capture_observations BEGIN SELECT RAISE(ABORT, 'capture observations are append-only'); END;
+                CREATE TRIGGER IF NOT EXISTS bundle_capture_observations_no_delete
+                    BEFORE DELETE ON bundle_capture_observations BEGIN SELECT RAISE(ABORT, 'capture observations are append-only'); END;
             """)
             capture_columns = {row[1] for row in db.execute("PRAGMA table_info(bundle_capture_operations)")}
             if "actor_json" not in capture_columns:
                 db.execute("ALTER TABLE bundle_capture_operations ADD COLUMN actor_json TEXT NOT NULL DEFAULT '{}'")
+            if "capture_policy_json" not in capture_columns:
+                db.execute("ALTER TABLE bundle_capture_operations ADD COLUMN capture_policy_json TEXT NOT NULL DEFAULT '{}'")
+            for column, declaration in (
+                ("journal_version", "INTEGER NOT NULL DEFAULT 0"),
+                ("observation_sequence", "INTEGER NOT NULL DEFAULT 0"),
+                ("observation_sha256", "TEXT"),
+            ):
+                if column not in capture_columns:
+                    db.execute(f"ALTER TABLE bundle_capture_operations ADD COLUMN {column} {declaration}")
+            lease_columns = {row[1] for row in db.execute("PRAGMA table_info(bundle_capture_lease)")}
+            if "lease_state" not in lease_columns:
+                db.execute("ALTER TABLE bundle_capture_lease ADD COLUMN lease_state TEXT NOT NULL DEFAULT 'active'")
+            if "recovery_lease_id" not in lease_columns:
+                db.execute("ALTER TABLE bundle_capture_lease ADD COLUMN recovery_lease_id TEXT")
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         db.execute("PRAGMA busy_timeout=30000")
@@ -145,8 +200,10 @@ class BundleStore:
         digest = sha256_bytes(raw)
         with closing(self._connect()) as db:
             db.execute("INSERT OR IGNORE INTO bundle_artifacts VALUES (?, ?, ?, ?)", (digest, media_type, raw, time.time()))
-            row = db.execute("SELECT content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
-        _verify_artifact_row(row, digest)
+            row = db.execute("SELECT media_type,content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
+        _verify_artifact_row((row[1],) if row else None, digest)
+        if row[0] != media_type:
+            raise DigestMismatchError("The artifact digest is already bound to another media type.")
         return digest
 
     def read_artifact(self, digest: str) -> bytes:
@@ -165,6 +222,23 @@ class BundleStore:
         _verify_artifact_row((row[1],) if row else None, digest)
         return ArtifactReference(digest, row[0], len(row[1]))
 
+    def read_artifact_reference(self, reference):
+        """Read bytes only when the complete immutable media reference matches."""
+        from .contracts import ArtifactReference
+        if not isinstance(reference, ArtifactReference):
+            raise ValidationError("Typed artifact reads need an immutable artifact reference.")
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT media_type,content FROM bundle_artifacts WHERE digest=?", (reference.digest,),
+            ).fetchone()
+        if row is None:
+            raise DigestMismatchError("The requested artifact is unavailable.")
+        media_type, content = row
+        if (media_type, len(content)) != (reference.media_type, reference.byte_length):
+            raise DigestMismatchError("Stored artifact metadata does not match its typed reference.")
+        _verify_artifact_row((content,), reference.digest)
+        return content
+
     def read_context_state(self, namespace: str, key: str) -> Any:
         with closing(self._connect()) as db:
             row = db.execute(
@@ -175,7 +249,7 @@ class BundleStore:
             return None
         if sha256_bytes(row[0].encode("utf-8")) != row[1]:
             raise DigestMismatchError("Context state does not match its recorded digest.")
-        return json.loads(row[0])
+        return parse_json_strict(row[0])
 
     def read_head(self, stream: str) -> BundleHead | None:
         history = self.events(stream)
@@ -226,15 +300,62 @@ class BundleStore:
         for event in events:
             if event["parent_sha256"] != prior_digest:
                 raise DigestMismatchError("Event parent SHA does not match its preceding event.")
-            actual = sha256_json({
-                "identity_version": "bundle-event-v1", "stream": stream,
+            actual = context_identity_sha256("event", {
                 "revision": event["revision"], "event_type": event["event_type"],
-                "payload": event["payload"], "parent_sha256": prior_digest,
+                "stream": stream, "payload": event["payload"], "parent_sha256": prior_digest,
             })
             if event["event_sha256"] != actual:
                 raise DigestMismatchError("Event content does not match its recorded SHA.")
             prior_digest = actual
         return [event for event in events if event["revision"] > after_revision]
+
+    def read_event_page(self, cursor: EventCursor, *, limit: int = MAX_EVENT_PAGE_ROWS,
+                        max_bytes: int = MAX_EVENT_PAGE_BYTES) -> VerifiedEventPage:
+        """Read a bounded, cursor-linked page; ancestry before cursor is not asserted."""
+        if not isinstance(cursor, EventCursor):
+            raise ValidationError("Event page reads need an immutable cursor.")
+        if type(limit) is not int or not 1 <= limit <= MAX_EVENT_PAGE_ROWS:
+            raise ValidationError("Event page row limits must be within the fixed ceiling.")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_EVENT_PAGE_BYTES:
+            raise ValidationError("Event page byte limits must be within the fixed ceiling.")
+        with closing(self._connect()) as db:
+            if cursor.revision:
+                predecessor = db.execute(
+                    "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events WHERE stream=? AND revision=?",
+                    (cursor.stream, cursor.revision),
+                ).fetchone()
+                predecessor_event = _event_from_row(cursor.stream, predecessor) if predecessor else None
+                if (predecessor_event is None or predecessor_event["event_sha256"] != cursor.event_sha256
+                        or _event_digest(predecessor_event) != cursor.event_sha256):
+                    raise ConcurrentWriteError("Event page cursor does not identify the exact stored predecessor.")
+            rows = db.execute(
+                "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+                "FROM bundle_events WHERE stream=? AND revision>? ORDER BY revision LIMIT ?",
+                (cursor.stream, cursor.revision, limit + 1),
+            ).fetchall()
+        has_more = len(rows) > limit
+        selected = rows[:limit]
+        expected_revision = cursor.revision + 1
+        parent = cursor.event_sha256
+        result = []
+        for row in selected:
+            event = _event_from_row(cursor.stream, row)
+            if event["revision"] != expected_revision or event["parent_sha256"] != parent:
+                raise DigestMismatchError("Event page is not contiguous with its pinned predecessor.")
+            actual = _event_digest(event)
+            if event["event_sha256"] != actual:
+                raise DigestMismatchError("Event page contains a mismatched event digest.")
+            result.append(BundleEvent(
+                cursor.stream, event["revision"], event["event_type"], event["payload"],
+                event["idempotency_key"], event["created_at"], event["event_sha256"],
+                event["parent_sha256"],
+            ))
+            expected_revision += 1
+            parent = actual
+        next_cursor = cursor if not result else EventCursor(cursor.stream, result[-1].revision, result[-1].event_sha256)
+        page = VerifiedEventPage(tuple(result), next_cursor, has_more, True, cursor)
+        _canonical_json_with_limit(_event_page_envelope(page), max_bytes)
+        return page
 
     def revoke_authority_receipt(self, receipt_id: str) -> None:
         with closing(self._connect()) as db:
@@ -267,7 +388,7 @@ class BundleStore:
         return [
             {"idempotency_key": row[0], "stream": row[1], "request_digest": row[2], "receipt_id": row[3],
              "principal_id": row[4], "issuer": row[5], "event_revision": row[6],
-             "event_sha256": row[7], "receipt": json.loads(row[8]), "target": json.loads(row[9])}
+             "event_sha256": row[7], "receipt": parse_json_strict(row[8]), "target": parse_json_strict(row[9])}
             for row in rows
         ]
 
@@ -306,7 +427,7 @@ class BundleStore:
             db.close()
 
     def begin_capture(self, key, request, before_sha, packet_sha, expected_parent, host_lease_id, actor):
-        request_sha = sha256_json(request)
+        request_sha = context_identity_sha256("capture_request", request)
         actor_text = canonical_json(actor).decode("utf-8")
         now = time.time()
         db = self._connect()
@@ -316,10 +437,15 @@ class BundleStore:
             if current is not None:
                 raise ConcurrentWriteError("Another logical edit owns the workspace capture lease.")
             db.execute(
-                "INSERT INTO bundle_capture_operations(idempotency_key,request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,created_at,updated_at,host_lease_id,committed_event_sha256,actor_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
-                (key, request_sha, "begun", before_sha, packet_sha, None, expected_parent, "{}", now, now, host_lease_id, actor_text),
+                "INSERT INTO bundle_capture_operations(idempotency_key,request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,created_at,updated_at,host_lease_id,committed_event_sha256,actor_json,capture_policy_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
+                (key, request_sha, "begun", before_sha, packet_sha, None, expected_parent, "{}", now, now, host_lease_id, actor_text,
+                 canonical_json(request.get("capture_policy", {})).decode("utf-8")),
             )
-            db.execute("INSERT INTO bundle_capture_lease VALUES(1,?,?)", (key, now))
+            db.execute(
+                "INSERT INTO bundle_capture_lease(lease_id,idempotency_key,acquired_at,lease_state) "
+                "VALUES(1,?,?,'active')",
+                (key, now),
+            )
             db.commit()
         except BaseException:
             db.rollback()
@@ -340,7 +466,7 @@ class BundleStore:
             ).fetchone() is None:
                 raise ConcurrentWriteError("An active durable capture lease is required for this journal state.")
             cursor = db.execute(
-                "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=COALESCE(?,after_artifact_sha256),outcome=?,updated_at=? WHERE idempotency_key=? AND state=?",
+                "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=COALESCE(?,after_artifact_sha256),outcome=?,updated_at=?,journal_version=journal_version+1 WHERE idempotency_key=? AND state=?",
                 (state, after_sha, canonical_json(outcome).decode("utf-8"), time.time(), key, current[0]),
             )
             if cursor.rowcount != 1:
@@ -359,6 +485,89 @@ class BundleStore:
                 (key,),
             ).fetchone()
         return _capture_from_row(key, row)
+
+    def capture_pending_recovery(self, key):
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT lease_state,recovery_lease_id FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
+            ).fetchone()
+        return row
+
+    def capture_observations(self, key):
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT sequence,prior_sha256,observation_json,observation_sha256 FROM bundle_capture_observations "
+                "WHERE operation_key=? ORDER BY sequence", (key,),
+            ).fetchall()
+            pointer = db.execute(
+                "SELECT observation_sequence,observation_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+        result = []
+        prior = None
+        expected_sequence = 1
+        for sequence, previous, text, digest in rows:
+            value = parse_json_strict(text)
+            if sequence != expected_sequence or previous != prior:
+                raise DigestMismatchError("Capture observation lineage is not contiguous.")
+            actual = context_identity_sha256("capture_observation", value)
+            if digest != actual:
+                raise DigestMismatchError("Capture observation digest does not match its content.")
+            result.append(value)
+            expected_sequence += 1
+            prior = actual
+        if pointer is None or pointer != (expected_sequence - 1, prior):
+            raise DigestMismatchError("Capture observation tail does not match the journal pointer.")
+        return tuple(result)
+
+    def observe_capture(self, key, *, expected_state, next_state, after_sha, category,
+                        patch_sha=None, patch_unavailable=None, policy_identity=None):
+        """Atomically append one observed outcome and advance the journal pointer."""
+        outcome = _capture_outcome_value(category, after_sha, patch_sha, patch_unavailable)
+        _validate_capture_update(key, next_state, after_sha, outcome)
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT state,journal_version,observation_sequence,observation_sha256,host_lease_id "
+                "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if row is None or row[0] != expected_state:
+                raise ConcurrentWriteError("Capture observation state changed concurrently.")
+            _require_capture_lease(db, key)
+            sequence = row[2] + 1
+            observation = {
+                "operation_key": key, "sequence": sequence, "prior_observation_sha256": row[3],
+                "category": category, "after_artifact_sha256": after_sha,
+                "patch_artifact_sha256": patch_sha, "patch_unavailable": patch_unavailable,
+                "policy_identity": policy_identity,
+            }
+            observation_text = canonical_json(observation).decode("utf-8")
+            observation_sha = context_identity_sha256("capture_observation", observation)
+            db.execute(
+                "INSERT INTO bundle_capture_observations VALUES(?,?,?,?,?,?)",
+                (key, sequence, row[3], observation_text, observation_sha, time.time()),
+            )
+            outcome = _capture_outcome_value(category, after_sha, patch_sha, patch_unavailable)
+            cursor = db.execute(
+                "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=?,outcome=?,updated_at=?,journal_version=journal_version+1,observation_sequence=?,observation_sha256=? "
+                "WHERE idempotency_key=? AND state=? AND journal_version=?",
+                (next_state, after_sha, canonical_json(outcome).decode("utf-8"), time.time(), sequence,
+                 observation_sha, key, expected_state, row[1]),
+            )
+            if cursor.rowcount != 1:
+                raise ConcurrentWriteError("Capture journal changed while recording an observation.")
+            db.execute(
+                "UPDATE bundle_capture_lease SET lease_state='release_pending' WHERE idempotency_key=? AND lease_state='active'",
+                (key,),
+            )
+            db.commit()
+            return observation_sha
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def commit_capture(self, key, after_sha, outcome):
         _validate_capture_outcome("cleanup_pending", after_sha, outcome)
@@ -386,8 +595,13 @@ class BundleStore:
             ).fetchone()
             if row is None or row[0] != "cleanup_pending" or not row[1]:
                 raise ConcurrentWriteError("Capture cleanup is not pending for a published event.")
+            lease = db.execute(
+                "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if lease != ("release_pending",):
+                raise ConcurrentWriteError("The exact capture lease is not pending cleanup.")
             cursor = db.execute(
-                "UPDATE bundle_capture_operations SET state='committed',updated_at=? WHERE idempotency_key=? AND state='cleanup_pending'",
+                "UPDATE bundle_capture_operations SET state='committed',updated_at=?,journal_version=journal_version+1 WHERE idempotency_key=? AND state='cleanup_pending'",
                 (time.time(), key),
             )
             if cursor.rowcount != 1:
@@ -400,9 +614,161 @@ class BundleStore:
         finally:
             db.close()
 
+    def finish_capture_reconciliation(self, key, *, expected_state):
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            lease = db.execute(
+                "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if lease is None:
+                db.rollback()
+                return
+            if lease != ("release_pending",):
+                raise ConcurrentWriteError("Reconciliation cleanup is not pending for this capture.")
+            row = db.execute(
+                "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if row is None or row[0] != expected_state:
+                raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
+            if expected_state == "unknown_after_restart":
+                db.execute(
+                    "UPDATE bundle_capture_operations SET state='reconciled',updated_at=?,journal_version=journal_version+1 "
+                    "WHERE idempotency_key=? AND state='unknown_after_restart' AND journal_version=?",
+                    (time.time(), key, row[1]),
+                )
+            db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     def release_capture_lease(self, key):
         with closing(self._connect()) as db:
             db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
+
+    def finish_capture_failure_cleanup(self, key):
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if row is None:
+                db.rollback()
+                return
+            if row != ("release_pending",):
+                raise ConcurrentWriteError("Capture lease cleanup is not pending for this operation.")
+            db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=? AND lease_state='release_pending'", (key,))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def recover_capture(self, key, *, expected_state, old_lease_id, recovery_lease_id, after_sha,
+                        patch_sha=None, patch_unavailable=False):
+        """Append restart evidence and retire only the exact stale durable lease."""
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT state,journal_version,observation_sequence,observation_sha256,host_lease_id,"
+                "expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json,committed_event_sha256,capture_policy_json "
+                "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if (row is None or row[0] != expected_state or row[4] != old_lease_id
+                    or not isinstance(recovery_lease_id, str) or not recovery_lease_id.strip()):
+                raise ConcurrentWriteError("Capture recovery compare-and-swap failed.")
+            lease = db.execute(
+                "SELECT idempotency_key,lease_state FROM bundle_capture_lease WHERE lease_id=1",
+            ).fetchone()
+            if (lease is not None and lease[0] != key) or (lease is None and expected_state != "incomplete"):
+                raise ConcurrentWriteError("The exact stale capture lease is unavailable.")
+            cleanup_only = expected_state == "cleanup_pending"
+            began_callback = expected_state in {"callback_running", "unknown_after_restart"}
+            category = "cleanup_recovered" if cleanup_only else (
+                "unknown_after_restart" if expected_state in {"begun", "callback_running"} else "observed_gap"
+            )
+            if expected_state == "unknown_after_restart" and row[2] > 0:
+                db.execute(
+                    "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
+                    (recovery_lease_id, key),
+                )
+                db.commit()
+                return "unknown_after_restart"
+            if expected_state == "reconciled" and row[2] > 0:
+                prior_after = db.execute(
+                    "SELECT after_artifact_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+                    (key,),
+                ).fetchone()[0]
+                if prior_after == after_sha:
+                    db.execute(
+                        "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
+                        (recovery_lease_id, key),
+                    )
+                    db.commit()
+                    return "observed_gap"
+            if cleanup_only and row[2] > 0:
+                latest = db.execute(
+                    "SELECT observation_json FROM bundle_capture_observations WHERE operation_key=? AND sequence=?",
+                    (key, row[2]),
+                ).fetchone()
+                if latest is not None and parse_json_strict(latest[0]).get("category") == "cleanup_recovered":
+                    db.execute(
+                        "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
+                        (recovery_lease_id, key),
+                    )
+                    db.commit()
+                    return "cleanup_pending"
+            _append_capture_observation_tx(db, key, category, after_sha, patch_sha,
+                                           patch_unavailable, parse_json_strict(row[10]))
+            if cleanup_only:
+                event = db.execute(
+                    "SELECT event_sha256 FROM bundle_events WHERE stream='workspace' AND event_sha256=?",
+                    (row[9],),
+                ).fetchone()
+                if event is None:
+                    raise DigestMismatchError("Published capture event is unavailable during cleanup recovery.")
+                db.execute(
+                    "UPDATE bundle_capture_operations SET updated_at=?,journal_version=journal_version+1 "
+                    "WHERE idempotency_key=? AND state='cleanup_pending' AND journal_version=?",
+                    (time.time(), key, row[1]),
+                )
+            else:
+                if began_callback or after_sha != row[6]:
+                    _append_capture_gap_event(
+                        db, key, row[6], row[7], after_sha, row[8], expected_state,
+                        row[2] + 1,
+                    )
+                next_state = "unknown_after_restart" if expected_state in {"begun", "callback_running"} else "reconciled"
+                category = "unknown_after_restart" if next_state == "unknown_after_restart" else "observed_gap"
+                db.execute(
+                    "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=?,"
+                    "outcome=?,updated_at=?,journal_version=journal_version+1 "
+                    "WHERE idempotency_key=? AND state=? AND journal_version=?",
+                    (next_state, after_sha, canonical_json(_capture_outcome_value(category, after_sha, patch_sha,
+                        "adapter_unavailable" if patch_unavailable else None)).decode("utf-8"),
+                     time.time(), key, expected_state, row[1]),
+                )
+            if lease is not None:
+                db.execute(
+                    "UPDATE bundle_capture_lease SET lease_state='release_pending',recovery_lease_id=? "
+                    "WHERE lease_id=1 AND idempotency_key=?",
+                    (recovery_lease_id, key),
+                )
+            db.commit()
+            if cleanup_only:
+                return "cleanup_pending"
+            return "unknown_after_restart" if category == "unknown_after_restart" else "observed_gap"
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def resolve_authority_transition(
         self, *, idempotency_key, receipt_id, stream, expected_revision,
@@ -450,7 +816,7 @@ class BundleStore:
 
 def _capture_row_for_publication(db, key, after_sha, outcome):
     row = db.execute(
-        "SELECT state,expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json,outcome FROM bundle_capture_operations WHERE idempotency_key=?",
+        "SELECT state,expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json,outcome,capture_policy_json FROM bundle_capture_operations WHERE idempotency_key=?",
         (key,),
     ).fetchone()
     if row is None or row[0] != "outcome_observed":
@@ -463,7 +829,7 @@ def _capture_row_for_publication(db, key, after_sha, outcome):
 
 
 def _require_matching_capture_outcome(row, after_sha, outcome):
-    if json.loads(row[5]) != outcome or after_sha != outcome["workspace_artifact_sha256"]:
+    if parse_json_strict(row[5]) != outcome or after_sha != outcome["workspace_artifact_sha256"]:
         raise ConcurrentWriteError("Published capture outcome must match its observed journal state.")
 
 
@@ -506,10 +872,56 @@ def _publish_capture_event(db, key, row, after_sha, outcome):
     capture_event_key = "capture:" + key
     _insert_event(db, "workspace", revision, "workspace_edit_captured", payload_text,
                   capture_event_key, request_sha, event_sha, current_sha)
+    _append_capture_observation_tx(db, key, "completed", after_sha,
+                                   outcome.get("patch_artifact_sha256"), None,
+                                   parse_json_strict(row[6]))
     db.execute(
-        "UPDATE bundle_capture_operations SET state='cleanup_pending',after_artifact_sha256=?,outcome=?,updated_at=?,committed_event_sha256=? WHERE idempotency_key=?",
+        "UPDATE bundle_capture_operations SET state='cleanup_pending',after_artifact_sha256=?,outcome=?,updated_at=?,committed_event_sha256=?,journal_version=journal_version+1 WHERE idempotency_key=? AND state='outcome_observed'",
         (after_sha, canonical_json(outcome).decode("utf-8"), time.time(), event_sha, key),
     )
+    db.execute("UPDATE bundle_capture_lease SET lease_state='release_pending' WHERE idempotency_key=? AND lease_state='active'", (key,))
+
+
+def _append_capture_observation_tx(db, key, category, after_sha, patch_sha, patch_unavailable, policy_identity=None):
+    row = db.execute(
+        "SELECT observation_sequence,observation_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+        (key,),
+    ).fetchone()
+    if row is None:
+        raise ConcurrentWriteError("Capture journal is unavailable for observation.")
+    sequence = row[0] + 1
+    value = {
+        "operation_key": key, "sequence": sequence, "prior_observation_sha256": row[1],
+        "category": category, "after_artifact_sha256": after_sha,
+        "patch_artifact_sha256": patch_sha,
+        "patch_unavailable": "adapter_unavailable" if patch_unavailable else None,
+        "policy_identity": policy_identity,
+    }
+    digest = context_identity_sha256("capture_observation", value)
+    db.execute(
+        "INSERT INTO bundle_capture_observations VALUES(?,?,?,?,?,?)",
+        (key, sequence, row[1], canonical_json(value).decode("utf-8"), digest, time.time()),
+    )
+    db.execute(
+        "UPDATE bundle_capture_operations SET observation_sequence=?,observation_sha256=? WHERE idempotency_key=?",
+        (sequence, digest, key),
+    )
+
+
+def _append_capture_gap_event(db, key, before_sha, packet_sha, after_sha, actor_text, state, observation_sequence):
+    current = db.execute("SELECT revision,digest FROM bundle_heads WHERE stream='workspace'").fetchone()
+    revision, parent = current if current else (0, None)
+    payload = {
+        "capture_key": key, "category": "observed_gap", "prior_state": state,
+        "before_artifact_sha256": before_sha, "packet_artifact_sha256": packet_sha,
+        "observed_after_artifact_sha256": after_sha, "actor": parse_json_strict(actor_text),
+    }
+    payload_text = canonical_json(payload).decode("utf-8")
+    _, event_sha, request_sha = _event_identity(
+        "workspace", revision, "workspace_capture_gap", payload_text, parent,
+    )
+    _insert_event(db, "workspace", revision, "workspace_capture_gap", payload_text,
+                  f"capture-recovery:{key}:{observation_sequence}", request_sha, event_sha, parent)
 
 
 def _select_one(db, statement, key):
@@ -665,22 +1077,45 @@ def _event_parent(db, stream, expected_revision):
 def _event_identity(stream, expected_revision, event_type, payload_text, parent_digest):
     next_revision = expected_revision + 1
     identity = {
-        "identity_version": "bundle-event-v1", "stream": stream,
+        "stream": stream,
         "revision": next_revision, "event_type": event_type,
         "payload": json.loads(payload_text), "parent_sha256": parent_digest,
     }
-    event_sha256 = sha256_json(identity)
-    request_digest = sha256_json({**identity, "expected_revision": expected_revision})
+    event_sha256 = context_identity_sha256("event", identity)
+    request_digest = context_identity_sha256("event_request", {**identity, "expected_revision": expected_revision})
     return identity, event_sha256, request_digest
 
 
 def _event_from_row(stream, row):
     revision, event_type, payload_text, key, created_at, event_sha, parent_sha = row
-    payload = json.loads(payload_text)
+    payload = parse_json_strict(payload_text)
     return {
         "stream": stream, "revision": revision, "event_type": event_type,
         "payload": payload, "idempotency_key": key, "created_at": created_at,
         "event_sha256": event_sha, "parent_sha256": parent_sha,
+    }
+
+
+def _event_digest(event):
+    return context_identity_sha256("event", {
+        "stream": event["stream"], "revision": event["revision"],
+        "event_type": event["event_type"], "payload": event["payload"],
+        "parent_sha256": event["parent_sha256"],
+    })
+
+
+def _event_page_envelope(page):
+    return {
+        "stream": page.next_cursor.stream,
+        "from": {"revision": page.start_cursor.revision, "event_sha256": page.start_cursor.event_sha256},
+        "next": {"revision": page.next_cursor.revision, "event_sha256": page.next_cursor.event_sha256},
+        "has_more": page.has_more,
+        "events": [
+            {"revision": event.revision, "event_type": event.event_type, "payload": event.payload,
+             "idempotency_key": event.idempotency_key, "created_at": event.created_at,
+             "event_sha256": event.event_sha256, "parent_sha256": event.parent_sha256}
+            for event in page.events
+        ],
     }
 
 
@@ -700,7 +1135,7 @@ def _capture_from_row(key, row):
         return None
     from .capture import CaptureJournal, CaptureState
     request_sha, state, before_sha, packet_sha, after_sha, parent_sha, outcome, actor, host_lease_id, event_sha = row
-    return CaptureJournal(key, request_sha, CaptureState(state), before_sha, packet_sha, after_sha, parent_sha, json.loads(outcome), json.loads(actor), host_lease_id, event_sha)
+    return CaptureJournal(key, request_sha, CaptureState(state), before_sha, packet_sha, after_sha, parent_sha, parse_json_strict(outcome), parse_json_strict(actor), host_lease_id, event_sha)
 
 
 def _validate_capture_outcome(state, after_sha, outcome):
@@ -720,6 +1155,13 @@ def _validate_observed_capture(state, after_sha, outcome):
     if state not in allowed or not isinstance(outcome, dict):
         raise ValidationError("Capture state and outcome are not a supported pair.")
     category = outcome.get("category")
+    if after_sha is None and category in {"observation_blocked_by_policy", "lease_lost"}:
+        reason = "policy_denied" if category == "observation_blocked_by_policy" else "lease_lost"
+        if state != "incomplete" or outcome != {
+            "category": category, "workspace_artifact_sha256": None, "blocked_reason": reason,
+        }:
+            raise ValidationError("An unavailable capture observation has a fixed reason and shape.")
+        return
     if category not in allowed[state] or not _is_sha256_text(after_sha):
         raise ValidationError("Capture outcomes need a fixed category and observed artifact digest.")
     _validate_capture_patch(category, outcome)
@@ -730,7 +1172,7 @@ def _validate_observed_capture(state, after_sha, outcome):
 def _capture_outcome_categories():
     return {
         "outcome_observed": {"completed"},
-        "incomplete": {"callback_error", "lease_lost", "capture_conflict"},
+        "incomplete": {"callback_error", "lease_lost", "capture_conflict", "observation_blocked_by_policy"},
         "unknown_after_restart": {"unknown_after_restart"},
         "reconciled": {"observed_gap"},
         "cleanup_pending": {"completed"},
@@ -739,7 +1181,7 @@ def _capture_outcome_categories():
 
 def _validate_capture_patch(category, outcome):
     patch = outcome.get("patch_sha256")
-    if patch is not None and (category != "completed" or not _is_sha256_text(patch)):
+    if patch is not None and (category not in {"completed", "callback_error", "capture_conflict", "lease_lost", "observed_gap", "unknown_after_restart"} or not _is_sha256_text(patch)):
         raise ValidationError("Capture patch identity must be a SHA-256 digest.")
     artifact = outcome.get("patch_artifact_sha256")
     if artifact is not None and (artifact != patch or not _is_sha256_text(artifact)):
@@ -752,7 +1194,23 @@ def _expected_capture_outcome(category, after_sha, outcome):
         expected["patch_sha256"] = outcome["patch_sha256"]
     if outcome.get("patch_artifact_sha256") is not None:
         expected["patch_artifact_sha256"] = outcome["patch_artifact_sha256"]
+    if outcome.get("patch_unavailable") is not None:
+        expected["patch_unavailable"] = "adapter_unavailable"
+    if category == "observation_blocked_by_policy" or (category == "lease_lost" and after_sha is None):
+        expected["blocked_reason"] = "policy_denied" if category == "observation_blocked_by_policy" else "lease_lost"
     return expected
+
+
+def _capture_outcome_value(category, after_sha, patch_sha=None, patch_unavailable=None):
+    outcome = {"category": category, "workspace_artifact_sha256": after_sha}
+    if patch_sha is not None:
+        outcome["patch_sha256"] = patch_sha
+        outcome["patch_artifact_sha256"] = patch_sha
+    if patch_unavailable:
+        outcome["patch_unavailable"] = "adapter_unavailable"
+    if category == "observation_blocked_by_policy" or (category == "lease_lost" and after_sha is None):
+        outcome["blocked_reason"] = "policy_denied" if category == "observation_blocked_by_policy" else "lease_lost"
+    return outcome
 
 
 def _validate_capture_update(key, state, after_sha, outcome):

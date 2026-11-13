@@ -1,11 +1,23 @@
 import unittest
 import tempfile
 import sqlite3
+import json
+import time
+from dataclasses import replace
 from pathlib import Path
 
 from ub_execute.context_bundle.authority import AuthorityVerifier
 from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.storage import BundleStore
+
+
+def _classification_context(target, sources):
+    from ub_execute.context_bundle.identity import ClassificationContext, RawSourceIdentity
+    refs = tuple(sources)
+    if target.kind == "source":
+        refs = (*refs, target)
+    raw = tuple(RawSourceIdentity(item, item.content_sha256, "text/plain", 1) for item in refs)
+    return ClassificationContext(raw, "1" * 64, "2" * 64, {}, 0, None)
 
 
 class HostVerifier:
@@ -28,7 +40,7 @@ class HostVerifier:
         if receipt.get("host_signature") != "valid-signature":
             raise AuthorityError("The host receipt is not valid.")
         scope = ("other:scope",) if self.mode == "wrong_scope" else tuple(expected["scope"])
-        target_sha = "f" * 64 if self.mode == "wrong_target" else __import__("ub_execute.context_bundle.identity", fromlist=["sha256_json"]).sha256_json(dict(expected))
+        target_sha = "f" * 64 if self.mode == "wrong_target" else __import__("ub_execute.context_bundle.identity", fromlist=["context_identity_sha256"]).context_identity_sha256("authority_target", dict(expected))
         permission_value = "read" if self.mode in {"missing_write", "read_only"} else permission
         if self.mode == "deny_read" and permission == "read":
             permission_value = "write"
@@ -54,7 +66,7 @@ class HostVerifier:
 
     def admit_historical_read(self, expected, *, operation_id, historical_result):
         from ub_execute.context_bundle.authority import CurrentAdmission
-        from ub_execute.context_bundle.identity import sha256_json
+        from ub_execute.context_bundle.identity import context_identity_sha256
 
         read_id = "current-read:" + operation_id
         principal = "host:user-99" if self.mode == "read_wrong_principal" else "host:user-42"
@@ -67,7 +79,7 @@ class HostVerifier:
             policy_sha256=expected["policy_sha256"],
             expected_parent_revision=expected["expected_parent_revision"],
             expected_state_head_sha256=expected["expected_state_head_sha256"],
-            exact_target_sha256=sha256_json(dict(expected)),
+            exact_target_sha256=context_identity_sha256("authority_target", dict(expected)),
             permission="write" if self.mode == "deny_read" else "read",
             operation_id=operation_id, lease_id="read-lease:" + operation_id,
             lease_guarantee="through_commit", expires_at=0 if self.mode == "read_expired" else 10**12,
@@ -145,9 +157,10 @@ class BundleAuthorityTests(unittest.TestCase):
         graph_sha, policy_sha, prior_sha = "d" * 64, "c" * 64, "e" * 64
         return AuthorityTarget(
             "planning_freeze", "workflow:planning_freeze", target_ref, (source_ref,), review_ref,
-            classification_target_sha256_for(target_ref, (source_ref,), graph_sha, policy_sha, prior_sha),
+            classification_target_sha256_for(target_ref, (source_ref,), graph_sha, policy_sha, prior_sha,
+                                             _classification_context(target_ref, (source_ref,))),
             graph_sha, prior_sha, "f" * 64, policy_sha, ("feature:example",), 0, None,
-            "delegation-1", 7,
+            "delegation-1", 7, _classification_context(target_ref, (source_ref,)),
         )
 
     @staticmethod
@@ -214,7 +227,7 @@ class BundleAuthorityTests(unittest.TestCase):
             {"action": "classification_amendment", "source_record_refs": ()},
         )
         for changes in cases:
-            with self.subTest(changes=changes), self.assertRaises(AuthorityError):
+            with self.subTest(changes=changes), self.assertRaises((AuthorityError, ValidationError)):
                 replace(self.expected, **changes)
 
     def test_untyped_target_invalid_host_admission_and_revocation_are_denied(self):
@@ -242,13 +255,15 @@ class BundleAuthorityTests(unittest.TestCase):
         from ub_execute.context_bundle.identity import classification_target_sha256_for
 
         sources = ()
+        context = _classification_context(self.expected.target_record_ref, sources)
         target = replace(
             self.expected,
             source_record_refs=sources,
+            classification_context=context,
             classification_target_sha256=classification_target_sha256_for(
                 self.expected.target_record_ref, sources,
                 self.expected.graph_binding_sha256, self.expected.policy_sha256,
-                self.expected.prior_manifest_sha256,
+                self.expected.prior_manifest_sha256, context,
             ),
         )
         evidence = self.authority.verify(
@@ -263,15 +278,17 @@ class BundleAuthorityTests(unittest.TestCase):
         from ub_execute.context_bundle.identity import classification_target_sha256_for
 
         sources = ()
+        context = _classification_context(self.expected.target_record_ref, sources)
         with self.assertRaises(AuthorityError):
             replace(
                 self.expected,
                 action="classification_amendment",
                 source_record_refs=sources,
+                classification_context=context,
                 classification_target_sha256=classification_target_sha256_for(
                     self.expected.target_record_ref, sources,
                     self.expected.graph_binding_sha256, self.expected.policy_sha256,
-                    self.expected.prior_manifest_sha256,
+                    self.expected.prior_manifest_sha256, context,
                 ),
             )
 
@@ -293,7 +310,8 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         policy_sha = "c" * 64
         graph_sha = "e" * 64
         prior_sha = "d" * 64
-        classification_sha = classification_target_sha256_for(target_ref, (source_ref,), graph_sha, policy_sha, prior_sha)
+        classification_context = _classification_context(target_ref, (source_ref,))
+        classification_sha = classification_target_sha256_for(target_ref, (source_ref,), graph_sha, policy_sha, prior_sha, classification_context)
 
         return AuthorityTarget(
             action=action,
@@ -311,6 +329,7 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             expected_state_head_sha256=None,
             delegation_id="delegation-1",
             delegation_version=7,
+            classification_context=classification_context,
         )
 
     def _receipt(self, target, receipt_id="receipt-atomic"):
@@ -638,11 +657,12 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         from dataclasses import replace
         from ub_execute.context_bundle.identity import RecordRef, classification_target_sha256_for
         source = RecordRef("SRC-1", 1, "source", 1, "9" * 64)
+        context = _classification_context(target.target_record_ref, (source,))
         classification = classification_target_sha256_for(
             target.target_record_ref, (source,), target.graph_binding_sha256,
-            target.policy_sha256, target.prior_manifest_sha256,
+            target.policy_sha256, target.prior_manifest_sha256, context,
         )
-        copied = replace(target, source_record_refs=(source,), classification_target_sha256=classification)
+        copied = replace(target, source_record_refs=(source,), classification_context=context, classification_target_sha256=classification)
         self.assertEqual("SRC-1", copied.to_claim()["source_record_refs"][0]["id"])
         with self.assertRaises((AttributeError, TypeError)):
             copied.source_record_refs[0].id = "forbidden"
@@ -674,9 +694,21 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
 
     def test_store_loaded_current_review_proof_authorizes_informative_root_only(self):
         from ub_execute.context_bundle.contracts import validate_graph_bundle
-        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge, classification_target_sha256_for, graph_binding_sha256
+        from ub_execute.context_bundle.contracts import CheckCatalog
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, ClassificationContext, GraphEdge, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256,
+        )
 
-        source = CanonicalRecord("SRC-1", 1, "source", 1, {"authority": {"decision_status": "approved"}, "locator": "spec.md#req"})
+        source_raw = b"source authority must be checked separately"
+        source_raw_sha = self.store.put_artifact(source_raw, "application/octet-stream")
+        source_artifact = self.store.artifact_reference(source_raw_sha)
+        source = CanonicalRecord("SRC-1", 1, "source", 1, {
+            "authority": {"decision_status": "approved"}, "locator": "spec.md#req",
+            "raw_artifact_ref": {"digest": source_artifact.digest,
+                                 "media_type": source_artifact.media_type,
+                                 "byte_length": source_artifact.byte_length},
+        })
         requirement = CanonicalRecord("REQ-1", 1, "requirement", 1, {
             "obligation": "informative", "source_refs": ["SRC-1"],
         })
@@ -686,13 +718,19 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         source_ref = source.reference()
         requirement_ref = requirement.reference()
         first_graph_sha = graph_binding_sha256((source, requirement), (edge,))
+        catalog = CheckCatalog(())
+        first_context = ClassificationContext(
+            (RawSourceIdentity(source_ref, source_raw_sha, source_artifact.media_type, len(source_raw)),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+        )
         first_classification_sha = classification_target_sha256_for(
-            requirement_ref, (source_ref,), first_graph_sha, target.policy_sha256, target.prior_manifest_sha256,
+            requirement_ref, (source_ref,), first_graph_sha, target.policy_sha256, target.prior_manifest_sha256, first_context,
         )
         target = replace(
             target, workflow_stream="workflow:classification_amendment",
             target_record_ref=requirement_ref, source_record_refs=(source_ref,),
             graph_binding_sha256=first_graph_sha, classification_target_sha256=first_classification_sha,
+            classification_context=first_context,
         )
         receipt = self._receipt(target, "classification-receipt")
         payload = {
@@ -710,9 +748,11 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         result = validate_graph_bundle(
             (source, requirement), (edge,), mode="canonical", authority_index=index,
             prior_manifest_sha256=target.prior_manifest_sha256,
+            classification_contexts={requirement.id: first_context}, artifact_store=self.store,
+            target_inputs={}, check_catalog=catalog,
         )
-        self.assertTrue(result.valid, result.findings)
         self.assertNotIn("REQ-1", result.obligations.required_ids)
+        self.assertNotIn("informative_authority", {finding.code for finding in result.findings})
 
         required_parent = CanonicalRecord("REQ-2", 1, "requirement", 1, {
             "criterion_ids": ["AC-2"], "source_refs": ["SRC-1"],
@@ -737,13 +777,15 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         second_graph_sha = graph_binding_sha256((source, required_parent, criterion, scenario, task), graph_edges)
         criterion_ref = criterion.reference()
         source_ref = source.reference()
+        second_context = _classification_context(criterion_ref, (source_ref,))
         second_classification_sha = classification_target_sha256_for(
-            criterion_ref, (source_ref,), second_graph_sha, target.policy_sha256, target.prior_manifest_sha256,
+            criterion_ref, (source_ref,), second_graph_sha, target.policy_sha256, target.prior_manifest_sha256, second_context,
         )
         parent_target = replace(
             target, action="classification_amendment", workflow_stream="workflow:classification_child",
             target_record_ref=criterion_ref, source_record_refs=(source_ref,),
             graph_binding_sha256=second_graph_sha, classification_target_sha256=second_classification_sha,
+            classification_context=second_context,
         )
         parent_receipt = self._receipt(parent_target, "child-classification")
         child_payload = {**payload, "record_ref": parent_target.target_record_ref.to_mapping(),
@@ -806,25 +848,64 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertTrue(replay.replayed)
         self.assertEqual(first.grant.request_digest, self.host.historical_results[0]["request_digest"])
 
+    def test_source_approval_requires_trusted_receipt_and_exact_raw_artifact(self):
+        from ub_execute.context_bundle.authority import AuthorityTarget, AuthorityVerifier
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, ClassificationContext, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256,
+        )
+
+        raw = b"approved source bytes"
+        raw_sha = self.store.put_artifact(raw, "text/plain")
+        artifact = self.store.artifact_reference(raw_sha)
+        source = CanonicalRecord("SRC-APP", 1, "source", 1, {
+            "raw_artifact_ref": {"digest": artifact.digest, "media_type": artifact.media_type,
+                                 "byte_length": artifact.byte_length},
+            "authority": {"decision_status": "draft"}, "locator": "spec.md#exact",
+        })
+        review = CanonicalRecord("REV-APP", 1, "review", 1, {"title": "Independent review"})
+        catalog = CheckCatalog(())
+        context = ClassificationContext(
+            (RawSourceIdentity(source.reference(), raw_sha, artifact.media_type, artifact.byte_length),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+        )
+        graph_sha = graph_binding_sha256((source,), ())
+        policy_sha = "c" * 64
+        target_ref = source.reference()
+        classification_sha = classification_target_sha256_for(
+            target_ref, (), graph_sha, policy_sha, None, context,
+        )
+        target = AuthorityTarget(
+            action="source_approval", workflow_stream="workflow:source-approval",
+            target_record_ref=target_ref, source_record_refs=(), independent_intent_review_ref=review.reference(),
+            classification_target_sha256=classification_sha, graph_binding_sha256=graph_sha,
+            prior_manifest_sha256=None, report_set_sha256="d" * 64, policy_sha256=policy_sha,
+            scope=("source:approve",), expected_parent_revision=0, expected_state_head_sha256=None,
+            delegation_id="delegation-1", delegation_version=7, classification_context=context,
+        )
+        receipt = self._receipt(target, "source-approval-receipt")
+        payload = {
+            "source_ref": target_ref.to_mapping(), "raw_source_sha256": raw_sha,
+            "classification_target_sha256": classification_sha, "policy_sha256": policy_sha,
+            "scope": "source:approve", "independent_review_ref": review.reference().to_mapping(),
+        }
+        self._commit(receipt, target, idempotency_key="source-approval", event_type="source_approved", payload=payload)
+        index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+            policy_sha256=policy_sha,
+        )
+        result = validate_graph_bundle(
+            (source,), (), mode="canonical", authority_index=index, prior_manifest_sha256=None,
+            target_inputs={}, check_catalog=catalog,
+            classification_contexts={source.id: context}, artifact_store=self.store,
+        )
+        self.assertTrue(result.valid, result.findings)
+        proofs = index.matching_source_approval(source.reference(), raw_sha)
+        self.assertEqual((source.id,), tuple(proof.record_id for proof in proofs))
+
 
 if __name__ == "__main__":
     unittest.main()
-"""Proposed black-box unittest additions for the frozen 8c21 source.
-
-This is a review fragment. It does not modify configured test modules.
-Insert the final bindings after the named test classes are defined.
-"""
-
-import json
-import sqlite3
-import time
-from dataclasses import replace
-from pathlib import Path
-
-from ub_execute.context_bundle.errors import AuthorityError, ConcurrentWriteError, ValidationError
-from ub_execute.context_bundle.storage import BundleStore
-
-
 class _AuthorityStorageDraftMethods:
     """Methods bind to existing unittest fixtures. This class is not a TestCase."""
 
@@ -868,13 +949,15 @@ class _AuthorityStorageDraftMethods:
         edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
         graph_sha = graph_binding_sha256((source, record), (edge,))
         target = self._target("classification_amendment")
+        context_value = _classification_context(record.reference(), (source.reference(),))
         target = dc_replace(
             target, workflow_stream="workflow:classification-" + context,
             target_record_ref=record.reference(), source_record_refs=(source.reference(),),
             graph_binding_sha256=graph_sha,
+            classification_context=context_value,
             classification_target_sha256=classification_target_sha256_for(
                 record.reference(), (source.reference(),), graph_sha,
-                target.policy_sha256, target.prior_manifest_sha256,
+                target.policy_sha256, target.prior_manifest_sha256, context_value,
             ),
         )
         payload = {
@@ -941,7 +1024,8 @@ class _AuthorityStorageDraftMethods:
                 proof.receipt_id, proof.workflow_stream, proof.event_sha256,
             ),
         ))
-        expected_snapshot = sha256_json({
+        from ub_execute.context_bundle.identity import context_identity_sha256
+        expected_snapshot = context_identity_sha256("authority_index", {
             "authority_index_version": "verified-authority-index-v1",
             "policy_sha256": first.policy_sha256,
             "proofs": [{
@@ -953,6 +1037,12 @@ class _AuthorityStorageDraftMethods:
                 "receipt_id": proof.receipt_id,
                 "workflow_stream": proof.workflow_stream,
                 "event_sha256": proof.event_sha256,
+                "action": proof.action,
+                "raw_source_sha256": proof.raw_source_sha256,
+                "raw_source_media_type": proof.raw_source_media_type,
+                "raw_source_byte_length": proof.raw_source_byte_length,
+                "approval_scope": proof.approval_scope,
+                "independent_review_ref": dict(proof.independent_review_ref) if proof.independent_review_ref else None,
             } for proof in retained],
         })
         self.assertEqual(expected_snapshot, index.snapshot_sha256)
@@ -1749,13 +1839,15 @@ class AuthorityParentContractBoundaryTests(unittest.TestCase):
             )
             graph_sha = graph_binding_sha256(records, edges)
             target = fixture._target("classification_amendment")
+            context_value = _classification_context(refs["REQ-PARENT"], (refs["SRC-PARENT"],))
             target = replace(
                 target, workflow_stream="workflow:informative-parent",
                 target_record_ref=refs["REQ-PARENT"], source_record_refs=(refs["SRC-PARENT"],),
                 graph_binding_sha256=graph_sha,
+                classification_context=context_value,
                 classification_target_sha256=classification_target_sha256_for(
                     refs["REQ-PARENT"], (refs["SRC-PARENT"],), graph_sha,
-                    target.policy_sha256, target.prior_manifest_sha256,
+                    target.policy_sha256, target.prior_manifest_sha256, context_value,
                 ),
             )
             payload = {
@@ -1816,13 +1908,15 @@ class AuthorityDraftProofBoundaryTests(unittest.TestCase):
             )
             target = fixture._target("classification_amendment")
             graph_sha = "e" * 64
+            context_value = _classification_context(target_ref, (source_ref,))
             target = replace(
                 target, workflow_stream="workflow:draft-no-target",
                 target_record_ref=target_ref, source_record_refs=(source_ref,),
                 graph_binding_sha256=graph_sha,
+                classification_context=context_value,
                 classification_target_sha256=classification_target_sha256_for(
                     target_ref, (source_ref,), graph_sha,
-                    target.policy_sha256, target.prior_manifest_sha256,
+                    target.policy_sha256, target.prior_manifest_sha256, context_value,
                 ),
             )
             payload = {

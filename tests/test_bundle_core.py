@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import struct
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,6 +58,31 @@ def validate_bundle(records, *, target_inputs=None, declared_coverage=None, **kw
                             declared_coverage=declared_coverage, **kwargs)
 
 
+class _TestGitCapturePolicy:
+    def identity(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity
+        return CapturePolicyIdentity("test-git-policy", "v1", "b" * 64)
+
+    def admit_paths(self, requested):
+        return True
+
+    def admit_packet(self, packet):
+        return True
+
+    def admit_file(self, path, content):
+        return True
+
+
+def _test_classification_context(record, sources, *, target_sha="1" * 64, catalog_sha="2" * 64,
+                                 changes=None, parent=0, head=None):
+    from ub_execute.context_bundle.identity import ClassificationContext, RawSourceIdentity
+    refs = tuple(sources)
+    if record.kind == "source":
+        refs = tuple((*refs, record))
+    raw = tuple(RawSourceIdentity(ref, ref.content_sha256, "text/plain", 1) for ref in refs)
+    return ClassificationContext(raw, target_sha, catalog_sha, changes or {}, parent, head)
+
+
 def _records():
     return [
         {"id": "SRC-1", "kind": "source", "revision": 1, "authority": {"decision_status": "approved"}},
@@ -73,6 +100,86 @@ class BundleIdentityTests(unittest.TestCase):
             canonical_json({"not_finite": float("nan")})
         with self.assertRaises(ValidationError):
             review_content_sha256(["not", "an", "object"])
+
+    def test_v3_product_numbers_roundtrip_and_shared_rfc_vectors(self):
+        import rfc8785
+        from ub_execute.context_bundle.identity import IDENTITY_VERSION, PRODUCT_VALUE_DOMAIN, parse_json_strict
+
+        self.assertEqual(3, IDENTITY_VERSION)
+        self.assertEqual("spec-relay-safe-number-v3", PRODUCT_VALUE_DOMAIN)
+        fixture_path = Path(__file__).parent / "fixtures/context_bundle/serialization_jcs_v1.json"
+        self.assertEqual("02b36516f47559bb72bcf9485311a709d7d87fc87f52fd1c91dee7b0ebdc1434",
+                         hashlib.sha256(fixture_path.read_bytes()).hexdigest())
+        fixture = json.loads(fixture_path.read_text())
+        for vector in fixture["rfc_vectors"]:
+            if "ieee754_hex" in vector:
+                value = struct.unpack(">d", bytes.fromhex(vector["ieee754_hex"]))[0]
+            else:
+                value = vector["input"]
+            if vector.get("expected_rejection"):
+                with self.assertRaises((ValueError, TypeError)):
+                    rfc8785.dumps(value)
+            else:
+                encoded = rfc8785.dumps(value)
+                self.assertEqual(vector["canonical_utf8"].encode(), encoded, vector["name"])
+                self.assertEqual(vector["sha256"], hashlib.sha256(encoded).hexdigest(), vector["name"])
+        node = os.environ["UB_P0_REFERENCE_NODE"]
+        harness = Path(__file__).parent / "fixtures/context_bundle/verify_jcs_v1.mjs"
+        self.assertEqual("49507a9e6b54e7081ce95603b704fe3dc85748a9be6f22a0ab44c80a6a90c490",
+                         hashlib.sha256(harness.read_bytes()).hexdigest())
+        verified = subprocess.run([node, str(harness), str(fixture_path)], capture_output=True, check=True, text=True)
+        self.assertTrue(json.loads(verified.stdout)["passed"])
+        for vector in fixture["product_vectors"]:
+            with self.subTest(vector=vector["name"]):
+                if "input" in vector:
+                    value = vector["input"]
+                    encoded = canonical_json(value)
+                    self.assertEqual(encoded, canonical_json(parse_json_strict(encoded)))
+                    continue
+                if "ieee754_hex" in vector:
+                    value = struct.unpack(">d", bytes.fromhex(vector["ieee754_hex"]))[0]
+                    if vector["writer"] == "reject":
+                        with self.assertRaises(ValidationError):
+                            canonical_json(value)
+                        with self.assertRaises(ValidationError):
+                            parse_json_strict(vector["jcs_token"])
+                    else:
+                        encoded = canonical_json(value)
+                        self.assertEqual(vector["jcs_token"].encode(), encoded)
+                        self.assertEqual(encoded, canonical_json(parse_json_strict(encoded)))
+                elif "json_token" in vector:
+                    with self.assertRaises(ValidationError):
+                        parse_json_strict(vector["json_token"])
+
+    def test_jcs_rejects_non_string_keys_at_nested_record_and_metadata_boundaries(self):
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        invalid_values = ({1: "int"}, {True: "bool"}, {None: "null"}, {"nested": [{2: "int"}]})
+        for value in invalid_values:
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                CanonicalRecord("REC-1", 1, "requirement", 1, value)
+            with self.subTest(metadata=value), self.assertRaises(ValidationError):
+                frozen_bundle_sha256("a" * 64, "b" * 64, "c" * 64, "d" * 64, metadata=value)
+
+    def test_context_identity_purposes_are_closed_and_profile_is_v3(self):
+        from ub_execute.context_bundle.identity import (
+            IDENTITY_VERSION, PRODUCT_VALUE_DOMAIN, SERIALIZATION_PROFILE,
+            context_identity_sha256, verify_context_identity_envelope,
+        )
+
+        first = context_identity_sha256("classification_target", {"x": 1})
+        self.assertNotEqual(first, context_identity_sha256("classification_target", {"x": 2}))
+        with self.assertRaises(ValidationError):
+            context_identity_sha256("caller_selected_exclusion", {"x": 1})
+        envelope = {
+            "identity_version": IDENTITY_VERSION, "serialization_profile": SERIALIZATION_PROFILE,
+            "product_value_domain": PRODUCT_VALUE_DOMAIN, "purpose": "classification_target", "payload": {"x": 1},
+        }
+        self.assertEqual(first, verify_context_identity_envelope(envelope, "classification_target"))
+        with self.assertRaises(ValidationError):
+            verify_context_identity_envelope({**envelope, "identity_version": 2}, "classification_target")
+        with self.assertRaises(ValidationError):
+            verify_context_identity_envelope({**envelope, "product_value_domain": "other"}, "classification_target")
 
     def test_canonical_record_and_graph_edge_constructor_matrix(self):
         from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge, graph_binding_sha256
@@ -316,18 +423,28 @@ class BundleIdentityTests(unittest.TestCase):
             RecordRef("SRC-2", 1, "source", 1, "c" * 64),
             RecordRef("SRC-1", 1, "source", 1, "b" * 64),
         )
-        base = classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, "f" * 64)
-        self.assertEqual(base, classification_target_sha256_for(target, tuple(reversed(sources)), "d" * 64, "e" * 64, "f" * 64))
+        context = _test_classification_context(target, sources)
+        base = classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, "f" * 64, context)
+        self.assertEqual(base, classification_target_sha256_for(target, tuple(reversed(sources)), "d" * 64, "e" * 64, "f" * 64, context))
         for graph, policy, prior in (("0" * 64, "e" * 64, "f" * 64), ("d" * 64, "0" * 64, "f" * 64), ("d" * 64, "e" * 64, "0" * 64)):
-            self.assertNotEqual(base, classification_target_sha256_for(target, sources, graph, policy, prior))
+            self.assertNotEqual(base, classification_target_sha256_for(target, sources, graph, policy, prior, context))
         with self.assertRaises(ValidationError):
             classification_target_sha256_for(target, (sources[0], sources[0]), "d" * 64, "e" * 64, "f" * 64)
-        no_prior = classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, None)
+        no_prior = classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, None, context)
         self.assertNotEqual(no_prior, base)
         changed_target = RecordRef("AC-1", 2, "acceptance_criterion", 1, "a" * 64)
         changed_source = (RecordRef("SRC-2", 1, "source", 1, "0" * 64), sources[1])
-        self.assertNotEqual(base, classification_target_sha256_for(changed_target, sources, "d" * 64, "e" * 64, "f" * 64))
-        self.assertNotEqual(base, classification_target_sha256_for(target, changed_source, "d" * 64, "e" * 64, "f" * 64))
+        self.assertNotEqual(base, classification_target_sha256_for(changed_target, sources, "d" * 64, "e" * 64, "f" * 64, context))
+        changed_context = _test_classification_context(target, changed_source)
+        self.assertNotEqual(base, classification_target_sha256_for(target, changed_source, "d" * 64, "e" * 64, "f" * 64, changed_context))
+        for changed in (
+            _test_classification_context(target, sources, target_sha="8" * 64),
+            _test_classification_context(target, sources, catalog_sha="9" * 64),
+            _test_classification_context(target, sources, changes={"source": "updated"}),
+            _test_classification_context(target, sources, parent=1),
+            _test_classification_context(target, sources, head="0" * 64),
+        ):
+            self.assertNotEqual(base, classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, "f" * 64, changed))
 
     def test_classification_target_invalid_contract_matrix(self):
         from ub_execute.context_bundle.identity import RecordRef, classification_target_sha256_for
@@ -353,7 +470,11 @@ class BundleIdentityTests(unittest.TestCase):
         )
 
         actor = {"principal_id": "operator", "issuer": "host"}
-        valid_request = CaptureRequest("edit-1", actor, "a" * 64, None)
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity
+        valid_request = CaptureRequest(
+            "edit-1", actor, "a" * 64, None,
+            CapturePolicyIdentity("test-policy", "v1", "b" * 64),
+        )
         with self.assertRaises(TypeError):
             valid_request.actor["principal_id"] = "changed"
         for values in (
@@ -544,7 +665,8 @@ class BundleGraphTests(unittest.TestCase):
         string_graph = _records()
         pinned_graph = _records()
         source = pinned_graph[0]
-        source_digest = sha256_json(source)
+        from ub_execute.context_bundle.identity import context_identity_sha256
+        source_digest = context_identity_sha256("draft_record", source)
         pinned_graph[1]["source_refs"] = [{"id": "SRC-1", "revision": 1, "digest": source_digest}]
         pinned_graph[1]["criterion_ids"] = [{"id": "AC-1", "revision": 1}]
         pinned_graph[2]["requirement_ids"] = [{"id": "REQ-1", "revision": 1}]
@@ -855,6 +977,59 @@ class BundleGraphTests(unittest.TestCase):
 
 
 class BundleStoreTests(unittest.TestCase):
+    def test_typed_artifact_read_binds_media_length_and_raw_sha(self):
+        from ub_execute.context_bundle.contracts import ArtifactReference
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "bundle.sqlite3")
+            digest = store.put_artifact(b"bytes", "text/plain")
+            reference = store.artifact_reference(digest)
+            self.assertEqual(b"bytes", store.read_artifact_reference(reference))
+            for bad in (
+                ArtifactReference(digest, "application/octet-stream", 5),
+                ArtifactReference(digest, "text/plain", 4),
+                ArtifactReference("0" * 64, "text/plain", 5),
+            ):
+                with self.subTest(reference=bad), self.assertRaises(DigestMismatchError):
+                    store.read_artifact_reference(bad)
+            with self.assertRaises(DigestMismatchError):
+                store.put_artifact(b"bytes", "application/octet-stream")
+
+    def test_bounded_event_pages_pin_cursor_verify_chain_and_count_full_envelope(self):
+        from ub_execute.context_bundle.storage import EventCursor
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "bundle.sqlite3")
+            for revision in range(3):
+                store.append_event("history", revision, "changed", {"revision": revision})
+            genesis = EventCursor("history", 0, None)
+            first = store.read_event_page(genesis, limit=2)
+            self.assertEqual([1, 2], [event.revision for event in first.events])
+            self.assertTrue(first.has_more)
+            second = store.read_event_page(first.next_cursor, limit=2)
+            self.assertEqual([3], [event.revision for event in second.events])
+            self.assertFalse(second.has_more)
+            self.assertEqual(store.events("history"), [event for event in store.events("history")])
+            with self.assertRaises(ConcurrentWriteError):
+                store.read_event_page(EventCursor("history", 1, "0" * 64))
+            page_bytes = canonical_json({
+                "stream": first.next_cursor.stream,
+                "from": {"revision": genesis.revision, "event_sha256": genesis.event_sha256},
+                "next": {"revision": first.next_cursor.revision, "event_sha256": first.next_cursor.event_sha256},
+                "has_more": first.has_more,
+                "events": [
+                    {"revision": event.revision, "event_type": event.event_type, "payload": event.payload,
+                     "idempotency_key": event.idempotency_key, "created_at": event.created_at,
+                     "event_sha256": event.event_sha256, "parent_sha256": event.parent_sha256}
+                    for event in first.events
+                ],
+            })
+            self.assertEqual(first, store.read_event_page(genesis, limit=2, max_bytes=len(page_bytes)))
+            with self.assertRaises(ValidationError):
+                store.read_event_page(genesis, limit=2, max_bytes=len(page_bytes) - 1)
+            with self.assertRaises(ValidationError):
+                store.read_event_page(genesis, limit=33)
+
     def test_artifacts_are_content_addressed_and_head_writes_use_cas(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "bundle.sqlite3")
@@ -972,7 +1147,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
 
         fixture = Path(__file__).parent / "fixtures/context_bundle/serialization_jcs_v1.json"
         raw = fixture.read_bytes()
-        self.assertEqual("6e186b86c21d62dee7c50ea9fd26bbf3a2aabb4a880468afe1010dee4ce87404", hashlib.sha256(raw).hexdigest())
+        self.assertEqual("02b36516f47559bb72bcf9485311a709d7d87fc87f52fd1c91dee7b0ebdc1434", hashlib.sha256(raw).hexdigest())
         vectors = json.loads(raw)
         for vector in vectors["vectors"]:
             with self.subTest(vector=vector["name"]):
@@ -1004,7 +1179,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.contracts import validate_graph_bundle
 
         edge_fixture = Path(__file__).parent / "fixtures/context_bundle/graph_edges_v1.json"
-        self.assertEqual("d018b2ce5bbd7a5d08b61fea52659feceb4cf079b3c8578b3fe514b1aa342b10", hashlib.sha256(edge_fixture.read_bytes()).hexdigest())
+        self.assertEqual("e4eea79cc32f24821cce3f7fa3a46e247910dd3f0488fb6da8b7cb84c1b72618", hashlib.sha256(edge_fixture.read_bytes()).hexdigest())
         edge_vector = json.loads(edge_fixture.read_text())["vectors"][0]
         self.assertEqual(edge_vector["edge_sha256"], edge_sha256(GraphEdge(
             edge_vector["relation_schema_id"],
@@ -1037,7 +1212,10 @@ class ApprovedRepairContractTests(unittest.TestCase):
         self.assertEqual(64, len(graph_binding_sha256(records, edges)))
         self.assertEqual(graph_binding_sha256(records, edges), graph_binding_sha256(tuple(reversed(records)), tuple(reversed(edges))))
         canonical = validate_graph_bundle(records, edges, mode="canonical", target_inputs={"platform": "web"})
-        self.assertTrue(canonical.valid)
+        self.assertIn("source_authority_status", {finding.code for finding in canonical.findings})
+        self.assertFalse({"missing_edge", "extra_edge", "orphan_edge", "task_cycle"}.intersection(
+            finding.code for finding in canonical.findings
+        ))
         self.assertFalse(canonical.freeze_ready)
         cyclic_task = CanonicalRecord("TASK-CYCLE", 1, "task", 1, {"depends_on": ["TASK-CYCLE"]})
         cycle = validate_graph_bundle(
@@ -1186,6 +1364,36 @@ class ApprovedRepairContractTests(unittest.TestCase):
             with self.subTest(check=definition.id):
                 self.assertTrue(any(f.code == code and f.record_id == "AC-1" for f in result.findings))
 
+    def test_unknown_check_applicability_never_counts_as_planned_coverage(self):
+        from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, PlannedCoverage
+
+        definition = CheckDefinition.create(
+            id="UNKNOWN-CHECK", revision=1, check_type="unit", owner="TASK-1",
+            requirement_ids=("REQ-1",), criterion_ids=("AC-1",),
+            profile="context_acceptance_v1", applicability={"equals": {"unknown-target-key": "value"}},
+        )
+        result = validate_bundle(
+            _records(), target_inputs={"platform": "web"}, check_catalog=CheckCatalog((definition,)),
+            planned_coverage=(PlannedCoverage("AC-1", (definition.reference(),)),),
+        )
+        self.assertIn("unknown_check_applicability", {finding.code for finding in result.findings})
+        self.assertNotIn("UNKNOWN-CHECK", result.obligations.evidence_mappings.get("AC-1", ()))
+
+    def test_canonical_source_body_status_cannot_approve_source(self):
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+
+        for status in ("approved", "accepted"):
+            source = CanonicalRecord("SRC-1", 1, "source", 1, {
+                "authority": {"decision_status": status}, "locator": "spec.md#section",
+            })
+            requirement = CanonicalRecord("REQ-1", 1, "requirement", 1, {
+                "source_refs": ["SRC-1"], "title": "A requirement",
+            })
+            edge = GraphEdge("requirement.source_refs.v1", requirement.reference(), source.reference(), {})
+            result = validate_graph_bundle((source, requirement), (edge,), mode="canonical")
+            self.assertIn("source_authority_status", {finding.code for finding in result.findings})
+
     def test_planned_checks_freeze_one_manifest_before_execution_observations(self):
         from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, ObservedCheck, PlannedCoverage
 
@@ -1208,7 +1416,8 @@ class ApprovedRepairContractTests(unittest.TestCase):
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
             planned_coverage=planned, observed_evidence=observation, stage="execution",
         )
-        self.assertTrue(execution.valid, execution.findings)
+        self.assertIn("untrusted_check_observation", {finding.code for finding in execution.findings})
+        self.assertFalse(execution.valid)
         self.assertEqual(plan.obligations.digest, execution.obligations.digest)
         blocked = validate_bundle(
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
@@ -1231,8 +1440,10 @@ class ApprovedRepairContractTests(unittest.TestCase):
             records, target_inputs={"platform": "ios"}, check_catalog=CheckCatalog((definition,)),
             planned_coverage=(PlannedCoverage("AC-1", (definition.reference(),)),),
             observed_evidence=(ObservedCheck("BACKEND-1", 1, definition.content_sha256, "passed", "e" * 64),),
+            stage="execution",
         )
         self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in result.findings))
+        self.assertIn("untrusted_check_observation", {finding.code for finding in result.findings})
         self.assertEqual(("BACKEND-1",), result.obligations.evidence_mappings["AC-1"])
         conflicting = (
             ObservedCheck("BACKEND-1", 1, definition.content_sha256, "passed", "e" * 64),
@@ -1268,6 +1479,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         )
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             def __init__(self):
                 self.data = b"before"
                 self.valid_leases = set()
@@ -1314,6 +1534,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             def __init__(self): self.data = b"before"; self.valid_leases = set()
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
             def snapshot(self): return self.data
@@ -1345,6 +1574,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             def __init__(self): self.data = b"before"; self.valid_leases = set()
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
             def snapshot(self): return self.data
@@ -1374,6 +1612,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             leases = set()
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
@@ -1430,6 +1677,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
         class LeaseAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             release_calls = 0
             release_throws = True
@@ -1493,6 +1749,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
         class Adapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             calls = []
             def admitted_actor(self): return {"principal_id": "host:test", "issuer": "fixture"}
@@ -1530,6 +1795,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
         class ReleaseFailureAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             releases = 0
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
@@ -1577,6 +1851,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
             adapter = GitWorkingTreeCaptureAdapter(
                 root, ("owned.txt", "second.txt"),
                 lambda: {"principal_id": "host:fixture", "issuer": "host-test"},
+                exclusion_policy=_TestGitCapturePolicy(),
             )
             packet = {"packet_id": "actual-packet", "edit": "replace owned text"}
 
@@ -1764,6 +2039,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
             target.write_bytes(b"before")
 
             class FileAdapter(WorkspaceCaptureAdapter):
+
+                def admit_packet(self, packet):
+
+                    from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                    return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
                 def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
                 def snapshot(self): return target.read_bytes()
                 def acquire_edit_lease(self, operation_id):
@@ -1800,6 +2084,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             leases = set()
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
@@ -1824,8 +2117,9 @@ class ApprovedRepairContractTests(unittest.TestCase):
         store.release_capture_lease("capture-begun")
         with self.assertRaises(ConcurrentWriteError):
             store.set_capture_state("capture-begun", CaptureState.CALLBACK_RUNNING.value, None, {})
-        result = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
-        self.assertEqual("unknown_after_restart", result.status)
+        with self.assertRaises(ConcurrentWriteError):
+            reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
+        self.assertEqual(CaptureState.BEGUN, store.capture_operation("capture-begun").state)
         self.assertEqual([], calls)
 
     def test_capture_refuses_missing_or_lost_host_edit_lease(self):
@@ -1839,6 +2133,15 @@ class ApprovedRepairContractTests(unittest.TestCase):
             capture_logical_edit(store, NoLeaseAdapter(), packet=b"packet", edit=lambda: None, idempotency_key="no-lease", expected_parent_sha256=None)
 
         class InvalidAdmissionAdapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             def __init__(self, actor, lease="host-lease"):
                 self.actor, self.lease, self.data = actor, lease, b"before"
             def admitted_actor(self): return self.actor
@@ -2220,7 +2523,7 @@ class ContractsCompatibilityV2BoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "source.sqlite3")
             self.assertEqual(digest, store.put_artifact(content))
-            with self.assertRaises(ValidationError):
+            with self.assertRaises((ValidationError, DigestMismatchError)):
                 read_source_artifact(store, source)
 
     def test_source_reader_rejects_subclass_with_mismatched_raw_digest(self):
@@ -2274,7 +2577,7 @@ class ContractsCompatibilityV2BoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "derivative.sqlite3")
             self.assertEqual(digest, store.put_artifact(content))
-            with self.assertRaises(ValidationError):
+            with self.assertRaises((ValidationError, DigestMismatchError)):
                 read_normalized_derivative(store, derivative)
 
     def test_execution_reports_non_sequence_observations(self):
@@ -2620,7 +2923,8 @@ class ContractsCompatibilitySurvivorDraftTests(unittest.TestCase):
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
             planned_coverage=plan, observed_evidence=observed, stage="execution",
         )
-        self.assertTrue(execution.valid, execution.findings)
+        self.assertFalse(execution.valid)
+        self.assertIn("untrusted_check_observation", {finding.code for finding in execution.findings})
         self.assertEqual(planned.obligations.digest, execution.obligations.digest)
 
     def test_c12_current_observation_must_match_exact_pinned_definition(self):
@@ -3207,6 +3511,7 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             second.write_bytes(b"before second\n")
             adapter = GitWorkingTreeCaptureAdapter(
                 root, ("nested/inner/first.txt", "nested/inner/second.txt"), self._actor,
+                exclusion_policy=_TestGitCapturePolicy(),
             )
             store = BundleStore(root / "context.sqlite3")
 
@@ -3244,6 +3549,15 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
         from ub_execute.context_bundle.storage import BundleStore
 
         class Adapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             leases = set()
             def admitted_actor(self): return {"principal_id": "host:test", "issuer": "fixture"}
@@ -3278,6 +3592,15 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
         from ub_execute.context_bundle.storage import BundleStore
 
         class Adapter(WorkspaceCaptureAdapter):
+
+            def admit_packet(self, packet):
+
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+
+                return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
+
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
             data = b"before"
             calls = []
             def admitted_actor(self): return {"principal_id": "host:test", "issuer": "fixture"}
@@ -3359,3 +3682,126 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
                 self.assertFalse(adapter.acquired)
                 self.assertEqual(set(), adapter.leases)
                 self.assertIsNone(store.capture_operation("missing-" + missing))
+
+    def test_git_capture_exclusion_denial_creates_no_artifact_or_journal(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, capture_logical_edit
+
+        class DenySentinelPolicy(_TestGitCapturePolicy):
+            def __init__(self, sentinel): self.sentinel = sentinel
+            def admit_packet(self, packet): return self.sentinel.encode() not in packet
+            def admit_file(self, path, content): return self.sentinel.encode() not in content
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            file = root / "owned.txt"
+            file.write_bytes(b"clean")
+            store = BundleStore(root / "profile.sqlite3")
+            actor = lambda: {"principal_id": "operator", "issuer": "local-host"}
+            denied_packet_adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), actor, exclusion_policy=DenySentinelPolicy("PACKET_SECRET"),
+            )
+            with self.assertRaises(ValidationError):
+                capture_logical_edit(store, denied_packet_adapter, packet={"secret": "PACKET_SECRET"},
+                    edit=lambda: self.fail("packet denial must precede callback"),
+                    idempotency_key="denied-packet", expected_parent_sha256=None)
+            self.assertIsNone(store.capture_operation("denied-packet"))
+            denied_file_adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), actor, exclusion_policy=DenySentinelPolicy("FILE_SECRET"),
+            )
+            file.write_bytes(b"FILE_SECRET")
+            with self.assertRaises(ValidationError):
+                capture_logical_edit(store, denied_file_adapter, packet={"safe": True},
+                    edit=lambda: self.fail("file denial must precede callback"),
+                    idempotency_key="denied-file", expected_parent_sha256=None)
+            self.assertIsNone(store.capture_operation("denied-file"))
+            with sqlite3.connect(store.path) as db:
+                self.assertEqual(0, db.execute("SELECT count(*) FROM bundle_artifacts").fetchone()[0])
+            self.assertEqual([], store.events("workspace"))
+
+    def test_packet_mapping_and_bytes_share_raw_digest_and_retry_without_new_event(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter, capture_logical_edit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "owned.txt").write_bytes(b"before")
+            store = BundleStore(root / "profile.sqlite3")
+            adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), lambda: {"principal_id": "operator", "issuer": "local-host"},
+                exclusion_policy=_TestGitCapturePolicy(),
+            )
+            packet = {"id": "packet-raw", "change": "one edit"}
+            packet_bytes = canonical_json(packet)
+            first = capture_logical_edit(store, adapter, packet=packet,
+                edit=lambda: (root / "owned.txt").write_bytes(b"after"),
+                idempotency_key="packet-raw", expected_parent_sha256=None)
+            self.assertEqual(sha256_bytes(packet_bytes), first.packet_artifact_sha256)
+            self.assertEqual(packet_bytes, store.read_artifact(first.packet_artifact_sha256))
+            count = len(store.events("workspace"))
+            retry = capture_logical_edit(store, adapter, packet=packet_bytes,
+                edit=lambda: self.fail("exact retry cannot replay the edit"),
+                idempotency_key="packet-raw", expected_parent_sha256=None)
+            self.assertEqual(first.committed_event_sha256, retry.committed_event_sha256)
+            self.assertEqual(count, len(store.events("workspace")))
+
+    def test_git_capture_reconciles_after_real_process_exit_with_locked_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            child = '''
+import sys
+from pathlib import Path
+from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, capture_logical_edit
+from ub_execute.context_bundle.storage import BundleStore
+class Policy:
+    def identity(self): return CapturePolicyIdentity("fixture", "v1", "c"*64)
+    def admit_paths(self, paths): return True
+    def admit_packet(self, packet): return True
+    def admit_file(self, path, content): return True
+root, database = Path(sys.argv[1]), Path(sys.argv[2])
+adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), lambda:{"principal_id":"operator","issuer":"local"}, exclusion_policy=Policy())
+store = BundleStore(database)
+def edit():
+    (root / "owned.txt").write_bytes(b"after partial edit")
+    raise KeyboardInterrupt()
+try:
+    capture_logical_edit(store, adapter, packet=b"packet", edit=edit, idempotency_key="subprocess-crash", expected_parent_sha256=None)
+except KeyboardInterrupt:
+    pass
+'''
+            source_path = Path(__file__).resolve().parents[1] / "src"
+            environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(source_path), os.environ["UB_P0_CONTEXT_DEPS"]))}
+            subprocess.run([sys.executable, "-B", "-c", child, str(root), str(database)], check=True, env=environment)
+            recovery = '''
+import json, sys
+from pathlib import Path
+from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+from ub_execute.context_bundle.storage import BundleStore
+class Policy:
+    def identity(self): return CapturePolicyIdentity("fixture", "v1", "c"*64)
+    def admit_paths(self, paths): return True
+    def admit_packet(self, packet): return True
+    def admit_file(self, path, content): return True
+root, database = Path(sys.argv[1]), Path(sys.argv[2])
+adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), lambda:{"principal_id":"operator","issuer":"local"}, exclusion_policy=Policy())
+store = BundleStore(database)
+result = reconcile_capture(store, adapter, idempotency_key="subprocess-crash")
+again = reconcile_capture(store, adapter, idempotency_key="subprocess-crash")
+operation = store.capture_operation("subprocess-crash")
+print(json.dumps({"status":result.status,"again":again.status,"state":operation.state.value,"events":len(store.events("workspace")),"observations":len(store.capture_observations("subprocess-crash")),"after":store.read_artifact(operation.after_artifact_sha256).decode()}))
+'''
+            result = subprocess.run([sys.executable, "-B", "-c", recovery, str(root), str(database)],
+                                    check=True, capture_output=True, text=True, env=environment)
+            outcome = json.loads(result.stdout)
+            self.assertEqual("unknown_after_restart", outcome["status"])
+            self.assertEqual("already_recorded", outcome["again"])
+            self.assertEqual("reconciled", outcome["state"])
+            self.assertEqual(1, outcome["events"])
+            self.assertEqual(1, outcome["observations"])
+            self.assertEqual("after partial edit", outcome["after"])

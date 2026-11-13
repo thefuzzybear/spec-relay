@@ -7,7 +7,10 @@ from .authority import (
     AuthorityGrant, AuthorityTarget, AuthorityTransitionResult,
     AuthorityVerifier, CurrentAdmission, StateWrite, VerifiedAuthorityEvidence, VerifiedPrincipal,
 )
-from .capture import CaptureJournal, CaptureRequest, CaptureState, GitWorkingTreeCaptureAdapter, capture_logical_edit, reconcile_capture
+from .capture import (
+    CaptureExclusionPolicy, CaptureJournal, CapturePolicyIdentity, CaptureRequest,
+    CaptureState, GitWorkingTreeCaptureAdapter, capture_logical_edit, reconcile_capture,
+)
 from .contracts import (
     CONTEXT_BUNDLE_CONTRACT,
     ArtifactReference,
@@ -32,10 +35,12 @@ from .contracts import (
 )
 from .identity import (
     BundleIdentity, CanonicalRecord, GraphEdge, RecordRef, SERIALIZATION_PROFILE,
-    canonical_json, canonical_record_sha256, edge_sha256, frozen_bundle_sha256,
+    ClassificationContext, RawSourceIdentity, IDENTITY_VERSION, PRODUCT_VALUE_DOMAIN,
+    canonical_json, canonical_record_sha256, context_identity_sha256, verify_context_identity_envelope,
+    edge_sha256, frozen_bundle_sha256,
     graph_binding_sha256, classification_target_sha256_for, parse_json_strict, review_content_sha256,
 )
-from .storage import BundleEvent, BundleHead, BundleStore
+from .storage import BundleEvent, BundleHead, BundleStore, EventCursor, VerifiedEventPage
 
 __all__ = [
     "AuthorityGrant",
@@ -47,6 +52,8 @@ __all__ = [
     "StateWrite",
     "VerifiedPrincipal",
     "CaptureJournal",
+    "CaptureExclusionPolicy",
+    "CapturePolicyIdentity",
     "CaptureRequest",
     "CaptureState",
     "GitWorkingTreeCaptureAdapter",
@@ -57,6 +64,8 @@ __all__ = [
     "BundleHead",
     "BundleEvent",
     "BundleStore",
+    "EventCursor",
+    "VerifiedEventPage",
     "BundleValidation",
     "CanonicalRecord",
     "ClassificationProof",
@@ -66,6 +75,10 @@ __all__ = [
     "ContextBundleContract",
     "ContextOperation",
     "GraphEdge",
+    "ClassificationContext",
+    "RawSourceIdentity",
+    "IDENTITY_VERSION",
+    "PRODUCT_VALUE_DOMAIN",
     "NormalizedSourceDerivative",
     "ObservedCheck",
     "ObligationManifest",
@@ -76,6 +89,8 @@ __all__ = [
     "VerifiedAuthorityIndex",
     "frozen_bundle_sha256",
     "canonical_json",
+    "context_identity_sha256",
+    "verify_context_identity_envelope",
     "canonical_record_sha256",
     "edge_sha256",
     "graph_binding_sha256",

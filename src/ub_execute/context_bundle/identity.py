@@ -12,8 +12,9 @@ from typing import Any, Mapping, Sequence
 from .errors import ValidationError
 
 
-IDENTITY_VERSION = 2
+IDENTITY_VERSION = 3
 SERIALIZATION_PROFILE = "spec-relay-jcs-v1"
+PRODUCT_VALUE_DOMAIN = "spec-relay-safe-number-v3"
 MAX_JSON_BYTES = 1_048_576
 MAX_CAPTURE_JSON_BYTES = 10 * 1024 * 1024
 MAX_JSON_DEPTH = 64
@@ -26,6 +27,15 @@ _ENVELOPE_ONLY_FIELDS = frozenset({
     "report_set_sha256", "review_content_sha256", "review_reports",
 })
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CONTEXT_IDENTITY_PURPOSES = frozenset({
+    "record", "edge", "graph", "review_content", "frozen_bundle",
+    "classification_target", "draft_record", "obligation_manifest",
+    "classification_proof", "authority_index", "check_definition",
+    "check_catalog", "authority_operation", "authority_transition_request",
+    "authority_grant", "authority_target", "event", "event_request",
+    "capture_request", "capture_observation", "actor_provenance",
+    "target_snapshot",
+})
 
 
 @dataclass(frozen=True)
@@ -111,6 +121,65 @@ class GraphEdge:
         object.__setattr__(self, "edge_sha256", edge_sha256(self))
 
 
+@dataclass(frozen=True)
+class RawSourceIdentity:
+    """Bind one source record revision to its raw artifact bytes."""
+
+    source_ref: RecordRef
+    raw_sha256: str
+    media_type: str
+    byte_length: int
+
+    def __post_init__(self):
+        if (not isinstance(self.source_ref, RecordRef) or not _is_full_sha256(self.raw_sha256)
+                or not isinstance(self.media_type, str) or not self.media_type.strip()
+                or type(self.byte_length) is not int or self.byte_length < 0):
+            raise ValidationError("Raw source identities need a pinned record and complete immutable artifact reference.")
+
+
+@dataclass(frozen=True)
+class ClassificationContext:
+    """Exact non-circular inputs for one preparatory classification review."""
+
+    raw_source_artifacts: tuple[RawSourceIdentity, ...]
+    target_snapshot_sha256: str
+    check_catalog_sha256: str
+    proposed_changes: Mapping[str, Any]
+    preparatory_parent_revision: int
+    preparatory_state_head_sha256: str | None
+
+    def __post_init__(self):
+        if not isinstance(self.raw_source_artifacts, tuple) or not all(
+            isinstance(item, RawSourceIdentity) for item in self.raw_source_artifacts
+        ):
+            raise ValidationError("Classification context needs typed raw source artifact identities.")
+        if not _is_full_sha256(self.target_snapshot_sha256) or not _is_full_sha256(self.check_catalog_sha256):
+            raise ValidationError("Classification context needs exact target and catalog SHAs.")
+        if type(self.preparatory_parent_revision) is not int or self.preparatory_parent_revision < 0:
+            raise ValidationError("Classification context needs a non-negative preparatory parent revision.")
+        if self.preparatory_state_head_sha256 is not None and not _is_full_sha256(self.preparatory_state_head_sha256):
+            raise ValidationError("Classification context head must be null or a full SHA-256 digest.")
+        changes = freeze_json(self.proposed_changes)
+        if not isinstance(changes, Mapping):
+            raise ValidationError("Classification proposed changes must be an immutable object.")
+        object.__setattr__(self, "raw_source_artifacts", tuple(self.raw_source_artifacts))
+        object.__setattr__(self, "proposed_changes", changes)
+
+    def to_mapping(self):
+        return {
+            "raw_source_artifacts": [
+                {"source_ref": item.source_ref.to_mapping(), "raw_sha256": item.raw_sha256,
+                 "media_type": item.media_type, "byte_length": item.byte_length}
+                for item in self.raw_source_artifacts
+            ],
+            "target_snapshot_sha256": self.target_snapshot_sha256,
+            "check_catalog_sha256": self.check_catalog_sha256,
+            "proposed_changes": json_value(self.proposed_changes),
+            "preparatory_parent_revision": self.preparatory_parent_revision,
+            "preparatory_state_head_sha256": self.preparatory_state_head_sha256,
+        }
+
+
 def canonical_json(value: Any) -> bytes:
     """Serialize the accepted JSON subset with RFC 8785 JCS."""
     return _canonical_json_with_limit(value, MAX_JSON_BYTES)
@@ -181,6 +250,40 @@ def sha256_json(value: Any) -> str:
     return sha256_bytes(canonical_json(value))
 
 
+def context_identity_sha256(purpose: str, payload: Any) -> str:
+    """Hash one closed semantic identity under the current context profile."""
+    if not isinstance(purpose, str) or purpose not in _CONTEXT_IDENTITY_PURPOSES:
+        raise ValidationError("Context identity purpose is not supported.")
+    envelope = {
+        "identity_version": IDENTITY_VERSION,
+        "serialization_profile": SERIALIZATION_PROFILE,
+        "product_value_domain": PRODUCT_VALUE_DOMAIN,
+        "purpose": purpose,
+        "payload": payload,
+    }
+    tag = f"spec-relay/context-identity/{purpose}/v{IDENTITY_VERSION}".encode("ascii")
+    return sha256_bytes(tag + b"\0" + canonical_json(envelope))
+
+
+def verify_context_identity_envelope(value: Mapping[str, Any], purpose: str) -> str:
+    """Return the current expected digest; reject historical or split profiles."""
+    fields = {"identity_version", "serialization_profile", "product_value_domain", "purpose", "payload"}
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ValidationError("Context identity envelopes must use the closed versioned schema.")
+    if (value["identity_version"] != IDENTITY_VERSION
+            or value["serialization_profile"] != SERIALIZATION_PROFILE
+            or value["product_value_domain"] != PRODUCT_VALUE_DOMAIN
+            or value["purpose"] != purpose):
+        raise ValidationError("The context identity profile is not current.")
+    return context_identity_sha256(purpose, value["payload"])
+
+
+def target_snapshot_sha256(target: Mapping[str, Any]) -> str:
+    if not isinstance(target, Mapping):
+        raise ValidationError("Target snapshots must be immutable JSON objects.")
+    return context_identity_sha256("target_snapshot", {"target": target})
+
+
 def review_content_sha256(payload: Mapping[str, Any]) -> str:
     """Hash a review payload that contains no envelope-only attachment fields."""
     if not isinstance(payload, Mapping):
@@ -188,11 +291,7 @@ def review_content_sha256(payload: Mapping[str, Any]) -> str:
     attached = _ENVELOPE_ONLY_FIELDS.intersection(payload)
     if attached:
         raise ValidationError("Review content cannot contain report, approval, or freeze-envelope attachments.")
-    return _domain_sha256("spec-relay/review/v2", {
-        "identity_version": IDENTITY_VERSION,
-        "serialization_profile": SERIALIZATION_PROFILE,
-        "review_content": payload,
-    })
+    return context_identity_sha256("review_content", {"review_content": payload})
 
 
 def frozen_bundle_sha256(
@@ -209,15 +308,13 @@ def frozen_bundle_sha256(
     if metadata is not None and not isinstance(metadata, Mapping):
         raise ValidationError("Bundle metadata must be an object.")
     envelope = {
-        "identity_version": IDENTITY_VERSION,
-        "serialization_profile": SERIALIZATION_PROFILE,
         "review_content_sha256": review_content_sha,
         "report_set_sha256": report_set_sha,
         "approval_sha256": approval_sha,
         "policy_sha256": policy_sha,
         "metadata": {} if metadata is None else dict(metadata),
     }
-    return _domain_sha256("spec-relay/frozen-bundle/v2", envelope)
+    return context_identity_sha256("frozen_bundle", envelope)
 
 
 def bundle_identity(
@@ -248,27 +345,25 @@ def canonical_record_sha256(record: CanonicalRecord | Mapping[str, Any]) -> str:
     if {"id", "revision", "kind", "schema_version", "content_digest"}.intersection(body):
         raise ValidationError("Canonical record identity fields belong in the outer record envelope.")
     envelope = {
-        "identity_version": "spec-relay-record-v1",
-        "serialization_profile": SERIALIZATION_PROFILE,
         "id": record_id,
         "revision": revision,
         "kind": kind,
         "schema_version": schema_version,
         "body": body,
     }
-    return _domain_sha256("spec-relay/record/v1", envelope)
+    return context_identity_sha256("record", envelope)
 
 
 def edge_sha256(edge: GraphEdge | Mapping[str, Any]) -> str:
     """Hash all exact edge endpoints and typed edge properties."""
     if not isinstance(edge, GraphEdge):
         raise ValidationError("Graph edge identity requires an immutable typed edge.")
-    return _domain_sha256("spec-relay/edge/v1", _edge_envelope(edge))
+    return context_identity_sha256("edge", _edge_envelope(edge))
 
 
 def _edge_envelope(edge):
     return {
-        "identity_version": "spec-relay-edge-v1",
+        "identity_version": "spec-relay-edge-v3",
         "serialization_profile": SERIALIZATION_PROFILE,
         "relation_schema_id": edge.relation_schema_id,
         "source": edge.source.to_mapping(),
@@ -282,12 +377,12 @@ def graph_binding_sha256(records: Sequence[CanonicalRecord], edges: Sequence[Gra
     records_sorted = _sorted_graph_records(records)
     edges_sorted = _sorted_graph_edges(edges)
     body = {
-        "identity_version": "spec-relay-graph-v1",
+        "identity_version": "spec-relay-graph-v3",
         "serialization_profile": SERIALIZATION_PROFILE,
         "records": [ref.to_mapping() for ref in records_sorted],
         "edges": [edge.edge_sha256 for edge in edges_sorted],
     }
-    return _domain_sha256("spec-relay/graph/v1", body)
+    return context_identity_sha256("graph", body)
 
 
 def _sorted_graph_records(records):
@@ -317,26 +412,34 @@ def _sorted_graph_edges(edges):
 def classification_target_sha256_for(
     record_ref: RecordRef, source_record_refs: Sequence[RecordRef],
     graph_digest: str, policy_digest: str, prior_manifest_digest: str | None,
+    context: ClassificationContext | None = None,
 ) -> str:
     """Build a non-circular preimage for a preparatory classification review."""
     if not isinstance(record_ref, RecordRef):
         raise ValidationError("Classification targets need an immutable pinned record reference.")
+    if not isinstance(context, ClassificationContext):
+        raise ValidationError("Classification targets need complete typed preparatory context.")
     target = record_ref.to_mapping()
     sources = _sorted_source_references(source_record_refs)
+    raw_sources = tuple(sorted(context.raw_source_artifacts, key=lambda item: _ref_sort_key(item.source_ref)))
+    expected_raw_refs = sources
+    if record_ref.kind == "source":
+        expected_raw_refs = tuple(sorted((*sources, record_ref), key=_ref_sort_key))
+    if tuple(item.source_ref for item in raw_sources) != expected_raw_refs:
+        raise ValidationError("Classification raw source identities must match every exact source reference.")
     if not _is_full_sha256(graph_digest) or not _is_full_sha256(policy_digest):
         raise ValidationError("Classification targets need graph and policy SHA-256 identities.")
     if prior_manifest_digest is not None and not _is_full_sha256(prior_manifest_digest):
         raise ValidationError("A prior classification manifest must be a full SHA-256 digest or null.")
     envelope = {
-        "identity_version": "spec-relay-classification-target-v1",
-        "serialization_profile": SERIALIZATION_PROFILE,
         "record_ref": target,
         "source_record_refs": [reference.to_mapping() for reference in sources],
         "graph_binding_sha256": graph_digest,
         "policy_sha256": policy_digest,
         "prior_manifest_sha256": prior_manifest_digest,
+        "context": context.to_mapping(),
     }
-    return _domain_sha256("spec-relay/classification-target/v1", envelope)
+    return context_identity_sha256("classification_target", envelope)
 
 
 def _sorted_source_references(values):
@@ -406,6 +509,11 @@ def _json_number_size(value):
         return 1
     if not math.isfinite(value):
         raise ValidationError("JSON numbers must be finite.")
+    # ECMAScript/JCS uses decimal integer notation for integral binary64 values
+    # from 1e-6 through values below 1e21. Reject unsafe integer tokens here
+    # without invoking the serializer once per scalar in large input trees.
+    if value.is_integer() and MAX_SAFE_INTEGER < abs(value) < 1e21:
+        raise ValidationError("JCS integer-form numbers must fit the interoperable safe-integer range.")
     return 1
 
 

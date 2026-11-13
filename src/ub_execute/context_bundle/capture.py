@@ -15,7 +15,8 @@ import uuid
 from .errors import ConcurrentWriteError, ValidationError
 from .identity import (
     MAX_CAPTURE_JSON_BYTES, SERIALIZATION_PROFILE, _canonical_json_with_limit,
-    _parse_json_strict_with_limit, canonical_json, freeze_json, json_value, sha256_bytes, sha256_json,
+    _parse_json_strict_with_limit, canonical_json, context_identity_sha256,
+    freeze_json, json_value, sha256_bytes,
 )
 
 
@@ -30,6 +31,10 @@ class CaptureState(StrEnum):
     RECONCILED = "reconciled"
 
 
+class CapturePolicyDenied(ValidationError):
+    """A fixed-category rejection that does not expose denied content."""
+
+
 class WorkspaceCaptureAdapter(Protocol):
     """Host-composed capture adapter; actor labels are not identity proof."""
 
@@ -39,6 +44,24 @@ class WorkspaceCaptureAdapter(Protocol):
     def edit_lease_valid(self, lease_id: str) -> bool: ...
     def release_edit_lease(self, lease_id: str) -> None: ...
     def patch_bytes(self, before: bytes, after: bytes) -> bytes | None: ...
+
+
+@dataclass(frozen=True)
+class CapturePolicyIdentity:
+    policy_id: str
+    version: str
+    policy_sha256: str
+
+    def __post_init__(self):
+        if not all(isinstance(value, str) and value.strip() for value in (self.policy_id, self.version)) or not _is_digest(self.policy_sha256):
+            raise ValidationError("Capture policy identity needs a version and full SHA-256 digest.")
+
+
+class CaptureExclusionPolicy(Protocol):
+    def identity(self) -> CapturePolicyIdentity: ...
+    def admit_paths(self, requested: tuple[str, ...]) -> bool: ...
+    def admit_packet(self, packet: bytes) -> bool: ...
+    def admit_file(self, path: str, content: bytes) -> bool: ...
 
 
 class GitWorkingTreeCaptureAdapter:
@@ -55,7 +78,7 @@ class GitWorkingTreeCaptureAdapter:
     MAX_SNAPSHOT_BYTES = MAX_CAPTURE_JSON_BYTES
     MAX_FILE_CONTENT_BYTES = 6 * 1024 * 1024
 
-    def __init__(self, repo_root: str | Path, selected_paths, actor_provider: Callable[[], Mapping[str, Any]]):
+    def __init__(self, repo_root: str | Path, selected_paths, actor_provider: Callable[[], Mapping[str, Any]], *, exclusion_policy: CaptureExclusionPolicy | None = None):
         self.root = Path(repo_root).resolve()
         if not self.root.is_dir():
             raise ValidationError("Git capture requires an existing working tree.")
@@ -63,17 +86,25 @@ class GitWorkingTreeCaptureAdapter:
         if not callable(actor_provider):
             raise ValidationError("Git capture needs a host-composed actor provider.")
         self._actor_provider = actor_provider
+        self._exclusion_policy = exclusion_policy
         git_dir = _git_path(self.root, "--git-dir")
         self._lock_path = (self.root / git_dir).resolve() if not Path(git_dir).is_absolute() else Path(git_dir).resolve()
         self._lock_path = self._lock_path / "spec-relay-capture.lock"
         self._leases = {}
 
     def snapshot(self) -> bytes:
+        policy = self._capture_policy(required=False)
+        if policy is not None and policy.admit_paths(self.paths) is not True:
+            raise CapturePolicyDenied("The host capture policy denied the selected path inventory.")
         files = []
         total_bytes = 0
         for relative in self.paths:
             remaining = self.MAX_FILE_CONTENT_BYTES - total_bytes
             entry, file_bytes = _snapshot_file(self.root, relative, remaining)
+            if entry["exists"] and policy is not None:
+                content = base64.b64decode(entry["content_base64"], validate=True)
+                if policy.admit_file(relative, content) is not True:
+                    raise CapturePolicyDenied("The host capture policy denied a selected file.")
             total_bytes += file_bytes
             files.append(entry)
         manifest = {
@@ -85,33 +116,89 @@ class GitWorkingTreeCaptureAdapter:
         encoded = _canonical_json_with_limit(manifest, self.MAX_SNAPSHOT_BYTES)
         return encoded
 
+    def _capture_policy(self, *, required):
+        policy = self._exclusion_policy
+        if policy is None:
+            if required:
+                raise ValidationError("Git capture requires a host-composed exclusion policy.")
+            return None
+        if not all(callable(getattr(policy, name, None)) for name in ("identity", "admit_paths", "admit_packet", "admit_file")):
+            raise ValidationError("The host capture exclusion policy is incomplete.")
+        identity = policy.identity()
+        if not isinstance(identity, CapturePolicyIdentity):
+            raise ValidationError("The capture policy identity must be a trusted typed value.")
+        return policy
+
+    def admit_packet(self, packet: bytes):
+        policy = self._capture_policy(required=True)
+        if policy.admit_paths(self.paths) is not True or policy.admit_packet(packet) is not True:
+            raise CapturePolicyDenied("The host capture policy denied the request.")
+        return policy.identity()
+
     def admitted_actor(self) -> Mapping[str, Any]:
         return self._actor_provider()
 
     def acquire_edit_lease(self, operation_id: str) -> str:
         if not isinstance(operation_id, str) or not operation_id.strip():
             raise ConcurrentWriteError("A Git capture lease needs an operation ID.")
-        handle = self._lock_path.open("a+b")
+        flags = os.O_CREAT | os.O_RDWR | _required_open_flag("O_NOFOLLOW")
         try:
+            descriptor = os.open(self._lock_path, flags, 0o600)
+            handle = os.fdopen(descriptor, "r+b")
+        except OSError as exc:
+            raise ConcurrentWriteError("The Git capture lock path is unavailable or unsafe.") from exc
+        try:
+            opened = os.fstat(handle.fileno())
+            current = os.lstat(self._lock_path)
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = os.lstat(self._lock_path)
+            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
         except OSError as exc:
             handle.close()
             raise ConcurrentWriteError("Another local capture owns the Git working tree.") from exc
-        lease_id = uuid.uuid4().hex
-        self._leases[lease_id] = handle
+        except BaseException:
+            handle.close()
+            raise
+        lease_id = f"{uuid.uuid4().hex}:{opened.st_dev}:{opened.st_ino}"
+        self._leases[lease_id] = (handle, opened.st_dev, opened.st_ino)
         return lease_id
 
     def edit_lease_valid(self, lease_id: str) -> bool:
-        handle = self._leases.get(lease_id)
-        return handle is not None and not handle.closed
+        current = self._leases.get(lease_id)
+        if current is None:
+            return False
+        handle, device, inode = current
+        if handle.closed:
+            return False
+        try:
+            opened, named = os.fstat(handle.fileno()), os.lstat(self._lock_path)
+        except OSError:
+            return False
+        return (opened.st_dev, opened.st_ino) == (device, inode) == (named.st_dev, named.st_ino)
 
     def release_edit_lease(self, lease_id: str) -> bool:
-        handle = self._leases.pop(lease_id, None)
-        if handle is None:
+        current = self._leases.pop(lease_id, None)
+        if current is None:
             return False
+        handle, _, _ = current
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         handle.close()
         return True
+
+    def lease_resource_matches(self, old_lease_id: str, recovery_lease_id: str) -> bool:
+        try:
+            old_device, old_inode = map(int, old_lease_id.rsplit(":", 2)[1:])
+            new_device, new_inode = map(int, recovery_lease_id.rsplit(":", 2)[1:])
+        except (ValueError, IndexError):
+            return False
+        try:
+            current = os.lstat(self._lock_path)
+        except OSError:
+            return False
+        return (old_device, old_inode) == (new_device, new_inode) == (current.st_dev, current.st_ino)
 
     def patch_bytes(self, before: bytes, after: bytes) -> bytes | None:
         before_manifest = _parse_snapshot(before, self.paths)
@@ -384,14 +471,20 @@ class CaptureRequest:
     actor: Mapping[str, Any]
     packet_sha256: str
     parent_sha256: str | None
+    policy_identity: CapturePolicyIdentity | None = None
 
     def __post_init__(self):
         _validate_capture_request(self)
+        if not isinstance(self.policy_identity, CapturePolicyIdentity):
+            raise ValidationError("Capture requests need a host-composed policy identity.")
         actor = freeze_json(self.actor)
         object.__setattr__(self, "actor", actor)
 
     def as_mapping(self):
-        return {"key": self.key, "actor": _plain(self.actor), "packet_sha256": self.packet_sha256, "parent_sha256": self.parent_sha256}
+        return {"identity_version": 3, "key": self.key, "actor": _plain(self.actor),
+                "actor_provenance_sha256": context_identity_sha256("actor_provenance", _plain(self.actor)),
+                "packet_sha256": self.packet_sha256, "parent_sha256": self.parent_sha256,
+                "capture_policy": self.policy_identity.__dict__}
 
 
 def capture_logical_edit(
@@ -399,50 +492,106 @@ def capture_logical_edit(
     edit: Callable[[], Any], idempotency_key: str, expected_parent_sha256: str | None,
 ) -> CaptureJournal:
     """Journal before/callback/after; unknown or failed outcomes never complete."""
-    request = _capture_request(_admitted_actor(adapter), packet, idempotency_key, expected_parent_sha256)
+    packet_bytes = packet if isinstance(packet, bytes) else canonical_json(packet)
+    policy_identity = _admit_packet(adapter, packet_bytes)
+    request = _capture_request(_admitted_actor(adapter), packet_bytes, idempotency_key, expected_parent_sha256, policy_identity)
     prior = store.capture_operation(idempotency_key)
     if prior is not None:
         return _retry_capture(prior, request)
     host_lease = _acquire_host_lease(adapter, idempotency_key)
     try:
-        _prepare_capture(store, adapter, request, packet, expected_parent_sha256, host_lease)
+        _prepare_capture(store, adapter, request, packet_bytes, expected_parent_sha256, host_lease, policy_identity)
     except BaseException:
-        if _release_host_lease(adapter, host_lease):
-            store.release_capture_lease(idempotency_key)
+        released = _release_host_lease(adapter, host_lease)
+        journal = store.capture_operation(idempotency_key)
+        same_resource = getattr(adapter, "lease_resource_matches", None)
+        if (released and journal is not None and journal.state == CaptureState.INCOMPLETE
+                and (not callable(same_resource) or same_resource(host_lease, host_lease) is True)):
+            store.finish_capture_failure_cleanup(idempotency_key)
         raise
-    _execute_capture_edit(store, adapter, idempotency_key, edit, host_lease)
-    return _publish_capture_result(store, adapter, idempotency_key, expected_parent_sha256, host_lease)
+    _execute_capture_edit(store, adapter, idempotency_key, edit, host_lease, policy_identity)
+    return _publish_capture_result(store, adapter, idempotency_key, expected_parent_sha256, host_lease, policy_identity)
 
 
-def _prepare_capture(store, adapter, request, packet, expected_parent_sha256, host_lease):
+def _prepare_capture(store, adapter, request, packet, expected_parent_sha256, host_lease, policy_identity):
     before = _snapshot(adapter)
     before_sha = store.put_artifact(before, "application/octet-stream")
     packet_sha = store.put_artifact(packet, "application/vnd.spec-relay.packet+json")
     mapping = request.as_mapping()
     store.begin_capture(request.key, mapping, before_sha, packet_sha, expected_parent_sha256, host_lease, mapping["actor"])
     if not _host_lease_valid(adapter, host_lease):
-        store.set_capture_state(request.key, CaptureState.INCOMPLETE.value, before_sha,
-                                _outcome_summary("lease_lost", before_sha))
+        store.observe_capture(
+            request.key, expected_state=CaptureState.BEGUN.value,
+            next_state=CaptureState.INCOMPLETE.value, after_sha=before_sha,
+            category="lease_lost", policy_identity=policy_identity.__dict__,
+        )
         raise ConcurrentWriteError("The host workspace lease was lost before the edit began.")
     store.set_capture_state(request.key, CaptureState.CALLBACK_RUNNING.value, None, {})
 
 
-def _execute_capture_edit(store, adapter, key, edit, host_lease):
+def _execute_capture_edit(store, adapter, key, edit, host_lease, policy_identity):
     try:
         edit()
     except BaseException as callback_error:
         if not isinstance(callback_error, (KeyboardInterrupt, SystemExit)):
-            after_sha = _record_observed_after(store, adapter, key)
-            store.set_capture_state(
-                key, CaptureState.INCOMPLETE.value, after_sha,
-                _outcome_summary("callback_error", after_sha),
+            journal = store.capture_operation(key)
+            before = store.read_artifact(journal.before_artifact_sha256)
+            if not _host_lease_valid(adapter, host_lease):
+                store.observe_capture(
+                    key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+                    next_state=CaptureState.INCOMPLETE.value, after_sha=None,
+                    category="lease_lost", policy_identity=policy_identity.__dict__,
+                )
+                _release_capture_resources(store, adapter, key, host_lease)
+                raise
+            try:
+                after = _snapshot(adapter)
+            except CapturePolicyDenied:
+                store.observe_capture(
+                    key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+                    next_state=CaptureState.INCOMPLETE.value, after_sha=None,
+                    category="observation_blocked_by_policy", policy_identity=policy_identity.__dict__,
+                )
+                _release_capture_resources(store, adapter, key, host_lease)
+                raise
+            except BaseException:
+                _release_host_lease(adapter, host_lease)
+                raise
+            after_sha = store.put_artifact(after, "application/octet-stream")
+            patch_sha, _ = _store_observed_patch(store, adapter, before, after)
+            store.observe_capture(
+                key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+                next_state=CaptureState.INCOMPLETE.value, after_sha=after_sha,
+                category="callback_error", patch_sha=patch_sha,
+                patch_unavailable=_patch_unavailable(adapter),
+                policy_identity=policy_identity.__dict__,
             )
             _release_capture_resources(store, adapter, key, host_lease)
         raise
 
 
-def _publish_capture_result(store, adapter, key, expected_parent_sha256, host_lease):
-    after_bytes = _snapshot(adapter)
+def _publish_capture_result(store, adapter, key, expected_parent_sha256, host_lease, policy_identity):
+    if not _host_lease_valid(adapter, host_lease):
+        store.observe_capture(
+            key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+            next_state=CaptureState.INCOMPLETE.value, after_sha=None,
+            category="lease_lost", policy_identity=policy_identity.__dict__,
+        )
+        _release_capture_resources(store, adapter, key, host_lease)
+        raise ConcurrentWriteError("The host workspace lease was lost before the after-snapshot.")
+    try:
+        after_bytes = _snapshot(adapter)
+    except CapturePolicyDenied:
+        store.observe_capture(
+            key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+            next_state=CaptureState.INCOMPLETE.value, after_sha=None,
+            category="observation_blocked_by_policy", policy_identity=policy_identity.__dict__,
+        )
+        _release_capture_resources(store, adapter, key, host_lease)
+        raise
+    except BaseException:
+        _release_host_lease(adapter, host_lease)
+        raise
     after_sha = store.put_artifact(after_bytes, "application/octet-stream")
     before_sha = store.capture_operation(key).before_artifact_sha256
     patch_sha, patch_artifact_sha = _store_observed_patch(
@@ -452,25 +601,46 @@ def _publish_capture_result(store, adapter, key, expected_parent_sha256, host_le
     store.set_capture_state(key, CaptureState.OUTCOME_OBSERVED.value, after_sha, outcome)
     try:
         if not _host_lease_valid(adapter, host_lease):
-            store.set_capture_state(key, CaptureState.INCOMPLETE.value, after_sha,
-                                    _outcome_summary("lease_lost", after_sha))
+            store.observe_capture(
+                key, expected_state=CaptureState.OUTCOME_OBSERVED.value,
+                next_state=CaptureState.INCOMPLETE.value, after_sha=after_sha,
+                category="lease_lost", patch_sha=patch_sha,
+                patch_unavailable=_patch_unavailable(adapter),
+                policy_identity=policy_identity.__dict__,
+            )
             raise ConcurrentWriteError("The host workspace lease was lost during the edit.")
         _check_workspace_parent(store, expected_parent_sha256)
         store.commit_capture(key, after_sha, outcome)
     except ConcurrentWriteError:
         if store.capture_operation(key).state == CaptureState.OUTCOME_OBSERVED:
-            store.set_capture_state(key, CaptureState.INCOMPLETE.value, after_sha,
-                                    _outcome_summary("capture_conflict", after_sha))
+            store.observe_capture(
+                key, expected_state=CaptureState.OUTCOME_OBSERVED.value,
+                next_state=CaptureState.INCOMPLETE.value, after_sha=after_sha,
+                category="capture_conflict", patch_sha=patch_sha,
+                patch_unavailable=_patch_unavailable(adapter),
+                policy_identity=policy_identity.__dict__,
+            )
         _release_capture_resources(store, adapter, key, host_lease)
         raise
-    if _release_host_lease(adapter, host_lease):
+    except BaseException:
+        _release_host_lease(adapter, host_lease)
+        raise
+    if (_release_host_lease(adapter, host_lease)
+            and _same_capture_lock_resource(adapter, host_lease)):
         store.finish_capture_cleanup(key)
     return store.capture_operation(key)
 
 
 def _release_capture_resources(store, adapter, key, lease_id):
     if _release_host_lease(adapter, lease_id):
-        store.release_capture_lease(key)
+        if _same_capture_lock_resource(adapter, lease_id):
+            store.finish_capture_failure_cleanup(key)
+
+
+def _same_capture_lock_resource(adapter, lease_id, recovery_lease_id=None):
+    check = getattr(adapter, "lease_resource_matches", None)
+    other = lease_id if recovery_lease_id is None else recovery_lease_id
+    return not callable(check) or check(lease_id, other) is True
 
 
 def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_key: str) -> Reconciliation:
@@ -479,44 +649,65 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
     if journal is None:
         raise ValidationError("The capture operation does not exist.")
     _admitted_actor(adapter)
-    observed_sha = _record_observed_after(store, adapter, idempotency_key)
-    if journal.state == CaptureState.CLEANUP_PENDING:
-        return _recover_published_capture(store, adapter, journal, idempotency_key, observed_sha)
-    if journal.state in (CaptureState.BEGUN, CaptureState.CALLBACK_RUNNING):
-        return _recover_observed_capture(
-            store, adapter, journal, idempotency_key, observed_sha,
-            CaptureState.UNKNOWN_AFTER_RESTART, "unknown_after_restart", persist_on_lease_loss=True,
-        )
-    if journal.state in (CaptureState.INCOMPLETE, CaptureState.OUTCOME_OBSERVED, CaptureState.UNKNOWN_AFTER_RESTART):
-        return _recover_observed_capture(
-            store, adapter, journal, idempotency_key, observed_sha,
-            CaptureState.RECONCILED, "observed_gap",
-        )
-    if journal.after_artifact_sha256:
-        return Reconciliation("already_recorded", journal.after_artifact_sha256)
-    raise ValidationError("Capture state cannot be reconciled safely.")
+    if journal.state == CaptureState.COMMITTED:
+        return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+    pending = store.capture_pending_recovery(idempotency_key)
+    if pending is not None and pending[0] == "release_pending" and pending[1]:
+        prior_recovery_lease = pending[1]
+        if (_host_lease_valid(adapter, prior_recovery_lease)
+                and _same_capture_lock_resource(adapter, journal.host_lease_id, prior_recovery_lease)):
+            released = _release_host_lease(adapter, prior_recovery_lease)
+            if released:
+                if journal.state == CaptureState.CLEANUP_PENDING:
+                    store.finish_capture_cleanup(idempotency_key)
+                    return Reconciliation("committed", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+                store.finish_capture_reconciliation(
+                    idempotency_key, expected_state=journal.state.value,
+                )
+                if journal.state == CaptureState.UNKNOWN_AFTER_RESTART:
+                    return Reconciliation("unknown_after_restart", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+                return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+            return Reconciliation("cleanup_pending", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+    if journal.state == CaptureState.RECONCILED and pending is None:
+        return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+    acquire = getattr(adapter, "acquire_edit_lease", None)
+    release = getattr(adapter, "release_edit_lease", None)
+    same_resource = getattr(adapter, "lease_resource_matches", None)
+    if not callable(acquire) or not callable(release) or not callable(same_resource):
+        raise ValidationError("Restart recovery needs a host adapter that can prove the original lock resource.")
+    recovery_lease = acquire("recovery:" + idempotency_key)
+    if same_resource(journal.host_lease_id, recovery_lease) is not True:
+        _release_host_lease(adapter, recovery_lease)
+        raise ConcurrentWriteError("The Git lock resource changed; recovery cannot prove workspace ownership.")
+    before = store.read_artifact(journal.before_artifact_sha256)
+    after = _snapshot(adapter)
+    after_sha = store.put_artifact(after, "application/octet-stream")
+    patch_sha, _ = _store_observed_patch(store, adapter, before, after)
+    status = store.recover_capture(
+        idempotency_key, expected_state=journal.state.value,
+        old_lease_id=journal.host_lease_id, recovery_lease_id=recovery_lease,
+        after_sha=after_sha, patch_sha=patch_sha,
+        patch_unavailable=_patch_unavailable(adapter),
+    )
+    released = _release_host_lease(adapter, recovery_lease)
+    if released and same_resource(journal.host_lease_id, recovery_lease) is True:
+        if status == "cleanup_pending":
+            store.finish_capture_cleanup(idempotency_key)
+            status = "committed"
+        else:
+            store.finish_capture_reconciliation(
+                idempotency_key, expected_state=(
+                    "unknown_after_restart" if status == "unknown_after_restart" else "reconciled"
+                ),
+            )
+    elif status != "cleanup_pending":
+        status = "cleanup_pending"
+    return Reconciliation(status, after_sha)
 
 
-def _recover_published_capture(store, adapter, journal, key, observed_sha):
-    if not _release_host_lease(adapter, journal.host_lease_id):
-        return Reconciliation("cleanup_pending", observed_sha)
-    store.finish_capture_cleanup(key)
-    return Reconciliation("committed", observed_sha)
-
-
-def _recover_observed_capture(store, adapter, journal, key, observed_sha, state, category, *, persist_on_lease_loss=False):
-    if not _release_host_lease(adapter, journal.host_lease_id):
-        if persist_on_lease_loss:
-            store.set_capture_state(key, state.value, observed_sha, _outcome_summary(category, observed_sha))
-        return Reconciliation("cleanup_pending", observed_sha)
-    store.set_capture_state(key, state.value, observed_sha, _outcome_summary(category, observed_sha))
-    store.release_capture_lease(key)
-    return Reconciliation(category, observed_sha)
-
-
-def _capture_request(actor, packet, key, parent):
-    packet_sha = sha256_bytes(canonical_json(packet)) if not isinstance(packet, bytes) else sha256_bytes(packet)
-    return CaptureRequest(key, actor, packet_sha, parent)
+def _capture_request(actor, packet, key, parent, policy_identity):
+    packet_sha = sha256_bytes(packet) if isinstance(packet, bytes) else sha256_bytes(canonical_json(packet))
+    return CaptureRequest(key, actor, packet_sha, parent, policy_identity)
 
 
 def _validate_capture_request(request):
@@ -536,7 +727,7 @@ def _validate_capture_actor(raw_actor):
 
 
 def _retry_capture(prior, request):
-    if prior.request_sha256 != sha256_json(request.as_mapping()):
+    if prior.request_sha256 != context_identity_sha256("capture_request", request.as_mapping()):
         raise ConcurrentWriteError("The capture key already names a different request.")
     if prior.state == CaptureState.COMMITTED:
         return prior
@@ -546,6 +737,8 @@ def _retry_capture(prior, request):
 def _snapshot(adapter):
     try:
         value = adapter.snapshot()
+    except CapturePolicyDenied:
+        raise
     except Exception as exc:
         raise ValidationError("The host capture adapter could not snapshot the workspace.") from exc
     if not isinstance(value, bytes):
@@ -622,6 +815,10 @@ def _store_observed_patch(store, adapter, before, after):
     return None, None
 
 
+def _patch_unavailable(adapter):
+    return not callable(getattr(adapter, "patch_bytes", None))
+
+
 def _store_patch_bytes(store, provider, before, after):
     try:
         content = provider(before, after)
@@ -636,7 +833,17 @@ def _store_patch_bytes(store, provider, before, after):
 
 
 def _actor_identity(actor):
-    return sha256_json(dict(actor))
+    return context_identity_sha256("actor_provenance", dict(actor))
+
+
+def _admit_packet(adapter, packet):
+    admit = getattr(adapter, "admit_packet", None)
+    if not callable(admit):
+        raise ValidationError("Capture requires a host-composed exclusion policy.")
+    result = admit(packet)
+    if not isinstance(result, CapturePolicyIdentity):
+        raise ValidationError("The host capture adapter did not return an admitted policy identity.")
+    return result
 
 
 def _is_digest(value):

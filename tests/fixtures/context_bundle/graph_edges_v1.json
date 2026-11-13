@@ -1,5 +1,5 @@
 {
-  "identity_version": "spec-relay-edge-v1",
+  "identity_version": "spec-relay-edge-v3",
   "serialization_profile": "spec-relay-jcs-v1",
   "vectors": [
     {
@@ -19,7 +19,7 @@
         "content_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "properties": {"role": "normative"},
-      "edge_sha256": "a42d9a90aaf04e5e4ee9f1a089d13ddc46c2009a8207ca71f406e92417820d94"
+      "edge_sha256": "765270f0708d0cf8eb61ffaf1e607bdd242ff2399f8b33434b1f7df19f32e740"
     }
   ]
 }

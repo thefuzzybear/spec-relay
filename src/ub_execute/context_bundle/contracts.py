@@ -4,10 +4,12 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from .errors import ValidationError
+from .errors import DigestMismatchError, ValidationError
 from .identity import (
-    SERIALIZATION_PROFILE, CanonicalRecord, GraphEdge, RecordRef, classification_target_sha256_for,
-    edge_sha256, freeze_json, graph_binding_sha256, sha256_bytes, sha256_json,
+    SERIALIZATION_PROFILE, CanonicalRecord, ClassificationContext, GraphEdge, RecordRef,
+    RawSourceIdentity, classification_target_sha256_for, context_identity_sha256,
+    edge_sha256, freeze_json, graph_binding_sha256, json_value, sha256_bytes,
+    target_snapshot_sha256,
 )
 from .storage import BundleStore
 
@@ -125,7 +127,7 @@ class ObligationManifest:
         if self.graph_binding_sha256 is not None and not _is_digest_text(self.graph_binding_sha256):
             raise ValidationError("Canonical manifest graph identity must be a full SHA-256 digest.")
         body = _manifest_body(required, scenarios, owners, evidence, applicability, self.policy_version, self.graph_binding_sha256)
-        if sha256_json(body) != self.digest:
+        if context_identity_sha256("obligation_manifest", body) != self.digest:
             raise ValidationError("Obligation manifest digest does not match its content.")
         object.__setattr__(self, "required_ids", required)
         object.__setattr__(self, "applicable_scenario_ids", scenarios)
@@ -144,6 +146,12 @@ class ClassificationProof:
     receipt_id: str
     workflow_stream: str
     event_sha256: str
+    action: str = "classification_amendment"
+    raw_source_sha256: str | None = None
+    raw_source_media_type: str | None = None
+    raw_source_byte_length: int | None = None
+    approval_scope: str | None = None
+    independent_review_ref: Mapping[str, Any] | None = None
 
     def __post_init__(self):
         if not _is_nonblank_text(self.record_id) or type(self.record_revision) is not int or self.record_revision < 1:
@@ -152,6 +160,18 @@ class ClassificationProof:
             raise ValidationError("Classification proof digests must be full lowercase SHA-256 values.")
         if not _is_nonblank_text(self.receipt_id) or not _is_nonblank_text(self.workflow_stream):
             raise ValidationError("Classification proof needs its receipt and workflow stream.")
+        if self.action not in {"classification_amendment", "source_approval"}:
+            raise ValidationError("Authority proof action is not supported.")
+        if self.action == "source_approval":
+            if (not _is_digest_text(self.raw_source_sha256)
+                    or not _is_nonblank_text(self.raw_source_media_type)
+                    or type(self.raw_source_byte_length) is not int or self.raw_source_byte_length < 0
+                    or self.approval_scope != "source:approve"):
+                raise ValidationError("Source approval needs its exact raw artifact and fixed approval scope.")
+            review_ref = RecordRef.from_value(self.independent_review_ref)
+            if review_ref.kind != "review":
+                raise ValidationError("Source approval needs an exact independent review reference.")
+            object.__setattr__(self, "independent_review_ref", MappingProxyType(review_ref.to_mapping()))
 
 
 @dataclass(frozen=True, init=False)
@@ -180,6 +200,16 @@ class VerifiedAuthorityIndex:
         lookup = _classification_lookup(record_id, record_revision, record_sha256, classification_target_sha256)
         matches = [proof for proof in self.proofs.values() if _proof_matches_lookup(proof, lookup, self.policy_sha256)]
         return tuple(sorted(matches, key=_classification_proof_sort_key))
+
+    def matching_source_approval(self, record: RecordRef, raw_sha256: str, scope: str = "source:approve"):
+        if not isinstance(record, RecordRef) or not _is_digest_text(raw_sha256):
+            raise ValidationError("Source approval lookup needs an exact source record and raw artifact digest.")
+        return tuple(proof for proof in self.proofs.values() if (
+            proof.action == "source_approval" and proof.record_id == record.id
+            and proof.record_revision == record.revision and proof.record_sha256 == record.content_sha256
+            and proof.policy_sha256 == self.policy_sha256 and proof.raw_source_sha256 == raw_sha256
+            and proof.approval_scope == scope
+        ))
 
 
 def _classification_lookup(record_id, record_revision, record_sha256, classification_target_sha256):
@@ -237,6 +267,11 @@ def _classification_proof_mapping(proof):
         "classification_target_sha256": proof.classification_target_sha256,
         "policy_sha256": proof.policy_sha256, "receipt_id": proof.receipt_id,
         "workflow_stream": proof.workflow_stream, "event_sha256": proof.event_sha256,
+        "action": proof.action, "raw_source_sha256": proof.raw_source_sha256,
+        "raw_source_media_type": proof.raw_source_media_type,
+        "raw_source_byte_length": proof.raw_source_byte_length,
+        "approval_scope": proof.approval_scope,
+        "independent_review_ref": json_value(proof.independent_review_ref),
     }
 
 
@@ -245,6 +280,9 @@ def _classification_proof_sort_key(proof):
         proof.record_id, proof.record_revision, proof.record_sha256,
         proof.classification_target_sha256, proof.policy_sha256,
         proof.receipt_id, proof.workflow_stream, proof.event_sha256,
+        proof.action, proof.raw_source_sha256 or "", proof.raw_source_media_type or "",
+        proof.raw_source_byte_length if proof.raw_source_byte_length is not None else -1,
+        proof.approval_scope or "",
     )
 
 
@@ -253,11 +291,11 @@ def _ordered_classification_proofs(proofs):
 
 
 def _classification_proof_key(proof):
-    return sha256_json(_classification_proof_mapping(proof))
+    return context_identity_sha256("classification_proof", _classification_proof_mapping(proof))
 
 
 def _authority_index_snapshot_sha256(proofs, policy_sha256):
-    return sha256_json({
+    return context_identity_sha256("authority_index", {
         "authority_index_version": "verified-authority-index-v1",
         "policy_sha256": policy_sha256,
         "proofs": [_classification_proof_mapping(proof) for proof in _ordered_classification_proofs(proofs)],
@@ -290,6 +328,8 @@ def validate_bundle(
     edges: Sequence[GraphEdge] | None = None,
     authority_index: "VerifiedAuthorityIndex | None" = None,
     prior_manifest_sha256: str | None = None,
+    classification_contexts: Mapping[str, ClassificationContext] | None = None,
+    artifact_store: BundleStore | None = None,
     stage: str = "planning",
 ) -> BundleValidation:
     """Coordinate validation stages over an explicit draft or canonical boundary."""
@@ -305,10 +345,15 @@ def validate_bundle(
     findings.extend(inputs.graph_findings)
     coverage = _coverage_stage(declared_coverage, check_catalog, planned_coverage, observed_evidence, by_id, targets, findings, stage)
     findings.extend(_record_link_stage(by_id))
-    authority_targets = _expected_classification_targets(inputs, authority_index, prior_manifest_sha256)
-    proof_context = _AuthorityProofContext(authority_index, inputs.canonical_digests, authority_targets)
+    authority_targets = _expected_classification_targets(
+        inputs, authority_index, prior_manifest_sha256, targets, check_catalog, classification_contexts,
+        artifact_store,
+    )
+    proof_context = _AuthorityProofContext(
+        authority_index, inputs.canonical_digests, authority_targets, inputs.canonical_references,
+    )
     state = _obligation_stage(by_id, targets, coverage, findings, proof_context)
-    findings.extend(_policy_findings(by_id, state, coverage))
+    findings.extend(_policy_findings(by_id, state, coverage, proof_context))
     manifest = _bind_graph_manifest(_obligation_manifest(state), inputs.graph_digest)
     return BundleValidation(tuple(findings), manifest, mode, stage)
 
@@ -328,6 +373,7 @@ class _AuthorityProofContext:
     index: VerifiedAuthorityIndex | None
     canonical_digests: Mapping[str, str] | None
     classification_targets: Mapping[str, str]
+    canonical_references: Mapping[str, RecordRef] | None
 
 
 def _prepare_validation_records(mode, records, edges):
@@ -374,17 +420,38 @@ def _record_ref_sort_key(reference):
     )
 
 
-def _expected_classification_targets(inputs, authority_index, prior_manifest_sha256):
+def _expected_classification_targets(inputs, authority_index, prior_manifest_sha256, target_inputs, check_catalog, contexts, artifact_store):
     if not _is_sealed_authority_index(authority_index) or inputs.graph_digest is None:
         return MappingProxyType({})
     references = inputs.canonical_references or {}
     sources = inputs.source_references or {}
+    if not isinstance(contexts, Mapping):
+        return MappingProxyType({})
+    catalog_sha = check_catalog.content_sha256 if isinstance(check_catalog, CheckCatalog) else None
+    target_sha = target_snapshot_sha256(target_inputs)
+    if catalog_sha is None:
+        return MappingProxyType({})
+    if any(not isinstance(value, ClassificationContext) for value in contexts.values()):
+        raise ValidationError("Classification contexts must use the immutable typed contract.")
+    if not isinstance(artifact_store, BundleStore):
+        return MappingProxyType({})
+    try:
+        for context in contexts.values():
+            for source in context.raw_source_artifacts:
+                artifact_store.read_artifact_reference(ArtifactReference(
+                    source.raw_sha256, source.media_type, source.byte_length,
+                ))
+    except (ValidationError, DigestMismatchError):
+        return MappingProxyType({})
     return MappingProxyType({
         record_id: classification_target_sha256_for(
             reference, sources.get(record_id, ()), inputs.graph_digest,
-            authority_index.policy_sha256, prior_manifest_sha256,
+            authority_index.policy_sha256, prior_manifest_sha256, contexts[record_id],
         )
         for record_id, reference in references.items()
+        if record_id in contexts
+        and contexts[record_id].target_snapshot_sha256 == target_sha
+        and contexts[record_id].check_catalog_sha256 == catalog_sha
     })
 
 
@@ -431,9 +498,9 @@ def _obligation_stage(by_id, targets, coverage, findings, authority_context):
     return _collect_obligations(by_id, targets, coverage, findings, authority_context)
 
 
-def _policy_findings(by_id, state, coverage):
+def _policy_findings(by_id, state, coverage, authority_context):
     findings = _check_coverage(state.required, state.applicable_scenarios, by_id, coverage)
-    findings.extend(_check_source_authority(by_id))
+    findings.extend(_check_source_authority(by_id, authority_context))
     findings.extend(_check_task_cycles(by_id))
     return findings
 
@@ -446,7 +513,7 @@ def _bind_graph_manifest(manifest, graph_digest):
     return ObligationManifest(
         manifest.required_ids, manifest.applicable_scenario_ids, manifest.owners,
         manifest.evidence_mappings, manifest.applicability, manifest.policy_version,
-        sha256_json(body), graph_digest,
+        context_identity_sha256("obligation_manifest", body), graph_digest,
     )
 
 
@@ -495,7 +562,7 @@ def _check_record_header(record_id, record, findings):
 def _record_digests(by_id, findings):
     digests = {}
     for record_id, record in by_id.items():
-        actual = sha256_json({key: value for key, value in record.items() if key != "content_digest"})
+        actual = context_identity_sha256("draft_record", {key: value for key, value in record.items() if key != "content_digest"})
         digests[record_id] = actual
         declared = record.get("content_digest")
         if declared is not None and declared != actual:
@@ -744,7 +811,7 @@ def _obligation_manifest(state):
         evidence_mappings=state.evidence,
         applicability=state.applicability,
         policy_version="obligation-manifest-v1",
-        digest=sha256_json(body),
+        digest=context_identity_sha256("obligation_manifest", body),
     )
 
 
@@ -846,22 +913,44 @@ def _check_reference_digest(record_id, reference, ref_id, record_digests):
     return []
 
 
-def _check_source_authority(by_id):
+def _check_source_authority(by_id, authority_context):
     sources = _source_record_ids(by_id)
-    return _source_status_findings(by_id, sources) + _normative_source_findings(by_id, sources)
+    return _source_status_findings(by_id, sources, authority_context) + _normative_source_findings(by_id, sources)
 
 
 def _source_record_ids(by_id):
     return {record_id for record_id, record in by_id.items() if record.get("kind") == "source"}
 
 
-def _source_status_findings(by_id, sources):
+def _source_status_findings(by_id, sources, authority_context):
     findings = []
     for source_id in sources:
-        authority = by_id[source_id].get("authority")
-        status = authority.get("decision_status") if isinstance(authority, Mapping) else None
-        if not _approved_source_status(status):
-            findings.append(Finding("source_authority_status", "Source authority needs an approved or accepted decision status.", source_id))
+        record = by_id[source_id]
+        reference = (authority_context.canonical_references or {}).get(source_id) if authority_context else None
+        if reference is None:
+            authority = record.get("authority")
+            status = authority.get("decision_status") if isinstance(authority, Mapping) else None
+            if not _approved_source_status(status):
+                findings.append(Finding("source_authority_status", "Draft source authority status is invalid or absent.", source_id))
+            continue
+        raw_ref = record.get("raw_artifact_ref")
+        if not isinstance(reference, RecordRef) or not isinstance(raw_ref, Mapping):
+            findings.append(Finding("source_authority_status", "Source authority needs a trusted exact approval proof.", source_id))
+            continue
+        try:
+            artifact_ref = ArtifactReference(**dict(raw_ref))
+        except (TypeError, ValidationError):
+            findings.append(Finding("source_authority_status", "Source approval needs a valid raw artifact reference.", source_id))
+            continue
+        index = authority_context.index if authority_context else None
+        proofs = index.matching_source_approval(reference, artifact_ref.digest) if _is_sealed_authority_index(index) else ()
+        if not any(
+            proof.classification_target_sha256 == authority_context.classification_targets.get(source_id)
+            and proof.raw_source_media_type == artifact_ref.media_type
+            and proof.raw_source_byte_length == artifact_ref.byte_length
+            for proof in proofs
+        ):
+            findings.append(Finding("source_authority_status", "Source authority needs a current trusted approval proof.", source_id))
     return findings
 
 
@@ -1111,7 +1200,7 @@ def _validate_artifact_link(digest, artifact_ref):
 def _read_verified_artifact(store, reference, digest, byte_length):
     if reference.digest != digest or reference.byte_length != byte_length:
         raise ValidationError("Artifact reference does not match its declared provenance.")
-    content = store.read_artifact(digest)
+    content = store.read_artifact_reference(reference)
     if len(content) != byte_length or sha256_bytes(content) != digest:
         raise ValidationError("Stored artifact bytes do not match the immutable digest and length.")
     return content
@@ -1197,7 +1286,7 @@ class CheckCatalog:
     @property
     def content_sha256(self):
         entries = sorted((item.id, item.revision, item.content_sha256) for item in self.definitions)
-        return sha256_json({"catalog_version": "check-catalog-v1", "definitions": entries})
+        return context_identity_sha256("check_catalog", {"catalog_version": "check-catalog-v3", "definitions": entries})
 
 
 @dataclass(frozen=True)
@@ -1227,6 +1316,8 @@ class CheckRef:
 
 @dataclass(frozen=True)
 class ObservedCheck:
+    """Caller-claimed result; this value is not authenticated host evidence."""
+
     check_id: str
     revision: int
     content_sha256: str
@@ -1266,8 +1357,8 @@ def _require_digest_values(values, message):
 
 
 def _check_definition_digest(check_id, revision, check_type, owner, requirements, criteria, profile, applicability):
-    return sha256_json({
-        "identity_version": "check-definition-v1", "id": check_id,
+    return context_identity_sha256("check_definition", {
+        "identity_version": "check-definition-v3", "id": check_id,
         "revision": revision, "check_type": check_type,
         "owner": owner, "requirement_ids": requirements,
         "criterion_ids": criteria, "profile": profile,
@@ -1277,7 +1368,9 @@ def _check_definition_digest(check_id, revision, check_type, owner, requirements
 
 def _verified_check_coverage(catalog, planned, observed, by_id, targets, stage):
     definitions, findings = _check_definitions(catalog)
-    observed_keys, evidence_findings = _index_observed_evidence(observed) if stage == "execution" else ({}, [])
+    observed_keys, evidence_findings = _index_observed_evidence(observed)
+    if stage != "execution":
+        observed_keys = {}
     findings.extend(evidence_findings)
     coverage = {}
     if not isinstance(planned, Sequence) or isinstance(planned, (str, bytes)):
@@ -1318,6 +1411,7 @@ def _index_observed_evidence(observed):
         if not isinstance(item, ObservedCheck):
             findings.append(Finding("invalid_check_evidence", "Current execution evidence must use the typed observation contract."))
             continue
+        findings.append(Finding("untrusted_check_observation", "Caller-supplied observations are claims, not authenticated current host evidence.", item.check_id))
         key = (item.check_id, item.revision, item.content_sha256)
         grouped.setdefault(key, []).append(item)
     accepted = {}
@@ -1339,8 +1433,10 @@ def _check_plan_binding(check_ref, criterion, definitions, by_id, targets):
     if identity_issue:
         return [Finding(identity_issue[0], identity_issue[1], criterion_id)]
     applicable = _planned_check_applicability(definition, targets)
-    if applicable is False:
-        return [Finding("inapplicable_check", "The planned check does not apply to this target.", criterion_id)]
+    if applicable is not True:
+        code = "inapplicable_check" if applicable is False else "unknown_check_applicability"
+        message = "The planned check does not apply to this target." if applicable is False else "The planned check applicability is unknown for this target."
+        return [Finding(code, message, criterion_id)]
     return []
 
 
@@ -1411,6 +1507,8 @@ def validate_graph_bundle(
     observed_evidence: Sequence["ObservedCheck"] = (),
     authority_index: VerifiedAuthorityIndex | None = None,
     prior_manifest_sha256: str | None = None,
+    classification_contexts: Mapping[str, ClassificationContext] | None = None,
+    artifact_store: BundleStore | None = None,
     stage: str = "planning",
 ) -> BundleValidation:
     """Validate one canonical graph with obligations, authority, checks and task DAG."""
@@ -1418,7 +1516,8 @@ def validate_graph_bundle(
         records, mode=mode, edges=edges, target_inputs=target_inputs,
         check_catalog=check_catalog, planned_coverage=planned_coverage,
         observed_evidence=observed_evidence, authority_index=authority_index,
-        prior_manifest_sha256=prior_manifest_sha256, stage=stage,
+        prior_manifest_sha256=prior_manifest_sha256,
+        classification_contexts=classification_contexts, artifact_store=artifact_store, stage=stage,
     )
 
 
@@ -1522,4 +1621,4 @@ def _edge_identity(edge):
 
 def _empty_obligation_manifest(graph_digest):
     body = _manifest_body((), (), {}, {}, {}, "obligation-manifest-v1", graph_digest)
-    return ObligationManifest((), (), {}, {}, {}, "obligation-manifest-v1", sha256_json(body), graph_digest)
+    return ObligationManifest((), (), {}, {}, {}, "obligation-manifest-v1", context_identity_sha256("obligation_manifest", body), graph_digest)
