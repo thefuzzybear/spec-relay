@@ -649,66 +649,97 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
     if journal is None:
         raise ValidationError("The capture operation does not exist.")
     _admitted_actor(adapter)
-    if journal.state == CaptureState.COMMITTED:
-        return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+    saved = _already_recorded_capture(journal)
+    if saved is not None:
+        return saved
     pending = store.capture_pending_recovery(idempotency_key)
-    if pending is not None and pending[0] == "release_pending" and pending[1]:
-        prior_recovery_lease = pending[1]
-        if (_host_lease_valid(adapter, prior_recovery_lease)
-                and _same_capture_lock_resource(adapter, journal.host_lease_id, prior_recovery_lease)):
-            released = _release_host_lease(adapter, prior_recovery_lease)
-            if released:
-                if journal.state == CaptureState.CLEANUP_PENDING:
-                    store.finish_capture_cleanup(idempotency_key)
-                    return Reconciliation("committed", journal.after_artifact_sha256 or journal.before_artifact_sha256)
-                store.finish_capture_reconciliation(
-                    idempotency_key, expected_state=journal.state.value,
-                )
-                if journal.state == CaptureState.UNKNOWN_AFTER_RESTART:
-                    return Reconciliation("unknown_after_restart", journal.after_artifact_sha256 or journal.before_artifact_sha256)
-                return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
-            return Reconciliation("cleanup_pending", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+    result = _finish_pending_capture_recovery(store, adapter, journal, pending, idempotency_key)
+    if result is not None:
+        return result
     if journal.state == CaptureState.RECONCILED and pending is None:
-        return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
-    acquire = getattr(adapter, "acquire_edit_lease", None)
-    release = getattr(adapter, "release_edit_lease", None)
-    same_resource = getattr(adapter, "lease_resource_matches", None)
-    if not callable(acquire) or not callable(release) or not callable(same_resource):
-        raise ValidationError("Restart recovery needs a host adapter that can prove the original lock resource.")
-    recovery_lease = acquire("recovery:" + idempotency_key)
-    if same_resource(journal.host_lease_id, recovery_lease) is not True:
-        _release_host_lease(adapter, recovery_lease)
-        raise ConcurrentWriteError("The Git lock resource changed; recovery cannot prove workspace ownership.")
+        return _already_recorded_capture_result(journal)
+    return _recover_capture_snapshot(store, adapter, journal, idempotency_key)
+
+
+def _already_recorded_capture(journal):
+    if journal.state != CaptureState.COMMITTED:
+        return None
+    return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+
+
+def _already_recorded_capture_result(journal):
+    return Reconciliation("already_recorded", journal.after_artifact_sha256 or journal.before_artifact_sha256)
+
+
+def _finish_pending_capture_recovery(store, adapter, journal, pending, key):
+    if pending is None or pending[0] != "release_pending" or not pending[1]:
+        return None
+    prior_recovery_lease = pending[1]
+    if not _host_lease_valid(adapter, prior_recovery_lease):
+        return None
+    if not _same_capture_lock_resource(adapter, journal.host_lease_id, prior_recovery_lease):
+        return None
+    if not _release_host_lease(adapter, prior_recovery_lease):
+        return Reconciliation("cleanup_pending", _capture_state_digest(journal))
+    if journal.state == CaptureState.CLEANUP_PENDING:
+        store.finish_capture_cleanup(key)
+        return Reconciliation("committed", _capture_state_digest(journal))
+    store.finish_capture_reconciliation(key, expected_state=journal.state.value)
+    status = "unknown_after_restart" if journal.state == CaptureState.UNKNOWN_AFTER_RESTART else "already_recorded"
+    return Reconciliation(status, _capture_state_digest(journal))
+
+
+def _capture_state_digest(journal):
+    return journal.after_artifact_sha256 or journal.before_artifact_sha256
+
+
+def _recover_capture_snapshot(store, adapter, journal, key):
+    _require_recovery_adapter(adapter)
+    recovery_lease = adapter.acquire_edit_lease("recovery:" + key)
+    _require_same_recovery_resource(adapter, journal.host_lease_id, recovery_lease)
     before = store.read_artifact(journal.before_artifact_sha256)
     after = _snapshot(adapter)
     after_sha = store.put_artifact(after, "application/octet-stream")
     patch_sha, _ = _store_observed_patch(store, adapter, before, after)
     try:
         status = store.recover_capture(
-            idempotency_key, expected_state=journal.state.value,
+            key, expected_state=journal.state.value,
             old_lease_id=journal.host_lease_id, recovery_lease_id=recovery_lease,
             after_sha=after_sha, patch_sha=patch_sha,
             patch_unavailable=_patch_unavailable(adapter),
         )
     except Exception:
         _release_host_lease(adapter, recovery_lease)
-        return Reconciliation(
-            "recovery_required", journal.after_artifact_sha256 or journal.before_artifact_sha256,
-        )
+        return Reconciliation("recovery_required", _capture_state_digest(journal))
     released = _release_host_lease(adapter, recovery_lease)
-    if released and same_resource(journal.host_lease_id, recovery_lease) is True:
-        if status == "cleanup_pending":
-            store.finish_capture_cleanup(idempotency_key)
-            status = "committed"
-        else:
-            store.finish_capture_reconciliation(
-                idempotency_key, expected_state=(
-                    "unknown_after_restart" if status == "unknown_after_restart" else journal.state.value
-                ),
-            )
+    if released and _same_capture_lock_resource(adapter, journal.host_lease_id, recovery_lease):
+        status = _finish_capture_recovery(store, key, journal, status)
     elif status != "cleanup_pending":
         status = "cleanup_pending"
     return Reconciliation(status, after_sha)
+
+
+def _require_recovery_adapter(adapter):
+    if not all(callable(getattr(adapter, name, None)) for name in (
+        "acquire_edit_lease", "release_edit_lease", "lease_resource_matches",
+    )):
+        raise ValidationError("Restart recovery needs a host adapter that can prove the original lock resource.")
+
+
+def _require_same_recovery_resource(adapter, original_lease, recovery_lease):
+    if _same_capture_lock_resource(adapter, original_lease, recovery_lease):
+        return
+    _release_host_lease(adapter, recovery_lease)
+    raise ConcurrentWriteError("The Git lock resource changed; recovery cannot prove workspace ownership.")
+
+
+def _finish_capture_recovery(store, key, journal, status):
+    if status == "cleanup_pending":
+        store.finish_capture_cleanup(key)
+        return "committed"
+    expected_state = "unknown_after_restart" if status == "unknown_after_restart" else journal.state.value
+    store.finish_capture_reconciliation(key, expected_state=expected_state)
+    return status
 
 
 def _capture_request(actor, packet, key, parent, policy_identity):

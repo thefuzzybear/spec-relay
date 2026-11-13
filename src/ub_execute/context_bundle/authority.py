@@ -486,71 +486,24 @@ class AuthorityVerifier:
         )
         _validate_freeze_content(frozen_payload, validated_freeze)
         request = _planning_freeze_request(validated_freeze, target, idempotency_key)
-        recover = getattr(self._host_verifier, "recover_planning_freeze_lease", None)
-        verify = getattr(self._host_verifier, "verify_recovered_planning_freeze_lease", None)
-        if not callable(recover) or not callable(verify):
-            raise AuthorityError("The configured host cannot recover its durable planning-freeze lease.")
-        try:
-            recovered = recover(idempotency_key, request.request_sha256)
-            verified = verify(recovered)
-        except Exception as exc:
-            raise AuthorityError("The host could not recover the exact planning-freeze operation.") from exc
-        if (not isinstance(recovered, RecoveredPlanningFreezeLease) or verified is not True
-                or recovered.operation_id != idempotency_key
-                or recovered.request_sha256 != request.request_sha256):
-            raise AuthorityError("Provider recovery does not authenticate the exact operation key and request.")
-        if recovered.status in {"pending", "conflict"}:
-            raise AuthorityError("Planning-freeze recovery is pending or conflicts with its saved provider record.")
+        recovered = _recover_provider_freeze(self._host_verifier, request, idempotency_key)
         operation_sha = frozen_receipt.get("operation_sha256")
         operation_intent = json_value(_operation_intent(
             event_type, frozen_payload, writes, frozen_receipt, validated_freeze.source_inventory,
         ))
-        lease = recovered.lease
-        if lease is not None:
-            try:
-                principal = self._host_verifier.verify_receipt(frozen_receipt)
-            except Exception as exc:
-                raise AuthorityError("The final freeze receipt does not verify during recovery.") from exc
-            if not isinstance(principal, VerifiedPrincipal) or (principal.principal_id, principal.issuer) != (lease.principal_id, lease.issuer):
-                raise AuthorityError("The recovered lease actor differs from the authenticated final receipt.")
-            _validate_recovered_freeze_lease(
-                lease, request, idempotency_key, operation_sha, validated_freeze,
-                target, receipt_id,
-            )
-        absence_safe = recovered.status in {"held_same_fence", "aborted", "not_admitted_aborted"}
-        local = self._store.reconcile_authority_transition(
-            idempotency_key=idempotency_key, stream=target.workflow_stream,
-            receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
-            event_type=event_type, payload=frozen_payload,
-            state_writes=tuple(item.to_tuple() for item in writes),
-            operation_intent=operation_intent, absence_is_safe=absence_safe,
-            provider_event_sha256=recovered.committed_event_sha256,
+        _validate_recovered_freeze_actor(
+            self._host_verifier, recovered.lease, request, idempotency_key, operation_sha,
+            validated_freeze, target, receipt_id, frozen_receipt,
         )
-        if recovered.status == "committed" and local["status"] != "committed":
-            raise AuthorityError("Provider reports commit but the exact local transition is absent.")
-        if (recovered.status == "committed"
-                and recovered.committed_event_sha256 != local["event"]["event_sha256"]):
-            raise AuthorityError("Provider's committed event SHA differs from exact local lineage.")
-        if recovered.status in {"aborted", "not_admitted_aborted"} and local["status"] != "aborted":
-            raise AuthorityError("Provider reports abort but the exact local transition exists.")
-        outcome = local["status"]
-        if lease is not None:
-            _release_freeze_lease(
-                self._host_verifier, lease,
-                PlanningFreezeOutcome(
-                    outcome, idempotency_key, request.request_sha256,
-                    local["event"]["event_sha256"] if outcome == "committed" else None,
-                ),
-            )
-        if outcome == "aborted":
-            return {"status": "aborted", "event": None}
-        event_value = local["event"]
-        event = BundleEvent(**event_value)
-        head = self._store.read_head(target.workflow_stream)
-        grant_row = self._store.authority_grant(idempotency_key)
-        grant = AuthorityGrant(receipt_id, grant_row["principal_id"], grant_row["request_digest"],
-                               idempotency_key, "read", True)
-        return {"status": "committed", "event": event, "head": head, "grant": grant}
+        local = _reconcile_freeze_transition(
+            self._store, recovered, idempotency_key, expected, frozen_receipt, target,
+            event_type, frozen_payload, writes, operation_intent,
+        )
+        _validate_freeze_recovery_outcome(recovered, local)
+        return _finish_freeze_recovery(
+            self._host_verifier, self._store, recovered.lease, local, idempotency_key,
+            request.request_sha256, receipt_id,
+        )
 
     def load_verified_authority_index(self, *, policy_sha256: str):
         """Reload and recheck persisted classification receipts for one policy snapshot."""
@@ -730,6 +683,79 @@ class AuthorityVerifier:
         grant = AuthorityGrant(receipt_id, admission["principal_id"], admission["request_digest"], idempotency_key,
                                "read" if outcome["replayed"] else "write", outcome["replayed"])
         return AuthorityTransitionResult(event, head, grant, outcome["replayed"])
+
+
+def _recover_provider_freeze(provider, request, operation_id):
+    recover = getattr(provider, "recover_planning_freeze_lease", None)
+    verify = getattr(provider, "verify_recovered_planning_freeze_lease", None)
+    if not callable(recover) or not callable(verify):
+        raise AuthorityError("The configured host cannot recover its durable planning-freeze lease.")
+    try:
+        recovered = recover(operation_id, request.request_sha256)
+        verified = verify(recovered)
+    except Exception as exc:
+        raise AuthorityError("The host could not recover the exact planning-freeze operation.") from exc
+    if (not isinstance(recovered, RecoveredPlanningFreezeLease) or verified is not True
+            or recovered.operation_id != operation_id
+            or recovered.request_sha256 != request.request_sha256):
+        raise AuthorityError("Provider recovery does not authenticate the exact operation key and request.")
+    if recovered.status in {"pending", "conflict"}:
+        raise AuthorityError("Planning-freeze recovery is pending or conflicts with its saved provider record.")
+    return recovered
+
+
+def _validate_recovered_freeze_actor(provider, lease, request, operation_id, operation_sha,
+                                     validated, target, receipt_id, receipt):
+    if lease is None:
+        return
+    try:
+        principal = provider.verify_receipt(receipt)
+    except Exception as exc:
+        raise AuthorityError("The final freeze receipt does not verify during recovery.") from exc
+    if not isinstance(principal, VerifiedPrincipal) or (principal.principal_id, principal.issuer) != (
+            lease.principal_id, lease.issuer):
+        raise AuthorityError("The recovered lease actor differs from the authenticated final receipt.")
+    _validate_recovered_freeze_lease(lease, request, operation_id, operation_sha,
+                                     validated, target, receipt_id)
+
+
+def _reconcile_freeze_transition(store, recovered, operation_id, expected, receipt, target,
+                                 event_type, payload, writes, operation_intent):
+    absence_safe = recovered.status in {"held_same_fence", "aborted", "not_admitted_aborted"}
+    return store.reconcile_authority_transition(
+        idempotency_key=operation_id, stream=target.workflow_stream,
+        receipt_payload=json_value(receipt), target_payload=json_value(expected),
+        event_type=event_type, payload=payload,
+        state_writes=tuple(item.to_tuple() for item in writes),
+        operation_intent=operation_intent, absence_is_safe=absence_safe,
+        provider_event_sha256=recovered.committed_event_sha256,
+    )
+
+
+def _validate_freeze_recovery_outcome(recovered, local):
+    if recovered.status == "committed" and local["status"] != "committed":
+        raise AuthorityError("Provider reports commit but the exact local transition is absent.")
+    if recovered.status == "committed" and recovered.committed_event_sha256 != local["event"]["event_sha256"]:
+        raise AuthorityError("Provider's committed event SHA differs from exact local lineage.")
+    if recovered.status in {"aborted", "not_admitted_aborted"} and local["status"] != "aborted":
+        raise AuthorityError("Provider reports abort but the exact local transition exists.")
+
+
+def _finish_freeze_recovery(provider, store, lease, local, operation_id, request_sha256, receipt_id):
+    outcome = local["status"]
+    if lease is not None:
+        event_sha = local["event"]["event_sha256"] if outcome == "committed" else None
+        _release_freeze_lease(
+            provider, lease, PlanningFreezeOutcome(outcome, operation_id, request_sha256, event_sha),
+        )
+    if outcome == "aborted":
+        return {"status": "aborted", "event": None}
+    event = BundleEvent(**local["event"])
+    head = store.read_head(event.stream)
+    grant_row = store.authority_grant(operation_id)
+    grant = AuthorityGrant(receipt_id, grant_row["principal_id"], grant_row["request_digest"],
+                           operation_id, "read", True)
+    return {"status": "committed", "event": event, "head": head, "grant": grant}
 
 
 def _transition_intent(receipt, target, key, event_type, payload, state_writes):
