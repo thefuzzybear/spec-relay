@@ -322,9 +322,6 @@ def _classification_proof_sort_key(proof):
         proof.record_id, proof.record_revision, proof.record_sha256,
         proof.classification_target_sha256, proof.policy_sha256,
         proof.receipt_id, proof.workflow_stream, proof.event_sha256,
-        proof.action, proof.raw_source_sha256 or "", proof.raw_source_media_type or "",
-        proof.raw_source_byte_length if proof.raw_source_byte_length is not None else -1,
-        proof.approval_scope or "",
     )
 
 

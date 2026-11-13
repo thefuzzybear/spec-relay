@@ -100,12 +100,11 @@ class GitWorkingTreeCaptureAdapter:
         total_bytes = 0
         for relative in self.paths:
             remaining = self.MAX_FILE_CONTENT_BYTES - total_bytes
-            entry, file_bytes = _snapshot_file(self.root, relative, remaining)
+            entry, content = _snapshot_file(self.root, relative, remaining)
             if entry["exists"] and policy is not None:
-                content = base64.b64decode(entry["content_base64"], validate=True)
                 if policy.admit_file(relative, content) is not True:
                     raise CapturePolicyDenied("The host capture policy denied a selected file.")
-            total_bytes += file_bytes
+            total_bytes += len(content)
             files.append(entry)
         manifest = {
             "snapshot_version": self.SNAPSHOT_VERSION,
@@ -270,7 +269,7 @@ def _selected_git_path(value):
 def _snapshot_file(root, relative, remaining_bytes):
     descriptor = _open_selected_file(root, relative)
     if descriptor is None:
-        return _missing_snapshot_entry(relative), 0
+        return _missing_snapshot_entry(relative), b""
     try:
         initial = os.fstat(descriptor)
         if not stat.S_ISREG(initial.st_mode):
@@ -289,7 +288,7 @@ def _snapshot_file(root, relative, remaining_bytes):
     return {
         "path": relative, "exists": True, "executable": executable,
         "content_base64": base64.b64encode(content).decode("ascii"),
-    }, len(content)
+    }, content
 
 
 def _open_selected_file(root, relative):
