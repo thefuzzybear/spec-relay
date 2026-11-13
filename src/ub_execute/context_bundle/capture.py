@@ -118,16 +118,9 @@ class GitWorkingTreeCaptureAdapter:
             raise CapturePolicyDenied("The host capture policy does not match the saved operation.")
         if policy is not None and policy.admit_paths(self.paths) is not True:
             raise CapturePolicyDenied("The host capture policy denied the selected path inventory.")
-        files = []
-        total_bytes = 0
-        for relative in self.paths:
-            remaining = self.MAX_FILE_CONTENT_BYTES - total_bytes
-            entry, content = _snapshot_file(self.root, relative, remaining)
-            if entry["exists"] and policy is not None:
-                if policy.admit_file(relative, content) is not True:
-                    raise CapturePolicyDenied("The host capture policy denied a selected file.")
-            total_bytes += len(content)
-            files.append(entry)
+        files = _snapshot_selected_files(
+            self.root, self.paths, policy, self.MAX_FILE_CONTENT_BYTES,
+        )
         if policy is not None and policy.identity() != identity:
             raise CapturePolicyDenied("The host capture policy changed during the snapshot.")
         manifest = {
@@ -288,6 +281,18 @@ def _selected_git_path(value):
     if normalized != value or "\\" in value or len(value.encode("utf-8")) > 512:
         raise ValidationError("Git capture paths must use normalized relative separators.")
     return normalized
+
+
+def _snapshot_selected_files(root, paths, policy, max_file_bytes):
+    files = []
+    total_bytes = 0
+    for relative in paths:
+        entry, content = _snapshot_file(root, relative, max_file_bytes - total_bytes)
+        if entry["exists"] and policy is not None and policy.admit_file(relative, content) is not True:
+            raise CapturePolicyDenied("The host capture policy denied a selected file.")
+        total_bytes += len(content)
+        files.append(entry)
+    return files
 
 
 def _snapshot_file(root, relative, remaining_bytes):
@@ -762,48 +767,60 @@ def _recover_capture_snapshot(store, adapter, journal, key):
     _require_recovery_adapter(adapter)
     recovery_lease = adapter.acquire_edit_lease("recovery:" + key)
     try:
-        _require_same_recovery_resource(adapter, journal.host_lease_id, recovery_lease)
-        current = store.capture_operation(key)
-        if current is None or not _same_capture_origin(journal, current):
-            raise ConcurrentWriteError("Capture recovery no longer matches the saved operation.")
+        current = _current_capture_recovery_operation(store, adapter, journal, key, recovery_lease)
         if current.state == CaptureState.COMMITTED:
-            if not _release_host_lease(adapter, recovery_lease):
-                return Reconciliation("cleanup_pending", _capture_state_digest(current))
-            return Reconciliation("already_recorded", _capture_state_digest(current))
-
-        saved_after = _saved_recovery_after_sha(store, current)
-        if saved_after is not None:
-            # Reuse a previously verified durable observation. Do not reread files
-            # or apply a changed policy to immutable historical capture evidence.
-            after_sha = saved_after
-            patch_sha, patch_unavailable = _saved_recovery_patch(store, current)
-        else:
-            policy_identity = _admit_recovery_policy(store, adapter, current)
-            before = store.read_artifact(current.before_artifact_sha256)
-            after = _snapshot(adapter, policy_identity)
-            after_sha = store.put_artifact(after, "application/octet-stream")
-            patch_sha, _ = _store_observed_patch(store, adapter, before, after)
-            patch_unavailable = _patch_unavailable(adapter)
-
-        status = store.recover_capture(
-            key, expected_state=current.state.value,
-            old_lease_id=current.host_lease_id, recovery_lease_id=recovery_lease,
-            after_sha=after_sha, patch_sha=patch_sha,
-            patch_unavailable=patch_unavailable,
-        )
-    except CapturePolicyDenied:
+            return _finish_committed_capture_recovery(adapter, recovery_lease, current)
+        status, after_sha = _perform_capture_recovery(store, adapter, current, key, recovery_lease)
+    except BaseException as exc:
         _release_host_lease(adapter, recovery_lease)
+        if isinstance(exc, (CapturePolicyDenied, ConcurrentWriteError)):
+            raise
+        if isinstance(exc, Exception):
+            return Reconciliation("recovery_required", _capture_state_digest(journal))
         raise
-    except ConcurrentWriteError:
-        _release_host_lease(adapter, recovery_lease)
-        raise
-    except Exception:
-        _release_host_lease(adapter, recovery_lease)
-        return Reconciliation("recovery_required", _capture_state_digest(journal))
-    except BaseException:
-        _release_host_lease(adapter, recovery_lease)
-        raise
+    return _settle_capture_recovery(store, adapter, journal, key, current, recovery_lease, status, after_sha)
 
+
+def _current_capture_recovery_operation(store, adapter, journal, key, recovery_lease):
+    _require_same_recovery_resource(adapter, journal.host_lease_id, recovery_lease)
+    current = store.capture_operation(key)
+    if current is None or not _same_capture_origin(journal, current):
+        raise ConcurrentWriteError("Capture recovery no longer matches the saved operation.")
+    return current
+
+
+def _perform_capture_recovery(store, adapter, current, key, recovery_lease):
+    after_sha, patch_sha, patch_unavailable = _capture_recovery_snapshot_data(store, adapter, current)
+    status = store.recover_capture(
+        key, expected_state=current.state.value,
+        old_lease_id=current.host_lease_id, recovery_lease_id=recovery_lease,
+        after_sha=after_sha, patch_sha=patch_sha,
+        patch_unavailable=patch_unavailable,
+    )
+    return status, after_sha
+
+
+def _capture_recovery_snapshot_data(store, adapter, current):
+    saved_after = _saved_recovery_after_sha(store, current)
+    if saved_after is not None:
+        # Reuse the verified observation without changing its historical policy context.
+        patch_sha, patch_unavailable = _saved_recovery_patch(store, current)
+        return saved_after, patch_sha, patch_unavailable
+    policy_identity = _admit_recovery_policy(store, adapter, current)
+    before = store.read_artifact(current.before_artifact_sha256)
+    after = _snapshot(adapter, policy_identity)
+    after_sha = store.put_artifact(after, "application/octet-stream")
+    patch_sha, _ = _store_observed_patch(store, adapter, before, after)
+    return after_sha, patch_sha, _patch_unavailable(adapter)
+
+
+def _finish_committed_capture_recovery(adapter, recovery_lease, current):
+    if not _release_host_lease(adapter, recovery_lease):
+        return Reconciliation("cleanup_pending", _capture_state_digest(current))
+    return Reconciliation("already_recorded", _capture_state_digest(current))
+
+
+def _settle_capture_recovery(store, adapter, journal, key, current, recovery_lease, status, after_sha):
     released = _release_host_lease(adapter, recovery_lease)
     if released and _same_capture_lock_resource(adapter, journal.host_lease_id, recovery_lease):
         try:
@@ -850,14 +867,23 @@ def _saved_recovery_patch(store, journal):
 
 
 def _admit_recovery_policy(store, adapter, journal):
+    expected = _saved_recovery_policy_identity(journal)
+    _verify_current_recovery_policy_identity(adapter, expected)
+    _verify_recovery_packet_admission(store, adapter, journal, expected)
+    return expected
+
+
+def _saved_recovery_policy_identity(journal):
     raw = dict(journal.capture_policy) if isinstance(journal.capture_policy, Mapping) else {}
     if set(raw) != {"policy_id", "version", "policy_sha256"}:
         raise CapturePolicyDenied("The saved capture policy identity is unavailable.")
     try:
-        expected = CapturePolicyIdentity(**raw)
+        return CapturePolicyIdentity(**raw)
     except (TypeError, ValidationError) as exc:
         raise CapturePolicyDenied("The saved capture policy identity is invalid.") from exc
 
+
+def _verify_current_recovery_policy_identity(adapter, expected):
     identify = getattr(adapter, "capture_policy_identity", None)
     if not callable(identify):
         raise CapturePolicyDenied("The recovery adapter cannot prove the saved capture policy before reading artifacts.")
@@ -868,6 +894,8 @@ def _admit_recovery_policy(store, adapter, journal):
     if not isinstance(actual_identity, CapturePolicyIdentity) or actual_identity != expected:
         raise CapturePolicyDenied("The host capture policy does not match the saved operation.")
 
+
+def _verify_recovery_packet_admission(store, adapter, journal, expected):
     packet = store.read_artifact(journal.packet_artifact_sha256)
     try:
         actual = _admit_packet(adapter, packet)
@@ -877,7 +905,6 @@ def _admit_recovery_policy(store, adapter, journal):
         raise CapturePolicyDenied("The saved capture policy could not be verified.") from exc
     if actual != expected:
         raise CapturePolicyDenied("The host capture policy does not match the saved operation.")
-    return expected
 
 
 def _require_recovery_adapter(adapter):

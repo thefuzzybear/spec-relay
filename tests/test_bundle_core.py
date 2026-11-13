@@ -4713,22 +4713,27 @@ except KeyboardInterrupt:
         from ub_execute.context_bundle.storage import BundleStore
 
         class Policy(_TestGitCapturePolicy):
-            def __init__(self, policy_id="recovery-policy", *, paths_allowed=True, file_allowed=True):
+            def __init__(self, policy_id="recovery-policy", *, paths_allowed=True, file_allowed=True, packet_error=False):
                 self.policy_id = policy_id
                 self.paths_allowed = paths_allowed
                 self.file_allowed = file_allowed
+                self.packet_error = packet_error
                 self.path_calls = []
                 self.file_calls = []
             def identity(self): return CapturePolicyIdentity(self.policy_id, "v1", "c" * 64)
             def admit_paths(self, paths):
                 self.path_calls.append(paths)
                 return self.paths_allowed
+            def admit_packet(self, packet):
+                if self.packet_error:
+                    raise ValidationError("safe fixture provider error")
+                return True
             def admit_file(self, path, content):
                 self.file_calls.append((path, content))
                 return self.file_allowed
 
         sentinel = b"DENIED-SYNTHETIC-RECOVERY-CONTENT"
-        cases = ("missing", "mismatched", "denied_paths", "denied_file")
+        cases = ("missing", "mismatched", "denied_paths", "denied_file", "no_identity_provider", "invalid_identity", "packet_provider_error")
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             for case in cases:
@@ -4759,11 +4764,17 @@ except KeyboardInterrupt:
                         recovery_policy = Policy("different-policy")
                     elif case == "denied_paths":
                         recovery_policy = Policy(paths_allowed=False)
+                    elif case == "packet_provider_error":
+                        recovery_policy = Policy(packet_error=True)
                     else:
                         recovery_policy = Policy(file_allowed=False)
                     adapter = GitWorkingTreeCaptureAdapter(
                         root, ("owned.txt",), self._actor, exclusion_policy=recovery_policy,
                     )
+                    if case == "no_identity_provider":
+                        adapter.capture_policy_identity = None
+                    elif case == "invalid_identity":
+                        adapter.capture_policy_identity = lambda: {"policy_id": "recovery-policy"}
                     with self.assertRaises(CapturePolicyDenied):
                         reconcile_capture(store, adapter, idempotency_key=key)
 
@@ -4777,9 +4788,12 @@ except KeyboardInterrupt:
                     self.assertEqual((), store.capture_observations(key))
                     self.assertEqual([], store.events("workspace"))
                     self.assertEqual("called\n", marker.read_text())
-                    if case in {"missing", "mismatched", "denied_paths"}:
+                    if case in {"missing", "mismatched", "denied_paths", "no_identity_provider", "invalid_identity"}:
                         self.assertEqual([], getattr(recovery_policy, "file_calls", []))
                         self.assertEqual([], packet_reads)
+                    elif case == "packet_provider_error":
+                        self.assertEqual([], recovery_policy.file_calls)
+                        self.assertEqual([journal_before.packet_artifact_sha256], packet_reads)
                     else:
                         self.assertEqual([("owned.txt", sentinel)], recovery_policy.file_calls)
                         self.assertEqual([journal_before.packet_artifact_sha256], packet_reads)
@@ -4788,6 +4802,100 @@ except KeyboardInterrupt:
                         )
                         probe_lease = probe.acquire_edit_lease("policy-denial-release-check")
                         self.assertTrue(probe.release_edit_lease(probe_lease))
+
+    def test_recovery_rejects_malformed_persisted_policy_before_packet_read(self):
+        from ub_execute.context_bundle.capture import CapturePolicyDenied, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.storage import BundleStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"safe before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "malformed-saved-policy"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"safe after")
+            store = BundleStore(database)
+            malformed = json.dumps({"policy_id": "", "version": "v1", "policy_sha256": "c" * 64})
+            db = sqlite3.connect(database)
+            try:
+                db.execute(
+                    "UPDATE bundle_capture_operations SET capture_policy_json=? WHERE idempotency_key=?",
+                    (malformed, key),
+                )
+                db.commit()
+            finally:
+                db.close()
+            before = store.capture_operation(key)
+            saved_artifacts = self._artifact_contents(store)
+            packet_reads = []
+            original_read = store.read_artifact
+
+            def track_packet_read(digest):
+                if digest == before.packet_artifact_sha256:
+                    packet_reads.append(digest)
+                return original_read(digest)
+
+            store.read_artifact = track_packet_read
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self):
+                    from ub_execute.context_bundle.capture import CapturePolicyIdentity
+                    return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            with self.assertRaises(CapturePolicyDenied):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual([], packet_reads)
+            self.assertEqual(before, store.capture_operation(key))
+            self.assertEqual(saved_artifacts, self._artifact_contents(store))
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+            self.assertEqual(("active", None), store.capture_pending_recovery(key))
+            probe = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            lease = probe.acquire_edit_lease("malformed-policy-release-check")
+            self.assertTrue(probe.release_edit_lease(lease))
+
+    def test_git_snapshot_rejects_policy_identity_change_before_journaling(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, CapturePolicyDenied, GitWorkingTreeCaptureAdapter, capture_logical_edit
+        from ub_execute.context_bundle.storage import BundleStore
+
+        class ChangingPolicy(_TestGitCapturePolicy):
+            changed = False
+
+            def identity(self):
+                policy_id = "changed-policy" if self.changed else "stable-policy"
+                return CapturePolicyIdentity(policy_id, "v1", "d" * 64)
+
+            def admit_file(self, path, content):
+                self.changed = True
+                return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"safe before")
+            store = BundleStore(root / "context.sqlite3")
+            policy = ChangingPolicy()
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+
+            with self.assertRaises(CapturePolicyDenied):
+                capture_logical_edit(
+                    store, adapter, packet={"op": "policy-change"},
+                    edit=lambda: self.fail("A changed capture policy must block before the callback."),
+                    idempotency_key="changed-policy-snapshot", expected_parent_sha256=None,
+                )
+
+            self.assertEqual("safe before", (root / "owned.txt").read_text())
+            self.assertIsNone(store.capture_operation("changed-policy-snapshot"))
+            self.assertEqual((), self._artifact_contents(store))
+            self.assertEqual([], store.events("workspace"))
+            probe = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=_TestGitCapturePolicy())
+            lease = probe.acquire_edit_lease("changed-policy-release-check")
+            self.assertTrue(probe.release_edit_lease(lease))
 
     def test_recovery_prepublication_failures_release_lock_and_allow_exact_retry(self):
         from ub_execute.context_bundle.capture import (
