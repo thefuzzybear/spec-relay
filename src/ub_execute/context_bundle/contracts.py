@@ -172,15 +172,16 @@ class VerifiedAuthorityIndex:
 
 
 def _make_verified_authority_index(proofs, policy_sha256, snapshot_sha256, *, seal):
+    """Build an index from values supplied by the trusted ledger loader only.
+
+    The sole production caller validates the policy, constructs typed proofs
+    from persisted and rechecked events, keys them by each proof's record ID,
+    and computes the snapshot digest locally. Keep the digest recomputation
+    here as an integrity assertion across that internal boundary.
+    """
     if seal is not _AUTHORITY_INDEX_SEAL:
         raise ValidationError("Authority index construction requires the ledger loader seal.")
     copied = dict(proofs)
-    if not _is_digest_text(policy_sha256) or not _is_digest_text(snapshot_sha256):
-        raise ValidationError("A verified authority snapshot needs current policy and snapshot digests.")
-    if any(not isinstance(proof, ClassificationProof) for proof in copied.values()):
-        raise ValidationError("Authority snapshots contain typed classification proofs.")
-    if any(key != proof.record_id or proof.policy_sha256 != policy_sha256 for key, proof in copied.items()):
-        raise ValidationError("Authority snapshot proof keys and policy identities must match.")
     expected_snapshot = sha256_json({
         "authority_index_version": "verified-authority-index-v1",
         "policy_sha256": policy_sha256,

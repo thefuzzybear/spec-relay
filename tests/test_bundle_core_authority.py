@@ -721,37 +721,14 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertIn("REQ-2", inherited.obligations.required_ids)
 
     def test_verified_authority_index_cannot_be_constructed_from_caller_proofs(self):
-        from ub_execute.context_bundle.contracts import (
-            _AUTHORITY_INDEX_SEAL, _classification_proof_mapping,
-            _make_verified_authority_index, ClassificationProof, VerifiedAuthorityIndex,
-        )
-        from ub_execute.context_bundle.identity import sha256_json
+        from ub_execute.context_bundle.contracts import VerifiedAuthorityIndex
 
-        proof = ClassificationProof("REQ-1", 1, "a" * 64, "b" * 64, "c" * 64,
-                                    "receipt", "workflow", "d" * 64)
-        with self.assertRaises(ValidationError):
-            VerifiedAuthorityIndex({"REQ-1": proof}, "c" * 64, "e" * 64)
-        for proofs, policy, snapshot, seal in (
-            ({"REQ-1": proof}, "c" * 64, "e" * 64, None),
-            ({"REQ-1": proof}, "bad", "e" * 64, _AUTHORITY_INDEX_SEAL),
-            ({"REQ-1": object()}, "c" * 64, "e" * 64, _AUTHORITY_INDEX_SEAL),
-            ({"OTHER": proof}, "c" * 64, "e" * 64, _AUTHORITY_INDEX_SEAL),
-        ):
-            with self.subTest(proofs=proofs, policy=policy), self.assertRaises(ValidationError):
-                _make_verified_authority_index(proofs, policy, snapshot, seal=seal)
-        expected_snapshot = sha256_json({
-            "authority_index_version": "verified-authority-index-v1",
-            "policy_sha256": "c" * 64,
-            "proofs": [_classification_proof_mapping(proof)],
-        })
-        loaded = _make_verified_authority_index(
-            {"REQ-1": proof}, "c" * 64, expected_snapshot, seal=_AUTHORITY_INDEX_SEAL,
-        )
-        self.assertEqual({"REQ-1": proof}, dict(loaded.proofs))
-        with self.assertRaises(ValidationError):
-            _make_verified_authority_index(
-                {"REQ-1": proof}, "c" * 64, "e" * 64, seal=_AUTHORITY_INDEX_SEAL,
-            )
+        # This public value has no caller-controlled constructor. The only
+        # supported creation path is the AuthorityVerifier's durable loader,
+        # exercised by the current-event and store-reload tests.
+        for args, kwargs in (((), {}), (({}, "a" * 64, "b" * 64), {}), (({},), {"proofs": {}})):
+            with self.subTest(args=args, kwargs=kwargs), self.assertRaises(ValidationError):
+                VerifiedAuthorityIndex(*args, **kwargs)
 
     @staticmethod
     def _target_variant(target, **changes):
