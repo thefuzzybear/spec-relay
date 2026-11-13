@@ -2498,7 +2498,7 @@ class _AuthorityStorageDraftMethods:
 
     def test_a12_capture_recovery_records_gap_and_cleanup_retries_once(self):
         from ub_execute.context_bundle.errors import ConcurrentWriteError
-        from ub_execute.context_bundle.identity import context_identity_sha256, sha256_bytes
+        from ub_execute.context_bundle.identity import context_identity_sha256
 
         def begin(key):
             before = self.store.put_artifact(b"workspace before " + key.encode())
@@ -2513,6 +2513,7 @@ class _AuthorityStorageDraftMethods:
 
         before, packet, after = begin("capture-gap")
         key = "capture-gap"
+        self.assertEqual((), self.store.capture_observations(key))
         with self.assertRaises(ConcurrentWriteError):
             self.store.recover_capture(key, expected_state="callback_running", old_lease_id="wrong-lease",
                                        recovery_lease_id="recovery-1", after_sha=after)
@@ -2527,7 +2528,14 @@ class _AuthorityStorageDraftMethods:
         observations = self.store.capture_observations(key)
         events = self.store.events("workspace")
         self.assertEqual(1, len(observations))
+        self.assertEqual("unknown_after_restart", observations[0]["category"])
+        self.assertEqual(after, observations[0]["after_artifact_sha256"])
+        self.assertIsNone(observations[0]["patch_unavailable"])
         self.assertEqual("unknown_after_restart", self.store.capture_operation(key).state.value)
+        self.assertEqual(
+            {"category": "unknown_after_restart", "workspace_artifact_sha256": after},
+            self.store.capture_operation(key).outcome,
+        )
         repeated = self.store.recover_capture(
             key, expected_state="unknown_after_restart", old_lease_id="host-lease-" + key,
             recovery_lease_id="recovery-1", after_sha=after,
@@ -2544,6 +2552,13 @@ class _AuthorityStorageDraftMethods:
         self.store.set_capture_state(key, "outcome_observed", after, outcome)
         self.store.commit_capture(key, after, outcome)
         before_events = self.store.events("workspace")
+        def journal_position():
+            with closing(sqlite3.connect(self.store.path)) as connection:
+                return connection.execute(
+                    "SELECT journal_version,observation_sequence FROM bundle_capture_operations WHERE idempotency_key=?",
+                    (key,),
+                ).fetchone()
+
         result = self.store.recover_capture(
             key, expected_state="cleanup_pending", old_lease_id="host-lease-" + key,
             recovery_lease_id="recovery-cleanup", after_sha=after,
@@ -2554,6 +2569,8 @@ class _AuthorityStorageDraftMethods:
         self.assertEqual("cleanup_pending", first_operation.state.value)
         self.assertIsNotNone(first_operation.committed_event_sha256)
         self.assertEqual(2, len(first_observations))
+        self.assertEqual("cleanup_recovered", first_observations[-1]["category"])
+        first_position = journal_position()
         self.assertEqual(
             context_identity_sha256("capture_observation", first_observations[0]),
             first_observations[1]["prior_observation_sha256"],
@@ -2565,6 +2582,7 @@ class _AuthorityStorageDraftMethods:
         ))
         self.assertEqual(first_observations, self.store.capture_observations(key))
         self.assertEqual(before_events, self.store.events("workspace"))
+        self.assertEqual(first_position, journal_position())
 
     def test_a22_first_capture_gap_starts_workspace_event_lineage_at_revision_one(self):
         from ub_execute.context_bundle.storage import EventCursor
