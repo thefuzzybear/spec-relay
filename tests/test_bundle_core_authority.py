@@ -177,5 +177,129 @@ class BundleAuthorityTests(unittest.TestCase):
                 self.authority.verify(receipt, expected, idempotency_key="invalid-contract-exact")
 
 
+class AtomicAuthorityTransitionTests(unittest.TestCase):
+    def setUp(self):
+        self.host = HostVerifier()
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.store = BundleStore(Path(self._temporary.name) / "authority.sqlite3")
+        self.authority = AuthorityVerifier(self.host, self.store)
+
+    def _target(self, action="planning_freeze"):
+        from ub_execute.context_bundle.authority import AuthorityTarget
+
+        return AuthorityTarget(
+            action=action,
+            target_record_ref={"id": "B-1", "revision": 1, "content_sha256": "a" * 64},
+            source_record_refs=(),
+            independent_intent_review_ref={"id": "REV-1", "revision": 1, "content_sha256": "b" * 64},
+            classification_target_sha256="c" * 64,
+            prior_manifest_sha256="d" * 64,
+            policy_sha256="c" * 64,
+            scope=("feature:example",),
+            expected_parent_revision=0,
+            expected_state_head_sha256=None,
+            delegation_id="delegation-1",
+        )
+
+    def _receipt(self, target, receipt_id="receipt-atomic"):
+        return {
+            "host_signature": "valid-signature", "receipt_id": receipt_id,
+            "action": target.action, "target": target.to_claim(),
+            "policy_sha256": target.policy_sha256, "scope": list(target.scope),
+            "expected_parent_revision": target.expected_parent_revision,
+            "expected_state_head_sha256": target.expected_state_head_sha256,
+            "delegation_id": target.delegation_id, "delegation_version": 7,
+            "classification_target_sha256": target.classification_target_sha256,
+            "prior_manifest_sha256": target.prior_manifest_sha256,
+            "independent_intent_review_ref": dict(target.independent_intent_review_ref),
+            "source_record_refs": [],
+        }
+
+    def test_atomic_transition_persists_grant_event_and_head_and_exact_retry_reads(self):
+        target = self._target()
+        receipt = self._receipt(target)
+        first = self.authority.commit_transition(
+            receipt, target, idempotency_key="freeze-1", event_type="planning_frozen",
+            payload={"bundle_sha256": "e" * 64},
+            state_writes=(("context-v1", "frozen_bundle", {"sha256": "e" * 64}),),
+        )
+        self.assertEqual(1, first.head.revision)
+        self.assertFalse(first.replayed)
+        self.assertEqual({"sha256": "e" * 64}, self.store.read_context_state("context-v1", "frozen_bundle"))
+        replay = self.authority.commit_transition(
+            receipt, target, idempotency_key="freeze-1", event_type="planning_frozen",
+            payload={"bundle_sha256": "e" * 64},
+            state_writes=(("context-v1", "frozen_bundle", {"sha256": "e" * 64}),),
+        )
+        self.assertTrue(replay.replayed)
+        self.assertEqual(first.event.event_sha256, replay.event.event_sha256)
+        self.assertEqual(1, len(self.store.events("authority:planning_freeze")))
+        for changed in (
+            self._receipt(target, "different-receipt"),
+            {**receipt, "principal_id": "claimed-admin"},
+            {**receipt, "target": {**target.to_claim(), "target_record_ref": {"id": "other"}}},
+        ):
+            with self.subTest(receipt=changed), self.assertRaises(AuthorityError):
+                self.authority.commit_transition(
+                    changed, target, idempotency_key="freeze-1", event_type="planning_frozen",
+                    payload={"bundle_sha256": "e" * 64},
+                )
+
+    def test_transition_rechecks_revocation_and_one_current_parent_wins(self):
+        target = self._target("task_review")
+        receipt = self._receipt(target)
+        result = self.authority.commit_transition(
+            receipt, target, idempotency_key="review-1", event_type="reviewed", payload={"ok": True},
+        )
+        self.assertEqual(1, result.head.revision)
+        self.authority.revoke(receipt["receipt_id"])
+        with self.assertRaises(AuthorityError):
+            self.authority.commit_transition(
+                receipt, target, idempotency_key="review-2", event_type="reviewed", payload={"ok": True},
+            )
+
+    def test_committed_transition_rejects_changed_payload_without_second_event(self):
+        target = self._target("task_check")
+        receipt = self._receipt(target)
+        self.authority.commit_transition(
+            receipt, target, idempotency_key="check-1", event_type="checked", payload={"result": "pass"},
+        )
+        with self.assertRaises(AuthorityError):
+            self.authority.commit_transition(
+                receipt, target, idempotency_key="check-1", event_type="checked", payload={"result": "fail"},
+            )
+        self.assertEqual(1, len(self.store.events("authority:task_check")))
+
+    def test_new_operation_with_stale_parent_is_atomic_and_does_not_leave_a_grant(self):
+        target = self._target("task_review")
+        first_receipt = self._receipt(target, "receipt-first")
+        committed = self.authority.commit_transition(
+            first_receipt, target, idempotency_key="review-first", event_type="reviewed", payload={"version": 1},
+        )
+        stale = self._target("task_review")
+        second_receipt = self._receipt(stale, "receipt-stale")
+        with self.assertRaises(AuthorityError):
+            self.authority.commit_transition(
+                second_receipt, stale, idempotency_key="review-stale", event_type="reviewed", payload={"version": 2},
+            )
+        self.assertEqual(committed.head, self.store.read_head("authority:task_review"))
+        self.assertIsNone(self.store.authority_grant("review-stale"))
+        self.assertEqual(1, len(self.store.events("authority:task_review")))
+
+    def test_exact_target_request_rejects_a_different_current_principal(self):
+        target = self._target("planning_freeze")
+        receipt = self._receipt(target, "receipt-principal")
+        first = self.authority.commit_transition(
+            receipt, target, idempotency_key="principal-key", event_type="frozen", payload={"v": 1},
+        )
+        other = AuthorityVerifier(DifferentPrincipalVerifier(), self.store)
+        with self.assertRaises(AuthorityError):
+            other.commit_transition(
+                receipt, target, idempotency_key="principal-key", event_type="frozen", payload={"v": 1},
+            )
+        self.assertEqual(1, len(self.store.events("authority:planning_freeze")))
+
+
 if __name__ == "__main__":
     unittest.main()

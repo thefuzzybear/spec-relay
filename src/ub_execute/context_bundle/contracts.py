@@ -4,7 +4,10 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from .errors import ValidationError
-from .identity import SERIALIZATION_PROFILE, sha256_json
+from .identity import (
+    SERIALIZATION_PROFILE, CanonicalRecord, GraphEdge, RecordRef, edge_sha256, freeze_json,
+    graph_binding_sha256, sha256_bytes, sha256_json,
+)
 
 
 _KINDS = {
@@ -108,15 +111,24 @@ class ObligationManifest:
 class BundleValidation:
     findings: tuple[Finding, ...]
     obligations: ObligationManifest
+    mode: str = "draft"
 
     @property
     def valid(self) -> bool:
         return not self.findings
 
+    @property
+    def freeze_ready(self) -> bool:
+        # P0 validates foundations. Only the later profile gate can certify readiness.
+        return False
+
 
 def validate_bundle(
-    records: Sequence[Mapping[str, Any]], *, target_inputs: Mapping[str, Any] | None = None,
+    records: Sequence[Mapping[str, Any]], *, mode: str, target_inputs: Mapping[str, Any] | None = None,
     declared_coverage: Mapping[str, Sequence[str]] | None = None,
+    check_catalog: "CheckCatalog | None" = None,
+    planned_coverage: Sequence["PlannedCoverage"] = (),
+    observed_evidence: Sequence["ObservedCheck"] = (),
 ) -> BundleValidation:
     """Check typed references, authority, requiredness, coverage, and task cycles.
 
@@ -124,18 +136,23 @@ def validate_bundle(
     reviewed records can declare informative status. Applicability uses only
     explicit equality predicates against the supplied versioned target values.
     """
+    if mode not in {"draft", "canonical"}:
+        raise ValidationError("Bundle validation mode must be explicit draft or canonical.")
     _require_records(records)
     targets = dict(target_inputs or {})
-    coverage = dict(declared_coverage) if isinstance(declared_coverage, Mapping) else {}
     by_id, findings = _index_records(records)
     findings.extend(_validate_declared_coverage(declared_coverage, by_id))
+    coverage, check_findings = _verified_check_coverage(check_catalog, planned_coverage, observed_evidence, by_id, targets)
+    findings.extend(check_findings)
     digests = _record_digests(by_id, findings)
     findings.extend(_validate_record_links(by_id, digests))
     state = _collect_obligations(by_id, targets, coverage, findings)
     findings.extend(_check_coverage(state.required, state.applicable_scenarios, by_id, coverage))
     findings.extend(_check_source_authority(by_id))
     findings.extend(_check_task_cycles(by_id))
-    return BundleValidation(tuple(findings), _obligation_manifest(state))
+    if mode == "canonical":
+        findings.append(Finding("canonical_graph_required", "Canonical readiness requires a typed record and exact-edge graph."))
+    return BundleValidation(tuple(findings), _obligation_manifest(state), mode)
 
 
 @dataclass
@@ -284,12 +301,9 @@ def _is_informative_required(record_id, kind, obligation, record, by_id, finding
 
 
 def _has_informative_authority(record):
-    authority = record.get("authority", {})
-    return (
-        isinstance(authority, Mapping)
-        and authority.get("decision_status") == "approved"
-        and authority.get("independent_intent_review") is True
-    )
+    # Record fields are claims. P0 has no proof object here that can authorize
+    # changing inherited requiredness, so this remains deliberately fail-closed.
+    return False
 
 
 def _collect_criterion(record_id, record, by_id, coverage, findings, state):
@@ -342,6 +356,8 @@ def _coverage_entry_findings(record_id, checks, by_id):
         findings.append(Finding("coverage_unknown_criterion", "Declared coverage must name a known criterion or user journey.", normalized_id))
     if not _valid_coverage_checks(checks):
         findings.append(Finding("coverage_shape", "Coverage entries must be non-empty observable check IDs.", normalized_id))
+    elif _is_coverage_target(record_id, by_id):
+        findings.append(Finding("unverified_coverage", "Declared labels are not immutable check definitions or current observations.", normalized_id))
     return findings
 
 
@@ -596,9 +612,6 @@ def _criterion_parent_links(record_id, parent, by_id):
 
 
 def _parent_is_required(parent, by_id):
-    status = parent.get("obligation", "required")
-    if status == "informative":
-        return _is_inherited_required(parent.get("id"), parent.get("kind"), by_id)
     return True
 
 
@@ -665,3 +678,255 @@ def _visit_task(task_id, graph, visiting, visited, findings):
             _visit_task(parent, graph, visiting, visited, findings)
     visiting.remove(task_id)
     visited.add(task_id)
+
+
+@dataclass(frozen=True)
+class SourceArtifact:
+    raw_sha256: str
+    locator: str
+    byte_length: int
+    spans: tuple[tuple[int, int], ...]
+
+    @classmethod
+    def from_bytes(cls, raw: bytes, *, locator: str, spans: Sequence[tuple[int, int]] = ()):
+        if not isinstance(raw, bytes) or not isinstance(locator, str) or not locator.strip():
+            raise ValidationError("Source provenance needs raw bytes and a stable locator.")
+        normalized = tuple(spans)
+        if any(type(start) is not int or type(end) is not int or start < 0 or end < start or end > len(raw) for start, end in normalized):
+            raise ValidationError("Source byte spans must fall within the raw source bytes.")
+        return cls(sha256_bytes(raw), locator, len(raw), normalized)
+
+
+@dataclass(frozen=True)
+class NormalizedSourceDerivative:
+    derivative_sha256: str
+    parent_raw_sha256: str
+    transform_id: str
+    transform_version: str
+
+
+def normalized_source_derivative(source: SourceArtifact, content: bytes, *, transform_id: str, transform_version: str):
+    if not isinstance(source, SourceArtifact) or not isinstance(content, bytes):
+        raise ValidationError("A normalized derivative must bind a source artifact and output bytes.")
+    if not all(isinstance(item, str) and item.strip() for item in (transform_id, transform_version)):
+        raise ValidationError("Source transforms need stable ID and version fields.")
+    return NormalizedSourceDerivative(sha256_bytes(content), source.raw_sha256, transform_id, transform_version)
+
+
+@dataclass(frozen=True)
+class CheckDefinition:
+    id: str
+    revision: int
+    content_sha256: str
+    check_type: str
+    owner: str
+    requirement_ids: tuple[str, ...]
+    criterion_ids: tuple[str, ...]
+    profile: str
+    applicability: Mapping[str, Any]
+
+    @classmethod
+    def create(cls, *, id, revision, check_type, owner, requirement_ids, criterion_ids, profile, applicability):
+        values = (id, revision, "0" * 64, check_type, owner, tuple(requirement_ids), tuple(criterion_ids), profile, applicability)
+        provisional = object.__new__(cls)
+        for name, value in zip(("id", "revision", "content_sha256", "check_type", "owner", "requirement_ids", "criterion_ids", "profile", "applicability"), values):
+            object.__setattr__(provisional, name, freeze_json(value) if name == "applicability" else value)
+        digest = check_definition_sha256(provisional)
+        return cls(id, revision, digest, check_type, owner, tuple(requirement_ids), tuple(criterion_ids), profile, applicability)
+
+    def __post_init__(self):
+        if not _is_nonblank_text(self.id) or type(self.revision) is not int or self.revision < 1:
+            raise ValidationError("Check definitions need a stable ID and positive revision.")
+        if not all(_is_nonblank_text(item) for item in (self.check_type, self.owner, self.profile)):
+            raise ValidationError("Check definitions need a type, owner, and profile.")
+        object.__setattr__(self, "requirement_ids", tuple(self.requirement_ids))
+        object.__setattr__(self, "criterion_ids", tuple(self.criterion_ids))
+        object.__setattr__(self, "applicability", freeze_json(self.applicability))
+        if not _is_digest_text(self.content_sha256) or self.content_sha256 != check_definition_sha256(self):
+            raise ValidationError("Check definition SHA does not match its immutable content.")
+
+
+@dataclass(frozen=True)
+class CheckCatalog:
+    definitions: tuple[CheckDefinition, ...]
+
+    def __post_init__(self):
+        if not all(isinstance(item, CheckDefinition) for item in self.definitions):
+            raise ValidationError("Check catalogs contain immutable definitions.")
+        ids = [item.id for item in self.definitions]
+        if len(ids) != len(set(ids)):
+            raise ValidationError("Check catalog IDs must be unique.")
+
+    @property
+    def content_sha256(self):
+        entries = sorted((item.id, item.revision, item.content_sha256) for item in self.definitions)
+        return sha256_json({"catalog_version": "check-catalog-v1", "definitions": entries})
+
+
+@dataclass(frozen=True)
+class PlannedCoverage:
+    criterion_id: str
+    check_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ObservedCheck:
+    check_id: str
+    revision: int
+    content_sha256: str
+    outcome: str
+    evidence_sha256: str
+
+
+def check_definition_sha256(definition):
+    if not isinstance(definition, CheckDefinition):
+        raise ValidationError("Check definition identity requires a typed definition.")
+    return sha256_json({
+        "identity_version": "check-definition-v1", "id": definition.id,
+        "revision": definition.revision, "check_type": definition.check_type,
+        "owner": definition.owner, "requirement_ids": definition.requirement_ids,
+        "criterion_ids": definition.criterion_ids, "profile": definition.profile,
+        "applicability": definition.applicability,
+    })
+
+
+def _verified_check_coverage(catalog, planned, observed, by_id, targets):
+    findings = []
+    coverage = {}
+    definitions = {item.id: item for item in catalog.definitions} if isinstance(catalog, CheckCatalog) else {}
+    observed_keys = {(item.check_id, item.revision, item.content_sha256): item for item in observed if isinstance(item, ObservedCheck)}
+    for plan in planned:
+        if not isinstance(plan, PlannedCoverage) or plan.criterion_id not in by_id:
+            findings.append(Finding("planned_check_target", "Planned checks must target a known required criterion.", getattr(plan, "criterion_id", None)))
+            continue
+        for check_id in plan.check_ids:
+            result = _check_one_planned_check(check_id, plan.criterion_id, definitions, by_id, targets, observed_keys)
+            findings.extend(result)
+            if not result and by_id[plan.criterion_id].get("kind") == "acceptance_criterion":
+                coverage.setdefault(plan.criterion_id, []).append(check_id)
+    return {key: tuple(values) for key, values in coverage.items()}, findings
+
+
+def _check_one_planned_check(check_id, criterion_id, definitions, by_id, targets, observed):
+    definition = definitions.get(check_id)
+    if definition is None:
+        return [Finding("unknown_check", "A planned check must resolve to an immutable catalog definition.", criterion_id)]
+    criterion = by_id[criterion_id]
+    req_ids = set(_ids(criterion, "requirement_ids"))
+    valid_digest = _is_digest_text(definition.content_sha256)
+    valid_revision = type(definition.revision) is int and definition.revision > 0
+    if not valid_revision or not valid_digest:
+        return [Finding("check_identity", "Check definitions need an exact revision and SHA-256.", criterion_id)]
+    if definition.profile != CONTEXT_BUNDLE_CONTRACT.execution_profile or not _is_nonblank_text(definition.owner):
+        return [Finding("check_contract", "Check profile and owner must be explicit.", criterion_id)]
+    if criterion_id not in definition.criterion_ids or not req_ids <= set(definition.requirement_ids):
+        return [Finding("check_ownership", "The planned check does not own the criterion and its requirements.", criterion_id)]
+    if _applicable(definition.applicability, targets) is False:
+        return [Finding("inapplicable_check", "The planned check does not apply to this target.", criterion_id)]
+    evidence = observed.get((check_id, definition.revision, definition.content_sha256))
+    if evidence is None:
+        return [Finding("unobserved_check", "A planned check is not current execution evidence.", criterion_id)]
+    if evidence.outcome != "passed" or not _is_digest_text(evidence.evidence_sha256):
+        return [Finding("invalid_check_evidence", "Check evidence must record a passed outcome and immutable evidence SHA.", criterion_id)]
+    return []
+
+
+def _is_digest_text(value):
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+_RELATIONS = {
+    ("requirement", "criterion_ids"): ("acceptance_criterion", "requirement.criterion_ids.v1"),
+    ("requirement", "source_refs"): ("source", "requirement.source_refs.v1"),
+    ("acceptance_criterion", "requirement_ids"): ("requirement", "criterion.requirement_ids.v1"),
+    ("acceptance_criterion", "scenario_ids"): ("scenario", "criterion.scenario_ids.v1"),
+    ("scenario", "criterion_ids"): ("acceptance_criterion", "scenario.criterion_ids.v1"),
+}
+
+
+def validate_graph_bundle(records: Sequence[CanonicalRecord], edges: Sequence[GraphEdge], *, mode: str) -> BundleValidation:
+    """Validate canonical typed records and exact schema-derived relationships."""
+    if mode != "canonical":
+        raise ValidationError("Typed graph validation requires canonical mode.")
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)) or not all(isinstance(item, CanonicalRecord) for item in records):
+        raise ValidationError("Canonical graphs require typed immutable records.")
+    if not isinstance(edges, Sequence) or isinstance(edges, (str, bytes)) or not all(isinstance(item, GraphEdge) for item in edges):
+        raise ValidationError("Canonical graphs require typed immutable edges.")
+    by_id = {item.id: item for item in records}
+    if len(by_id) != len(records):
+        raise ValidationError("Canonical record IDs must be unique.")
+    findings = _canonical_edge_findings(records, edges, by_id)
+    binding = graph_binding_sha256(records, _unique_edges(edges))
+    return BundleValidation(tuple(findings), _empty_obligation_manifest(binding), "canonical")
+
+
+def _canonical_edge_findings(records, edges, by_id):
+    expected = {}
+    findings = []
+    for source in records:
+        for (kind, field), (target_kind, relation) in _RELATIONS.items():
+            if source.kind == kind:
+                derived, errors = _declared_edges(source, field, target_kind, relation, by_id)
+                findings.extend(errors)
+                for identity, edge in derived.items():
+                    if identity in expected:
+                        findings.append(Finding("duplicate_declared_reference", "Record schema relationships must not repeat a target.", source.id))
+                    expected[identity] = edge
+    actual = {}
+    for edge in edges:
+        key = _edge_identity(edge)
+        if key in actual:
+            findings.append(Finding("duplicate_edge", "Graph edges must be unique."))
+            continue
+        actual[key] = edge
+        findings.extend(_edge_endpoint_findings(edge, by_id, expected))
+    for identity in expected.keys() - actual.keys():
+        findings.append(Finding("missing_edge", "A schema-declared relationship has no exact graph edge.", expected[identity].source.id))
+    return findings
+
+
+def _unique_edges(edges):
+    unique = {}
+    for edge in edges:
+        unique.setdefault(_edge_identity(edge), edge)
+    return tuple(unique.values())
+
+
+def _declared_edges(source, field, target_kind, relation, by_id):
+    edges = {}
+    findings = []
+    for target_id in _ids(source.body, field):
+        target = by_id.get(target_id)
+        if target is None:
+            findings.append(Finding("dangling_reference", "A schema-declared graph relationship has no record target.", source.id))
+        elif target.kind != target_kind:
+            findings.append(Finding("wrong_reference_kind", "A schema-declared graph relationship targets the wrong record kind.", source.id))
+        else:
+            edge = GraphEdge(relation, source.reference(), target.reference(), {})
+            edges[_edge_identity(edge)] = edge
+    return edges, findings
+
+
+def _edge_endpoint_findings(edge, by_id, expected):
+    source = by_id.get(edge.source.id)
+    target = by_id.get(edge.target.id)
+    if source is None or target is None:
+        return [Finding("orphan_edge", "Every graph edge endpoint must resolve to a canonical record.")]
+    if source.kind != edge.source.kind or target.kind != edge.target.kind:
+        return [Finding("wrong_target_kind", "Graph edge kind does not match its canonical endpoint.")]
+    if source.revision != edge.source.revision or target.revision != edge.target.revision:
+        return [Finding("stale_target_revision", "Graph edges must pin current record revisions.")]
+    if source.content_sha256 != edge.source.content_sha256 or target.content_sha256 != edge.target.content_sha256:
+        return [Finding("wrong_target_digest", "Graph edge digest does not match canonical record bytes.")]
+    if _edge_identity(edge) not in expected:
+        return [Finding("extra_edge", "Graph contains a relationship not declared by record schema.")]
+    return []
+
+
+def _edge_identity(edge):
+    return edge.relation_schema_id, edge.source.id, edge.target.id, edge_sha256(edge)
+
+
+def _empty_obligation_manifest(graph_digest):
+    body = {"policy_version": "obligation-manifest-v1", "required_ids": (), "applicable_scenario_ids": (), "owners": {}, "evidence_mappings": {}, "applicability": {}, "graph_binding_sha256": graph_digest}
+    return ObligationManifest((), (), {}, {}, {}, "obligation-manifest-v1", sha256_json(body))

@@ -1,0 +1,29 @@
+{
+  "profile": "spec-relay-jcs-v1",
+  "vectors": [
+    {
+      "name": "nested-reordered",
+      "input": {"z": 3, "a": {"y": 2, "x": "é"}},
+      "canonical_utf8": "{\"a\":{\"x\":\"é\",\"y\":2},\"z\":3}",
+      "sha256": "65dbb0aff6dbb6c4e1673fb487fbd69bde3a47b859b2b5ade4cdcebf7a47d056"
+    },
+    {
+      "name": "number-boundaries",
+      "input": [-0.0, 1.0, 0.000001, 1e-7, 1e20, 1e21],
+      "canonical_utf8": "[0,1,0.000001,1e-7,100000000000000000000,1e+21]",
+      "sha256": "e1e799b56dc9faea5be6821123be935977b30810e35821b36ef2c7a01a079f57"
+    },
+    {
+      "name": "utf16-key-order",
+      "input": {"": 2, "𐀀": 1},
+      "canonical_utf8": "{\"𐀀\":1,\"\":2}",
+      "sha256": "4045c21a23c8ae8f8d9add81f54bd506bee65885099876fb4afb378b1f2c3516"
+    },
+    {
+      "name": "escape-and-normalization",
+      "input": {"text": "quote: \" slash: \\ line:\n café", "nfc": "é", "nfd": "é"},
+      "canonical_utf8": "{\"nfc\":\"é\",\"nfd\":\"é\",\"text\":\"quote: \\\" slash: \\\\ line:\\n café\"}",
+      "sha256": "d180f8e92a60f5a94c74737412331f94c69d6d02bb20a1abb0866b001f77ed85"
+    }
+  ]
+}

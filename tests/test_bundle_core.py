@@ -1,8 +1,42 @@
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from ub_execute.context_bundle.contracts import validate_bundle
+sys.dont_write_bytecode = True
+
+
+def _load_pinned_context_overlay():
+    """Validate the coordinator-provided wheel overlay before package imports."""
+    overlay = Path(os.environ["UB_P0_CONTEXT_DEPS"]).resolve(strict=True)
+    receipt_path = Path(os.environ["UB_P0_CONTEXT_DEPS_RECEIPT"]).resolve(strict=True)
+    if hashlib.sha256(receipt_path.read_bytes()).hexdigest() != "fe2602db5857257e3a4dd1315d011eb17c177108f122d4d001cf29eee9e6e465":
+        raise RuntimeError("The pinned JCS overlay receipt changed.")
+    receipt = json.loads(receipt_path.read_text())
+    if receipt.get("overlay") != str(overlay) or receipt.get("wheel_sha256") != "520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48":
+        raise RuntimeError("The JCS overlay does not match its approved receipt.")
+    actual = {}
+    for path in overlay.rglob("*"):
+        if path.is_file():
+            relative = path.relative_to(overlay).as_posix()
+            if "__pycache__" in path.parts or path.suffix == ".pth" or path.name == "sitecustomize.py":
+                raise RuntimeError("The JCS overlay contains a cache or executable path configuration.")
+            actual[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != receipt.get("files"):
+        raise RuntimeError("The JCS overlay inventory differs from its receipt.")
+    if importlib.util.find_spec("rfc8785") is not None:
+        raise RuntimeError("An unapproved rfc8785 module is already importable.")
+    sys.path.insert(0, str(overlay))
+
+
+_load_pinned_context_overlay()
+
+from ub_execute.context_bundle.contracts import validate_bundle as _validate_bundle
 from ub_execute.context_bundle.errors import ConcurrentWriteError, DigestMismatchError, ValidationError
 from ub_execute.context_bundle.identity import (
     canonical_json,
@@ -12,6 +46,12 @@ from ub_execute.context_bundle.identity import (
     sha256_json,
 )
 from ub_execute.context_bundle.storage import BundleStore
+
+
+def validate_bundle(records, *, target_inputs=None, declared_coverage=None, **kwargs):
+    """Treat raw, legacy-shaped fixtures as explicit non-ready draft input."""
+    return _validate_bundle(records, mode="draft", target_inputs=target_inputs,
+                            declared_coverage=declared_coverage, **kwargs)
 
 
 def _records():
@@ -45,7 +85,7 @@ class BundleIdentityTests(unittest.TestCase):
     def test_named_serialization_profile_is_the_canonical_json_contract(self):
         from ub_execute.context_bundle.identity import SERIALIZATION_PROFILE
 
-        self.assertEqual("spec-relay-json-v1", SERIALIZATION_PROFILE)
+        self.assertEqual("spec-relay-jcs-v1", SERIALIZATION_PROFILE)
         self.assertEqual(b'{"a":1,"z":2}', canonical_json({"z": 2, "a": 1}))
 
     def test_frozen_digest_binds_report_approval_policy_and_metadata(self):
@@ -62,6 +102,14 @@ class BundleIdentityTests(unittest.TestCase):
 
 
 class BundleGraphTests(unittest.TestCase):
+    def test_raw_records_are_draft_only_and_validation_does_not_certify_freeze(self):
+        with self.assertRaises(TypeError):
+            _validate_bundle(_records())
+        draft = validate_bundle(_records(), target_inputs={"platform": "web"})
+        self.assertEqual("draft", draft.mode)
+        self.assertTrue(draft.valid, draft.findings)
+        self.assertFalse(draft.freeze_ready)
+
     def test_valid_graph_publishes_inherited_manifest(self):
         result = validate_bundle(_records(), target_inputs={"platform": "web"})
         self.assertTrue(result.valid, result.findings)
@@ -188,8 +236,8 @@ class BundleGraphTests(unittest.TestCase):
         self.assertIn("SC-1", with_coverage.obligations.evidence_mappings["UJ-1"])
         self.assertTrue(with_coverage.valid, with_coverage.findings)
         observed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"UJ-1": ["browser-check-1"]})
-        self.assertTrue(observed.valid, observed.findings)
-        self.assertEqual(("SC-1", "browser-check-1"), observed.obligations.evidence_mappings["UJ-1"])
+        self.assertTrue(any(f.code == "unverified_coverage" for f in observed.findings))
+        self.assertEqual(("SC-1",), observed.obligations.evidence_mappings["UJ-1"])
         records[-1]["scenario_ids"] = []
         missing = validate_bundle(records, target_inputs={"platform": "web"})
         self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "UJ-1" for f in missing.findings))
@@ -208,7 +256,8 @@ class BundleGraphTests(unittest.TestCase):
         approved_optional[1]["obligation"] = "informative"
         approved_optional[1]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
         optional = validate_bundle(approved_optional, target_inputs={"platform": "web"})
-        self.assertNotIn("REQ-1", optional.obligations.required_ids)
+        self.assertIn("REQ-1", optional.obligations.required_ids)
+        self.assertTrue(any(f.code == "informative_authority" and f.record_id == "REQ-1" for f in optional.findings))
 
     def test_informative_needs_both_approved_authority_and_independent_review(self):
         for authority in ({}, {"decision_status": "accepted", "independent_intent_review": True},
@@ -272,8 +321,8 @@ class BundleGraphTests(unittest.TestCase):
         self.assertNotIn("SC-1", outcome.obligations.applicable_scenario_ids)
         self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "AC-1" for f in outcome.findings))
         observed = validate_bundle(mismatch, target_inputs={"platform": "ios"}, declared_coverage={"AC-1": ["observable-check"]})
-        self.assertFalse(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "AC-1" for f in observed.findings))
-        self.assertIn("observable-check", observed.obligations.evidence_mappings["AC-1"])
+        self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "AC-1" for f in observed.findings))
+        self.assertNotIn("observable-check", observed.obligations.evidence_mappings["AC-1"])
 
     def test_criterion_without_scenario_requires_valid_observable_check(self):
         records = _records()
@@ -281,11 +330,11 @@ class BundleGraphTests(unittest.TestCase):
         missing = validate_bundle(records, target_inputs={"platform": "web"})
         self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in missing.findings))
         observed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["assertion-1"]})
-        self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in observed.findings))
-        self.assertEqual(("assertion-1",), observed.obligations.evidence_mappings["AC-1"])
+        self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in observed.findings))
+        self.assertNotIn("assertion-1", observed.obligations.evidence_mappings["AC-1"])
         malformed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["assertion-1", None]})
         self.assertTrue(any(f.code == "coverage_shape" and f.record_id == "AC-1" for f in malformed.findings))
-        self.assertEqual(("assertion-1",), malformed.obligations.evidence_mappings["AC-1"])
+        self.assertEqual((), malformed.obligations.evidence_mappings["AC-1"])
 
     def test_coverage_entry_matrix_reports_precise_shape_and_target_findings(self):
         records = _records()
@@ -302,8 +351,8 @@ class BundleGraphTests(unittest.TestCase):
             self.assertTrue(any(f.code == code and f.record_id == record_id for f in result.findings), (coverage, result.findings))
 
         valid = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": ["observable-check"]})
-        self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in valid.findings))
-        self.assertIn("observable-check", valid.obligations.evidence_mappings["AC-1"])
+        self.assertTrue(any(f.code == "unverified_coverage" and f.record_id == "AC-1" for f in valid.findings))
+        self.assertEqual(("SC-1",), valid.obligations.evidence_mappings["AC-1"])
         outer_shape = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage=True)
         self.assertTrue(any(f.code == "coverage_shape" and f.record_id is None for f in outer_shape.findings))
 
@@ -325,7 +374,7 @@ class BundleGraphTests(unittest.TestCase):
         self.assertEqual("context-v1", contract.state_namespace)
         self.assertEqual("run", contract.legacy_record_kind)
         self.assertEqual("read_only", contract.legacy_access)
-        self.assertEqual("spec-relay-json-v1", contract.serialization_profile)
+        self.assertEqual("spec-relay-jcs-v1", contract.serialization_profile)
         self.assertEqual("checkpointed_edits_v1", contract.capture_profile)
         self.assertEqual("durable_logical_edit", contract.capture_unit)
         self.assertEqual(("before", "after"), contract.capture_snapshots)
@@ -368,8 +417,8 @@ class BundleGraphTests(unittest.TestCase):
         records[2]["obligation"] = "informative"
         records[2]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertEqual({"SC-1"}, set(result.obligations.required_ids))
-        self.assertNotIn("AC-1", result.obligations.required_ids)
+        self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
+        self.assertTrue(any(f.code == "informative_authority" for f in result.findings))
 
         reverse_only = _records()
         reverse_only[1]["criterion_ids"] = []
@@ -387,14 +436,14 @@ class BundleGraphTests(unittest.TestCase):
         self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "UJ-1" for f in unavailable.findings))
         observed = validate_bundle(records, target_inputs={"platform": "ios"}, declared_coverage={"UJ-1": ["manual-observation"]})
         self.assertTrue(any(f.code == "inapplicable_scenario_coverage" and f.record_id == "UJ-1" for f in observed.findings))
-        self.assertEqual(("SC-1", "manual-observation"), observed.obligations.evidence_mappings["UJ-1"])
+        self.assertEqual(("SC-1",), observed.obligations.evidence_mappings["UJ-1"])
 
     def test_journey_requires_scenario_coverage_and_checks_cannot_waive_it(self):
         records = _records()
         records.append({"id": "UJ-1", "kind": "user_journey", "revision": 1, "scenario_ids": []})
         test_only = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"UJ-1": ["unit-check"]})
         self.assertTrue(any(f.code == "missing_scenario_coverage" and f.record_id == "UJ-1" for f in test_only.findings))
-        self.assertEqual(("unit-check",), test_only.obligations.evidence_mappings["UJ-1"])
+        self.assertNotIn("unit-check", test_only.obligations.evidence_mappings["UJ-1"])
 
         records[-1]["scenario_ids"] = ["SC-1"]
         records[3]["obligation"] = "informative"
@@ -412,8 +461,8 @@ class BundleGraphTests(unittest.TestCase):
             "authority": {"decision_status": "approved", "independent_intent_review": True},
         })
         result = validate_bundle(records, target_inputs={"platform": "web"})
-        self.assertNotIn("SC-2", result.obligations.required_ids)
-        self.assertFalse(any(f.code == "inherited_obligation" and f.record_id == "SC-2" for f in result.findings))
+        self.assertIn("SC-2", result.obligations.required_ids)
+        self.assertTrue(any(f.code == "informative_authority" and f.record_id == "SC-2" for f in result.findings))
 
     def test_invalid_parent_classification_fails_closed_for_informative_children(self):
         records = _records()
@@ -568,6 +617,284 @@ class BundleStoreTests(unittest.TestCase):
             self.assertEqual(sha256_bytes(b"nested"), store.put_artifact(b"nested"))
             reopened = BundleStore(path)
             self.assertEqual(b"nested", reopened.read_artifact(sha256_bytes(b"nested")))
+
+
+class ApprovedRepairContractTests(unittest.TestCase):
+    def test_jcs_vectors_match_python_and_node_and_reject_invalid_json(self):
+        from ub_execute.context_bundle.identity import parse_json_strict
+
+        fixture = Path(__file__).parent / "fixtures/context_bundle/serialization_jcs_v1.json"
+        raw = fixture.read_bytes()
+        self.assertEqual("6e186b86c21d62dee7c50ea9fd26bbf3a2aabb4a880468afe1010dee4ce87404", hashlib.sha256(raw).hexdigest())
+        vectors = json.loads(raw)
+        for vector in vectors["vectors"]:
+            with self.subTest(vector=vector["name"]):
+                self.assertEqual(vector["canonical_utf8"].encode(), canonical_json(vector["input"]))
+                self.assertEqual(vector["sha256"], sha256_bytes(canonical_json(vector["input"])))
+        node = os.environ["UB_P0_REFERENCE_NODE"]
+        result = subprocess.run(
+            [node, str(Path(__file__).parent / "fixtures/context_bundle/verify_jcs_v1.mjs"), str(fixture)],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn('"passed":true', result.stdout)
+        for value in ({"nested": {1: "bad-key"}}, "lone-surrogate:\ud800", 9007199254740992):
+            with self.subTest(value=repr(value)), self.assertRaises(ValidationError):
+                canonical_json(value)
+        cyclic = []
+        cyclic.append(cyclic)
+        with self.assertRaises(ValidationError):
+            canonical_json(cyclic)
+        with self.assertRaises(ValidationError):
+            parse_json_strict('{"same":1,"same":2}')
+        with self.assertRaises(ValidationError):
+            parse_json_strict(b'{"x":"\\ud800"}')
+
+    def test_records_edges_and_graph_bind_exact_identity_and_schema_edges(self):
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, GraphEdge, RecordRef, canonical_record_sha256,
+            edge_sha256, graph_binding_sha256,
+        )
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+
+        edge_fixture = Path(__file__).parent / "fixtures/context_bundle/graph_edges_v1.json"
+        self.assertEqual("d018b2ce5bbd7a5d08b61fea52659feceb4cf079b3c8578b3fe514b1aa342b10", hashlib.sha256(edge_fixture.read_bytes()).hexdigest())
+        edge_vector = json.loads(edge_fixture.read_text())["vectors"][0]
+        self.assertEqual(edge_vector["edge_sha256"], edge_sha256(GraphEdge(
+            edge_vector["relation_schema_id"],
+            RecordRef(**edge_vector["source"]),
+            RecordRef(**edge_vector["target"]),
+            edge_vector["properties"],
+        )))
+
+        bodies = {
+            "REQ-1": {"kind": "requirement", "body": {"criterion_ids": ["AC-1"], "source_refs": ["SRC-1"]}},
+            "AC-1": {"kind": "acceptance_criterion", "body": {"requirement_ids": ["REQ-1"]}},
+            "SRC-1": {"kind": "source", "body": {"locator": "spec.md#r1"}},
+        }
+        records = tuple(CanonicalRecord(key, 1, value["kind"], 1, value["body"]) for key, value in bodies.items())
+        refs = {record.id: RecordRef(record.id, 1, record.kind, 1, record.content_sha256) for record in records}
+        edges = (
+            GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], refs["AC-1"], {}),
+            GraphEdge("criterion.requirement_ids.v1", refs["AC-1"], refs["REQ-1"], {}),
+            GraphEdge("requirement.source_refs.v1", refs["REQ-1"], refs["SRC-1"], {}),
+        )
+        self.assertEqual(records[0].content_sha256, canonical_record_sha256(records[0]))
+        self.assertEqual(edges[0].edge_sha256, edge_sha256(edges[0]))
+        self.assertEqual(64, len(graph_binding_sha256(records, edges)))
+        canonical = validate_graph_bundle(records, edges, mode="canonical")
+        self.assertTrue(canonical.valid)
+        self.assertFalse(canonical.freeze_ready)
+        for broken, code in (
+            (edges[:-1], "missing_edge"),
+            (edges + (edges[0],), "duplicate_edge"),
+            (edges + (GraphEdge("extra.v1", refs["REQ-1"], refs["SRC-1"], {}),), "extra_edge"),
+            ((GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], RecordRef("AC-1", 1, "source", 1, refs["AC-1"].content_sha256), {}),) + edges[1:], "wrong_target_kind"),
+            ((GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], RecordRef("AC-1", 2, "acceptance_criterion", 1, refs["AC-1"].content_sha256), {}),) + edges[1:], "stale_target_revision"),
+            ((GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], RecordRef("AC-1", 1, "acceptance_criterion", 1, "0" * 64), {}),) + edges[1:], "wrong_target_digest"),
+        ):
+            with self.subTest(code=code):
+                result = validate_graph_bundle(records, broken, mode="canonical")
+                self.assertFalse(result.valid)
+                self.assertIn(code, {finding.code for finding in result.findings})
+        changed = CanonicalRecord("REQ-1", 2, "requirement", 1, records[0].body)
+        self.assertNotEqual(records[0].content_sha256, changed.content_sha256)
+        self.assertNotEqual(records[0].content_sha256, canonical_record_sha256({
+            "id": "OTHER", "revision": 1, "kind": "requirement", "schema_version": 1, "body": records[0].body,
+        }))
+
+    def test_canonical_records_deep_freeze_inputs_and_reject_mutation(self):
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = {"nested": {"items": ["before"]}}
+        record = CanonicalRecord("X-1", 1, "decision", 1, source)
+        digest = record.content_sha256
+        source["nested"]["items"].append("after")
+        self.assertEqual(("before",), record.body["nested"]["items"])
+        self.assertEqual(digest, record.content_sha256)
+        with self.assertRaises(TypeError):
+            record.body["nested"]["new"] = True
+        with self.assertRaises((AttributeError, TypeError)):
+            record.body["nested"]["items"].append("mutate")
+
+    def test_source_raw_and_normalized_derivative_keep_separate_provenance(self):
+        from ub_execute.context_bundle.contracts import SourceArtifact, normalized_source_derivative
+
+        raw_a = SourceArtifact.from_bytes(b"heading\r\nrequirement\r\n", locator="spec.md", spans=((9, 21),))
+        raw_b = SourceArtifact.from_bytes(b"heading\nrequirement\n", locator="spec.md", spans=((8, 19),))
+        normalized = normalized_source_derivative(raw_a, b"heading\nrequirement\n", transform_id="line-ending-normalizer", transform_version="1")
+        self.assertNotEqual(raw_a.raw_sha256, raw_b.raw_sha256)
+        self.assertEqual(raw_a.raw_sha256, normalized.parent_raw_sha256)
+        self.assertNotEqual(raw_a.raw_sha256, normalized.derivative_sha256)
+        self.assertEqual("line-ending-normalizer", normalized.transform_id)
+        self.assertEqual("1", normalized.transform_version)
+
+    def test_review_identity_binds_manifest_policy_catalog_target_and_source(self):
+        payload = {
+            "requirements": ["REQ-1"], "resolved_manifest_sha256": "a" * 64,
+            "derivation_policy_sha256": "b" * 64, "check_catalog_sha256": "c" * 64,
+            "target_snapshot_sha256": "d" * 64, "source_inputs": ["e" * 64],
+        }
+        original = review_content_sha256(payload)
+        for key, value in (
+            ("resolved_manifest_sha256", "f" * 64),
+            ("derivation_policy_sha256", "f" * 64),
+            ("check_catalog_sha256", "f" * 64),
+            ("target_snapshot_sha256", "f" * 64),
+            ("source_inputs", ["f" * 64]),
+        ):
+            changed = dict(payload)
+            changed[key] = value
+            with self.subTest(key=key):
+                self.assertNotEqual(original, review_content_sha256(changed))
+
+    def test_informative_record_claim_does_not_lower_requiredness_without_store_evidence(self):
+        records = _records()
+        records[1]["obligation"] = "informative"
+        records[1]["authority"] = {"decision_status": "approved", "independent_intent_review": True}
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertIn("REQ-1", result.obligations.required_ids)
+        self.assertIn("informative_authority", {finding.code for finding in result.findings})
+
+    def test_planned_check_is_not_current_observation(self):
+        from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, PlannedCoverage
+
+        records = _records()
+        definition = CheckDefinition.create(
+            id="CHECK-1", revision=1, check_type="unit",
+            owner="TEAM-1", requirement_ids=("REQ-1",), criterion_ids=("AC-1",),
+            profile="context_acceptance_v1", applicability={"equals": {"platform": "web"}},
+        )
+        catalog = CheckCatalog((definition,))
+        planned = (PlannedCoverage("AC-1", ("CHECK-1",)),)
+        result = validate_bundle(
+            records, target_inputs={"platform": "web"}, check_catalog=catalog,
+            planned_coverage=planned, observed_evidence=(),
+        )
+        self.assertTrue(any(f.code == "unobserved_check" and f.record_id == "AC-1" for f in result.findings))
+
+    def test_internal_criterion_can_use_only_a_pinned_applicable_passed_check(self):
+        from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, ObservedCheck, PlannedCoverage
+
+        records = _records()
+        records[2]["scenario_ids"] = []
+        definition = CheckDefinition.create(
+            id="BACKEND-1", revision=1, check_type="backend", owner="TEAM-1",
+            requirement_ids=("REQ-1",), criterion_ids=("AC-1",),
+            profile="context_acceptance_v1", applicability={"equals": {"platform": "ios"}},
+        )
+        result = validate_bundle(
+            records, target_inputs={"platform": "ios"}, check_catalog=CheckCatalog((definition,)),
+            planned_coverage=(PlannedCoverage("AC-1", ("BACKEND-1",)),),
+            observed_evidence=(ObservedCheck("BACKEND-1", 1, definition.content_sha256, "passed", "e" * 64),),
+        )
+        self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in result.findings))
+        self.assertEqual(("BACKEND-1",), result.obligations.evidence_mappings["AC-1"])
+        with self.assertRaises(ValidationError):
+            CheckDefinition("BACKEND-1", 1, "0" * 64, "backend", "TEAM-1", ("REQ-1",), ("AC-1",), "context_acceptance_v1", {})
+
+    def test_actual_legacy_runtime_fails_before_profile_or_worktree_side_effects(self):
+        fixture = Path(__file__).parent / "fixtures/context_bundle/legacy_runtime_fixture.py"
+        self.assertEqual("4b6811c3b7b942015eb0de9084b9ca0d83dc19e8f11706f9dff98c811253aa46", hashlib.sha256(fixture.read_bytes()).hexdigest())
+        module_spec = importlib.util.spec_from_file_location("context_legacy_runtime_fixture", fixture)
+        module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(module)
+        result = module.assert_legacy_barrier(Path(tempfile.mkdtemp()))
+        self.assertTrue(result["constructor_blocked"])
+        self.assertTrue(result["profile_unchanged"])
+        self.assertTrue(result["git_unchanged"])
+        self.assertTrue(result["legacy_fixture_passed"])
+
+    def test_capture_journal_records_partial_error_restart_and_retry(self):
+        from ub_execute.context_bundle.capture import (
+            CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture,
+        )
+
+        class MemoryAdapter(WorkspaceCaptureAdapter):
+            def __init__(self):
+                self.data = b"before"
+            def snapshot(self):
+                return self.data
+
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture.sqlite3")
+        adapter = MemoryAdapter()
+        with self.assertRaisesRegex(RuntimeError, "partial"):
+            capture_logical_edit(
+                store, adapter, actor={"source": "host-test"}, packet={"packet_id": "P-1"},
+                edit=lambda: (setattr(adapter, "data", b"partial") or (_ for _ in ()).throw(RuntimeError("partial"))),
+                idempotency_key="capture-1", expected_parent_sha256=None,
+            )
+        journal = store.capture_operation("capture-1")
+        self.assertEqual(CaptureState.INCOMPLETE, journal.state)
+        self.assertEqual(b"partial", store.read_artifact(journal.after_artifact_sha256))
+        restarted = BundleStore(store.path)
+        reconciliation = reconcile_capture(restarted, adapter, actor={"source": "host-test"}, idempotency_key="capture-1")
+        self.assertEqual("observed_gap", reconciliation.status)
+        self.assertEqual(b"partial", restarted.read_artifact(reconciliation.observed_artifact_sha256))
+        with self.assertRaises(Exception):
+            capture_logical_edit(
+                restarted, adapter, actor={"source": "host-test"}, packet={"packet_id": "P-2"},
+                edit=lambda: None, idempotency_key="capture-1", expected_parent_sha256=None,
+            )
+
+    def test_capture_restart_marks_unknown_and_does_not_replay_callback(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
+
+        class MemoryAdapter(WorkspaceCaptureAdapter):
+            def __init__(self): self.data = b"before"
+            def snapshot(self): return self.data
+
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture-restart.sqlite3")
+        adapter = MemoryAdapter()
+        calls = []
+        def interrupted():
+            calls.append("called")
+            adapter.data = b"after-interruption"
+            raise KeyboardInterrupt("simulate process interruption")
+        with self.assertRaises(KeyboardInterrupt):
+            capture_logical_edit(
+                store, adapter, actor={"source": "host"}, packet=b"packet",
+                edit=interrupted, idempotency_key="capture-crash", expected_parent_sha256=None,
+            )
+        self.assertEqual(CaptureState.CALLBACK_RUNNING, store.capture_operation("capture-crash").state)
+        restarted = BundleStore(store.path)
+        result = reconcile_capture(restarted, adapter, actor={"source": "host"}, idempotency_key="capture-crash")
+        self.assertEqual("unknown_after_restart", result.status)
+        self.assertEqual(["called"], calls)
+        self.assertEqual(b"after-interruption", restarted.read_artifact(result.observed_artifact_sha256))
+
+    def test_capture_stale_head_records_actual_state_without_completion(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
+
+        class MemoryAdapter(WorkspaceCaptureAdapter):
+            def __init__(self): self.data = b"before"
+            def snapshot(self): return self.data
+
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture-cas.sqlite3")
+        store.append_event("workspace", 0, "initial", {"value": 1})
+        old_head = store.read_head("workspace").digest
+        adapter = MemoryAdapter()
+        def concurrent_edit():
+            adapter.data = b"observed-after"
+            store.append_event("workspace", 1, "concurrent", {"value": 2})
+        with self.assertRaises(Exception):
+            capture_logical_edit(
+                store, adapter, actor={"source": "host"}, packet=b"packet",
+                edit=concurrent_edit, idempotency_key="capture-cas", expected_parent_sha256=old_head,
+            )
+        journal = store.capture_operation("capture-cas")
+        self.assertEqual(CaptureState.INCOMPLETE, journal.state)
+        self.assertEqual(b"observed-after", store.read_artifact(journal.after_artifact_sha256))
+        self.assertNotEqual(old_head, store.read_head("workspace").digest)
+
+    def test_context_profile_legacy_views_block_old_store_indexes(self):
+        from ub_execute.context_bundle.compatibility import install_legacy_barrier, verify_legacy_barrier
+
+        path = Path(tempfile.mkdtemp()) / "context-v1" / "state.sqlite3"
+        BundleStore(path)
+        install_legacy_barrier(path)
+        result = verify_legacy_barrier(path)
+        self.assertEqual("views may not be indexed", result.error)
+        self.assertTrue(result.profile_tables_separate)
 
 
 if __name__ == "__main__":

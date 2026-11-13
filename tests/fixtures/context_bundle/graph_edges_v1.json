@@ -1,0 +1,25 @@
+{
+  "identity_version": "spec-relay-edge-v1",
+  "serialization_profile": "spec-relay-jcs-v1",
+  "vectors": [
+    {
+      "relation_schema_id": "requirement.source_refs.v1",
+      "source": {
+        "id": "REQ-1",
+        "revision": 1,
+        "kind": "requirement",
+        "schema_version": 1,
+        "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "target": {
+        "id": "SRC-1",
+        "revision": 2,
+        "kind": "source",
+        "schema_version": 1,
+        "content_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "properties": {"role": "normative"},
+      "edge_sha256": "a42d9a90aaf04e5e4ee9f1a089d13ddc46c2009a8207ca71f406e92417820d94"
+    }
+  ]
+}
