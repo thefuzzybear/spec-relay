@@ -1397,6 +1397,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         self.assertEqual(1, head.revision)
         self.assertEqual(result.committed_event_sha256, head.digest)
         self.assertEqual(1, len(store.events("workspace")))
+        self.assertEqual("capture:capture-success", store.events("workspace")[0]["idempotency_key"])
         committed_outcome = store.events("workspace")[0]["payload"]["outcome"]
         self.assertEqual("completed", committed_outcome["category"])
         self.assertNotIn("callback_return", committed_outcome)
@@ -1421,6 +1422,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         )
         events = store.events("workspace")
         self.assertEqual([1, 2], [event["revision"] for event in events])
+        self.assertEqual("capture:capture-success-second", events[1]["idempotency_key"])
         self.assertEqual(head.digest, events[1]["parent_sha256"])
         self.assertEqual(second.committed_event_sha256, store.read_head("workspace").digest)
 
@@ -1486,6 +1488,43 @@ class ApprovedRepairContractTests(unittest.TestCase):
         observed = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-validation-exception")
         self.assertEqual("observed_gap", observed.status)
         self.assertEqual(CaptureState.RECONCILED, store.capture_operation("capture-validation-exception").state)
+
+    def test_reconcile_preserves_incomplete_gap_when_host_release_fails(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
+
+        class Adapter(WorkspaceCaptureAdapter):
+            data = b"before"
+            calls = []
+            def admitted_actor(self): return {"principal_id": "host:test", "issuer": "fixture"}
+            def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id): return "lease:" + operation_id
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id): return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "incomplete-gap.sqlite3")
+            adapter = Adapter()
+
+            def observed_failure():
+                adapter.calls.append("once")
+                adapter.data = b"observed partial edit"
+                raise ValidationError("safe test failure")
+
+            with self.assertRaises(ValidationError):
+                capture_logical_edit(
+                    store, adapter, packet={"edit": "partial"}, edit=observed_failure,
+                    idempotency_key="incomplete-gap", expected_parent_sha256=None,
+                )
+            before_reconcile = store.capture_operation("incomplete-gap")
+            self.assertEqual(CaptureState.INCOMPLETE, before_reconcile.state)
+            self.assertEqual([], store.events("workspace"))
+
+            result = reconcile_capture(store, adapter, idempotency_key="incomplete-gap")
+
+            self.assertEqual("cleanup_pending", result.status)
+            self.assertEqual(before_reconcile, store.capture_operation("incomplete-gap"))
+            self.assertEqual([], store.events("workspace"))
+            self.assertEqual(["once"], adapter.calls)
 
     def test_host_lease_release_failure_stays_blocked_and_reconciles_without_republishing(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture

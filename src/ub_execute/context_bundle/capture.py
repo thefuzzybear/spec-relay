@@ -490,7 +490,7 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
     if journal.state in (CaptureState.INCOMPLETE, CaptureState.OUTCOME_OBSERVED, CaptureState.UNKNOWN_AFTER_RESTART):
         return _recover_observed_capture(
             store, adapter, journal, idempotency_key, observed_sha,
-            CaptureState.RECONCILED, "observed_gap",
+            CaptureState.RECONCILED, "observed_gap", persist_on_lease_loss=False,
         )
     if journal.after_artifact_sha256:
         return Reconciliation("already_recorded", journal.after_artifact_sha256)
@@ -504,8 +504,7 @@ def _recover_published_capture(store, adapter, journal, key, observed_sha):
     return Reconciliation("committed", observed_sha)
 
 
-def _recover_observed_capture(store, adapter, journal, key, observed_sha, state, category,
-                              *, persist_on_lease_loss=False):
+def _recover_observed_capture(store, adapter, journal, key, observed_sha, state, category, *, persist_on_lease_loss=False):
     if not _release_host_lease(adapter, journal.host_lease_id):
         if persist_on_lease_loss:
             store.set_capture_state(key, state.value, observed_sha, _outcome_summary(category, observed_sha))

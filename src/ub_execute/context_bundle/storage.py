@@ -503,8 +503,9 @@ def _publish_capture_event(db, key, row, after_sha, outcome):
     }
     payload_text = canonical_json(payload).decode("utf-8")
     _, event_sha, request_sha = _event_identity("workspace", revision, "workspace_edit_captured", payload_text, current_sha)
+    capture_event_key = "capture:" + key
     _insert_event(db, "workspace", revision, "workspace_edit_captured", payload_text,
-                  "capture:" + key, request_sha, event_sha, current_sha)
+                  capture_event_key, request_sha, event_sha, current_sha)
     db.execute(
         "UPDATE bundle_capture_operations SET state='cleanup_pending',after_artifact_sha256=?,outcome=?,updated_at=?,committed_event_sha256=? WHERE idempotency_key=?",
         (after_sha, canonical_json(outcome).decode("utf-8"), time.time(), event_sha, key),
