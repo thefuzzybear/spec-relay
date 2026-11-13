@@ -1159,116 +1159,137 @@ def _validate_stored_write_shape(write):
 
 def _validate_freeze_dependencies_tx(db, dependencies, *, allow_revoked=False):
     entries = tuple(dependencies)
-    evidence = []
     keys = [(item.source_ref.id, item.source_ref.revision, item.source_ref.content_sha256,
              item.raw_artifact_ref.digest) for item in entries]
     if keys != sorted(keys) or len(keys) != len(set(keys)):
         raise ConcurrentWriteError("Freeze source dependencies must be unique and in canonical order.")
-    for dependency in entries:
-        key = dependency.grant_id
-        transition = _select_one(
-            db,
-            "SELECT stream,request_digest,receipt_id,principal_id,issuer,event_revision,event_sha256,receipt_json,target_json "
-            "FROM bundle_authority_transitions WHERE idempotency_key=?", key,
-        )
-        grant = _select_one(
-            db,
-            "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
-            key,
-        )
-        if transition is None or grant is None:
-            raise ConcurrentWriteError("A required source approval transition or grant is missing.")
-        stream, request_sha, receipt_id, principal, issuer, revision, event_sha, receipt_text, target_text = transition
-        if (stream, revision, event_sha) != (
-                dependency.event_stream, dependency.event_revision, dependency.event_sha256):
-            raise ConcurrentWriteError("The source approval event reference differs from its sealed dependency.")
-        target, operation_intent = _split_transition_payload(parse_json_strict(target_text))
-        receipt = parse_json_strict(receipt_text)
-        if receipt_id != dependency.receipt_id or grant != (receipt_id, principal, request_sha, issuer):
-            raise ConcurrentWriteError("The exact source approval grant does not match its sealed dependency.")
-        if (not allow_revoked and db.execute("SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,)).fetchone()):
-            raise ConcurrentWriteError("A required source approval receipt has been revoked.")
-        _validate_source_target(target, dependency)
-        if receipt.get("receipt_id") != receipt_id or receipt.get("target") != target:
-            raise ConcurrentWriteError("The stored source approval receipt does not bind its exact target.")
-        if (not allow_revoked and db.execute("SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,)).fetchone()):
-            raise ConcurrentWriteError("A required source approval receipt has been revoked.")
-        row = _select_one(
-            db,
-            "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
-            "FROM bundle_events WHERE stream=? AND revision=?", (stream, revision),
-        )
-        if row is None:
-            raise ConcurrentWriteError("The source approval event is missing.")
-        event = _event_from_row(stream, row)
-        if (event["event_sha256"] != event_sha or event["idempotency_key"] != key
-                or event["event_type"] != "source_approved"):
-            raise ConcurrentWriteError("The source approval event identity differs from its transition.")
-        _verify_event_lineage_tx(db, stream, event)
-        payload = event["payload"]
-        expected_payload = {
-            "source_ref": dependency.source_ref.to_mapping(),
-            "raw_source_sha256": dependency.raw_artifact_ref.digest,
-            "classification_target_sha256": dependency.classification_target_sha256,
-            "policy_sha256": dependency.policy_sha256,
-            "scope": "source:approve",
-            "independent_review_ref": dependency.independent_review_ref.to_mapping(),
-        }
-        if payload != expected_payload:
-            raise ConcurrentWriteError("The source approval payload differs from its sealed dependency.")
-        event_type = event["event_type"]
-        writes = ()
-        if operation_intent is not None and (
-            operation_intent["event_type"] != event_type
-            or operation_intent["payload_sha256"] != sha256_bytes(canonical_json(payload))
-            or operation_intent["state_writes"] != []
-            or operation_intent["source_dependencies"] != []
-            or operation_intent["dependency_set_sha256"] != context_identity_sha256(
-                "freeze_dependencies", {"dependencies": []},
-            )
-        ):
-            raise ConcurrentWriteError("The source approval operation intent is malformed.")
-        operation_sha = context_identity_sha256("authority_operation", {
-            "target": target, "event_type": event_type, "payload": payload, "state_writes": [],
-        })
-        if receipt.get("operation_sha256") != operation_sha:
-            raise ConcurrentWriteError("The source approval operation digest does not recompute from its event.")
-        transition_sha = context_identity_sha256("authority_transition_request", {
-            "receipt_id": receipt_id, "principal_id": principal, "issuer": issuer,
-            "delegation_id": target["delegation_id"],
-            "delegation_version": target["delegation_version"], "target": target,
-            "event_type": event_type, "payload": payload, "state_writes": [],
-        })
-        if transition_sha != request_sha:
-            raise ConcurrentWriteError("The source approval transition request digest does not recompute.")
-        if operation_intent is not None and operation_intent["operation_sha256"] != operation_sha:
-            raise ConcurrentWriteError("The source approval stored intent differs from its signed operation.")
-        artifact = db.execute(
-            "SELECT media_type,content FROM bundle_artifacts WHERE digest=?",
-            (dependency.raw_artifact_ref.digest,),
-        ).fetchone()
-        if (artifact is None or artifact[0] != dependency.raw_artifact_ref.media_type
-                or len(artifact[1]) != dependency.raw_artifact_ref.byte_length
-                or sha256_bytes(artifact[1]) != dependency.raw_artifact_ref.digest):
-            raise DigestMismatchError("The source approval raw artifact does not match its pinned reference.")
-        proof = {
-            "record_id": dependency.source_ref.id,
-            "record_revision": dependency.source_ref.revision,
-            "record_sha256": dependency.source_ref.content_sha256,
-            "classification_target_sha256": dependency.classification_target_sha256,
-            "policy_sha256": dependency.policy_sha256,
-            "receipt_id": receipt_id, "workflow_stream": stream,
-            "event_sha256": event_sha, "action": "source_approval",
-            "raw_source_sha256": dependency.raw_artifact_ref.digest,
-            "raw_source_media_type": dependency.raw_artifact_ref.media_type,
-            "raw_source_byte_length": dependency.raw_artifact_ref.byte_length,
-            "approval_scope": "source:approve",
-            "independent_review_ref": dependency.independent_review_ref.to_mapping(),
-        }
-        if context_identity_sha256("classification_proof", proof) != dependency.proof_sha256:
-            raise ConcurrentWriteError("The source proof digest does not match its exact stored evidence.")
-        evidence.append({"receipt": receipt, "target": target, "principal_id": principal, "issuer": issuer})
-    return tuple(evidence)
+    return tuple(_validate_one_freeze_dependency_tx(db, item, allow_revoked) for item in entries)
+
+
+def _validate_one_freeze_dependency_tx(db, dependency, allow_revoked):
+    key = dependency.grant_id
+    transition = _select_one(
+        db,
+        "SELECT stream,request_digest,receipt_id,principal_id,issuer,event_revision,event_sha256,receipt_json,target_json "
+        "FROM bundle_authority_transitions WHERE idempotency_key=?", key,
+    )
+    grant = _select_one(
+        db,
+        "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
+        key,
+    )
+    if transition is None or grant is None:
+        raise ConcurrentWriteError("A required source approval transition or grant is missing.")
+    stream, request_sha, receipt_id, principal, issuer, revision, event_sha, receipt_text, target_text = transition
+    if (stream, revision, event_sha) != (
+            dependency.event_stream, dependency.event_revision, dependency.event_sha256):
+        raise ConcurrentWriteError("The source approval event reference differs from its sealed dependency.")
+    target, intent = _split_transition_payload(parse_json_strict(target_text))
+    receipt = parse_json_strict(receipt_text)
+    _validate_source_grant_tx(db, dependency, target, receipt, grant, receipt_id,
+                              principal, request_sha, issuer, allow_revoked)
+    event = _validate_source_event_tx(db, dependency, key, stream, revision, event_sha)
+    _validate_source_operation_tx(dependency, target, intent, receipt, event,
+                                  receipt_id, principal, issuer, request_sha)
+    _validate_source_artifact_and_proof_tx(db, dependency, receipt_id, stream, event_sha)
+    return {"receipt": receipt, "target": target, "principal_id": principal, "issuer": issuer}
+
+
+def _validate_source_grant_tx(db, dependency, target, receipt, grant, receipt_id,
+                              principal, request_sha, issuer, allow_revoked):
+    if receipt_id != dependency.receipt_id or grant != (receipt_id, principal, request_sha, issuer):
+        raise ConcurrentWriteError("The exact source approval grant does not match its sealed dependency.")
+    revoked = db.execute(
+        "SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,),
+    ).fetchone()
+    if revoked is not None and not allow_revoked:
+        raise ConcurrentWriteError("A required source approval receipt has been revoked.")
+    _validate_source_target(target, dependency)
+    if receipt.get("receipt_id") != receipt_id or receipt.get("target") != target:
+        raise ConcurrentWriteError("The stored source approval receipt does not bind its exact target.")
+
+
+def _validate_source_event_tx(db, dependency, key, stream, revision, event_sha):
+    row = db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream=? AND revision=?", (stream, revision),
+    ).fetchone()
+    if row is None:
+        raise ConcurrentWriteError("The source approval event is missing.")
+    event = _event_from_row(stream, row)
+    if (event["event_sha256"] != event_sha or event["idempotency_key"] != key
+            or event["event_type"] != "source_approved"):
+        raise ConcurrentWriteError("The source approval event identity differs from its transition.")
+    _verify_event_lineage_tx(db, stream, event)
+    expected_payload = {
+        "source_ref": dependency.source_ref.to_mapping(),
+        "raw_source_sha256": dependency.raw_artifact_ref.digest,
+        "classification_target_sha256": dependency.classification_target_sha256,
+        "policy_sha256": dependency.policy_sha256,
+        "scope": "source:approve",
+        "independent_review_ref": dependency.independent_review_ref.to_mapping(),
+    }
+    if event["payload"] != expected_payload:
+        raise ConcurrentWriteError("The source approval payload differs from its sealed dependency.")
+    return event
+
+
+def _validate_source_operation_tx(dependency, target, intent, receipt, event,
+                                  receipt_id, principal, issuer, request_sha):
+    payload = event["payload"]
+    operation_sha = context_identity_sha256("authority_operation", {
+        "target": target, "event_type": event["event_type"], "payload": payload, "state_writes": [],
+    })
+    if receipt.get("operation_sha256") != operation_sha:
+        raise ConcurrentWriteError("The source approval operation digest does not recompute from its event.")
+    if intent is not None and not _source_intent_matches(intent, event, payload, operation_sha):
+        raise ConcurrentWriteError("The source approval operation intent is malformed.")
+    transition_sha = context_identity_sha256("authority_transition_request", {
+        "receipt_id": receipt_id, "principal_id": principal, "issuer": issuer,
+        "delegation_id": target["delegation_id"],
+        "delegation_version": target["delegation_version"], "target": target,
+        "event_type": event["event_type"], "payload": payload, "state_writes": [],
+    })
+    if transition_sha != request_sha:
+        raise ConcurrentWriteError("The source approval transition request digest does not recompute.")
+
+
+def _source_intent_matches(intent, event, payload, operation_sha):
+    empty_dependencies_sha = context_identity_sha256("freeze_dependencies", {"dependencies": []})
+    return all((
+        intent["event_type"] == event["event_type"],
+        intent["payload_sha256"] == sha256_bytes(canonical_json(payload)),
+        intent["state_writes"] == [], intent["source_dependencies"] == [],
+        intent["dependency_set_sha256"] == empty_dependencies_sha,
+        intent["operation_sha256"] == operation_sha,
+    ))
+
+
+def _validate_source_artifact_and_proof_tx(db, dependency, receipt_id, stream, event_sha):
+    artifact = db.execute(
+        "SELECT media_type,content FROM bundle_artifacts WHERE digest=?",
+        (dependency.raw_artifact_ref.digest,),
+    ).fetchone()
+    if (artifact is None or artifact[0] != dependency.raw_artifact_ref.media_type
+            or len(artifact[1]) != dependency.raw_artifact_ref.byte_length
+            or sha256_bytes(artifact[1]) != dependency.raw_artifact_ref.digest):
+        raise DigestMismatchError("The source approval raw artifact does not match its pinned reference.")
+    proof = {
+        "record_id": dependency.source_ref.id,
+        "record_revision": dependency.source_ref.revision,
+        "record_sha256": dependency.source_ref.content_sha256,
+        "classification_target_sha256": dependency.classification_target_sha256,
+        "policy_sha256": dependency.policy_sha256,
+        "receipt_id": receipt_id, "workflow_stream": stream,
+        "event_sha256": event_sha, "action": "source_approval",
+        "raw_source_sha256": dependency.raw_artifact_ref.digest,
+        "raw_source_media_type": dependency.raw_artifact_ref.media_type,
+        "raw_source_byte_length": dependency.raw_artifact_ref.byte_length,
+        "approval_scope": "source:approve",
+        "independent_review_ref": dependency.independent_review_ref.to_mapping(),
+    }
+    if context_identity_sha256("classification_proof", proof) != dependency.proof_sha256:
+        raise ConcurrentWriteError("The source proof digest does not match its exact stored evidence.")
 
 
 def _validate_source_target(target, dependency):
