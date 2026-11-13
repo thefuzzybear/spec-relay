@@ -2,7 +2,7 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from ub_execute.context_bundle.authority import AuthorityVerifier, VerifiedPrincipal
+from ub_execute.context_bundle.authority import AuthorityVerifier
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.storage import BundleStore
 
@@ -10,27 +10,60 @@ from ub_execute.context_bundle.storage import BundleStore
 class HostVerifier:
     """Test host boundary. Production composition must supply its admitted verifier."""
 
+    def __init__(self):
+        self.admissions = []
+        self.mode = None
+
     def verify_receipt(self, receipt):
         if receipt.get("host_signature") != "valid-signature":
             raise AuthorityError("The host receipt is not valid.")
         return VerifiedPrincipal(principal_id="host:user-42", issuer="test-host")
 
+    def admit_current(self, receipt, expected, *, permission, operation_id):
+        from ub_execute.context_bundle.authority import CurrentAdmission
 
-class DifferentPrincipalVerifier:
-    def verify_receipt(self, receipt):
         if receipt.get("host_signature") != "valid-signature":
             raise AuthorityError("The host receipt is not valid.")
-        return VerifiedPrincipal(principal_id="host:user-99", issuer="other-host")
+        scope = ("other:scope",) if self.mode == "wrong_scope" else tuple(expected["scope"])
+        target_sha = "f" * 64 if self.mode == "wrong_target" else __import__("ub_execute.context_bundle.identity", fromlist=["sha256_json"]).sha256_json(dict(expected))
+        permission_value = "read" if self.mode in {"missing_write", "read_only"} else permission
+        lease_guarantee = "before_callback_only" if self.mode == "short_lease" else "through_commit"
+        delegation_id = "other-delegation" if self.mode == "stale_delegation" else receipt.get("delegation_id", "delegation-1")
+        bound_operation = "other-operation" if self.mode == "wrong_operation" else operation_id
+        lease_id = "" if self.mode == "missing_lease" else "lease:" + operation_id
+        admission = CurrentAdmission(
+            principal_id="host:user-42", issuer="test-host",
+            receipt_id=receipt["receipt_id"], delegation_id=delegation_id,
+            delegation_version=receipt.get("delegation_version", 7) + (1 if self.mode == "stale_version" else 0),
+            delegation_status="revoked" if self.mode == "inactive_delegation" else "active", action=expected["action"],
+            scope=scope, policy_sha256=expected["policy_sha256"],
+            expected_parent_revision=expected.get("expected_parent_revision", 0),
+            expected_state_head_sha256=expected.get("expected_state_head_sha256"),
+            exact_target_sha256=target_sha,
+            permission=permission_value, operation_id=bound_operation,
+            lease_id=lease_id, lease_guarantee=lease_guarantee,
+            expires_at=0 if self.mode == "expired" else 10**12,
+        )
+        self.admissions.append(admission)
+        return admission
 
 
-class MalformedPrincipalVerifier:
-    def verify_receipt(self, receipt):
-        return VerifiedPrincipal(principal_id=42, issuer=" ")
+class DifferentPrincipalVerifier(HostVerifier):
+    def admit_current(self, receipt, expected, *, permission, operation_id):
+        from dataclasses import replace
+        return replace(super().admit_current(receipt, expected, permission=permission, operation_id=operation_id), principal_id="host:user-99", issuer="other-host")
 
 
-class PartialPrincipalVerifier:
-    def verify_receipt(self, receipt):
-        return VerifiedPrincipal(principal_id="host:user-42", issuer=" ")
+class MalformedPrincipalVerifier(HostVerifier):
+    def admit_current(self, receipt, expected, *, permission, operation_id):
+        from dataclasses import replace
+        return replace(super().admit_current(receipt, expected, permission=permission, operation_id=operation_id), principal_id=42)
+
+
+class PartialPrincipalVerifier(HostVerifier):
+    def admit_current(self, receipt, expected, *, permission, operation_id):
+        from dataclasses import replace
+        return replace(super().admit_current(receipt, expected, permission=permission, operation_id=operation_id), issuer=" ")
 
 
 class BundleAuthorityTests(unittest.TestCase):
@@ -80,7 +113,9 @@ class BundleAuthorityTests(unittest.TestCase):
     def test_exact_idempotent_retry_reuses_grant_but_changed_operation_fails(self):
         first = self.authority.verify(self.receipt, self.expected, idempotency_key="op-1")
         retry = self.authority.verify(self.receipt, self.expected, idempotency_key="op-1")
-        self.assertEqual(first, retry)
+        self.assertEqual(("write", False), (first.permission, first.replayed))
+        self.assertEqual(("read", True), (retry.permission, retry.replayed))
+        self.assertEqual(first.request_digest, retry.request_digest)
         with self.assertRaises(AuthorityError):
             self.authority.verify(self.receipt, {**self.expected, "action": "task_adjust"}, idempotency_key="op-1")
 
@@ -105,7 +140,9 @@ class BundleAuthorityTests(unittest.TestCase):
             first = AuthorityVerifier(self.host, BundleStore(store_path))
             grant = first.verify(self.receipt, self.expected, idempotency_key="durable-op")
             second = AuthorityVerifier(self.host, BundleStore(store_path))
-            self.assertEqual(grant, second.verify(self.receipt, self.expected, idempotency_key="durable-op"))
+            retry = second.verify(self.receipt, self.expected, idempotency_key="durable-op")
+            self.assertEqual(grant.request_digest, retry.request_digest)
+            self.assertEqual(("read", True), (retry.permission, retry.replayed))
             second.revoke("host-receipt-1")
             third = AuthorityVerifier(self.host, BundleStore(store_path))
             with self.assertRaises(AuthorityError):
@@ -133,7 +170,7 @@ class BundleAuthorityTests(unittest.TestCase):
     def test_host_verifier_must_return_nonempty_string_identity_fields(self):
         for verifier in (MalformedPrincipalVerifier(), PartialPrincipalVerifier()):
             malformed = AuthorityVerifier(verifier, BundleStore(self.store_path))
-            with self.subTest(verifier=verifier), self.assertRaisesRegex(AuthorityError, "did not establish a principal"):
+            with self.subTest(verifier=verifier), self.assertRaises(AuthorityError):
                 malformed.verify(self.receipt, self.expected, idempotency_key="malformed-principal")
 
     def test_missing_receipt_id_and_invalid_revocation_ids_fail_closed(self):
@@ -187,19 +224,30 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
 
     def _target(self, action="planning_freeze"):
         from ub_execute.context_bundle.authority import AuthorityTarget
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+
+        target_ref = {"id": "B-1", "revision": 1, "kind": "bundle", "schema_version": 1, "content_sha256": "a" * 64}
+        policy_sha = "c" * 64
+        graph_sha = "e" * 64
+        prior_sha = "d" * 64
+        classification_sha = classification_target_sha256_for(target_ref, (), graph_sha, policy_sha, prior_sha)
 
         return AuthorityTarget(
             action=action,
-            target_record_ref={"id": "B-1", "revision": 1, "content_sha256": "a" * 64},
+            workflow_stream="workflow:" + action,
+            target_record_ref=target_ref,
             source_record_refs=(),
-            independent_intent_review_ref={"id": "REV-1", "revision": 1, "content_sha256": "b" * 64},
-            classification_target_sha256="c" * 64,
-            prior_manifest_sha256="d" * 64,
-            policy_sha256="c" * 64,
+            independent_intent_review_ref={"id": "REV-1", "revision": 1, "kind": "review", "schema_version": 1, "content_sha256": "b" * 64},
+            classification_target_sha256=classification_sha,
+            graph_binding_sha256=graph_sha,
+            prior_manifest_sha256=prior_sha,
+            report_set_sha256="e" * 64,
+            policy_sha256=policy_sha,
             scope=("feature:example",),
             expected_parent_revision=0,
             expected_state_head_sha256=None,
             delegation_id="delegation-1",
+            delegation_version=7,
         )
 
     def _receipt(self, target, receipt_id="receipt-atomic"):
@@ -210,10 +258,13 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             "expected_parent_revision": target.expected_parent_revision,
             "expected_state_head_sha256": target.expected_state_head_sha256,
             "delegation_id": target.delegation_id, "delegation_version": 7,
+            "workflow_stream": target.workflow_stream,
+            "report_set_sha256": target.report_set_sha256,
             "classification_target_sha256": target.classification_target_sha256,
+            "graph_binding_sha256": target.graph_binding_sha256,
             "prior_manifest_sha256": target.prior_manifest_sha256,
             "independent_intent_review_ref": dict(target.independent_intent_review_ref),
-            "source_record_refs": [],
+            "source_record_refs": [dict(item) for item in target.source_record_refs],
         }
 
     def test_atomic_transition_persists_grant_event_and_head_and_exact_retry_reads(self):
@@ -234,7 +285,7 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         )
         self.assertTrue(replay.replayed)
         self.assertEqual(first.event.event_sha256, replay.event.event_sha256)
-        self.assertEqual(1, len(self.store.events("authority:planning_freeze")))
+        self.assertEqual(1, len(self.store.events("workflow:planning_freeze")))
         for changed in (
             self._receipt(target, "different-receipt"),
             {**receipt, "principal_id": "claimed-admin"},
@@ -256,6 +307,10 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.authority.revoke(receipt["receipt_id"])
         with self.assertRaises(AuthorityError):
             self.authority.commit_transition(
+                receipt, target, idempotency_key="review-1", event_type="reviewed", payload={"ok": True},
+            )
+        with self.assertRaises(AuthorityError):
+            self.authority.commit_transition(
                 receipt, target, idempotency_key="review-2", event_type="reviewed", payload={"ok": True},
             )
 
@@ -269,7 +324,7 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             self.authority.commit_transition(
                 receipt, target, idempotency_key="check-1", event_type="checked", payload={"result": "fail"},
             )
-        self.assertEqual(1, len(self.store.events("authority:task_check")))
+        self.assertEqual(1, len(self.store.events("workflow:task_check")))
 
     def test_new_operation_with_stale_parent_is_atomic_and_does_not_leave_a_grant(self):
         target = self._target("task_review")
@@ -283,9 +338,9 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             self.authority.commit_transition(
                 second_receipt, stale, idempotency_key="review-stale", event_type="reviewed", payload={"version": 2},
             )
-        self.assertEqual(committed.head, self.store.read_head("authority:task_review"))
+        self.assertEqual(committed.head, self.store.read_head("workflow:task_review"))
         self.assertIsNone(self.store.authority_grant("review-stale"))
-        self.assertEqual(1, len(self.store.events("authority:task_review")))
+        self.assertEqual(1, len(self.store.events("workflow:task_review")))
 
     def test_exact_target_request_rejects_a_different_current_principal(self):
         target = self._target("planning_freeze")
@@ -298,7 +353,152 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             other.commit_transition(
                 receipt, target, idempotency_key="principal-key", event_type="frozen", payload={"v": 1},
             )
-        self.assertEqual(1, len(self.store.events("authority:planning_freeze")))
+        self.assertEqual(1, len(self.store.events("workflow:planning_freeze")))
+
+    def test_current_admission_binds_permission_lease_delegation_and_exact_workflow_stream(self):
+        target = self._target("task_review")
+        receipt = self._receipt(target)
+        first = self.authority.commit_transition(
+            receipt, target, idempotency_key="current-lease", event_type="reviewed", payload={"ok": True},
+        )
+        self.assertEqual("workflow:task_review", first.event.stream)
+        self.assertEqual("write", self.host.admissions[-1].permission)
+        retry = self.authority.commit_transition(
+            receipt, target, idempotency_key="current-lease", event_type="reviewed", payload={"ok": True},
+        )
+        self.assertTrue(retry.replayed)
+        self.assertEqual("read", self.host.admissions[-1].permission)
+        self.assertEqual(first.event.event_sha256, retry.event.event_sha256)
+
+    def test_authority_target_recursively_copies_all_reference_mappings(self):
+        target = self._target()
+        source = {"id": "SRC-1", "revision": 1, "kind": "source", "schema_version": 1, "content_sha256": "f" * 64}
+        from dataclasses import replace
+        copied = replace(target, source_record_refs=(source,))
+        source["id"] = "MUTATED"
+        self.assertEqual("SRC-1", copied.to_claim()["source_record_refs"][0]["id"])
+        with self.assertRaises(TypeError):
+            copied.source_record_refs[0]["id"] = "forbidden"
+
+    def test_stale_delegation_version_or_missing_write_permission_rejects_without_transition(self):
+        target = self._target("task_review")
+        receipt = self._receipt(target)
+        for mode in ("stale_version", "stale_delegation", "missing_write", "read_only", "wrong_scope", "wrong_target", "short_lease", "missing_lease", "wrong_operation", "expired", "inactive_delegation"):
+            self.host.mode = mode
+            with self.subTest(mode=mode), self.assertRaises(AuthorityError):
+                self.authority.commit_transition(
+                    receipt, target, idempotency_key="denied-" + mode, event_type="reviewed", payload={"ok": True},
+                )
+            self.assertIsNone(self.store.authority_grant("denied-" + mode))
+            self.assertEqual([], self.store.events(target.workflow_stream))
+        self.host.mode = None
+
+    def test_changed_report_set_or_stream_is_not_an_exact_retry(self):
+        target = self._target("task_review")
+        receipt = self._receipt(target)
+        self.authority.commit_transition(receipt, target, idempotency_key="bound-target", event_type="reviewed", payload={"ok": True})
+        for changed in (
+            self._target_variant(target, report_set_sha256="f" * 64),
+            self._target_variant(target, workflow_stream="workflow:other"),
+            self._target_variant(target, delegation_version=8),
+        ):
+            with self.subTest(target=changed), self.assertRaises(AuthorityError):
+                self.authority.commit_transition(receipt, changed, idempotency_key="bound-target", event_type="reviewed", payload={"ok": True})
+
+    def test_store_loaded_current_review_proof_authorizes_informative_root_only(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge, classification_target_sha256_for, graph_binding_sha256
+
+        source = CanonicalRecord("SRC-1", 1, "source", 1, {"authority": {"decision_status": "approved"}, "locator": "spec.md#req"})
+        requirement = CanonicalRecord("REQ-1", 1, "requirement", 1, {
+            "obligation": "informative", "source_refs": ["SRC-1"],
+        })
+        edge = GraphEdge("requirement.source_refs.v1", requirement.reference(), source.reference(), {})
+        target = self._target("classification_amendment")
+        from dataclasses import replace
+        source_ref = {"id": source.id, "revision": source.revision, "kind": source.kind,
+                      "schema_version": source.schema_version, "content_sha256": source.content_sha256}
+        requirement_ref = {"id": requirement.id, "revision": requirement.revision, "kind": requirement.kind,
+                           "schema_version": requirement.schema_version, "content_sha256": requirement.content_sha256}
+        first_graph_sha = graph_binding_sha256((source, requirement), (edge,))
+        first_classification_sha = classification_target_sha256_for(
+            requirement_ref, (source_ref,), first_graph_sha, target.policy_sha256, target.prior_manifest_sha256,
+        )
+        target = replace(
+            target, workflow_stream="workflow:classification_amendment",
+            target_record_ref=requirement_ref, source_record_refs=(source_ref,),
+            graph_binding_sha256=first_graph_sha, classification_target_sha256=first_classification_sha,
+        )
+        receipt = self._receipt(target, "classification-receipt")
+        payload = {
+            "record_ref": dict(target.target_record_ref),
+            "classification_target_sha256": target.classification_target_sha256,
+            "graph_binding_sha256": target.graph_binding_sha256,
+            "policy_sha256": target.policy_sha256, "report_set_sha256": target.report_set_sha256,
+            "prior_manifest_sha256": target.prior_manifest_sha256,
+            "independent_intent_review_ref": dict(target.independent_intent_review_ref),
+        }
+        self.authority.commit_transition(
+            receipt, target, idempotency_key="classification-proof", event_type="classification_amended", payload=payload,
+        )
+        index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(policy_sha256=target.policy_sha256)
+        result = validate_graph_bundle((source, requirement), (edge,), mode="canonical", authority_index=index)
+        self.assertTrue(result.valid, result.findings)
+        self.assertNotIn("REQ-1", result.obligations.required_ids)
+
+        required_parent = CanonicalRecord("REQ-2", 1, "requirement", 1, {
+            "criterion_ids": ["AC-2"], "source_refs": ["SRC-1"],
+        })
+        criterion = CanonicalRecord("AC-2", 1, "acceptance_criterion", 1, {
+            "obligation": "informative", "requirement_ids": ["REQ-2"],
+            "scenario_ids": ["SC-2"], "accountable_task": "TASK-2",
+        })
+        scenario = CanonicalRecord("SC-2", 1, "scenario", 1, {"criterion_ids": ["AC-2"], "applicability": {}})
+        task = CanonicalRecord("TASK-2", 1, "task", 1, {"requirement_ids": ["REQ-2"], "criterion_ids": ["AC-2"], "depends_on": []})
+        refs = {item.id: item.reference() for item in (source, required_parent, criterion, scenario, task)}
+        graph_edges = (
+            GraphEdge("requirement.source_refs.v1", refs["REQ-2"], refs["SRC-1"], {}),
+            GraphEdge("requirement.criterion_ids.v1", refs["REQ-2"], refs["AC-2"], {}),
+            GraphEdge("criterion.requirement_ids.v1", refs["AC-2"], refs["REQ-2"], {}),
+            GraphEdge("criterion.scenario_ids.v1", refs["AC-2"], refs["SC-2"], {}),
+            GraphEdge("criterion.accountable_task.v1", refs["AC-2"], refs["TASK-2"], {}),
+            GraphEdge("scenario.criterion_ids.v1", refs["SC-2"], refs["AC-2"], {}),
+            GraphEdge("task.requirement_ids.v1", refs["TASK-2"], refs["REQ-2"], {}),
+            GraphEdge("task.criterion_ids.v1", refs["TASK-2"], refs["AC-2"], {}),
+        )
+        second_graph_sha = graph_binding_sha256((source, required_parent, criterion, scenario, task), graph_edges)
+        criterion_ref = {"id": criterion.id, "revision": criterion.revision, "kind": criterion.kind,
+                         "schema_version": criterion.schema_version, "content_sha256": criterion.content_sha256}
+        source_ref = {"id": source.id, "revision": source.revision, "kind": source.kind,
+                      "schema_version": source.schema_version, "content_sha256": source.content_sha256}
+        second_classification_sha = classification_target_sha256_for(
+            criterion_ref, (source_ref,), second_graph_sha, target.policy_sha256, target.prior_manifest_sha256,
+        )
+        parent_target = replace(
+            target, action="classification_amendment", workflow_stream="workflow:classification_child",
+            target_record_ref=criterion_ref, source_record_refs=(source_ref,),
+            graph_binding_sha256=second_graph_sha, classification_target_sha256=second_classification_sha,
+        )
+        parent_receipt = self._receipt(parent_target, "child-classification")
+        child_payload = {**payload, "record_ref": dict(parent_target.target_record_ref),
+                         "classification_target_sha256": parent_target.classification_target_sha256,
+                         "graph_binding_sha256": parent_target.graph_binding_sha256}
+        self.authority.commit_transition(
+            parent_receipt, parent_target, idempotency_key="child-classification-proof",
+            event_type="classification_amended", payload=child_payload,
+        )
+        fresh_index = self.authority.load_verified_authority_index(policy_sha256=target.policy_sha256)
+        inherited = validate_graph_bundle(
+            (source, required_parent, criterion, scenario, task), graph_edges,
+            mode="canonical", authority_index=fresh_index,
+        )
+        self.assertIn("inherited_obligation", {finding.code for finding in inherited.findings})
+        self.assertIn("REQ-2", inherited.obligations.required_ids)
+
+    @staticmethod
+    def _target_variant(target, **changes):
+        from dataclasses import replace
+        return replace(target, **changes)
 
 
 if __name__ == "__main__":

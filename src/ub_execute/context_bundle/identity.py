@@ -62,6 +62,8 @@ class CanonicalRecord:
         body = freeze_json(self.body)
         if not isinstance(body, Mapping):
             raise ValidationError("A canonical record body must be an object.")
+        if {"id", "revision", "kind", "schema_version", "content_digest"}.intersection(body):
+            raise ValidationError("Canonical record identity fields belong in the outer record envelope.")
         object.__setattr__(self, "body", body)
         object.__setattr__(self, "content_sha256", canonical_record_sha256(self))
 
@@ -151,14 +153,16 @@ def sha256_json(value: Any) -> str:
 
 
 def review_content_sha256(payload: Mapping[str, Any]) -> str:
-    """Hash reviewable fields after removing the closed attachment set."""
+    """Hash a review payload that contains no envelope-only attachment fields."""
     if not isinstance(payload, Mapping):
         raise ValidationError("Review content must be an object.")
-    clean = {key: value for key, value in payload.items() if key not in _ENVELOPE_ONLY_FIELDS}
+    attached = _ENVELOPE_ONLY_FIELDS.intersection(payload)
+    if attached:
+        raise ValidationError("Review content cannot contain report, approval, or freeze-envelope attachments.")
     return _domain_sha256("spec-relay/review/v2", {
         "identity_version": IDENTITY_VERSION,
         "serialization_profile": SERIALIZATION_PROFILE,
-        "review_content": clean,
+        "review_content": payload,
     })
 
 
@@ -212,6 +216,8 @@ def canonical_record_sha256(record: CanonicalRecord | Mapping[str, Any]) -> str:
     _validate_record_fields(record_id, revision, kind, schema_version)
     if not isinstance(body, Mapping):
         raise ValidationError("A canonical record body must be an object.")
+    if {"id", "revision", "kind", "schema_version", "content_digest"}.intersection(body):
+        raise ValidationError("Canonical record identity fields belong in the outer record envelope.")
     envelope = {
         "identity_version": "spec-relay-record-v1",
         "serialization_profile": SERIALIZATION_PROFILE,
@@ -229,6 +235,8 @@ def edge_sha256(edge: GraphEdge | Mapping[str, Any]) -> str:
     if isinstance(edge, GraphEdge):
         relation, source, target, properties = edge.relation_schema_id, edge.source, edge.target, edge.properties
     elif isinstance(edge, Mapping):
+        if set(edge) != {"relation_schema_id", "source", "target", "properties"}:
+            raise ValidationError("Graph edge mappings must use the closed edge schema.")
         relation, source, target, properties = (edge.get(key) for key in ("relation_schema_id", "source", "target", "properties"))
     else:
         raise ValidationError("Graph edge input must be a typed edge or object.")
@@ -271,6 +279,34 @@ def graph_binding_sha256(records: Sequence[CanonicalRecord], edges: Sequence[Gra
         "edges": [edge.edge_sha256 for _, edge in sorted(zip(edge_keys, edges), key=lambda item: item[0])],
     }
     return _domain_sha256("spec-relay/graph/v1", body)
+
+
+def classification_target_sha256_for(
+    record_ref: RecordRef | Mapping[str, Any], source_record_refs: Sequence[RecordRef | Mapping[str, Any]],
+    graph_digest: str, policy_digest: str, prior_manifest_digest: str | None,
+) -> str:
+    """Build a non-circular preimage for a preparatory classification review."""
+    target = _ref_mapping(record_ref)
+    if not isinstance(source_record_refs, Sequence) or isinstance(source_record_refs, (str, bytes)):
+        raise ValidationError("Classification source references must be a sequence.")
+    sources = [_ref_mapping(reference) for reference in source_record_refs]
+    source_keys = [tuple(_ref_sort_key(RecordRef(**reference))) for reference in sources]
+    if len(source_keys) != len(set(source_keys)):
+        raise ValidationError("Classification source references must be unique.")
+    if not _is_full_sha256(graph_digest) or not _is_full_sha256(policy_digest):
+        raise ValidationError("Classification targets need graph and policy SHA-256 identities.")
+    if prior_manifest_digest is not None and not _is_full_sha256(prior_manifest_digest):
+        raise ValidationError("A prior classification manifest must be a full SHA-256 digest or null.")
+    envelope = {
+        "identity_version": "spec-relay-classification-target-v1",
+        "serialization_profile": SERIALIZATION_PROFILE,
+        "record_ref": target,
+        "source_record_refs": [reference for _, reference in sorted(zip(source_keys, sources), key=lambda pair: pair[0])],
+        "graph_binding_sha256": graph_digest,
+        "policy_sha256": policy_digest,
+        "prior_manifest_sha256": prior_manifest_digest,
+    }
+    return _domain_sha256("spec-relay/classification-target/v1", envelope)
 
 
 def _object_without_duplicate_keys(pairs):
@@ -397,6 +433,10 @@ def _ref_mapping(value):
         _validate_ref_fields(*(value[key] for key in fields))
         return dict(value)
     raise ValidationError("Graph edge endpoints must be exact record references.")
+
+
+def _is_full_sha256(value):
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
 
 
 def _ref_sort_key(ref):

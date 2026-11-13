@@ -72,21 +72,38 @@ class BundleIdentityTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             review_content_sha256(["not", "an", "object"])
 
-    def test_review_digest_excludes_attachments_by_closed_policy(self):
-        payload = {"requirements": ["REQ-1"], "policy": {"id": "P1"}, "review_reports": ["old"]}
+    def test_review_digest_rejects_every_closed_envelope_attachment(self):
+        payload = {"requirements": ["REQ-1"], "policy": {"id": "P1"}}
         digest = review_content_sha256(payload)
-        payload["review_reports"] = ["new"]
-        self.assertEqual(digest, review_content_sha256(payload))
-        payload["requirements"] = ["REQ-2"]
-        self.assertNotEqual(digest, review_content_sha256(payload))
-        with self.assertRaises(TypeError):
-            review_content_sha256(payload, excluded_paths=["requirements"])
+        changed = {**payload, "requirements": ["REQ-2"]}
+        self.assertNotEqual(digest, review_content_sha256(changed))
+        for field in ("envelope", "freeze_approval", "frozen_bundle_sha256", "report_set", "report_set_sha256", "review_content_sha256", "review_reports"):
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                review_content_sha256({**payload, field: {"attached": True}})
+        self.assertNotEqual(digest, review_content_sha256({**payload, "excluded_paths": ["requirements"]}))
 
     def test_named_serialization_profile_is_the_canonical_json_contract(self):
         from ub_execute.context_bundle.identity import SERIALIZATION_PROFILE
 
         self.assertEqual("spec-relay-jcs-v1", SERIALIZATION_PROFILE)
         self.assertEqual(b'{"a":1,"z":2}', canonical_json({"z": 2, "a": 1}))
+
+    def test_jcs_size_depth_safe_integer_and_non_json_boundaries(self):
+        from ub_execute.context_bundle.identity import MAX_JSON_DEPTH, MAX_JSON_BYTES, MAX_SAFE_INTEGER
+
+        self.assertEqual(MAX_SAFE_INTEGER, int(canonical_json(MAX_SAFE_INTEGER)))
+        self.assertEqual(-MAX_SAFE_INTEGER, int(canonical_json(-MAX_SAFE_INTEGER)))
+        for value in (MAX_SAFE_INTEGER + 1, -(MAX_SAFE_INTEGER + 1), {"x": {1, 2}}, object()):
+            with self.subTest(value=repr(value)), self.assertRaises(ValidationError):
+                canonical_json(value)
+        accepted = None
+        for _ in range(MAX_JSON_DEPTH):
+            accepted = [accepted]
+        canonical_json(accepted)
+        with self.assertRaises(ValidationError):
+            canonical_json([accepted])
+        with self.assertRaises(ValidationError):
+            canonical_json("x" * MAX_JSON_BYTES)
 
     def test_frozen_digest_binds_report_approval_policy_and_metadata(self):
         args = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
@@ -99,6 +116,21 @@ class BundleIdentityTests(unittest.TestCase):
             frozen_bundle_sha256("bad", *args[1:])
         with self.assertRaises(ValidationError):
             frozen_bundle_sha256(*args, metadata=["not", "an", "object"])
+
+    def test_classification_target_preimage_binds_graph_policy_sources_and_prior_manifest(self):
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+
+        target = {"id": "AC-1", "revision": 1, "kind": "acceptance_criterion", "schema_version": 1, "content_sha256": "a" * 64}
+        sources = (
+            {"id": "SRC-2", "revision": 1, "kind": "source", "schema_version": 1, "content_sha256": "c" * 64},
+            {"id": "SRC-1", "revision": 1, "kind": "source", "schema_version": 1, "content_sha256": "b" * 64},
+        )
+        base = classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, "f" * 64)
+        self.assertEqual(base, classification_target_sha256_for(target, tuple(reversed(sources)), "d" * 64, "e" * 64, "f" * 64))
+        for graph, policy, prior in (("0" * 64, "e" * 64, "f" * 64), ("d" * 64, "0" * 64, "f" * 64), ("d" * 64, "e" * 64, "0" * 64)):
+            self.assertNotEqual(base, classification_target_sha256_for(target, sources, graph, policy, prior))
+        with self.assertRaises(ValidationError):
+            classification_target_sha256_for(target, (sources[0], sources[0]), "d" * 64, "e" * 64, "f" * 64)
 
 
 class BundleGraphTests(unittest.TestCase):
@@ -598,15 +630,19 @@ class BundleStoreTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 store.append_event(" ", 0, "created", {})
             self.assertIsNone(store.authority_grant("missing"))
-            grant = store.resolve_authority_grant("key", "receipt", "principal", "digest")
+            def admitted(principal="principal", request="digest", issuer="host"):
+                return lambda permission: {"principal_id": principal, "issuer": issuer, "request_digest": request}
+            grant = store.resolve_authority_grant("key", "receipt", fresh_admission=admitted())
             self.assertEqual({"receipt_id": "receipt", "principal_id": "principal", "request_digest": "digest"}, store.authority_grant("key"))
-            self.assertEqual(grant, store.resolve_authority_grant("key", "receipt", "principal", "digest"))
+            retry = store.resolve_authority_grant("key", "receipt", fresh_admission=admitted())
+            self.assertEqual(grant["request_digest"], retry["request_digest"])
+            self.assertEqual(("read", True), (retry["permission"], retry["replayed"]))
             for receipt, principal, request in (("other", "principal", "digest"), ("receipt", "other", "digest"), ("receipt", "principal", "other")):
                 with self.subTest(receipt=receipt, principal=principal, request=request), self.assertRaises(ConcurrentWriteError):
-                    store.resolve_authority_grant("key", receipt, principal, request)
+                    store.resolve_authority_grant("key", receipt, fresh_admission=admitted(principal, request))
             store.revoke_authority_receipt("revoked")
             with self.assertRaises(ConcurrentWriteError):
-                store.resolve_authority_grant("revoked-key", "revoked", "principal", "digest")
+                store.resolve_authority_grant("revoked-key", "revoked", fresh_admission=admitted())
 
     def test_store_creates_nested_database_parent_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -667,27 +703,43 @@ class ApprovedRepairContractTests(unittest.TestCase):
         )))
 
         bodies = {
+            "SRC-1": {"kind": "source", "body": {"authority": {"decision_status": "approved"}, "locator": "spec.md#r1"}},
             "REQ-1": {"kind": "requirement", "body": {"criterion_ids": ["AC-1"], "source_refs": ["SRC-1"]}},
-            "AC-1": {"kind": "acceptance_criterion", "body": {"requirement_ids": ["REQ-1"]}},
-            "SRC-1": {"kind": "source", "body": {"locator": "spec.md#r1"}},
+            "AC-1": {"kind": "acceptance_criterion", "body": {"requirement_ids": ["REQ-1"], "scenario_ids": ["SC-1"], "accountable_task": "TASK-1"}},
+            "SC-1": {"kind": "scenario", "body": {"criterion_ids": ["AC-1"], "applicability": {"equals": {"platform": "web"}}}},
+            "TASK-1": {"kind": "task", "body": {"requirement_ids": ["REQ-1"], "criterion_ids": ["AC-1"], "depends_on": []}},
         }
         records = tuple(CanonicalRecord(key, 1, value["kind"], 1, value["body"]) for key, value in bodies.items())
         refs = {record.id: RecordRef(record.id, 1, record.kind, 1, record.content_sha256) for record in records}
         edges = (
             GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], refs["AC-1"], {}),
-            GraphEdge("criterion.requirement_ids.v1", refs["AC-1"], refs["REQ-1"], {}),
             GraphEdge("requirement.source_refs.v1", refs["REQ-1"], refs["SRC-1"], {}),
+            GraphEdge("criterion.requirement_ids.v1", refs["AC-1"], refs["REQ-1"], {}),
+            GraphEdge("criterion.scenario_ids.v1", refs["AC-1"], refs["SC-1"], {}),
+            GraphEdge("criterion.accountable_task.v1", refs["AC-1"], refs["TASK-1"], {}),
+            GraphEdge("scenario.criterion_ids.v1", refs["SC-1"], refs["AC-1"], {}),
+            GraphEdge("task.requirement_ids.v1", refs["TASK-1"], refs["REQ-1"], {}),
+            GraphEdge("task.criterion_ids.v1", refs["TASK-1"], refs["AC-1"], {}),
         )
         self.assertEqual(records[0].content_sha256, canonical_record_sha256(records[0]))
         self.assertEqual(edges[0].edge_sha256, edge_sha256(edges[0]))
         self.assertEqual(64, len(graph_binding_sha256(records, edges)))
-        canonical = validate_graph_bundle(records, edges, mode="canonical")
+        self.assertEqual(graph_binding_sha256(records, edges), graph_binding_sha256(tuple(reversed(records)), tuple(reversed(edges))))
+        canonical = validate_graph_bundle(records, edges, mode="canonical", target_inputs={"platform": "web"})
         self.assertTrue(canonical.valid)
         self.assertFalse(canonical.freeze_ready)
+        cyclic_task = CanonicalRecord("TASK-CYCLE", 1, "task", 1, {"depends_on": ["TASK-CYCLE"]})
+        cycle = validate_graph_bundle(
+            (cyclic_task,),
+            (GraphEdge("task.depends_on.v1", cyclic_task.reference(), cyclic_task.reference(), {}),),
+            mode="canonical",
+        )
+        self.assertIn("task_cycle", {finding.code for finding in cycle.findings})
         for broken, code in (
             (edges[:-1], "missing_edge"),
             (edges + (edges[0],), "duplicate_edge"),
             (edges + (GraphEdge("extra.v1", refs["REQ-1"], refs["SRC-1"], {}),), "extra_edge"),
+            (edges + (GraphEdge("orphan.v1", RecordRef("ORPHAN-S", 1, "source", 1, "f" * 64), refs["SRC-1"], {}),), "orphan_edge"),
             ((GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], RecordRef("AC-1", 1, "source", 1, refs["AC-1"].content_sha256), {}),) + edges[1:], "wrong_target_kind"),
             ((GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], RecordRef("AC-1", 2, "acceptance_criterion", 1, refs["AC-1"].content_sha256), {}),) + edges[1:], "stale_target_revision"),
             ((GraphEdge("requirement.criterion_ids.v1", refs["REQ-1"], RecordRef("AC-1", 1, "acceptance_criterion", 1, "0" * 64), {}),) + edges[1:], "wrong_target_digest"),
@@ -696,11 +748,21 @@ class ApprovedRepairContractTests(unittest.TestCase):
                 result = validate_graph_bundle(records, broken, mode="canonical")
                 self.assertFalse(result.valid)
                 self.assertIn(code, {finding.code for finding in result.findings})
-        changed = CanonicalRecord("REQ-1", 2, "requirement", 1, records[0].body)
+        requirement = next(item for item in records if item.id == "REQ-1")
+        changed = CanonicalRecord("REQ-1", 2, "requirement", 1, requirement.body)
         self.assertNotEqual(records[0].content_sha256, changed.content_sha256)
         self.assertNotEqual(records[0].content_sha256, canonical_record_sha256({
             "id": "OTHER", "revision": 1, "kind": "requirement", "schema_version": 1, "body": records[0].body,
         }))
+        for malformed in (
+            {"id": "REQ-1", "revision": True, "kind": "requirement", "schema_version": 1, "body": {}},
+            {"id": "REQ-1", "revision": 1, "kind": " ", "schema_version": 1, "body": {}},
+            {"id": "REQ-1", "revision": 1, "kind": "requirement", "schema_version": 1, "body": {}, "extra": 1},
+        ):
+            with self.subTest(malformed=malformed), self.assertRaises(ValidationError):
+                canonical_record_sha256(malformed)
+        with self.assertRaises(ValidationError):
+            CanonicalRecord("REQ-1", 1, "requirement", 1, {"id": "spoofed"})
 
     def test_canonical_records_deep_freeze_inputs_and_reject_mutation(self):
         from ub_execute.context_bundle.identity import CanonicalRecord
@@ -717,16 +779,26 @@ class ApprovedRepairContractTests(unittest.TestCase):
             record.body["nested"]["items"].append("mutate")
 
     def test_source_raw_and_normalized_derivative_keep_separate_provenance(self):
-        from ub_execute.context_bundle.contracts import SourceArtifact, normalized_source_derivative
+        from ub_execute.context_bundle.contracts import SourceArtifact, normalized_source_derivative, read_normalized_derivative, read_source_artifact
 
-        raw_a = SourceArtifact.from_bytes(b"heading\r\nrequirement\r\n", locator="spec.md", spans=((9, 21),))
-        raw_b = SourceArtifact.from_bytes(b"heading\nrequirement\n", locator="spec.md", spans=((8, 19),))
-        normalized = normalized_source_derivative(raw_a, b"heading\nrequirement\n", transform_id="line-ending-normalizer", transform_version="1")
+        store = BundleStore(Path(tempfile.mkdtemp()) / "sources.sqlite3")
+        mutable_spans = [[9, 21]]
+        raw_a = SourceArtifact.from_bytes(b"heading\r\nrequirement\r\n", locator="spec.md", artifact_store=store, spans=mutable_spans)
+        mutable_spans[0][0] = 0
+        self.assertEqual(((9, 21),), raw_a.spans)
+        raw_b = SourceArtifact.from_bytes(b"heading\nrequirement\n", locator="spec.md", artifact_store=store, spans=((8, 19),))
+        normalized = normalized_source_derivative(raw_a, b"heading\nrequirement\n", transform_id="line-ending-normalizer", transform_version="1", artifact_store=store)
         self.assertNotEqual(raw_a.raw_sha256, raw_b.raw_sha256)
         self.assertEqual(raw_a.raw_sha256, normalized.parent_raw_sha256)
         self.assertNotEqual(raw_a.raw_sha256, normalized.derivative_sha256)
         self.assertEqual("line-ending-normalizer", normalized.transform_id)
         self.assertEqual("1", normalized.transform_version)
+        self.assertEqual(b"heading\r\nrequirement\r\n", read_source_artifact(store, raw_a))
+        self.assertEqual(b"heading\nrequirement\n", read_normalized_derivative(store, normalized))
+        with self.assertRaises(ValidationError):
+            SourceArtifact.from_bytes(b"abc", locator="spec.md", artifact_store=store, spans=[[0, 3], ["bad", 2]])
+        with self.assertRaises(ValidationError):
+            SourceArtifact("0" * 64, "spec.md", 3, ((0, 3),), raw_a.artifact_ref)
 
     def test_review_identity_binds_manifest_policy_catalog_target_and_source(self):
         payload = {
@@ -761,7 +833,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         records = _records()
         definition = CheckDefinition.create(
             id="CHECK-1", revision=1, check_type="unit",
-            owner="TEAM-1", requirement_ids=("REQ-1",), criterion_ids=("AC-1",),
+            owner="TASK-1", requirement_ids=("REQ-1",), criterion_ids=("AC-1",),
             profile="context_acceptance_v1", applicability={"equals": {"platform": "web"}},
         )
         catalog = CheckCatalog((definition,))
@@ -778,7 +850,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         records = _records()
         records[2]["scenario_ids"] = []
         definition = CheckDefinition.create(
-            id="BACKEND-1", revision=1, check_type="backend", owner="TEAM-1",
+            id="BACKEND-1", revision=1, check_type="backend", owner="TASK-1",
             requirement_ids=("REQ-1",), criterion_ids=("AC-1",),
             profile="context_acceptance_v1", applicability={"equals": {"platform": "ios"}},
         )
@@ -789,16 +861,28 @@ class ApprovedRepairContractTests(unittest.TestCase):
         )
         self.assertFalse(any(f.code == "missing_scenario_coverage" and f.record_id == "AC-1" for f in result.findings))
         self.assertEqual(("BACKEND-1",), result.obligations.evidence_mappings["AC-1"])
+        conflicting = (
+            ObservedCheck("BACKEND-1", 1, definition.content_sha256, "passed", "e" * 64),
+            ObservedCheck("BACKEND-1", 1, definition.content_sha256, "failed", "f" * 64),
+        )
+        for evidence in (conflicting, tuple(reversed(conflicting))):
+            duplicate = validate_bundle(
+                records, target_inputs={"platform": "ios"}, check_catalog=CheckCatalog((definition,)),
+                planned_coverage=(PlannedCoverage("AC-1", ("BACKEND-1",)),), observed_evidence=evidence,
+            )
+            self.assertIn("conflicting_check_evidence", {finding.code for finding in duplicate.findings})
+            self.assertNotIn("BACKEND-1", duplicate.obligations.evidence_mappings["AC-1"])
         with self.assertRaises(ValidationError):
-            CheckDefinition("BACKEND-1", 1, "0" * 64, "backend", "TEAM-1", ("REQ-1",), ("AC-1",), "context_acceptance_v1", {})
+            CheckDefinition("BACKEND-1", 1, "0" * 64, "backend", "TASK-1", ("REQ-1",), ("AC-1",), "context_acceptance_v1", {})
 
     def test_actual_legacy_runtime_fails_before_profile_or_worktree_side_effects(self):
         fixture = Path(__file__).parent / "fixtures/context_bundle/legacy_runtime_fixture.py"
-        self.assertEqual("4b6811c3b7b942015eb0de9084b9ca0d83dc19e8f11706f9dff98c811253aa46", hashlib.sha256(fixture.read_bytes()).hexdigest())
+        self.assertEqual("5239e3b738df7d31be33d14943b18eab4a5ea1b9d171e40749ae5083d2c35a2b", hashlib.sha256(fixture.read_bytes()).hexdigest())
         module_spec = importlib.util.spec_from_file_location("context_legacy_runtime_fixture", fixture)
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
-        result = module.assert_legacy_barrier(Path(tempfile.mkdtemp()))
+        with tempfile.TemporaryDirectory() as directory:
+            result = module.assert_legacy_barrier(Path(directory) / "profile")
         self.assertTrue(result["constructor_blocked"])
         self.assertTrue(result["profile_unchanged"])
         self.assertTrue(result["git_unchanged"])
@@ -812,27 +896,39 @@ class ApprovedRepairContractTests(unittest.TestCase):
         class MemoryAdapter(WorkspaceCaptureAdapter):
             def __init__(self):
                 self.data = b"before"
+                self.valid_leases = set()
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
             def snapshot(self):
                 return self.data
+            def acquire_edit_lease(self, operation_id):
+                lease = "host-lease:" + operation_id
+                self.valid_leases.add(lease)
+                return lease
+            def edit_lease_valid(self, lease_id):
+                return lease_id in self.valid_leases
+            def release_edit_lease(self, lease_id):
+                self.valid_leases.discard(lease_id)
 
         store = BundleStore(Path(tempfile.mkdtemp()) / "capture.sqlite3")
         adapter = MemoryAdapter()
         with self.assertRaisesRegex(RuntimeError, "partial"):
             capture_logical_edit(
-                store, adapter, actor={"source": "host-test"}, packet={"packet_id": "P-1"},
-                edit=lambda: (setattr(adapter, "data", b"partial") or (_ for _ in ()).throw(RuntimeError("partial"))),
+                store, adapter, packet={"packet_id": "P-1"},
+                edit=lambda: (setattr(adapter, "data", b"partial") or (_ for _ in ()).throw(RuntimeError("partial SECRET_SENTINEL"))),
                 idempotency_key="capture-1", expected_parent_sha256=None,
             )
         journal = store.capture_operation("capture-1")
         self.assertEqual(CaptureState.INCOMPLETE, journal.state)
+        self.assertEqual({"outcome": "callback_exception", "exception_type": "RuntimeError"}, journal.outcome)
+        self.assertEqual({"principal_id": "host:fixture", "issuer": "host-test"}, journal.actor)
         self.assertEqual(b"partial", store.read_artifact(journal.after_artifact_sha256))
         restarted = BundleStore(store.path)
-        reconciliation = reconcile_capture(restarted, adapter, actor={"source": "host-test"}, idempotency_key="capture-1")
+        reconciliation = reconcile_capture(restarted, adapter, idempotency_key="capture-1")
         self.assertEqual("observed_gap", reconciliation.status)
         self.assertEqual(b"partial", restarted.read_artifact(reconciliation.observed_artifact_sha256))
         with self.assertRaises(Exception):
             capture_logical_edit(
-                restarted, adapter, actor={"source": "host-test"}, packet={"packet_id": "P-2"},
+                restarted, adapter, packet={"packet_id": "P-2"},
                 edit=lambda: None, idempotency_key="capture-1", expected_parent_sha256=None,
             )
 
@@ -840,8 +936,13 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
-            def __init__(self): self.data = b"before"
+            def __init__(self): self.data = b"before"; self.valid_leases = set()
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
             def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id):
+                lease = "host-lease:" + operation_id; self.valid_leases.add(lease); return lease
+            def edit_lease_valid(self, lease_id): return lease_id in self.valid_leases
+            def release_edit_lease(self, lease_id): self.valid_leases.discard(lease_id)
 
         store = BundleStore(Path(tempfile.mkdtemp()) / "capture-restart.sqlite3")
         adapter = MemoryAdapter()
@@ -852,12 +953,12 @@ class ApprovedRepairContractTests(unittest.TestCase):
             raise KeyboardInterrupt("simulate process interruption")
         with self.assertRaises(KeyboardInterrupt):
             capture_logical_edit(
-                store, adapter, actor={"source": "host"}, packet=b"packet",
+                store, adapter, packet=b"packet",
                 edit=interrupted, idempotency_key="capture-crash", expected_parent_sha256=None,
             )
         self.assertEqual(CaptureState.CALLBACK_RUNNING, store.capture_operation("capture-crash").state)
         restarted = BundleStore(store.path)
-        result = reconcile_capture(restarted, adapter, actor={"source": "host"}, idempotency_key="capture-crash")
+        result = reconcile_capture(restarted, adapter, idempotency_key="capture-crash")
         self.assertEqual("unknown_after_restart", result.status)
         self.assertEqual(["called"], calls)
         self.assertEqual(b"after-interruption", restarted.read_artifact(result.observed_artifact_sha256))
@@ -866,8 +967,13 @@ class ApprovedRepairContractTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
 
         class MemoryAdapter(WorkspaceCaptureAdapter):
-            def __init__(self): self.data = b"before"
+            def __init__(self): self.data = b"before"; self.valid_leases = set()
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
             def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id):
+                lease = "host-lease:" + operation_id; self.valid_leases.add(lease); return lease
+            def edit_lease_valid(self, lease_id): return lease_id in self.valid_leases
+            def release_edit_lease(self, lease_id): self.valid_leases.discard(lease_id)
 
         store = BundleStore(Path(tempfile.mkdtemp()) / "capture-cas.sqlite3")
         store.append_event("workspace", 0, "initial", {"value": 1})
@@ -878,13 +984,177 @@ class ApprovedRepairContractTests(unittest.TestCase):
             store.append_event("workspace", 1, "concurrent", {"value": 2})
         with self.assertRaises(Exception):
             capture_logical_edit(
-                store, adapter, actor={"source": "host"}, packet=b"packet",
+                store, adapter, packet=b"packet",
                 edit=concurrent_edit, idempotency_key="capture-cas", expected_parent_sha256=old_head,
             )
         journal = store.capture_operation("capture-cas")
         self.assertEqual(CaptureState.INCOMPLETE, journal.state)
         self.assertEqual(b"observed-after", store.read_artifact(journal.after_artifact_sha256))
         self.assertNotEqual(old_head, store.read_head("workspace").digest)
+
+    def test_capture_success_publishes_one_atomic_workspace_event_and_retry_is_read_only(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
+
+        class MemoryAdapter(WorkspaceCaptureAdapter):
+            data = b"before"
+            leases = set()
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
+            def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id):
+                lease = "lease:" + operation_id; self.leases.add(lease); return lease
+            def edit_lease_valid(self, lease_id): return lease_id in self.leases
+            def release_edit_lease(self, lease_id): self.leases.discard(lease_id)
+
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture-success.sqlite3")
+        adapter = MemoryAdapter()
+        adapter.leases = set()
+        calls = []
+        result = capture_logical_edit(
+            store, adapter, packet={"id": "P-1"},
+            edit=lambda: (calls.append("once"), setattr(adapter, "data", b"after"), {"changed": True})[-1],
+            idempotency_key="capture-success", expected_parent_sha256=None,
+        )
+        head = store.read_head("workspace")
+        self.assertEqual(CaptureState.COMMITTED, result.state)
+        self.assertEqual(1, head.revision)
+        self.assertEqual(result.committed_event_sha256, head.digest)
+        self.assertEqual(1, len(store.events("workspace")))
+        self.assertEqual(set(), adapter.leases)
+        retry = capture_logical_edit(
+            store, adapter, packet={"id": "P-1"},
+            edit=lambda: calls.append("replayed"), idempotency_key="capture-success", expected_parent_sha256=None,
+        )
+        self.assertEqual(result, retry)
+        self.assertEqual(["once"], calls)
+        self.assertEqual(1, len(store.events("workspace")))
+
+    def test_checkpointed_capture_uses_real_filesystem_bytes_packet_and_host_lock(self):
+        from ub_execute.context_bundle.capture import WorkspaceCaptureAdapter, capture_logical_edit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "owned.txt"
+            lock = root / ".capture-lock"
+            target.write_bytes(b"before bytes")
+
+            class FileAdapter(WorkspaceCaptureAdapter):
+                def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
+                def snapshot(self): return target.read_bytes()
+                def acquire_edit_lease(self, operation_id):
+                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "w") as handle: handle.write(operation_id)
+                    return operation_id
+                def edit_lease_valid(self, lease_id): return lock.is_file() and lock.read_text() == lease_id
+                def release_edit_lease(self, lease_id):
+                    if self.edit_lease_valid(lease_id): lock.unlink()
+
+            store = BundleStore(root / "context.sqlite3")
+            adapter = FileAdapter()
+            packet = {"packet_id": "actual-packet", "edit": "replace owned text"}
+            journal = capture_logical_edit(
+                store, adapter,
+                packet=packet, edit=lambda: target.write_bytes(b"after bytes"),
+                idempotency_key="filesystem-edit", expected_parent_sha256=None,
+            )
+            self.assertEqual(b"before bytes", store.read_artifact(journal.before_artifact_sha256))
+            self.assertEqual(b"after bytes", store.read_artifact(journal.after_artifact_sha256))
+            self.assertEqual(packet, __import__("json").loads(store.read_artifact(journal.packet_artifact_sha256)))
+            event = store.events("workspace")[0]
+            self.assertEqual(journal.committed_event_sha256, event["event_sha256"])
+            self.assertEqual(journal.after_artifact_sha256, event["payload"]["after_artifact_sha256"])
+            self.assertEqual({"principal_id": "host:fixture", "issuer": "host-test"}, event["payload"]["actor"])
+            self.assertFalse(lock.exists())
+
+    def test_real_filesystem_capture_lease_loss_keeps_observed_gap(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target, lock = root / "owned.txt", root / ".capture-lock"
+            target.write_bytes(b"before")
+
+            class FileAdapter(WorkspaceCaptureAdapter):
+                def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
+                def snapshot(self): return target.read_bytes()
+                def acquire_edit_lease(self, operation_id):
+                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "w") as handle: handle.write(operation_id)
+                    return operation_id
+                def edit_lease_valid(self, lease_id): return lock.is_file() and lock.read_text() == lease_id
+                def release_edit_lease(self, lease_id):
+                    if self.edit_lease_valid(lease_id): lock.unlink()
+
+            store = BundleStore(root / "context.sqlite3")
+            adapter = FileAdapter()
+            packet = {"packet_id": "filesystem-gap", "edit": "rewrite owned file"}
+            def edit_and_lose_lease():
+                target.write_bytes(b"after with lost lock")
+                lock.write_text("external-owner")
+            with self.assertRaises(Exception):
+                capture_logical_edit(
+                    store, adapter, packet=packet, edit=edit_and_lose_lease,
+                    idempotency_key="filesystem-gap", expected_parent_sha256=None,
+                )
+            journal = store.capture_operation("filesystem-gap")
+            self.assertEqual(CaptureState.INCOMPLETE, journal.state)
+            self.assertEqual({"principal_id": "host:fixture", "issuer": "host-test"}, journal.actor)
+            self.assertEqual(b"before", store.read_artifact(journal.before_artifact_sha256))
+            self.assertEqual(b"after with lost lock", store.read_artifact(journal.after_artifact_sha256))
+            self.assertEqual(packet, __import__("json").loads(store.read_artifact(journal.packet_artifact_sha256)))
+            self.assertIsNone(store.read_head("workspace"))
+
+    def test_capture_begin_crash_is_reconciled_without_running_callback(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
+
+        class MemoryAdapter(WorkspaceCaptureAdapter):
+            data = b"before"
+            leases = set()
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
+            def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id):
+                lease = "lease:" + operation_id; self.leases.add(lease); return lease
+            def edit_lease_valid(self, lease_id): return lease_id in self.leases
+            def release_edit_lease(self, lease_id): self.leases.discard(lease_id)
+
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture-begun.sqlite3")
+        adapter = MemoryAdapter(); adapter.leases = set(); calls = []
+        original = store.set_capture_state
+        def crash_before_callback(key, state, after, outcome):
+            if state == CaptureState.CALLBACK_RUNNING.value:
+                raise KeyboardInterrupt("crash after durable begin")
+            return original(key, state, after, outcome)
+        store.set_capture_state = crash_before_callback
+        with self.assertRaises(KeyboardInterrupt):
+            capture_logical_edit(store, adapter, packet=b"packet", edit=lambda: calls.append("called"), idempotency_key="capture-begun", expected_parent_sha256=None)
+        self.assertEqual(CaptureState.BEGUN, store.capture_operation("capture-begun").state)
+        store.set_capture_state = original
+        result = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
+        self.assertEqual("unknown_after_restart", result.status)
+        self.assertEqual([], calls)
+
+    def test_capture_refuses_missing_or_lost_host_edit_lease(self):
+        from ub_execute.context_bundle.capture import WorkspaceCaptureAdapter, capture_logical_edit
+
+        class NoLeaseAdapter:
+            def snapshot(self): return b"before"
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture-lease.sqlite3")
+        with self.assertRaises(Exception):
+            capture_logical_edit(store, NoLeaseAdapter(), packet=b"packet", edit=lambda: None, idempotency_key="no-lease", expected_parent_sha256=None)
+
+        class LostLeaseAdapter:
+            valid = True
+            def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
+            def snapshot(self): return b"before" if self.valid else b"after"
+            def acquire_edit_lease(self, operation_id): return "host-lease"
+            def edit_lease_valid(self, lease_id): return self.valid
+            def release_edit_lease(self, lease_id): self.valid = False
+        adapter = LostLeaseAdapter()
+        def edit(): adapter.valid = False
+        with self.assertRaises(Exception):
+            capture_logical_edit(store, adapter, packet=b"packet", edit=edit, idempotency_key="lost-lease", expected_parent_sha256=None)
+        self.assertEqual("incomplete", store.capture_operation("lost-lease").state.value)
+        self.assertIsNone(store.read_head("workspace"))
 
     def test_context_profile_legacy_views_block_old_store_indexes(self):
         from ub_execute.context_bundle.compatibility import install_legacy_barrier, verify_legacy_barrier
