@@ -3992,6 +3992,30 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
         self.assertIsNone(self.store.read_head("workspace"))
         self.assertEqual([], self.store.events("workspace"))
 
+    def test_finish_reconciliation_rejects_a_stale_expected_state_atomically(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        key = "reconciliation-stale-state"
+        self._begin_capture(key)
+        self.store.set_capture_state(key, "callback_running", None, {})
+        observed_after = self.store.put_artifact(b"after interrupted callback")
+        self.store.recover_capture(
+            key, expected_state="callback_running", old_lease_id="lease-selected",
+            recovery_lease_id="recovery-owner", after_sha=observed_after,
+        )
+        journal_before = self.store.capture_operation(key)
+        lease_before = self.store.capture_pending_recovery(key)
+        events_before = self.store.events("workspace")
+        head_before = self.store.read_head("workspace")
+
+        with self.assertRaisesRegex(ConcurrentWriteError, "reconciliation changed"):
+            self.store.finish_capture_reconciliation(key, expected_state="incomplete")
+
+        self.assertEqual(journal_before, self.store.capture_operation(key))
+        self.assertEqual(lease_before, self.store.capture_pending_recovery(key))
+        self.assertEqual(events_before, self.store.events("workspace"))
+        self.assertEqual(head_before, self.store.read_head("workspace"))
+
     def test_capture_observed_state_rejects_short_digest(self):
         self._begin_capture()
         self.store.set_capture_state("capture-selected", "callback_running", None, {})
@@ -4072,6 +4096,79 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
         self.assertEqual(events, self.store.events("workspace"))
         self.assertEqual(observations, self.store.capture_observations(observed_key))
         self.assertNotEqual(original_after, changed_after)
+
+    def test_reconciled_gap_with_no_observation_and_same_after_appends_first_observation(self):
+        key = "reconciled-gap-same-after-no-observation"
+        before, packet = self._begin_capture(key)
+        self.store.set_capture_state(key, "callback_running", None, {})
+        after = self.store.put_artifact(b"observed after")
+        self.store.set_capture_state(
+            key, "outcome_observed", after,
+            {"category": "completed", "workspace_artifact_sha256": after},
+        )
+        self.store.set_capture_state(
+            key, "reconciled", after,
+            {"category": "observed_gap", "workspace_artifact_sha256": after},
+        )
+        self.assertEqual((), self.store.capture_observations(key))
+        before_events = self.store.events("workspace")
+        before_head = self.store.read_head("workspace")
+
+        result = self.store.recover_capture(
+            key, expected_state="reconciled", old_lease_id="lease-selected",
+            recovery_lease_id="recovery-no-observation", after_sha=after,
+        )
+
+        self.assertEqual("observed_gap", result)
+        observations = self.store.capture_observations(key)
+        self.assertEqual(1, len(observations))
+        self.assertEqual("observed_gap", observations[0]["category"])
+        self.assertEqual([], before_events)
+        events = self.store.events("workspace")
+        self.assertEqual(len(before_events) + 1, len(events))
+        gap_event = events[-1]
+        self.assertEqual(1, gap_event["revision"])
+        self.assertEqual("workspace_capture_gap", gap_event["event_type"])
+        self.assertEqual(f"capture-recovery:{key}:1", gap_event["idempotency_key"])
+        self.assertEqual(before_head.digest if before_head else None, gap_event["parent_sha256"])
+        self.assertEqual({
+            "capture_key": key, "category": "observed_gap", "prior_state": "reconciled",
+            "before_artifact_sha256": before, "packet_artifact_sha256": packet,
+            "observed_after_artifact_sha256": after,
+            "actor": {"principal_id": "host:selected-test", "issuer": "test-host"},
+        }, gap_event["payload"])
+        head = self.store.read_head("workspace")
+        self.assertEqual(1, head.revision)
+        self.assertEqual(gap_event["event_sha256"], head.digest)
+
+    def test_reconciled_gap_with_one_observation_retries_without_appending(self):
+        key = "reconciled-gap-same-after-one-observation"
+        self._begin_capture(key)
+        self.store.set_capture_state(key, "callback_running", None, {})
+        after = self.store.put_artifact(b"observed after")
+        self.store.observe_capture(
+            key, expected_state="callback_running", next_state="outcome_observed",
+            after_sha=after, category="completed",
+        )
+        self.store.set_capture_state(
+            key, "reconciled", after,
+            {"category": "observed_gap", "workspace_artifact_sha256": after},
+        )
+        before_journal = self.store.capture_operation(key)
+        before_observations = self.store.capture_observations(key)
+        before_events = self.store.events("workspace")
+        before_head = self.store.read_head("workspace")
+
+        result = self.store.recover_capture(
+            key, expected_state="reconciled", old_lease_id="lease-selected",
+            recovery_lease_id="recovery-one-observation", after_sha=after,
+        )
+
+        self.assertEqual("observed_gap", result)
+        self.assertEqual(before_journal, self.store.capture_operation(key))
+        self.assertEqual(before_observations, self.store.capture_observations(key))
+        self.assertEqual(before_events, self.store.events("workspace"))
+        self.assertEqual(before_head, self.store.read_head("workspace"))
 
     def test_capture_state_rejects_empty_idempotency_key_as_invalid_input(self):
         with self.assertRaises(ValidationError):

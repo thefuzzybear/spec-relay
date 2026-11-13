@@ -1669,6 +1669,58 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertEqual(1, len(self.host.freeze_leases))
         self.assertEqual(1, len(self.host.freeze_approvals))
 
+    def test_completed_source_freeze_recovery_reads_history_after_source_revocation(self):
+        (source, _review, _raw_ref, _source_target, dependency, target, validated,
+         prepared, payload, receipt, operation_id) = self._source_freeze_case("revoked-history")
+        committed = self.authority.commit_transition(
+            receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+            payload=payload, validated_freeze=validated, prepared_approval=prepared,
+        )
+        self.assertFalse(committed.replayed)
+        self.assertEqual("committed", self.host.freeze_operations[operation_id]["outcome"])
+        self.assertEqual(1, len(self.store.events(target.workflow_stream)))
+
+        self.authority.revoke(dependency.receipt_id)
+        self.host.revoke_source_receipt(dependency.receipt_id)
+        self.assertTrue(self.store.authority_receipt_revoked(dependency.receipt_id))
+        events_before = self.store.events(target.workflow_stream)
+        head_before = self.store.read_head(target.workflow_stream)
+        recovered_authority = AuthorityVerifier(self.host, BundleStore(self.store.path))
+
+        recovered = recovered_authority.recover_planning_freeze(
+            receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+            payload=payload, validated_freeze=validated,
+        )
+
+        self.assertEqual("committed", recovered["status"])
+        from ub_execute.context_bundle.identity import canonical_json
+        durable_event = self.store.events(target.workflow_stream)[0]
+        recovered_event = recovered["event"]
+        self.assertEqual(durable_event, {
+            "stream": recovered_event.stream,
+            "revision": recovered_event.revision,
+            "event_type": recovered_event.event_type,
+            "payload": recovered_event.payload,
+            "idempotency_key": recovered_event.idempotency_key,
+            "created_at": recovered_event.created_at,
+            "event_sha256": recovered_event.event_sha256,
+            "parent_sha256": recovered_event.parent_sha256,
+        })
+        self.assertEqual(durable_event["event_sha256"], committed.event.event_sha256)
+        self.assertEqual(durable_event["event_type"], committed.event.event_type)
+        self.assertEqual(durable_event["idempotency_key"], committed.event.idempotency_key)
+        self.assertEqual(durable_event["parent_sha256"], committed.event.parent_sha256)
+        self.assertEqual(canonical_json(payload), canonical_json(committed.event.payload))
+        self.assertEqual(events_before, self.store.events(target.workflow_stream))
+        self.assertEqual(head_before, self.store.read_head(target.workflow_stream))
+        self.assertEqual("committed", self.host.freeze_operations[operation_id]["outcome"])
+        self.assertEqual(1, len(self.host.freeze_leases))
+        self.assertEqual(1, len(self.host.freeze_approvals))
+        self.assertEqual("host:user-42", self.host.freeze_operations[operation_id]["lease"].principal_id)
+        self.assertEqual("test-host", self.host.freeze_operations[operation_id]["lease"].issuer)
+        self.assertEqual(committed.grant.principal_id, recovered["grant"].principal_id)
+        self.assertEqual(source.reference(), dependency.source_ref)
+
     def test_restart_recovery_uses_same_fence_and_accepts_later_valid_head_and_pointer(self):
         from dataclasses import replace
 
