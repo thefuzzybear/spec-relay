@@ -1049,8 +1049,7 @@ def _recover_capture_gap(db, key, row, state, after_sha, patch_sha, patch_unavai
         "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=?,"
         "outcome=?,updated_at=?,journal_version=journal_version+1 "
         "WHERE idempotency_key=? AND state=? AND journal_version=?",
-        (next_state, after_sha, canonical_json(outcome).decode("utf-8"),
-         time.time(), key, state, row[1]),
+        (next_state, after_sha, canonical_json(outcome).decode("utf-8"), time.time(), key, state, row[1]),
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("Capture recovery lost its journal compare-and-swap.")

@@ -695,11 +695,7 @@ class _AuthorityTransitionAttempt:
         self.validated_freeze = validated_freeze
         self.prepared_approval = prepared_approval
         self.freeze_lease = None
-        self.dependencies = (
-            validated_freeze.source_inventory
-            if self._is_planning_freeze(target) and self._has_validated_freeze(validated_freeze)
-            else ()
-        )
+        self.dependencies = validated_freeze.source_inventory if self._is_planning_freeze(target) and self._has_validated_freeze(validated_freeze) else ()
 
     @staticmethod
     def _is_planning_freeze(target):
@@ -1660,14 +1656,10 @@ def _source_approval_event_matches(event, target):
     payload = event["payload"]
     source_reference_matches = payload.get("source_ref") == target.get("target_record_ref")
     raw_source_matches = payload.get("raw_source_sha256") == _target_raw_source_sha(target)
-    classification_context_matches = (
-        payload.get("classification_target_sha256") == target.get("classification_target_sha256")
-    )
+    classification_context_matches = payload.get("classification_target_sha256") == target.get("classification_target_sha256")
     policy_matches = payload.get("policy_sha256") == target.get("policy_sha256")
     scope_matches = payload.get("scope") == "source:approve"
-    review_reference_matches = (
-        payload.get("independent_review_ref") == target.get("independent_intent_review_ref")
-    )
+    review_reference_matches = payload.get("independent_review_ref") == target.get("independent_intent_review_ref")
     checks = (source_reference_matches, raw_source_matches, classification_context_matches,
               policy_matches, scope_matches, review_reference_matches)
     return all(checks)
