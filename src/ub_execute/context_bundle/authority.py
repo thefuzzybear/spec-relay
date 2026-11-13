@@ -832,11 +832,8 @@ class _AuthorityTransitionAttempt:
 
     def _release(self, local):
         status = local.get("status", "committed")
-        result = PlanningFreezeOutcome(
-            status, self.operation_id, self.freeze_lease.request_sha256,
-            local["event"]["event_sha256"] if status == "committed" else None,
-        )
-        _release_freeze_lease(self.verifier._host_verifier, self.freeze_lease, result)
+        event_sha = local["event"]["event_sha256"] if status == "committed" else None
+        _release_freeze_lease(self.verifier._host_verifier, self.freeze_lease, status, event_sha)
 
     def finish_success(self, outcome):
         if self.freeze_lease is not None:
@@ -946,9 +943,7 @@ def _finish_freeze_recovery(provider, store, lease, local, operation_id, request
     outcome = local["status"]
     if lease is not None:
         event_sha = local["event"]["event_sha256"] if outcome == "committed" else None
-        _release_freeze_lease(
-            provider, lease, PlanningFreezeOutcome(outcome, operation_id, request_sha256, event_sha),
-        )
+        _release_freeze_lease(provider, lease, outcome, event_sha)
     if outcome == "aborted":
         return {"status": "aborted", "event": None}
     event = BundleEvent(**local["event"])
@@ -980,7 +975,7 @@ def _transition_intent(receipt, target, key, event_type, payload, state_writes):
 
 
 def _require_validated_freeze(value, target):
-    if not isinstance(value, ValidatedPlanningFreeze) or value._seal is not _FREEZE_VALIDATION_SEAL:
+    if not isinstance(value, ValidatedPlanningFreeze) or getattr(value, "_seal", None) is not _FREEZE_VALIDATION_SEAL:
         raise AuthorityError("A new planning freeze needs sealed P1 bundle-validation evidence.")
     _validate_freeze_identity_bindings(value, target)
     _validate_freeze_source_inventory(value, target)
@@ -1182,15 +1177,14 @@ def _require_freeze_lease_current(provider, lease, prepared, admission, operatio
         raise AuthorityError("Current operation admission differs from the prepared freeze actor.")
 
 
-def _release_freeze_lease(provider, lease, result):
+def _release_freeze_lease(provider, lease, status, event_sha256):
     release = getattr(provider, "release_planning_freeze_lease", None)
     if not callable(release):
         raise AuthorityError("The planning-freeze provider cannot release its held fence.")
-    if (not isinstance(result, PlanningFreezeOutcome)
-            or result.operation_id != lease.operation_id
-            or result.request_sha256 != lease.request_sha256):
-        raise AuthorityError("The released freeze outcome differs from the held operation fence.")
-    release(lease, result)
+    outcome = PlanningFreezeOutcome(
+        status, lease.operation_id, lease.request_sha256, event_sha256,
+    )
+    release(lease, outcome)
 
 
 def _operation_intent(event_type, payload, writes, receipt, dependencies):
