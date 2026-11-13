@@ -15,6 +15,178 @@ from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.storage import BundleStore
 
 
+class PublicFreezeValueBoundaryTests(unittest.TestCase):
+    """Check malformed values through the public immutable constructors."""
+
+    def test_source_approval_dependency_rejects_malformed_public_fields(self):
+        from dataclasses import replace
+
+        from ub_execute.context_bundle.authority import SourceApprovalDependency
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.errors import AuthorityError, ValidationError
+        from ub_execute.context_bundle.identity import RecordRef
+
+        source = RecordRef("SRC-VALUE", 1, "source", 1, "a" * 64)
+        review = RecordRef("REV-VALUE", 1, "review", 1, "b" * 64)
+        artifact = ArtifactReference("c" * 64, "text/plain", 4)
+        dependency = SourceApprovalDependency(
+            source, artifact, "d" * 64, ("source:approve",), review, "e" * 64,
+            "receipt-value", "grant-value", "delegation-value", 3,
+            "workflow:value", 2, "f" * 64, "1" * 64,
+        )
+
+        malformed = (
+            ("source_ref", {"id": source.id, "revision": source.revision,
+                            "kind": "bundle", "schema_version": 1,
+                            "content_sha256": source.content_sha256}),
+            ("raw_artifact_ref", {"digest": artifact.digest,
+                                  "media_type": artifact.media_type,
+                                  "byte_length": artifact.byte_length}),
+            ("policy_sha256", "D" * 64),
+            ("scope", ("source:approve", "source:approve")),
+            ("scope", ("source:read", "source:approve")),
+            ("scope", ["source:approve"]),
+            ("independent_review_ref", source),
+            ("classification_target_sha256", "g" * 64),
+            ("receipt_id", " "),
+            ("grant_id", 5),
+            ("delegation_id", ""),
+            ("delegation_version", True),
+            ("delegation_version", 0),
+            ("event_stream", "\t"),
+            ("event_revision", True),
+            ("event_revision", 0),
+            ("event_sha256", "h" * 64),
+            ("proof_sha256", "not-a-digest"),
+        )
+        for field, value in malformed:
+            with self.subTest(field=field, value=value):
+                with self.assertRaises((AuthorityError, ValidationError)):
+                    replace(dependency, **{field: value})
+
+        self.assertEqual(("source:approve",), dependency.scope)
+        self.assertEqual(source, dependency.source_ref)
+        self.assertEqual(artifact, dependency.raw_artifact_ref)
+
+    def test_source_approval_dependency_mapping_roundtrip_is_closed(self):
+        from ub_execute.context_bundle.authority import SourceApprovalDependency
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.identity import RecordRef
+
+        dependency = SourceApprovalDependency(
+            RecordRef("SRC-MAPPING", 1, "source", 1, "a" * 64),
+            ArtifactReference("b" * 64, "text/plain", 3), "c" * 64,
+            ("source:approve",), RecordRef("REV-MAPPING", 1, "review", 1, "d" * 64),
+            "e" * 64, "receipt-map", "grant-map", "delegation-map", 1,
+            "workflow:map", 1, "f" * 64, "1" * 64,
+        )
+        encoded = dependency.to_mapping()
+        self.assertEqual(dependency, SourceApprovalDependency.from_mapping(encoded))
+        with self.assertRaises(AuthorityError):
+            SourceApprovalDependency.from_mapping({**encoded, "unreviewed": True})
+
+    def test_recovered_planning_freeze_lease_rejects_malformed_public_fields(self):
+        from ub_execute.context_bundle.authority import (
+            PlanningFreezeLease, RecoveredPlanningFreezeLease,
+        )
+        from ub_execute.context_bundle.errors import AuthorityError
+
+        request_sha = "a" * 64
+        event_sha = "b" * 64
+        lease = PlanningFreezeLease(
+            "lease-value", "epoch-value", "fence-value", request_sha,
+            "operation-value", "c" * 64, "d" * 64, "actor-value",
+            "issuer-value", 100.0,
+        )
+
+        valid = (
+            ("held_same_fence", lease, None),
+            ("committed", lease, event_sha),
+            ("aborted", lease, None),
+            ("not_admitted_aborted", None, None),
+            ("pending", None, None),
+            ("conflict", None, None),
+        )
+        for status, status_lease, committed_event in valid:
+            with self.subTest(accepted_status=status):
+                recovered = RecoveredPlanningFreezeLease(
+                    status, "operation-value", request_sha, status_lease,
+                    committed_event, "e" * 64,
+                )
+                self.assertEqual(status, recovered.status)
+
+        malformed = (
+            {"status": "unknown"},
+            {"status": 7},
+            {"operation_id": " "},
+            {"operation_id": 9},
+            {"request_sha256": "A" * 64},
+            {"request_sha256": "short"},
+            {"lease": None},
+            {"lease": "caller-asserted-lease"},
+            {"committed_event_sha256": "bad"},
+            {"outcome_sha256": "z" * 64},
+        )
+        bases = (
+            ("held_same_fence", "operation-value", request_sha, lease, None, "e" * 64),
+            ("committed", "operation-value", request_sha, lease, event_sha, "e" * 64),
+        )
+        for case in malformed:
+            for base in bases:
+                names = ("status", "operation_id", "request_sha256", "lease",
+                         "committed_event_sha256", "outcome_sha256")
+                values = dict(zip(names, base))
+                values.update(case)
+                with self.subTest(change=case, status=values["status"]):
+                    with self.assertRaises(AuthorityError):
+                        RecoveredPlanningFreezeLease(**values)
+
+    def test_classification_proof_rejects_malformed_exact_source_approval_values(self):
+        from dataclasses import replace
+
+        from ub_execute.context_bundle.contracts import ClassificationProof
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import RecordRef
+
+        review = RecordRef("REV-PROOF", 1, "review", 1, "a" * 64)
+        proof = ClassificationProof(
+            "SRC-PROOF", 2, "b" * 64, "c" * 64, "d" * 64,
+            "receipt-proof", "workflow:proof", "e" * 64,
+            action="source_approval", raw_source_sha256="f" * 64,
+            raw_source_media_type="text/plain", raw_source_byte_length=8,
+            approval_scope="source:approve", independent_review_ref=review.to_mapping(),
+        )
+        malformed = (
+            ("record_id", " "),
+            ("record_revision", True),
+            ("record_revision", 0),
+            ("record_sha256", "A" * 64),
+            ("classification_target_sha256", "bad"),
+            ("policy_sha256", "g" * 64),
+            ("receipt_id", ""),
+            ("workflow_stream", "\t"),
+            ("event_sha256", "not-a-digest"),
+            ("action", 4),
+            ("raw_source_sha256", None),
+            ("raw_source_media_type", " "),
+            ("raw_source_byte_length", True),
+            ("raw_source_byte_length", -1),
+            ("approval_scope", ("source:approve",)),
+            ("approval_scope", "source:read"),
+            ("independent_review_ref", {**review.to_mapping(), "extra": "field"}),
+            ("independent_review_ref", {
+                **review.to_mapping(), "kind": "source",
+            }),
+        )
+        for field, value in malformed:
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ValidationError):
+                    replace(proof, **{field: value})
+
+        self.assertEqual("source:approve", proof.approval_scope)
+        self.assertEqual(review.to_mapping(), dict(proof.independent_review_ref))
+
+
 def _classification_context(target, sources):
     from ub_execute.context_bundle.identity import ClassificationContext, RawSourceIdentity
     refs = tuple(sources)

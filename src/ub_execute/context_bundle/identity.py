@@ -132,10 +132,10 @@ class RawSourceIdentity:
     byte_length: int
 
     def __post_init__(self):
-        if (not isinstance(self.source_ref, RecordRef) or not _is_full_sha256(self.raw_sha256)
-                or not isinstance(self.media_type, str) or not self.media_type.strip()
-                or type(self.byte_length) is not int or self.byte_length < 0):
-            raise ValidationError("Raw source identities need a pinned record and complete immutable artifact reference.")
+        _validate_raw_source_reference(self.source_ref)
+        _validate_raw_source_sha(self.raw_sha256)
+        _validate_raw_source_media(self.media_type)
+        _validate_raw_source_length(self.byte_length)
 
 
 @dataclass(frozen=True)
@@ -150,16 +150,11 @@ class ClassificationContext:
     preparatory_state_head_sha256: str | None
 
     def __post_init__(self):
-        if not isinstance(self.raw_source_artifacts, tuple) or not all(
-            isinstance(item, RawSourceIdentity) for item in self.raw_source_artifacts
-        ):
-            raise ValidationError("Classification context needs typed raw source artifact identities.")
-        if not _is_full_sha256(self.target_snapshot_sha256) or not _is_full_sha256(self.check_catalog_sha256):
-            raise ValidationError("Classification context needs exact target and catalog SHAs.")
-        if type(self.preparatory_parent_revision) is not int or self.preparatory_parent_revision < 0:
-            raise ValidationError("Classification context needs a non-negative preparatory parent revision.")
-        if self.preparatory_state_head_sha256 is not None and not _is_full_sha256(self.preparatory_state_head_sha256):
-            raise ValidationError("Classification context head must be null or a full SHA-256 digest.")
+        _validate_classification_source_artifacts(self.raw_source_artifacts)
+        _validate_classification_target_snapshot(self.target_snapshot_sha256)
+        _validate_classification_catalog(self.check_catalog_sha256)
+        _validate_classification_parent_revision(self.preparatory_parent_revision)
+        _validate_classification_parent_head(self.preparatory_state_head_sha256)
         changes = freeze_json(self.proposed_changes)
         if not isinstance(changes, Mapping):
             raise ValidationError("Classification proposed changes must be an immutable object.")
@@ -179,6 +174,51 @@ class ClassificationContext:
             "preparatory_parent_revision": self.preparatory_parent_revision,
             "preparatory_state_head_sha256": self.preparatory_state_head_sha256,
         }
+
+
+def _validate_raw_source_reference(reference):
+    if not isinstance(reference, RecordRef):
+        raise ValidationError("Raw source identities need a pinned record and complete immutable artifact reference.")
+
+
+def _validate_raw_source_sha(digest):
+    if not _is_full_sha256(digest):
+        raise ValidationError("Raw source identities need a pinned record and complete immutable artifact reference.")
+
+
+def _validate_raw_source_media(media_type):
+    if not isinstance(media_type, str) or not media_type.strip():
+        raise ValidationError("Raw source identities need a pinned record and complete immutable artifact reference.")
+
+
+def _validate_raw_source_length(byte_length):
+    if type(byte_length) is not int or byte_length < 0:
+        raise ValidationError("Raw source identities need a pinned record and complete immutable artifact reference.")
+
+
+def _validate_classification_source_artifacts(sources):
+    if not isinstance(sources, tuple) or not all(isinstance(item, RawSourceIdentity) for item in sources):
+        raise ValidationError("Classification context needs typed raw source artifact identities.")
+
+
+def _validate_classification_target_snapshot(digest):
+    if not _is_full_sha256(digest):
+        raise ValidationError("Classification context needs exact target and catalog SHAs.")
+
+
+def _validate_classification_catalog(digest):
+    if not _is_full_sha256(digest):
+        raise ValidationError("Classification context needs exact target and catalog SHAs.")
+
+
+def _validate_classification_parent_revision(revision):
+    if type(revision) is not int or revision < 0:
+        raise ValidationError("Classification context needs a non-negative preparatory parent revision.")
+
+
+def _validate_classification_parent_head(digest):
+    if digest is not None and not _is_full_sha256(digest):
+        raise ValidationError("Classification context head must be null or a full SHA-256 digest.")
 
 
 def canonical_json(value: Any) -> bytes:

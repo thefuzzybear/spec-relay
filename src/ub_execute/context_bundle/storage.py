@@ -61,12 +61,26 @@ class EventCursor:
     event_sha256: str | None
 
     def __post_init__(self):
-        if not isinstance(self.stream, str) or not self.stream.strip() or type(self.revision) is not int or self.revision < 0:
-            raise ValidationError("Event cursors need a stream and non-negative revision.")
-        if self.revision == 0 and self.event_sha256 is not None:
-            raise ValidationError("Genesis event cursors cannot carry a digest.")
-        if self.revision and not _is_sha256_text(self.event_sha256):
-            raise ValidationError("Non-genesis event cursors need the exact predecessor SHA.")
+        _validate_event_cursor_stream(self.stream)
+        _validate_event_cursor_revision(self.revision)
+        _validate_event_cursor_digest_state(self.revision, self.event_sha256)
+
+
+def _validate_event_cursor_stream(stream):
+    if not isinstance(stream, str) or not stream.strip():
+        raise ValidationError("Event cursors need a stream and non-negative revision.")
+
+
+def _validate_event_cursor_revision(revision):
+    if type(revision) is not int or revision < 0:
+        raise ValidationError("Event cursors need a stream and non-negative revision.")
+
+
+def _validate_event_cursor_digest_state(revision, digest):
+    if revision == 0 and digest is not None:
+        raise ValidationError("Genesis event cursors cannot carry a digest.")
+    if revision and not _is_sha256_text(digest):
+        raise ValidationError("Non-genesis event cursors need the exact predecessor SHA.")
 
 
 @dataclass(frozen=True)
@@ -312,50 +326,15 @@ class BundleStore:
     def read_event_page(self, cursor: EventCursor, *, limit: int = MAX_EVENT_PAGE_ROWS,
                         max_bytes: int = MAX_EVENT_PAGE_BYTES) -> VerifiedEventPage:
         """Read a bounded, cursor-linked page; ancestry before cursor is not asserted."""
-        if not isinstance(cursor, EventCursor):
-            raise ValidationError("Event page reads need an immutable cursor.")
-        if type(limit) is not int or not 1 <= limit <= MAX_EVENT_PAGE_ROWS:
-            raise ValidationError("Event page row limits must be within the fixed ceiling.")
-        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_EVENT_PAGE_BYTES:
-            raise ValidationError("Event page byte limits must be within the fixed ceiling.")
+        _validate_event_page_request(cursor, limit, max_bytes)
         with closing(self._connect()) as db:
-            if cursor.revision:
-                predecessor = db.execute(
-                    "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events WHERE stream=? AND revision=?",
-                    (cursor.stream, cursor.revision),
-                ).fetchone()
-                predecessor_event = _event_from_row(cursor.stream, predecessor) if predecessor else None
-                if (predecessor_event is None or predecessor_event["event_sha256"] != cursor.event_sha256
-                        or _event_digest(predecessor_event) != cursor.event_sha256):
-                    raise ConcurrentWriteError("Event page cursor does not identify the exact stored predecessor.")
-            rows = db.execute(
-                "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
-                "FROM bundle_events WHERE stream=? AND revision>? ORDER BY revision LIMIT ?",
-                (cursor.stream, cursor.revision, limit + 1),
-            ).fetchall()
+            _verify_event_page_cursor(db, cursor)
+            rows = _load_event_page_rows(db, cursor, limit)
         has_more = len(rows) > limit
-        selected = rows[:limit]
-        expected_revision = cursor.revision + 1
-        parent = cursor.event_sha256
-        result = []
-        for row in selected:
-            event = _event_from_row(cursor.stream, row)
-            if event["revision"] != expected_revision or event["parent_sha256"] != parent:
-                raise DigestMismatchError("Event page is not contiguous with its pinned predecessor.")
-            actual = _event_digest(event)
-            if event["event_sha256"] != actual:
-                raise DigestMismatchError("Event page contains a mismatched event digest.")
-            result.append(BundleEvent(
-                cursor.stream, event["revision"], event["event_type"], event["payload"],
-                event["idempotency_key"], event["created_at"], event["event_sha256"],
-                event["parent_sha256"],
-            ))
-            expected_revision += 1
-            parent = actual
-        next_cursor = cursor if not result else EventCursor(cursor.stream, result[-1].revision, result[-1].event_sha256)
-        page = VerifiedEventPage(tuple(result), next_cursor, has_more, True, cursor)
+        page = _build_event_page(cursor, rows[:limit], has_more)
         _canonical_json_with_limit(_event_page_envelope(page), max_bytes)
         return page
+
 
     def revoke_authority_receipt(self, receipt_id: str) -> None:
         with closing(self._connect()) as db:
@@ -483,19 +462,21 @@ class BundleStore:
             db.close()
 
     def capture_operation(self, key):
-        with closing(self._connect()) as db:
-            row = db.execute(
-                "SELECT request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,actor_json,host_lease_id,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
-                (key,),
-            ).fetchone()
+        row = self._fetch_one(
+            "SELECT request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,actor_json,host_lease_id,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+            (key,),
+        )
         return _capture_from_row(key, row)
 
     def capture_pending_recovery(self, key):
+        return self._fetch_one(
+            "SELECT lease_state,recovery_lease_id FROM bundle_capture_lease WHERE idempotency_key=?",
+            (key,),
+        )
+
+    def _fetch_one(self, query, parameters):
         with closing(self._connect()) as db:
-            row = db.execute(
-                "SELECT lease_state,recovery_lease_id FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
-            ).fetchone()
-        return row
+            return db.execute(query, parameters).fetchone()
 
     def capture_observations(self, key):
         with closing(self._connect()) as db:
@@ -622,26 +603,9 @@ class BundleStore:
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
-            lease = db.execute(
-                "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
-            ).fetchone()
-            if lease is None:
+            if not _finish_capture_reconciliation_tx(db, key, expected_state):
                 db.rollback()
                 return
-            if lease != ("release_pending",):
-                raise ConcurrentWriteError("Reconciliation cleanup is not pending for this capture.")
-            row = db.execute(
-                "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
-            ).fetchone()
-            if row is None or row[0] != expected_state:
-                raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
-            if expected_state in {"unknown_after_restart", "incomplete"}:
-                db.execute(
-                    "UPDATE bundle_capture_operations SET state='reconciled',updated_at=?,journal_version=journal_version+1 "
-                    "WHERE idempotency_key=? AND state=? AND journal_version=?",
-                    (time.time(), key, expected_state, row[1]),
-                )
-            db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
             db.commit()
         except BaseException:
             db.rollback()
@@ -766,6 +730,103 @@ class BundleStore:
         return _validate_freeze_dependencies_tx(db, dependencies)
 
 
+def _validate_event_page_request(cursor, limit, max_bytes):
+    if not isinstance(cursor, EventCursor):
+        raise ValidationError("Event page reads need an immutable cursor.")
+    if type(limit) is not int or not 1 <= limit <= MAX_EVENT_PAGE_ROWS:
+        raise ValidationError("Event page row limits must be within the fixed ceiling.")
+    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_EVENT_PAGE_BYTES:
+        raise ValidationError("Event page byte limits must be within the fixed ceiling.")
+
+
+def _verify_event_page_cursor(db, cursor):
+    if cursor.revision == 0:
+        return
+    predecessor = _event_page_predecessor(db, cursor)
+    predecessor_event = _event_from_row(cursor.stream, predecessor) if predecessor else None
+    if predecessor_event is None:
+        raise ConcurrentWriteError("Event page cursor does not identify the exact stored predecessor.")
+    if predecessor_event["event_sha256"] != cursor.event_sha256:
+        raise ConcurrentWriteError("Event page cursor does not identify the exact stored predecessor.")
+    if _event_digest(predecessor_event) != cursor.event_sha256:
+        raise ConcurrentWriteError("Event page cursor does not identify the exact stored predecessor.")
+
+
+def _event_page_predecessor(db, cursor):
+    return db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream=? AND revision=?",
+        (cursor.stream, cursor.revision),
+    ).fetchone()
+
+
+def _load_event_page_rows(db, cursor, limit):
+    return db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream=? AND revision>? ORDER BY revision LIMIT ?",
+        (cursor.stream, cursor.revision, limit + 1),
+    ).fetchall()
+
+
+def _build_event_page(cursor, selected, has_more):
+    expected_revision = cursor.revision + 1
+    parent = cursor.event_sha256
+    result = []
+    for row in selected:
+        event = _event_from_row(cursor.stream, row)
+        _verify_event_page_item(event, expected_revision, parent)
+        result.append(_bundle_event_from_row(event))
+        expected_revision += 1
+        parent = event["event_sha256"]
+    next_cursor = cursor if not result else EventCursor(
+        cursor.stream, result[-1].revision, result[-1].event_sha256,
+    )
+    return VerifiedEventPage(tuple(result), next_cursor, has_more, True, cursor)
+
+
+def _verify_event_page_item(event, expected_revision, parent):
+    if event["revision"] != expected_revision or event["parent_sha256"] != parent:
+        raise DigestMismatchError("Event page is not contiguous with its pinned predecessor.")
+    if event["event_sha256"] != _event_digest(event):
+        raise DigestMismatchError("Event page contains a mismatched event digest.")
+
+
+def _bundle_event_from_row(event):
+    return BundleEvent(
+        event["stream"], event["revision"], event["event_type"], event["payload"],
+        event["idempotency_key"], event["created_at"], event["event_sha256"],
+        event["parent_sha256"],
+    )
+
+
+def _finish_capture_reconciliation_tx(db, key, expected_state):
+    lease = db.execute(
+        "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
+    ).fetchone()
+    if lease is None:
+        return False
+    if lease != ("release_pending",):
+        raise ConcurrentWriteError("Reconciliation cleanup is not pending for this capture.")
+    row = db.execute(
+        "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+    ).fetchone()
+    if row is None or row[0] != expected_state:
+        raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
+    _advance_capture_reconciliation_state(db, key, expected_state, row[1])
+    db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
+    return True
+
+
+def _advance_capture_reconciliation_state(db, key, expected_state, version):
+    if expected_state not in {"unknown_after_restart", "incomplete"}:
+        return
+    db.execute(
+        "UPDATE bundle_capture_operations SET state='reconciled',updated_at=?,journal_version=journal_version+1 "
+        "WHERE idempotency_key=? AND state=? AND journal_version=?",
+        (time.time(), key, expected_state, version),
+    )
+
+
 def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease_id,
                         after_sha, patch_sha, patch_unavailable):
     row = _capture_operation_recovery_row(db, key)
@@ -803,9 +864,18 @@ def _capture_operation_recovery_row(db, key):
 
 
 def _validate_capture_recovery_cas(row, expected_state, old_lease_id, recovery_lease_id):
-    if (row is None or row[0] != expected_state or row[4] != old_lease_id
-            or not isinstance(recovery_lease_id, str) or not recovery_lease_id.strip()):
+    if not _capture_recovery_row_matches(row, expected_state, old_lease_id):
         raise ConcurrentWriteError("Capture recovery compare-and-swap failed.")
+    if not _capture_recovery_lease_id_is_valid(recovery_lease_id):
+        raise ConcurrentWriteError("Capture recovery compare-and-swap failed.")
+
+
+def _capture_recovery_row_matches(row, expected_state, old_lease_id):
+    return row is not None and row[0] == expected_state and row[4] == old_lease_id
+
+
+def _capture_recovery_lease_id_is_valid(lease_id):
+    return isinstance(lease_id, str) and bool(lease_id.strip())
 
 
 def _validate_capture_recovery_lease(lease, key, expected_state):
@@ -814,16 +884,44 @@ def _validate_capture_recovery_lease(lease, key, expected_state):
 
 
 def _capture_recovery_repeat_result(db, key, row, state, recovery_lease_id, after_sha):
-    if state == "unknown_after_restart" and row[2] > 0:
-        _retain_capture_recovery_fence(db, key, recovery_lease_id)
-        return "unknown_after_restart"
-    if state == "reconciled" and row[2] > 0 and _capture_after_sha(db, key) == after_sha:
-        _retain_capture_recovery_fence(db, key, recovery_lease_id)
-        return "observed_gap"
-    if state == "cleanup_pending" and row[2] > 0 and _capture_cleanup_observed(db, key, row[2]):
-        _retain_capture_recovery_fence(db, key, recovery_lease_id)
+    result = _unknown_capture_recovery_repeat(db, key, row, state, recovery_lease_id)
+    if result is not None:
+        return result
+    result = _observed_gap_recovery_repeat(db, key, row, state, recovery_lease_id, after_sha)
+    if result is not None:
+        return result
+    if _cleanup_pending_recovery_repeat(db, key, row, state, recovery_lease_id):
         return "cleanup_pending"
     return None
+
+
+def _unknown_capture_recovery_repeat(db, key, row, state, recovery_lease_id):
+    if state != "unknown_after_restart" or row[2] <= 0:
+        return None
+    _retain_capture_recovery_fence(db, key, recovery_lease_id)
+    return "unknown_after_restart"
+
+
+def _observed_gap_recovery_repeat(db, key, row, state, recovery_lease_id, after_sha):
+    if not _recovery_state_has_observation(state, row):
+        return None
+    if _capture_after_sha(db, key) != after_sha:
+        return None
+    _retain_capture_recovery_fence(db, key, recovery_lease_id)
+    return "observed_gap"
+
+
+def _recovery_state_has_observation(state, row):
+    return state == "reconciled" and row[2] > 0
+
+
+def _cleanup_pending_recovery_repeat(db, key, row, state, recovery_lease_id):
+    if state != "cleanup_pending" or row[2] <= 0:
+        return False
+    if not _capture_cleanup_observed(db, key, row[2]):
+        return False
+    _retain_capture_recovery_fence(db, key, recovery_lease_id)
+    return True
 
 
 def _capture_after_sha(db, key):
@@ -979,8 +1077,20 @@ def _validate_recovered_operation_intent(stored_target, stored_intent, receipt_t
     if stored_intent != expected_intent:
         raise ConcurrentWriteError("The persisted operation intent differs from the recovery request.")
     event_payload = json_value(payload)
+    _validate_recovered_intent_event(stored_intent, event_type, event_payload, expected_writes)
+    _validate_recovered_intent_operation(stored_target, stored_intent, receipt_text,
+                                         event_type, event_payload, expected_writes)
+    _validate_recovered_intent_request(stored_target, request_sha, receipt_id, principal,
+                                       issuer, event_type, event_payload, expected_writes)
+
+
+def _validate_recovered_intent_event(stored_intent, event_type, event_payload, expected_writes):
     if not _stored_intent_matches_event(stored_intent, event_type, event_payload, expected_writes):
         raise ConcurrentWriteError("The stored intent does not match the recovered event and writes.")
+
+
+def _validate_recovered_intent_operation(stored_target, stored_intent, receipt_text,
+                                         event_type, event_payload, expected_writes):
     operation_sha = context_identity_sha256("authority_operation", {
         "target": stored_target, "event_type": event_type,
         "payload": event_payload, "state_writes": expected_writes,
@@ -989,6 +1099,10 @@ def _validate_recovered_operation_intent(stored_target, stored_intent, receipt_t
     if (stored_intent["operation_sha256"] != operation_sha
             or receipt.get("operation_sha256") != operation_sha):
         raise DigestMismatchError("The stored signed operation digest does not recompute.")
+
+
+def _validate_recovered_intent_request(stored_target, request_sha, receipt_id, principal,
+                                       issuer, event_type, event_payload, expected_writes):
     request_sha_check = context_identity_sha256("authority_transition_request", {
         "receipt_id": receipt_id, "principal_id": principal, "issuer": issuer,
         "delegation_id": stored_target["delegation_id"],
@@ -1502,16 +1616,27 @@ def _verified_stream_events_tx(db, stream):
     expected_revision = 1
     for row in rows:
         event = _event_from_row(stream, row)
-        if (event["revision"] != expected_revision or event["parent_sha256"] != parent
-                or _event_digest(event) != event["event_sha256"]):
-            raise DigestMismatchError("The source approval event lineage is invalid.")
+        _validate_event_lineage_item(event, expected_revision, parent)
         parent = event["event_sha256"]
         result.append(event)
         expected_revision += 1
     head = db.execute("SELECT revision,digest FROM bundle_heads WHERE stream=?", (stream,)).fetchone()
-    if (result and head != (result[-1]["revision"], result[-1]["event_sha256"])) or (not result and head is not None):
-        raise DigestMismatchError("The current stream head does not match its verified event lineage.")
+    _validate_verified_stream_head(result, head)
     return result
+
+
+def _validate_event_lineage_item(event, expected_revision, parent):
+    if event["revision"] != expected_revision or event["parent_sha256"] != parent:
+        raise DigestMismatchError("The source approval event lineage is invalid.")
+    if _event_digest(event) != event["event_sha256"]:
+        raise DigestMismatchError("The source approval event lineage is invalid.")
+
+
+def _validate_verified_stream_head(events, head):
+    if events and head != (events[-1]["revision"], events[-1]["event_sha256"]):
+        raise DigestMismatchError("The current stream head does not match its verified event lineage.")
+    if not events and head is not None:
+        raise DigestMismatchError("The current stream head does not match its verified event lineage.")
 
 
 def _verify_recovered_state_writes(db, stream, event, state_writes, chain):
@@ -1590,34 +1715,64 @@ def _resolve_completed_transition(db, prior, admission, stream, *, request_diges
                                   event_type, payload_text, receipt_payload, target_payload,
                                   idempotency_key, operation_intent=None):
     principal_id, issuer = admission["principal_id"], admission["issuer"]
-    if prior[:5] != (stream, request_digest, receipt_id, principal_id, issuer):
-        raise ConcurrentWriteError("The idempotency key names another authority transition.")
+    _validate_completed_transition_identity(
+        prior, stream, request_digest, receipt_id, principal_id, issuer,
+    )
     stored_target, stored_intent = _split_transition_payload(parse_json_strict(prior[8]))
-    if (json.loads(prior[7]) != receipt_payload or stored_target != target_payload
-            or (stored_intent is not None and operation_intent is not None
-                and stored_intent != operation_intent)):
-        raise ConcurrentWriteError("A retry must preserve the original receipt and exact target.")
+    _validate_completed_transition_request(
+        prior, receipt_payload, stored_target, target_payload, stored_intent, operation_intent,
+    )
     _require_current_read(db, admission)
     row = _completed_event_row(db, prior, stream, event_type, payload_text)
-    if stored_intent is not None and operation_intent is None:
-        payload = parse_json_strict(payload_text)
-        operation_sha = context_identity_sha256("authority_operation", {
-            "target": stored_target, "event_type": event_type,
-            "payload": payload, "state_writes": stored_intent["state_writes"],
-        })
-        if (stored_intent["event_type"] != event_type
-                or stored_intent["payload_sha256"] != sha256_bytes(canonical_json(payload))
-                or stored_intent["operation_sha256"] != operation_sha
-                or receipt_payload.get("operation_sha256") != operation_sha):
-            raise ConcurrentWriteError("The completed transition intent does not match its signed event.")
+    _verify_completed_intent_retry(stored_target, stored_intent, event_type,
+                                   payload_text, receipt_payload, operation_intent)
+    _validate_completed_grant(db, idempotency_key, receipt_id, principal_id,
+                              request_digest, issuer)
+    event = _event_from_row(stream, (row[0], row[1], row[2], row[3], row[4], row[5], row[6]))
+    return {"replayed": True, "admission": admission, "event": event}
+
+
+def _validate_completed_transition_identity(prior, stream, request_digest, receipt_id,
+                                            principal_id, issuer):
+    expected = (stream, request_digest, receipt_id, principal_id, issuer)
+    if prior[:5] != expected:
+        raise ConcurrentWriteError("The idempotency key names another authority transition.")
+
+
+def _validate_completed_transition_request(prior, receipt_payload, stored_target,
+                                           target_payload, stored_intent, operation_intent):
+    if json.loads(prior[7]) != receipt_payload or stored_target != target_payload:
+        raise ConcurrentWriteError("A retry must preserve the original receipt and exact target.")
+    if stored_intent is not None and operation_intent is not None and stored_intent != operation_intent:
+        raise ConcurrentWriteError("A retry must preserve the original receipt and exact target.")
+
+
+def _verify_completed_intent_retry(stored_target, stored_intent, event_type,
+                                   payload_text, receipt_payload, operation_intent):
+    if stored_intent is None or operation_intent is not None:
+        return
+    payload = parse_json_strict(payload_text)
+    operation_sha = context_identity_sha256("authority_operation", {
+        "target": stored_target, "event_type": event_type,
+        "payload": payload, "state_writes": stored_intent["state_writes"],
+    })
+    actual_values = (
+        stored_intent["event_type"], event_type,
+        stored_intent["payload_sha256"], sha256_bytes(canonical_json(payload)),
+        stored_intent["operation_sha256"], operation_sha,
+        receipt_payload.get("operation_sha256"), operation_sha,
+    )
+    if any(left != right for left, right in zip(actual_values[::2], actual_values[1::2], strict=True)):
+        raise ConcurrentWriteError("The completed transition intent does not match its signed event.")
+
+
+def _validate_completed_grant(db, idempotency_key, receipt_id, principal_id, request_digest, issuer):
     grant = _select_one(
         db, "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
         idempotency_key,
     )
     if grant != (receipt_id, principal_id, request_digest, issuer):
         raise ConcurrentWriteError("The completed authority grant does not match its transition.")
-    event = _event_from_row(stream, (row[0], row[1], row[2], row[3], row[4], row[5], row[6]))
-    return {"replayed": True, "admission": admission, "event": event}
 
 
 def _require_current_read(db, admission):
@@ -1820,13 +1975,22 @@ def _validate_observed_capture(state, after_sha, outcome):
     if state not in allowed or not isinstance(outcome, dict):
         raise ValidationError("Capture state and outcome are not a supported pair.")
     category = outcome.get("category")
-    if after_sha is None and category in {"observation_blocked_by_policy", "lease_lost"}:
-        reason = "policy_denied" if category == "observation_blocked_by_policy" else "lease_lost"
-        if state != "incomplete" or outcome != {
-            "category": category, "workspace_artifact_sha256": None, "blocked_reason": reason,
-        }:
-            raise ValidationError("An unavailable capture observation has a fixed reason and shape.")
+    if _validate_unavailable_capture_observation(state, after_sha, category, outcome):
         return
+    _validate_available_capture_observation(state, after_sha, category, outcome, allowed)
+
+
+def _validate_unavailable_capture_observation(state, after_sha, category, outcome):
+    if after_sha is not None or category not in {"observation_blocked_by_policy", "lease_lost"}:
+        return False
+    reason = "policy_denied" if category == "observation_blocked_by_policy" else "lease_lost"
+    expected = {"category": category, "workspace_artifact_sha256": None, "blocked_reason": reason}
+    if state != "incomplete" or outcome != expected:
+        raise ValidationError("An unavailable capture observation has a fixed reason and shape.")
+    return True
+
+
+def _validate_available_capture_observation(state, after_sha, category, outcome, allowed):
     if category not in allowed[state] or not _is_sha256_text(after_sha):
         raise ValidationError("Capture outcomes need a fixed category and observed artifact digest.")
     _validate_capture_patch(category, outcome)

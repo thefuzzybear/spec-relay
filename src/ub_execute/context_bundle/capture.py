@@ -141,30 +141,38 @@ class GitWorkingTreeCaptureAdapter:
     def acquire_edit_lease(self, operation_id: str) -> str:
         if not isinstance(operation_id, str) or not operation_id.strip():
             raise ConcurrentWriteError("A Git capture lease needs an operation ID.")
+        handle = self._open_capture_lock()
+        opened = self._lock_and_verify_resource(handle)
+        lease_id = f"{uuid.uuid4().hex}:{opened.st_dev}:{opened.st_ino}"
+        self._leases[lease_id] = (handle, opened.st_dev, opened.st_ino)
+        return lease_id
+
+    def _open_capture_lock(self):
         flags = os.O_CREAT | os.O_RDWR | _required_open_flag("O_NOFOLLOW")
         try:
             descriptor = os.open(self._lock_path, flags, 0o600)
-            handle = os.fdopen(descriptor, "r+b")
+            return os.fdopen(descriptor, "r+b")
         except OSError as exc:
             raise ConcurrentWriteError("The Git capture lock path is unavailable or unsafe.") from exc
+
+    def _lock_and_verify_resource(self, handle):
         try:
-            opened = os.fstat(handle.fileno())
-            current = os.lstat(self._lock_path)
-            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-                raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            current = os.lstat(self._lock_path)
-            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-                raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
+            return self._acquire_verified_git_lock(handle)
         except OSError as exc:
             handle.close()
             raise ConcurrentWriteError("Another local capture owns the Git working tree.") from exc
         except BaseException:
             handle.close()
             raise
-        lease_id = f"{uuid.uuid4().hex}:{opened.st_dev}:{opened.st_ino}"
-        self._leases[lease_id] = (handle, opened.st_dev, opened.st_ino)
-        return lease_id
+
+    def _acquire_verified_git_lock(self, handle):
+        opened = os.fstat(handle.fileno())
+        current = os.lstat(self._lock_path)
+        _require_regular_git_lock(opened, current)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = os.lstat(self._lock_path)
+        _require_unchanged_git_lock(opened, current)
+        return opened
 
     def edit_lease_valid(self, lease_id: str) -> bool:
         current = self._leases.get(lease_id)
@@ -324,6 +332,18 @@ def _required_open_flag(name):
     if not isinstance(value, int) or value == 0:
         raise ValidationError("Git capture requires no-follow directory and file opens.")
     return value
+
+
+def _require_regular_git_lock(opened, named):
+    if not stat.S_ISREG(opened.st_mode):
+        raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
+    if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+        raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
+
+
+def _require_unchanged_git_lock(opened, named):
+    if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+        raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
 
 
 def _missing_snapshot_entry(relative):
@@ -571,27 +591,8 @@ def _execute_capture_edit(store, adapter, key, edit, host_lease, policy_identity
 
 
 def _publish_capture_result(store, adapter, key, expected_parent_sha256, host_lease, policy_identity):
-    if not _host_lease_valid(adapter, host_lease):
-        store.observe_capture(
-            key, expected_state=CaptureState.CALLBACK_RUNNING.value,
-            next_state=CaptureState.INCOMPLETE.value, after_sha=None,
-            category="lease_lost", policy_identity=policy_identity.__dict__,
-        )
-        _release_capture_resources(store, adapter, key, host_lease)
-        raise ConcurrentWriteError("The host workspace lease was lost before the after-snapshot.")
-    try:
-        after_bytes = _snapshot(adapter)
-    except CapturePolicyDenied:
-        store.observe_capture(
-            key, expected_state=CaptureState.CALLBACK_RUNNING.value,
-            next_state=CaptureState.INCOMPLETE.value, after_sha=None,
-            category="observation_blocked_by_policy", policy_identity=policy_identity.__dict__,
-        )
-        _release_capture_resources(store, adapter, key, host_lease)
-        raise
-    except BaseException:
-        _release_host_lease(adapter, host_lease)
-        raise
+    _require_capture_lease_before_snapshot(store, adapter, key, host_lease, policy_identity)
+    after_bytes = _observe_capture_after_snapshot(store, adapter, key, host_lease, policy_identity)
     after_sha = store.put_artifact(after_bytes, "application/octet-stream")
     before_sha = store.capture_operation(key).before_artifact_sha256
     patch_sha, patch_artifact_sha = _store_observed_patch(
@@ -629,6 +630,34 @@ def _publish_capture_result(store, adapter, key, expected_parent_sha256, host_le
             and _same_capture_lock_resource(adapter, host_lease)):
         store.finish_capture_cleanup(key)
     return store.capture_operation(key)
+
+
+def _require_capture_lease_before_snapshot(store, adapter, key, host_lease, policy_identity):
+    if _host_lease_valid(adapter, host_lease):
+        return
+    store.observe_capture(
+        key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+        next_state=CaptureState.INCOMPLETE.value, after_sha=None,
+        category="lease_lost", policy_identity=policy_identity.__dict__,
+    )
+    _release_capture_resources(store, adapter, key, host_lease)
+    raise ConcurrentWriteError("The host workspace lease was lost before the after-snapshot.")
+
+
+def _observe_capture_after_snapshot(store, adapter, key, host_lease, policy_identity):
+    try:
+        return _snapshot(adapter)
+    except CapturePolicyDenied:
+        store.observe_capture(
+            key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+            next_state=CaptureState.INCOMPLETE.value, after_sha=None,
+            category="observation_blocked_by_policy", policy_identity=policy_identity.__dict__,
+        )
+        _release_capture_resources(store, adapter, key, host_lease)
+        raise
+    except BaseException:
+        _release_host_lease(adapter, host_lease)
+        raise
 
 
 def _release_capture_resources(store, adapter, key, lease_id):
@@ -672,15 +701,24 @@ def _already_recorded_capture_result(journal):
 
 
 def _finish_pending_capture_recovery(store, adapter, journal, pending, key):
-    if pending is None or pending[0] != "release_pending" or not pending[1]:
+    if not _pending_capture_recovery_is_current(adapter, journal, pending):
         return None
     prior_recovery_lease = pending[1]
-    if not _host_lease_valid(adapter, prior_recovery_lease):
-        return None
-    if not _same_capture_lock_resource(adapter, journal.host_lease_id, prior_recovery_lease):
-        return None
     if not _release_host_lease(adapter, prior_recovery_lease):
         return Reconciliation("cleanup_pending", _capture_state_digest(journal))
+    return _complete_pending_capture_recovery(store, journal, key)
+
+
+def _pending_capture_recovery_is_current(adapter, journal, pending):
+    if pending is None or pending[0] != "release_pending" or not pending[1]:
+        return False
+    prior_lease = pending[1]
+    if not _host_lease_valid(adapter, prior_lease):
+        return False
+    return _same_capture_lock_resource(adapter, journal.host_lease_id, prior_lease)
+
+
+def _complete_pending_capture_recovery(store, journal, key):
     if journal.state == CaptureState.CLEANUP_PENDING:
         store.finish_capture_cleanup(key)
         return Reconciliation("committed", _capture_state_digest(journal))

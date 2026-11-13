@@ -154,24 +154,50 @@ class ClassificationProof:
     independent_review_ref: Mapping[str, Any] | None = None
 
     def __post_init__(self):
-        if not _is_nonblank_text(self.record_id) or type(self.record_revision) is not int or self.record_revision < 1:
-            raise ValidationError("Classification proof needs an exact record identity.")
-        if not all(_is_digest_text(value) for value in (self.record_sha256, self.classification_target_sha256, self.policy_sha256, self.event_sha256)):
-            raise ValidationError("Classification proof digests must be full lowercase SHA-256 values.")
-        if not _is_nonblank_text(self.receipt_id) or not _is_nonblank_text(self.workflow_stream):
-            raise ValidationError("Classification proof needs its receipt and workflow stream.")
-        if self.action not in {"classification_amendment", "source_approval"}:
-            raise ValidationError("Authority proof action is not supported.")
+        _validate_classification_proof_record_identity(self.record_id, self.record_revision)
+        _validate_classification_proof_digests(self)
+        _validate_classification_proof_source(self.receipt_id, self.workflow_stream)
+        _validate_classification_proof_action(self.action)
         if self.action == "source_approval":
-            if (not _is_digest_text(self.raw_source_sha256)
-                    or not _is_nonblank_text(self.raw_source_media_type)
-                    or type(self.raw_source_byte_length) is not int or self.raw_source_byte_length < 0
-                    or self.approval_scope != "source:approve"):
-                raise ValidationError("Source approval needs its exact raw artifact and fixed approval scope.")
-            review_ref = RecordRef.from_value(self.independent_review_ref)
-            if review_ref.kind != "review":
-                raise ValidationError("Source approval needs an exact independent review reference.")
+            review_ref = _validate_source_approval_proof_fields(self)
             object.__setattr__(self, "independent_review_ref", MappingProxyType(review_ref.to_mapping()))
+
+
+def _validate_classification_proof_record_identity(record_id, revision):
+    if not _is_nonblank_text(record_id) or type(revision) is not int or revision < 1:
+        raise ValidationError("Classification proof needs an exact record identity.")
+
+
+def _validate_classification_proof_digests(proof):
+    values = (proof.record_sha256, proof.classification_target_sha256,
+              proof.policy_sha256, proof.event_sha256)
+    if not all(_is_digest_text(value) for value in values):
+        raise ValidationError("Classification proof digests must be full lowercase SHA-256 values.")
+
+
+def _validate_classification_proof_source(receipt_id, workflow_stream):
+    if not _is_nonblank_text(receipt_id) or not _is_nonblank_text(workflow_stream):
+        raise ValidationError("Classification proof needs its receipt and workflow stream.")
+
+
+def _validate_classification_proof_action(action):
+    if action not in {"classification_amendment", "source_approval"}:
+        raise ValidationError("Authority proof action is not supported.")
+
+
+def _validate_source_approval_proof_fields(proof):
+    if not _is_digest_text(proof.raw_source_sha256):
+        raise ValidationError("Source approval needs its exact raw artifact and fixed approval scope.")
+    if not _is_nonblank_text(proof.raw_source_media_type):
+        raise ValidationError("Source approval needs its exact raw artifact and fixed approval scope.")
+    if type(proof.raw_source_byte_length) is not int or proof.raw_source_byte_length < 0:
+        raise ValidationError("Source approval needs its exact raw artifact and fixed approval scope.")
+    if proof.approval_scope != "source:approve":
+        raise ValidationError("Source approval needs its exact raw artifact and fixed approval scope.")
+    review_ref = RecordRef.from_value(proof.independent_review_ref)
+    if review_ref.kind != "review":
+        raise ValidationError("Source approval needs an exact independent review reference.")
+    return review_ref
 
 
 @dataclass(frozen=True, init=False)
@@ -202,14 +228,30 @@ class VerifiedAuthorityIndex:
         return tuple(sorted(matches, key=_classification_proof_sort_key))
 
     def matching_source_approval(self, record: RecordRef, raw_sha256: str, scope: str = "source:approve"):
-        if not isinstance(record, RecordRef) or not _is_digest_text(raw_sha256):
-            raise ValidationError("Source approval lookup needs an exact source record and raw artifact digest.")
-        return tuple(proof for proof in self.proofs.values() if (
-            proof.action == "source_approval" and proof.record_id == record.id
-            and proof.record_revision == record.revision and proof.record_sha256 == record.content_sha256
-            and proof.policy_sha256 == self.policy_sha256 and proof.raw_source_sha256 == raw_sha256
-            and proof.approval_scope == scope
-        ))
+        _validate_source_approval_lookup(record, raw_sha256)
+        return tuple(
+            proof for proof in self.proofs.values()
+            if _source_approval_proof_matches(proof, record, raw_sha256, scope, self.policy_sha256)
+        )
+
+
+def _validate_source_approval_lookup(record, raw_sha256):
+    if not isinstance(record, RecordRef):
+        raise ValidationError("Source approval lookup needs an exact source record and raw artifact digest.")
+    if not _is_digest_text(raw_sha256):
+        raise ValidationError("Source approval lookup needs an exact source record and raw artifact digest.")
+
+
+def _source_approval_proof_matches(proof, record, raw_sha256, scope, policy_sha256):
+    return (
+        proof.action == "source_approval"
+        and proof.record_id == record.id
+        and proof.record_revision == record.revision
+        and proof.record_sha256 == record.content_sha256
+        and proof.policy_sha256 == policy_sha256
+        and proof.raw_source_sha256 == raw_sha256
+        and proof.approval_scope == scope
+    )
 
 
 def _classification_lookup(record_id, record_revision, record_sha256, classification_target_sha256):
@@ -421,20 +463,40 @@ def _record_ref_sort_key(reference):
 
 
 def _expected_classification_targets(inputs, authority_index, prior_manifest_sha256, target_inputs, check_catalog, contexts, artifact_store):
-    if not _is_sealed_authority_index(authority_index) or inputs.graph_digest is None:
-        return MappingProxyType({})
-    references = inputs.canonical_references or {}
-    sources = inputs.source_references or {}
+    if not _classification_target_inputs_are_ready(inputs, authority_index):
+        return _empty_classification_targets()
     if not isinstance(contexts, Mapping):
-        return MappingProxyType({})
-    catalog_sha = check_catalog.content_sha256 if isinstance(check_catalog, CheckCatalog) else None
-    target_sha = target_snapshot_sha256(target_inputs)
+        return _empty_classification_targets()
+    catalog_sha = _classification_catalog_sha(check_catalog)
     if catalog_sha is None:
-        return MappingProxyType({})
+        return _empty_classification_targets()
     if any(not isinstance(value, ClassificationContext) for value in contexts.values()):
         raise ValidationError("Classification contexts must use the immutable typed contract.")
     if not isinstance(artifact_store, BundleStore):
-        return MappingProxyType({})
+        return _empty_classification_targets()
+    target_sha = target_snapshot_sha256(target_inputs)
+    if not _classification_context_artifacts_are_current(contexts, artifact_store):
+        return _empty_classification_targets()
+    return _derive_classification_targets(
+        inputs, authority_index, prior_manifest_sha256, contexts, catalog_sha, target_sha,
+    )
+
+
+def _classification_target_inputs_are_ready(inputs, authority_index):
+    return _is_sealed_authority_index(authority_index) and inputs.graph_digest is not None
+
+
+def _empty_classification_targets():
+    return MappingProxyType({})
+
+
+def _classification_catalog_sha(check_catalog):
+    if not isinstance(check_catalog, CheckCatalog):
+        return None
+    return check_catalog.content_sha256
+
+
+def _classification_context_artifacts_are_current(contexts, artifact_store):
     try:
         for context in contexts.values():
             for source in context.raw_source_artifacts:
@@ -442,7 +504,14 @@ def _expected_classification_targets(inputs, authority_index, prior_manifest_sha
                     source.raw_sha256, source.media_type, source.byte_length,
                 ))
     except (ValidationError, DigestMismatchError):
-        return MappingProxyType({})
+        return False
+    return True
+
+
+def _derive_classification_targets(inputs, authority_index, prior_manifest_sha256,
+                                   contexts, catalog_sha, target_sha):
+    references = inputs.canonical_references or {}
+    sources = inputs.source_references or {}
     return MappingProxyType({
         record_id: classification_target_sha256_for(
             reference, sources.get(record_id, ()), inputs.graph_digest,
@@ -928,30 +997,58 @@ def _source_status_findings(by_id, sources, authority_context):
         record = by_id[source_id]
         reference = (authority_context.canonical_references or {}).get(source_id) if authority_context else None
         if reference is None:
-            authority = record.get("authority")
-            status = authority.get("decision_status") if isinstance(authority, Mapping) else None
-            if not _approved_source_status(status):
-                findings.append(Finding("source_authority_status", "Draft source authority status is invalid or absent.", source_id))
+            finding = _draft_source_status_finding(source_id, record)
+            if finding is not None:
+                findings.append(finding)
             continue
-        raw_ref = record.get("raw_artifact_ref")
-        if not isinstance(reference, RecordRef) or not isinstance(raw_ref, Mapping):
-            findings.append(Finding("source_authority_status", "Source authority needs a trusted exact approval proof.", source_id))
-            continue
-        try:
-            artifact_ref = ArtifactReference(**dict(raw_ref))
-        except (TypeError, ValidationError):
-            findings.append(Finding("source_authority_status", "Source approval needs a valid raw artifact reference.", source_id))
-            continue
-        index = authority_context.index if authority_context else None
-        proofs = index.matching_source_approval(reference, artifact_ref.digest) if _is_sealed_authority_index(index) else ()
-        if not any(
-            proof.classification_target_sha256 == authority_context.classification_targets.get(source_id)
-            and proof.raw_source_media_type == artifact_ref.media_type
-            and proof.raw_source_byte_length == artifact_ref.byte_length
-            for proof in proofs
-        ):
-            findings.append(Finding("source_authority_status", "Source authority needs a current trusted approval proof.", source_id))
+        finding = _verified_source_status_finding(source_id, record, reference, authority_context)
+        if finding is not None:
+            findings.append(finding)
     return findings
+
+
+def _draft_source_status_finding(source_id, record):
+    authority = record.get("authority")
+    status = authority.get("decision_status") if isinstance(authority, Mapping) else None
+    if _approved_source_status(status):
+        return None
+    return Finding("source_authority_status", "Draft source authority status is invalid or absent.", source_id)
+
+
+def _verified_source_status_finding(source_id, record, reference, authority_context):
+    raw_ref = record.get("raw_artifact_ref")
+    if not isinstance(reference, RecordRef) or not isinstance(raw_ref, Mapping):
+        return Finding("source_authority_status", "Source authority needs a trusted exact approval proof.", source_id)
+    artifact_ref = _source_status_artifact_reference(source_id, raw_ref)
+    if artifact_ref is None:
+        return Finding("source_authority_status", "Source approval needs a valid raw artifact reference.", source_id)
+    if _has_current_source_approval(reference, artifact_ref, source_id, authority_context):
+        return None
+    return Finding("source_authority_status", "Source authority needs a current trusted approval proof.", source_id)
+
+
+def _source_status_artifact_reference(source_id, raw_ref):
+    try:
+        return ArtifactReference(**dict(raw_ref))
+    except (TypeError, ValidationError):
+        return None
+
+
+def _has_current_source_approval(reference, artifact_ref, source_id, authority_context):
+    index = authority_context.index if authority_context else None
+    if not _is_sealed_authority_index(index):
+        return False
+    proofs = index.matching_source_approval(reference, artifact_ref.digest)
+    expected_target = authority_context.classification_targets.get(source_id)
+    return any(_source_approval_proof_matches_artifact(proof, expected_target, artifact_ref) for proof in proofs)
+
+
+def _source_approval_proof_matches_artifact(proof, target_sha, artifact_ref):
+    return (
+        proof.classification_target_sha256 == target_sha
+        and proof.raw_source_media_type == artifact_ref.media_type
+        and proof.raw_source_byte_length == artifact_ref.byte_length
+    )
 
 
 def _approved_source_status(status):
