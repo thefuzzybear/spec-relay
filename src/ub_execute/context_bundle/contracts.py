@@ -159,7 +159,9 @@ class VerifiedAuthorityIndex:
     """A store-loaded, provider-rechecked snapshot used for manifest derivation.
 
     It is not a capability. Every approval-dependent transition must request
-    fresh current admission from its configured host provider.
+    fresh current admission from its configured host provider. ``proofs`` is
+    keyed by the SHA-256 identity of each full proof, so one record ID can
+    retain multiple revisions and classification contexts.
     """
 
     proofs: Mapping[str, ClassificationProof]
@@ -170,23 +172,50 @@ class VerifiedAuthorityIndex:
     def __init__(self, *args, **kwargs):
         raise ValidationError("Verified authority indexes are created only from the trusted ledger loader.")
 
+    def matching_proofs(
+        self, record_id: str, record_revision: int, record_sha256: str,
+        *, classification_target_sha256: str | None = None,
+    ) -> tuple[ClassificationProof, ...]:
+        """Return all verified proofs for one exact record and optional context."""
+        lookup = _classification_lookup(record_id, record_revision, record_sha256, classification_target_sha256)
+        matches = [proof for proof in self.proofs.values() if _proof_matches_lookup(proof, lookup, self.policy_sha256)]
+        return tuple(sorted(matches, key=_classification_proof_sort_key))
+
+
+def _classification_lookup(record_id, record_revision, record_sha256, classification_target_sha256):
+    if not _is_nonblank_text(record_id):
+        raise ValidationError("Authority proof lookup needs an exact record ID.")
+    if type(record_revision) is not int or record_revision < 1:
+        raise ValidationError("Authority proof lookup needs a positive exact revision.")
+    if not _is_digest_text(record_sha256):
+        raise ValidationError("Authority proof lookup needs the exact record digest.")
+    if classification_target_sha256 is not None and not _is_digest_text(classification_target_sha256):
+        raise ValidationError("Authority proof context must be a full SHA-256 digest.")
+    return record_id, record_revision, record_sha256, classification_target_sha256
+
+
+def _proof_matches_lookup(proof, lookup, policy_sha256):
+    record_id, revision, record_sha256, classification_target_sha256 = lookup
+    if proof.record_id != record_id or proof.record_revision != revision:
+        return False
+    if proof.record_sha256 != record_sha256 or proof.policy_sha256 != policy_sha256:
+        return False
+    return classification_target_sha256 is None or proof.classification_target_sha256 == classification_target_sha256
+
 
 def _make_verified_authority_index(proofs, policy_sha256, snapshot_sha256, *, seal):
     """Build an index from values supplied by the trusted ledger loader only.
 
     The sole production caller validates the policy, constructs typed proofs
-    from persisted and rechecked events, keys them by each proof's record ID,
+    from persisted and rechecked events, keys them by full proof identity,
     and computes the snapshot digest locally. Keep the digest recomputation
     here as an integrity assertion across that internal boundary.
     """
     if seal is not _AUTHORITY_INDEX_SEAL:
         raise ValidationError("Authority index construction requires the ledger loader seal.")
-    copied = dict(proofs)
-    expected_snapshot = sha256_json({
-        "authority_index_version": "verified-authority-index-v1",
-        "policy_sha256": policy_sha256,
-        "proofs": [_classification_proof_mapping(copied[key]) for key in sorted(copied)],
-    })
+    proof_set = _ordered_classification_proofs(proofs)
+    copied = {_classification_proof_key(proof): proof for proof in proof_set}
+    expected_snapshot = _authority_index_snapshot_sha256(proof_set, policy_sha256)
     if expected_snapshot != snapshot_sha256:
         raise ValidationError("Authority snapshot identity does not match its proof records.")
     index = object.__new__(VerifiedAuthorityIndex)
@@ -209,6 +238,30 @@ def _classification_proof_mapping(proof):
         "policy_sha256": proof.policy_sha256, "receipt_id": proof.receipt_id,
         "workflow_stream": proof.workflow_stream, "event_sha256": proof.event_sha256,
     }
+
+
+def _classification_proof_sort_key(proof):
+    return (
+        proof.record_id, proof.record_revision, proof.record_sha256,
+        proof.classification_target_sha256, proof.policy_sha256,
+        proof.receipt_id, proof.workflow_stream, proof.event_sha256,
+    )
+
+
+def _ordered_classification_proofs(proofs):
+    return tuple(sorted(proofs, key=_classification_proof_sort_key))
+
+
+def _classification_proof_key(proof):
+    return sha256_json(_classification_proof_mapping(proof))
+
+
+def _authority_index_snapshot_sha256(proofs, policy_sha256):
+    return sha256_json({
+        "authority_index_version": "verified-authority-index-v1",
+        "policy_sha256": policy_sha256,
+        "proofs": [_classification_proof_mapping(proof) for proof in _ordered_classification_proofs(proofs)],
+    })
 
 
 @dataclass(frozen=True)
@@ -492,14 +545,10 @@ def _is_informative_required(record_id, kind, obligation, record, by_id, finding
 def _has_informative_authority(record_id, record, authority_index, canonical_digests=None):
     if not _is_sealed_authority_index(authority_index):
         return False
-    reference = authority_index.proofs.get(record_id)
-    if reference is None:
-        return False
-    return (
-        reference.record_revision == record.get("revision")
-        and reference.record_sha256 == (canonical_digests or {}).get(record_id, _raw_record_digest(record))
-        and reference.policy_sha256 == authority_index.policy_sha256
-    )
+    return bool(authority_index.matching_proofs(
+        record_id, record.get("revision"),
+        (canonical_digests or {}).get(record_id, _raw_record_digest(record)),
+    ))
 
 
 def _raw_record_digest(record):

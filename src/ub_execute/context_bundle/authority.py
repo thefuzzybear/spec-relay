@@ -180,19 +180,20 @@ class AuthorityVerifier:
 
     def load_verified_authority_index(self, *, policy_sha256: str):
         """Reload and recheck persisted classification receipts for one policy snapshot."""
-        from .contracts import _AUTHORITY_INDEX_SEAL, _make_verified_authority_index
+        from .contracts import (
+            _AUTHORITY_INDEX_SEAL, _authority_index_snapshot_sha256,
+            _make_verified_authority_index,
+        )
 
         if not _is_sha256(policy_sha256):
             raise AuthorityError("A full current policy digest is required.")
-        proofs = {}
-        evidence = []
+        proofs = []
         for transition in self._store.authority_transitions():
-            proof, proof_evidence = _classification_proof(self._store, self._host_verifier, transition, policy_sha256)
+            proof = _classification_proof(self._store, self._host_verifier, transition, policy_sha256)
             if proof is None:
                 continue
-            proofs[proof.record_id] = proof
-            evidence.append(proof_evidence)
-        snapshot = sha256_json({"authority_index_version": "verified-authority-index-v1", "policy_sha256": policy_sha256, "proofs": sorted(evidence, key=lambda item: item["record_id"])})
+            proofs.append(proof)
+        snapshot = _authority_index_snapshot_sha256(proofs, policy_sha256)
         return _make_verified_authority_index(proofs, policy_sha256, snapshot, seal=_AUTHORITY_INDEX_SEAL)
 
     def verify(self, receipt: Mapping[str, Any] | None, expected: AuthorityTarget, *, idempotency_key: str) -> VerifiedAuthorityEvidence:
@@ -289,12 +290,12 @@ def _require_classification_payload(target, event_type, payload, expected):
 
 
 def _classification_proof(store, provider, transition, policy_sha256):
-    from .contracts import ClassificationProof, _classification_proof_mapping
+    from .contracts import ClassificationProof
     target = transition["target"]
     if not _matching_classification_target(target, policy_sha256):
-        return None, None
+        return None
     proof = _verified_classification_proof(store, provider, transition, policy_sha256, ClassificationProof)
-    return (proof, _classification_proof_mapping(proof)) if proof is not None else (None, None)
+    return proof
 
 
 def _verified_classification_proof(store, provider, transition, policy_sha256, proof_type):

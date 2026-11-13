@@ -783,21 +783,22 @@ class _AuthorityStorageDraftMethods:
             AuthorityVerifier(self.host, object())
 
     # Insert this helper and the A2-A7 methods into AtomicAuthorityTransitionTests.
-    def _classification_case(self):
+    def _classification_case(self, revision=1, context="case"):
         from dataclasses import replace as dc_replace
         from ub_execute.context_bundle.identity import (
             CanonicalRecord, GraphEdge, classification_target_sha256_for,
             graph_binding_sha256,
         )
-        source = CanonicalRecord("SRC-CASE", 1, "source", 1, {"locator": "spec.md#1"})
-        record = CanonicalRecord("REQ-CASE", 1, "requirement", 1, {
-            "obligation": "informative", "source_refs": ["SRC-CASE"],
+        source_id = "SRC-" + context.upper()
+        source = CanonicalRecord(source_id, 1, "source", 1, {"locator": "spec.md#" + context})
+        record = CanonicalRecord("REQ-CASE", revision, "requirement", 1, {
+            "obligation": "informative", "source_refs": [source_id], "context": context,
         })
         edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
         graph_sha = graph_binding_sha256((source, record), (edge,))
         target = self._target("classification_amendment")
         target = dc_replace(
-            target, workflow_stream="workflow:classification-case",
+            target, workflow_stream="workflow:classification-" + context,
             target_record_ref=record.reference(), source_record_refs=(source.reference(),),
             graph_binding_sha256=graph_sha,
             classification_target_sha256=classification_target_sha256_for(
@@ -814,17 +815,107 @@ class _AuthorityStorageDraftMethods:
             "prior_manifest_sha256": target.prior_manifest_sha256,
             "independent_intent_review_ref": target.independent_intent_review_ref.to_mapping(),
         }
-        receipt = self._receipt(target, "classification-case-receipt")
-        self._commit(receipt, target, idempotency_key="classification-case",
+        receipt = self._receipt(target, "classification-" + context + "-receipt")
+        self._commit(receipt, target, idempotency_key="classification-" + context,
                      event_type="classification_amended", payload=payload)
-        return target, receipt, payload
+        return target, receipt, payload, source, record
+
+    def test_a2_index_preserves_multiple_exact_versions_and_contexts(self):
+        from ub_execute.context_bundle.contracts import validate_bundle
+        from ub_execute.context_bundle.identity import GraphEdge, sha256_json
+
+        first, _, _, source_one, record_one = self._classification_case(1, "first")
+        second, _, _, source_two, record_two = self._classification_case(2, "second")
+        verifier = AuthorityVerifier(self.host, BundleStore(self.store.path))
+        index = verifier.load_verified_authority_index(policy_sha256=first.policy_sha256)
+
+        proofs_one = index.matching_proofs(
+            record_one.id, record_one.revision, record_one.content_sha256,
+            classification_target_sha256=first.classification_target_sha256,
+        )
+        proofs_two = index.matching_proofs(
+            record_two.id, record_two.revision, record_two.content_sha256,
+            classification_target_sha256=second.classification_target_sha256,
+        )
+        self.assertEqual(1, len(proofs_one))
+        self.assertEqual(1, len(proofs_two))
+        self.assertEqual(2, len(index.proofs))
+        for wrong_identity in (
+            ("REQ-OTHER", record_one.revision, record_one.content_sha256, first.classification_target_sha256),
+            (record_one.id, 9, record_one.content_sha256, first.classification_target_sha256),
+            (record_one.id, record_one.revision, "0" * 64, first.classification_target_sha256),
+            (record_one.id, record_one.revision, record_one.content_sha256, "0" * 64),
+        ):
+            self.assertFalse(index.matching_proofs(
+                wrong_identity[0], wrong_identity[1], wrong_identity[2],
+                classification_target_sha256=wrong_identity[3],
+            ))
+        for bad_identity in (
+            (" ", 1, record_one.content_sha256, None),
+            (record_one.id, True, record_one.content_sha256, None),
+            (record_one.id, 0, record_one.content_sha256, None),
+            (record_one.id, 1, "bad", None),
+            (record_one.id, 1, record_one.content_sha256, "bad"),
+        ):
+            with self.subTest(bad_identity=bad_identity), self.assertRaises(ValidationError):
+                index.matching_proofs(
+                    bad_identity[0], bad_identity[1], bad_identity[2],
+                    classification_target_sha256=bad_identity[3],
+                )
+        retained = tuple(sorted(
+            index.proofs.values(),
+            key=lambda proof: (
+                proof.record_id, proof.record_revision, proof.record_sha256,
+                proof.classification_target_sha256, proof.policy_sha256,
+                proof.receipt_id, proof.workflow_stream, proof.event_sha256,
+            ),
+        ))
+        expected_snapshot = sha256_json({
+            "authority_index_version": "verified-authority-index-v1",
+            "policy_sha256": first.policy_sha256,
+            "proofs": [{
+                "record_id": proof.record_id,
+                "record_revision": proof.record_revision,
+                "record_sha256": proof.record_sha256,
+                "classification_target_sha256": proof.classification_target_sha256,
+                "policy_sha256": proof.policy_sha256,
+                "receipt_id": proof.receipt_id,
+                "workflow_stream": proof.workflow_stream,
+                "event_sha256": proof.event_sha256,
+            } for proof in retained],
+        })
+        self.assertEqual(expected_snapshot, index.snapshot_sha256)
+
+        for source, record in ((source_one, record_one), (source_two, record_two)):
+            edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
+            result = validate_bundle(
+                (source, record), mode="canonical", edges=(edge,), authority_index=index,
+            )
+            self.assertNotIn(record.id, result.obligations.required_ids)
+            self.assertNotIn("informative_authority", {finding.code for finding in result.findings})
+
+        newer_without_proof = type(record_two)(
+            record_two.id, 3, record_two.kind, record_two.schema_version,
+            {**dict(record_two.body), "context": "unapproved-newer"},
+        )
+        edge = GraphEdge(
+            "requirement.source_refs.v1", newer_without_proof.reference(), source_two.reference(), {},
+        )
+        result = validate_bundle(
+            (source_two, newer_without_proof), mode="canonical", edges=(edge,), authority_index=index,
+        )
+        self.assertIn(newer_without_proof.id, result.obligations.required_ids)
+        self.assertIn("informative_authority", {finding.code for finding in result.findings})
 
     def test_a2_classification_index_rechecks_target_grant_and_event_bindings(self):
-        target, _receipt, _payload = self._classification_case()
+        target, _receipt, _payload, _source, _record = self._classification_case()
         baseline = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
             policy_sha256=target.policy_sha256,
         )
-        self.assertIn("REQ-CASE", dict(baseline.proofs))
+        self.assertTrue(baseline.matching_proofs(
+            "REQ-CASE", target.target_record_ref.revision,
+            target.target_record_ref.content_sha256,
+        ))
 
         # Each store starts from a valid persisted transition. Change one stored field.
         def fresh():
@@ -833,7 +924,7 @@ class _AuthorityStorageDraftMethods:
             return self._classification_case()
 
         for field in ("principal_id", "request_digest", "receipt_id"):
-            t, _r, _p = fresh()
+            t, _r, _p, _source, _record = fresh()
             db = sqlite3.connect(self.store.path)
             try:
                 db.execute("DROP TRIGGER bundle_authority_grants_no_update")
@@ -852,10 +943,12 @@ class _AuthorityStorageDraftMethods:
             index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
                 policy_sha256=t.policy_sha256,
             )
-            self.assertNotIn("REQ-CASE", dict(index.proofs), field)
+            self.assertFalse(index.matching_proofs(
+                "REQ-CASE", t.target_record_ref.revision, t.target_record_ref.content_sha256,
+            ), field)
 
         for field, value in (("event_revision", 99), ("event_sha256", "0" * 64)):
-            t, _r, _p = fresh()
+            t, _r, _p, _source, _record = fresh()
             db = sqlite3.connect(self.store.path)
             try:
                 db.execute(f"UPDATE bundle_authority_transitions SET {field}=? WHERE idempotency_key=?",
@@ -866,10 +959,12 @@ class _AuthorityStorageDraftMethods:
             index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
                 policy_sha256=t.policy_sha256,
             )
-            self.assertNotIn("REQ-CASE", dict(index.proofs), field)
+            self.assertFalse(index.matching_proofs(
+                "REQ-CASE", t.target_record_ref.revision, t.target_record_ref.content_sha256,
+            ), field)
 
         for field, value in (("action", "other-action"), ("policy_sha256", "0" * 64)):
-            t, _r, _p = fresh()
+            t, _r, _p, _source, _record = fresh()
             db = sqlite3.connect(self.store.path)
             try:
                 row = db.execute(
@@ -886,9 +981,11 @@ class _AuthorityStorageDraftMethods:
             index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
                 policy_sha256=t.policy_sha256,
             )
-            self.assertNotIn("REQ-CASE", dict(index.proofs), field)
+            self.assertFalse(index.matching_proofs(
+                "REQ-CASE", t.target_record_ref.revision, t.target_record_ref.content_sha256,
+            ), field)
 
-        t, _r, _p = fresh()
+        t, _r, _p, _source, _record = fresh()
         db = sqlite3.connect(self.store.path)
         try:
             transition = db.execute(
@@ -905,7 +1002,9 @@ class _AuthorityStorageDraftMethods:
         index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
             policy_sha256=t.policy_sha256,
         )
-        self.assertNotIn("REQ-CASE", dict(index.proofs))
+        self.assertFalse(index.matching_proofs(
+            "REQ-CASE", t.target_record_ref.revision, t.target_record_ref.content_sha256,
+        ))
 
     def test_a3_operation_identity_and_state_write_sequence_are_exact(self):
         from ub_execute.context_bundle.authority import authority_operation_sha256
@@ -1107,7 +1206,7 @@ class _AuthorityStorageDraftMethods:
         for index, fault in enumerate(("wrong_type", "nonmapping_payload", "mismatched_claim")):
             self.store = BundleStore(Path(self._temporary.name) / ("a7-" + str(index) + ".sqlite"))
             self.authority = AuthorityVerifier(self.host, self.store)
-            target, _receipt, _payload = self._classification_case()
+            target, _receipt, _payload, _source, _record = self._classification_case()
             db = sqlite3.connect(self.store.path)
             try:
                 db.execute("DROP TRIGGER bundle_events_no_update")
@@ -1138,7 +1237,9 @@ class _AuthorityStorageDraftMethods:
             reopened = BundleStore(self.store.path)
             index = AuthorityVerifier(self.host, reopened).load_verified_authority_index(
                 policy_sha256=target.policy_sha256)
-            self.assertNotIn("REQ-CASE", dict(index.proofs), fault)
+            self.assertFalse(index.matching_proofs(
+                "REQ-CASE", target.target_record_ref.revision, target.target_record_ref.content_sha256,
+            ), fault)
 
     # Insert S1-S2 in BundleStoreTests.
     def test_s1_public_artifact_reference_reports_exact_bytes(self):
@@ -1464,6 +1565,7 @@ def bind_test_fragment(authority_module, core_module):
         "test_a1_public_authority_value_shapes_reject_each_missing_field": authority_module.BundleAuthorityTests,
         **{name: authority_module.AtomicAuthorityTransitionTests for name in (
             "test_a2_classification_index_rechecks_target_grant_and_event_bindings",
+            "test_a2_index_preserves_multiple_exact_versions_and_contexts",
             "test_a3_operation_identity_and_state_write_sequence_are_exact",
             "test_a4_authority_target_checks_each_scalar_reference_and_bound",
             "test_a5_historical_read_uses_independent_current_identity_and_parent",
