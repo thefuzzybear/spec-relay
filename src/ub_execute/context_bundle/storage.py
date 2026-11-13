@@ -1056,70 +1056,105 @@ def _prior_identity(prior):
     }
 
 
+_TARGET_CLAIM_FIELDS = frozenset({
+    "action", "workflow_stream", "target_record_ref", "source_record_refs",
+    "independent_intent_review_ref", "classification_target_sha256", "graph_binding_sha256",
+    "prior_manifest_sha256", "report_set_sha256", "policy_sha256", "scope",
+    "expected_parent_revision", "expected_state_head_sha256", "delegation_id",
+    "delegation_version", "classification_context",
+})
+_OPERATION_INTENT_FIELDS = frozenset({
+    "event_type", "payload_sha256", "state_writes", "operation_sha256",
+    "dependency_set_sha256", "source_dependencies",
+})
+_RECORD_REF_FIELDS = frozenset({"id", "revision", "kind", "schema_version", "content_sha256"})
+_ARTIFACT_REF_FIELDS = frozenset({"digest", "media_type", "byte_length"})
+_SOURCE_DEPENDENCY_FIELDS = frozenset({
+    "source_ref", "raw_artifact_ref", "policy_sha256", "scope",
+    "independent_review_ref", "classification_target_sha256", "receipt_id",
+    "grant_id", "delegation_id", "delegation_version", "event_stream",
+    "event_revision", "event_sha256", "proof_sha256",
+})
+
+
 def _split_transition_payload(value):
+    _require_exact_mapping_keys(
+        {key: item for key, item in value.items() if key != "operation_intent"}
+        if isinstance(value, dict) else value,
+        _TARGET_CLAIM_FIELDS,
+        "Persisted authority target must be a closed object with exact claim fields.",
+    )
+    if "operation_intent" not in value:
+        return value, None
+    operation_intent = value["operation_intent"]
+    _validate_operation_intent_shape(operation_intent)
+    return {key: item for key, item in value.items() if key != "operation_intent"}, operation_intent
+
+
+def _require_exact_mapping_keys(value, fields, message):
     if not isinstance(value, dict):
-        raise DigestMismatchError("Persisted authority target must be a closed JSON object.")
-    target_fields = {
-        "action", "workflow_stream", "target_record_ref", "source_record_refs",
-        "independent_intent_review_ref", "classification_target_sha256", "graph_binding_sha256",
-        "prior_manifest_sha256", "report_set_sha256", "policy_sha256", "scope",
-        "expected_parent_revision", "expected_state_head_sha256", "delegation_id",
-        "delegation_version", "classification_context",
-    }
-    operation_intent = value.get("operation_intent")
-    target = {key: item for key, item in value.items() if key != "operation_intent"}
-    if set(target) != target_fields:
-        raise DigestMismatchError("Persisted authority target has unknown or missing claim fields.")
-    if operation_intent is not None:
-        if set(value) != set(target) | {"operation_intent"} or not isinstance(operation_intent, dict):
-            raise DigestMismatchError("Persisted operation intent is malformed.")
-        if set(operation_intent) != {
-            "event_type", "payload_sha256", "state_writes", "operation_sha256",
-            "dependency_set_sha256", "source_dependencies",
-        }:
-            raise DigestMismatchError("Persisted operation intent has unknown or missing fields.")
-        if (not isinstance(operation_intent["event_type"], str)
-                or not operation_intent["event_type"].strip()
-                or not _is_sha256_text(operation_intent["payload_sha256"])
-                or not isinstance(operation_intent["state_writes"], list)
-                or not _is_sha256_text(operation_intent["operation_sha256"])
-                or not _is_sha256_text(operation_intent["dependency_set_sha256"])
-                or not isinstance(operation_intent["source_dependencies"], list)):
-            raise DigestMismatchError("Persisted operation intent values are invalid.")
-        for dependency in operation_intent["source_dependencies"]:
-            if (not isinstance(dependency, dict)
-                    or set(dependency) != {
-                        "source_ref", "raw_artifact_ref", "policy_sha256", "scope",
-                        "independent_review_ref", "classification_target_sha256", "receipt_id",
-                        "grant_id", "delegation_id", "delegation_version", "event_stream",
-                        "event_revision", "event_sha256", "proof_sha256",
-                    }
-                    or not isinstance(dependency["source_ref"], dict)
-                    or set(dependency["source_ref"]) != {"id", "revision", "kind", "schema_version", "content_sha256"}
-                    or not isinstance(dependency["raw_artifact_ref"], dict)
-                    or set(dependency["raw_artifact_ref"]) != {"digest", "media_type", "byte_length"}
-                    or not isinstance(dependency["independent_review_ref"], dict)
-                    or set(dependency["independent_review_ref"]) != {"id", "revision", "kind", "schema_version", "content_sha256"}
-                    or not isinstance(dependency["scope"], list)
-                    or not isinstance(dependency["delegation_id"], str)
-                    or type(dependency["delegation_version"]) is not int
-                    or not isinstance(dependency["event_revision"], int)):
-                raise DigestMismatchError("Persisted source dependency is malformed.")
-        if context_identity_sha256("freeze_dependencies", {
-            "dependencies": operation_intent["source_dependencies"],
-        }) != operation_intent["dependency_set_sha256"]:
-            raise DigestMismatchError("Persisted source dependencies do not match their set digest.")
-        for write in operation_intent["state_writes"]:
-            if (not isinstance(write, list) or len(write) != 3
-                    or not all(isinstance(write[index], str) and write[index].strip() for index in (0, 1))
-                    or not isinstance(write[2], dict)
-                    or set(write[2]) != {"record_ref", "artifact_ref"}
-                    or not isinstance(write[2]["record_ref"], dict)
-                    or set(write[2]["record_ref"]) != {"id", "revision", "kind", "schema_version", "content_sha256"}
-                    or not isinstance(write[2]["artifact_ref"], dict)
-                    or set(write[2]["artifact_ref"]) != {"digest", "media_type", "byte_length"}):
-                raise DigestMismatchError("Persisted state-write intent is malformed.")
-    return target, operation_intent
+        raise DigestMismatchError(message)
+    if set(value) != fields:
+        raise DigestMismatchError(message)
+
+
+def _is_nonblank_stored_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_operation_intent_shape(intent):
+    _require_exact_mapping_keys(intent, _OPERATION_INTENT_FIELDS,
+                                "Persisted operation intent has unknown or missing fields.")
+    if not all((
+        _is_nonblank_stored_text(intent["event_type"]),
+        _is_sha256_text(intent["payload_sha256"]),
+        isinstance(intent["state_writes"], list),
+        _is_sha256_text(intent["operation_sha256"]),
+        _is_sha256_text(intent["dependency_set_sha256"]),
+        isinstance(intent["source_dependencies"], list),
+    )):
+        raise DigestMismatchError("Persisted operation intent values are invalid.")
+    for dependency in intent["source_dependencies"]:
+        _validate_stored_dependency_shape(dependency)
+    actual_dependency_digest = context_identity_sha256("freeze_dependencies", {
+        "dependencies": intent["source_dependencies"],
+    })
+    if actual_dependency_digest != intent["dependency_set_sha256"]:
+        raise DigestMismatchError("Persisted source dependencies do not match their set digest.")
+    for write in intent["state_writes"]:
+        _validate_stored_write_shape(write)
+
+
+def _validate_stored_dependency_shape(dependency):
+    _require_exact_mapping_keys(dependency, _SOURCE_DEPENDENCY_FIELDS,
+                                "Persisted source dependency is malformed.")
+    _require_exact_mapping_keys(dependency["source_ref"], _RECORD_REF_FIELDS,
+                                "Persisted source dependency is malformed.")
+    _require_exact_mapping_keys(dependency["raw_artifact_ref"], _ARTIFACT_REF_FIELDS,
+                                "Persisted source dependency is malformed.")
+    _require_exact_mapping_keys(dependency["independent_review_ref"], _RECORD_REF_FIELDS,
+                                "Persisted source dependency is malformed.")
+    if not all((
+        isinstance(dependency["scope"], list),
+        _is_nonblank_stored_text(dependency["delegation_id"]),
+        type(dependency["delegation_version"]) is int,
+        type(dependency["event_revision"]) is int,
+    )):
+        raise DigestMismatchError("Persisted source dependency is malformed.")
+
+
+def _validate_stored_write_shape(write):
+    if not isinstance(write, list) or len(write) != 3:
+        raise DigestMismatchError("Persisted state-write intent is malformed.")
+    if not all(_is_nonblank_stored_text(write[index]) for index in (0, 1)):
+        raise DigestMismatchError("Persisted state-write intent is malformed.")
+    envelope = write[2]
+    _require_exact_mapping_keys(envelope, frozenset({"record_ref", "artifact_ref"}),
+                                "Persisted state-write intent is malformed.")
+    _require_exact_mapping_keys(envelope["record_ref"], _RECORD_REF_FIELDS,
+                                "Persisted state-write intent is malformed.")
+    _require_exact_mapping_keys(envelope["artifact_ref"], _ARTIFACT_REF_FIELDS,
+                                "Persisted state-write intent is malformed.")
 
 
 def _validate_freeze_dependencies_tx(db, dependencies, *, allow_revoked=False):

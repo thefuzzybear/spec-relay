@@ -1155,6 +1155,7 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
 
     def test_transition_reader_preserves_legacy_target_only_and_new_intent_rows(self):
         from ub_execute.context_bundle.identity import canonical_json
+        from ub_execute.context_bundle.errors import DigestMismatchError
 
         target = self._target("task_review")
         first = self._commit(
@@ -1199,6 +1200,16 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertEqual(second.event.event_sha256, current["event_sha256"])
         self.assertEqual("reviewed", current["operation_intent"]["event_type"])
         self.assertEqual([], current["operation_intent"]["source_dependencies"])
+
+        malformed_text = canonical_json({**current["target"], "operation_intent": None}).decode("utf-8")
+        with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute(
+                "UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                (malformed_text, "new-shape-row"),
+            )
+            db.commit()
+        with self.assertRaises(DigestMismatchError):
+            reopened.authority_transitions()
 
     def test_required_source_revoked_after_validation_blocks_freeze_atomically(self):
         from dataclasses import replace
