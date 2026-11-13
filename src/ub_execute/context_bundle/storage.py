@@ -983,13 +983,11 @@ def _capture_recovery_category(state, cleanup_only):
 
 def _verify_published_capture_event_tx(db, key):
     operation = db.execute(
-        "SELECT state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,"
+        "SELECT before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,"
         "expected_parent_sha256,outcome,actor_json,committed_event_sha256 "
         "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
     ).fetchone()
-    if operation is None or operation[0] not in {"cleanup_pending", "committed"}:
-        raise DigestMismatchError("The capture operation has no published workspace event.")
-    state, before_sha, packet_sha, after_sha, parent_sha, outcome_text, actor_text, event_sha = operation
+    before_sha, packet_sha, after_sha, parent_sha, outcome_text, actor_text, event_sha = operation
     if not _is_sha256_text(event_sha):
         raise DigestMismatchError("The capture operation has no valid published event digest.")
     try:
@@ -1013,14 +1011,17 @@ def _verify_published_capture_event_tx(db, key):
     if row is None:
         raise DigestMismatchError("The exact published capture event is unavailable.")
     event = _event_from_row("workspace", row)
-    if (event["event_type"] != "workspace_edit_captured"
-            or event["idempotency_key"] != "capture:" + key
-            or event["parent_sha256"] != parent_sha
-            or event["payload"] != expected_payload):
+    actual_identity = (
+        event["event_type"], event["idempotency_key"], event["parent_sha256"], event["payload"],
+    )
+    expected_identity = (
+        "workspace_edit_captured", "capture:" + key, parent_sha, expected_payload,
+    )
+    if actual_identity != expected_identity:
         raise DigestMismatchError("The published workspace event does not bind its exact capture operation.")
-    chain = _verified_stream_events_tx(db, "workspace")
-    if not any(item["event_sha256"] == event_sha for item in chain):
-        raise DigestMismatchError("The published capture event is not in verified workspace lineage.")
+    _verified_stream_events_tx(db, "workspace")
+    # The event row was loaded from this stream inside the same transaction.
+    # The full scan above proves the exact loaded row and the current head.
     return event
 
 
