@@ -174,6 +174,14 @@ class BundleIdentityTests(unittest.TestCase):
                 self.assertEqual(original_bytes, reloaded_bytes)
                 self.assertEqual(record.content_sha256, reconstructed.content_sha256)
 
+    def test_public_jcs_product_rejects_float_tokens_that_cannot_strictly_roundtrip(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import canonical_json
+
+        for value in (1e20, float(2**53)):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                canonical_json({"n": value})
+
     def test_jcs_rejects_non_string_keys_at_nested_record_and_metadata_boundaries(self):
         from ub_execute.context_bundle.identity import CanonicalRecord
 

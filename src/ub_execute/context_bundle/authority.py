@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 
 from .errors import AuthorityError
 from .identity import (
-    ClassificationContext, RecordRef, classification_target_sha256_for,
-    context_identity_sha256, freeze_json, json_value,
+    CanonicalRecord, ClassificationContext, RecordRef, canonical_json,
+    canonical_record_sha256, classification_target_sha256_for,
+    context_identity_sha256, freeze_json, json_value, sha256_bytes,
 )
 from .storage import BundleEvent, BundleHead, BundleStore
 
@@ -19,6 +20,251 @@ class ReceiptVerifier(Protocol):
     def verify_receipt(self, receipt: Mapping[str, Any]) -> "VerifiedPrincipal": ...
     def admit_current(self, receipt: Mapping[str, Any], expected: Mapping[str, Any], *, permission: str, operation_id: str) -> "CurrentAdmission": ...
     def admit_historical_read(self, expected: Mapping[str, Any], *, operation_id: str, historical_result: Mapping[str, Any]) -> "CurrentAdmission": ...
+
+
+_FREEZE_VALIDATION_SEAL = object()
+
+
+@dataclass(frozen=True)
+class SourceApprovalDependency:
+    """One exact, prevalidated source approval that a freeze must recheck."""
+
+    source_ref: RecordRef
+    raw_artifact_ref: "ArtifactReference"
+    policy_sha256: str
+    scope: tuple[str, ...]
+    independent_review_ref: RecordRef
+    classification_target_sha256: str
+    receipt_id: str
+    grant_id: str
+    delegation_id: str
+    delegation_version: int
+    event_stream: str
+    event_revision: int
+    event_sha256: str
+    proof_sha256: str
+
+    def __post_init__(self):
+        from .contracts import ArtifactReference
+
+        if not isinstance(self.source_ref, RecordRef) or self.source_ref.kind != "source":
+            raise AuthorityError("A freeze dependency needs an exact source record reference.")
+        if not isinstance(self.raw_artifact_ref, ArtifactReference):
+            raise AuthorityError("A freeze dependency needs an immutable raw artifact reference.")
+        if not isinstance(self.independent_review_ref, RecordRef) or self.independent_review_ref.kind != "review":
+            raise AuthorityError("A freeze dependency needs an exact independent review reference.")
+        if (not _is_sha256(self.policy_sha256) or not _is_sha256(self.classification_target_sha256)
+                or not _is_sha256(self.event_sha256) or not _is_sha256(self.proof_sha256)):
+            raise AuthorityError("Freeze dependency identities must be full SHA-256 values.")
+        if (self.scope != ("source:approve",) or not _nonempty_text(self.receipt_id)
+                or not _nonempty_text(self.grant_id) or not _nonempty_text(self.event_stream)
+                or not _nonempty_text(self.delegation_id)
+                or type(self.delegation_version) is not int or self.delegation_version < 1
+                or type(self.event_revision) is not int or self.event_revision < 1):
+            raise AuthorityError("Freeze dependency approval fields are incomplete.")
+
+    def to_mapping(self):
+        return {
+            "source_ref": self.source_ref.to_mapping(),
+            "raw_artifact_ref": _artifact_ref_mapping(self.raw_artifact_ref),
+            "policy_sha256": self.policy_sha256, "scope": list(self.scope),
+            "independent_review_ref": self.independent_review_ref.to_mapping(),
+            "classification_target_sha256": self.classification_target_sha256,
+            "receipt_id": self.receipt_id, "grant_id": self.grant_id,
+            "delegation_id": self.delegation_id, "delegation_version": self.delegation_version,
+            "event_stream": self.event_stream, "event_revision": self.event_revision,
+            "event_sha256": self.event_sha256, "proof_sha256": self.proof_sha256,
+        }
+
+    @classmethod
+    def from_mapping(cls, value):
+        from .contracts import ArtifactReference
+
+        if not isinstance(value, Mapping) or set(value) != {
+            "source_ref", "raw_artifact_ref", "policy_sha256", "scope",
+            "independent_review_ref", "classification_target_sha256", "receipt_id",
+            "grant_id", "delegation_id", "delegation_version", "event_stream",
+            "event_revision", "event_sha256", "proof_sha256",
+        }:
+            raise AuthorityError("Persisted source dependencies must use the closed schema.")
+        return cls(
+            RecordRef.from_value(value["source_ref"]),
+            ArtifactReference(**dict(value["raw_artifact_ref"])), value["policy_sha256"],
+            tuple(value["scope"]), RecordRef.from_value(value["independent_review_ref"]),
+            value["classification_target_sha256"], value["receipt_id"], value["grant_id"],
+            value["delegation_id"], value["delegation_version"], value["event_stream"],
+            value["event_revision"], value["event_sha256"], value["proof_sha256"],
+        )
+
+
+@dataclass(frozen=True, init=False)
+class ValidatedPlanningFreeze:
+    """Sealed P1 validation output. It is evidence, not an authority capability."""
+
+    review_content_sha256: str
+    target_ref: RecordRef
+    source_inventory: tuple[SourceApprovalDependency, ...]
+    graph_sha256: str
+    manifest_sha256: str
+    policy_sha256: str
+    catalog_sha256: str
+    target_inputs_sha256: str
+    derivation_policy_sha256: str
+    validator_version: str
+    validation_result_sha256: str
+    _seal: object
+
+    def __init__(self, *args, **kwargs):
+        raise AuthorityError("Only the composed planning bundle builder can seal freeze validation.")
+
+    @property
+    def dependencies_sha256(self):
+        return context_identity_sha256("freeze_dependencies", {
+            "dependencies": [item.to_mapping() for item in self.source_inventory],
+        })
+
+    def to_mapping(self):
+        return {
+            "review_content_sha256": self.review_content_sha256,
+            "target_ref": self.target_ref.to_mapping(),
+            "source_inventory": [item.to_mapping() for item in self.source_inventory],
+            "graph_sha256": self.graph_sha256, "manifest_sha256": self.manifest_sha256,
+            "policy_sha256": self.policy_sha256, "catalog_sha256": self.catalog_sha256,
+            "target_inputs_sha256": self.target_inputs_sha256,
+            "derivation_policy_sha256": self.derivation_policy_sha256,
+            "validator_version": self.validator_version,
+            "validation_result_sha256": self.validation_result_sha256,
+        }
+
+
+def _seal_validated_planning_freeze(*, review_content_sha256, target_ref, source_inventory,
+                                    graph_sha256, manifest_sha256, policy_sha256,
+                                    catalog_sha256, target_inputs_sha256,
+                                    derivation_policy_sha256, validator_version,
+                                    validation_result_sha256):
+    """P1-only composition seam. MCP data must never call this function."""
+    refs = tuple(source_inventory)
+    if not all(isinstance(item, SourceApprovalDependency) for item in refs):
+        raise AuthorityError("The planning builder must provide typed source dependencies.")
+    pairs = [(item.source_ref.id, item.source_ref.revision, item.source_ref.content_sha256,
+              item.raw_artifact_ref.digest) for item in refs]
+    if pairs != sorted(pairs) or len(pairs) != len(set(pairs)):
+        raise AuthorityError("Freeze source dependencies must be unique and sorted by exact identity.")
+    if not isinstance(target_ref, RecordRef) or target_ref.kind != "bundle":
+        raise AuthorityError("Freeze validation must pin one exact bundle revision.")
+    digests = (review_content_sha256, graph_sha256, manifest_sha256, policy_sha256,
+               catalog_sha256, target_inputs_sha256, derivation_policy_sha256,
+               validation_result_sha256)
+    if not all(_is_sha256(value) for value in digests) or not _nonempty_text(validator_version):
+        raise AuthorityError("Freeze validation identities are incomplete.")
+    instance = object.__new__(ValidatedPlanningFreeze)
+    for name, value in (
+        ("review_content_sha256", review_content_sha256), ("target_ref", target_ref),
+        ("source_inventory", refs), ("graph_sha256", graph_sha256),
+        ("manifest_sha256", manifest_sha256), ("policy_sha256", policy_sha256),
+        ("catalog_sha256", catalog_sha256), ("target_inputs_sha256", target_inputs_sha256),
+        ("derivation_policy_sha256", derivation_policy_sha256),
+        ("validator_version", validator_version),
+        ("validation_result_sha256", validation_result_sha256),
+        ("_seal", _FREEZE_VALIDATION_SEAL),
+    ):
+        object.__setattr__(instance, name, value)
+    return instance
+
+
+@dataclass(frozen=True)
+class PlanningFreezeApprovalRequest:
+    """Closed request sent to the already authorized host approval channel."""
+
+    operation_id: str
+    review_content_sha256: str
+    target_ref: RecordRef
+    final_delegation_id: str
+    final_delegation_version: int
+    report_set_sha256: str
+    policy_sha256: str
+    scope: tuple[str, ...]
+    source_inventory: tuple[SourceApprovalDependency, ...]
+    dependencies_sha256: str
+    preparatory_parent_revision: int
+    preparatory_state_head_sha256: str | None
+    graph_sha256: str
+    manifest_sha256: str
+    validator_version: str
+
+    def to_mapping(self):
+        return {
+            "operation_id": self.operation_id,
+            "review_content_sha256": self.review_content_sha256,
+            "target_ref": self.target_ref.to_mapping(), "report_set_sha256": self.report_set_sha256,
+            "final_delegation_id": self.final_delegation_id,
+            "final_delegation_version": self.final_delegation_version,
+            "policy_sha256": self.policy_sha256, "scope": list(self.scope),
+            "source_inventory": [item.to_mapping() for item in self.source_inventory],
+            "dependencies_sha256": self.dependencies_sha256,
+            "preparatory_parent_revision": self.preparatory_parent_revision,
+            "preparatory_state_head_sha256": self.preparatory_state_head_sha256,
+            "graph_sha256": self.graph_sha256, "manifest_sha256": self.manifest_sha256,
+            "validator_version": self.validator_version,
+        }
+
+    @property
+    def request_sha256(self):
+        return context_identity_sha256("planning_freeze_request", self.to_mapping())
+
+
+@dataclass(frozen=True)
+class PreparedPlanningFreezeApproval:
+    request_sha256: str
+    approval_content_record: CanonicalRecord
+    authenticated_actor_id: str
+    authenticated_issuer: str
+    signed_approval_proof: Mapping[str, Any]
+
+    def __post_init__(self):
+        if not _is_sha256(self.request_sha256):
+            raise AuthorityError("Prepared approval needs a full request digest.")
+        object.__setattr__(self, "signed_approval_proof", freeze_json(self.signed_approval_proof))
+
+
+@dataclass(frozen=True)
+class PlanningFreezeLease:
+    lease_id: str
+    provider_epoch: str
+    fencing_token: str
+    request_sha256: str
+    operation_id: str
+    dependency_set_sha256: str
+    final_operation_sha256: str
+    principal_id: str
+    issuer: str
+    expires_at: float
+    lease_guarantee: str = "through_commit"
+    delegation_refs: tuple[tuple[str, str, str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class RecoveredPlanningFreezeLease:
+    status: str
+    operation_id: str
+    request_sha256: str
+    lease: PlanningFreezeLease | None
+    committed_event_sha256: str | None = None
+    outcome_sha256: str | None = None
+
+    def __post_init__(self):
+        statuses = {"held_same_fence", "committed", "aborted", "not_admitted_aborted", "pending", "conflict"}
+        if (self.status not in statuses or not _nonempty_text(self.operation_id)
+                or not _is_sha256(self.request_sha256)):
+            raise AuthorityError("Provider recovery returned an invalid operation result.")
+        if self.committed_event_sha256 is not None and not _is_sha256(self.committed_event_sha256):
+            raise AuthorityError("Provider recovery returned an invalid committed event digest.")
+        if self.outcome_sha256 is not None and not _is_sha256(self.outcome_sha256):
+            raise AuthorityError("Provider recovery returned an invalid outcome digest.")
+        if self.status in {"held_same_fence", "committed", "aborted"} and not isinstance(self.lease, PlanningFreezeLease):
+            raise AuthorityError("Provider recovery must retain the original admitted lease.")
+        if self.status == "not_admitted_aborted" and self.lease is not None:
+            raise AuthorityError("An unadmitted closed operation cannot contain a lease.")
 
 
 @dataclass(frozen=True)
@@ -185,6 +431,96 @@ class AuthorityVerifier:
             raise AuthorityError("Provide a receipt ID to revoke.")
         self._store.revoke_authority_receipt(receipt_id)
 
+    def prepare_planning_freeze(self, validated: ValidatedPlanningFreeze, target: AuthorityTarget,
+                                *, operation_id: str) -> PreparedPlanningFreezeApproval:
+        """Ask the composed host approval channel to approve one closed freeze request."""
+        _require_validated_freeze(validated, target)
+        if not _nonempty_text(operation_id):
+            raise AuthorityError("Planning freeze preparation needs its final operation ID.")
+        request = _planning_freeze_request(validated, target, operation_id)
+        approve = getattr(self._host_verifier, "approve_planning_freeze", None)
+        verify = getattr(self._host_verifier, "verify_planning_freeze_approval", None)
+        if not callable(approve) or not callable(verify):
+            raise AuthorityError("The configured host has no authorized planning-freeze approval channel.")
+        try:
+            prepared = approve(request)
+            verified = verify(prepared)
+        except Exception as exc:
+            raise AuthorityError("The host did not approve this exact planning-freeze request.") from exc
+        if not isinstance(prepared, PreparedPlanningFreezeApproval) or verified is not True:
+            raise AuthorityError("Planning-freeze approval needs an authenticated provider proof.")
+        _validate_prepared_freeze_approval(prepared, request, operation_id)
+        return prepared
+
+    def recover_planning_freeze(self, receipt: Mapping[str, Any], target: AuthorityTarget, *,
+                                idempotency_key: str, event_type: str, payload: Any,
+                                validated_freeze: ValidatedPlanningFreeze,
+                                state_writes: Sequence[StateWrite] = ()):
+        """Reconcile a freeze by its existing operation key. Never replay its writes."""
+        if target.action != "planning_freeze":
+            raise AuthorityError("Only planning-freeze operations use freeze lease recovery.")
+        _require_validated_freeze(validated_freeze, target)
+        expected, frozen_receipt, frozen_payload, receipt_id, writes, _ = _transition_intent(
+            receipt, target, idempotency_key, event_type, payload, state_writes,
+        )
+        request = _planning_freeze_request(validated_freeze, target, idempotency_key)
+        recover = getattr(self._host_verifier, "recover_planning_freeze_lease", None)
+        verify = getattr(self._host_verifier, "verify_recovered_planning_freeze_lease", None)
+        if not callable(recover) or not callable(verify):
+            raise AuthorityError("The configured host cannot recover its durable planning-freeze lease.")
+        try:
+            recovered = recover(idempotency_key, request.request_sha256)
+            verified = verify(recovered)
+        except Exception as exc:
+            raise AuthorityError("The host could not recover the exact planning-freeze operation.") from exc
+        if (not isinstance(recovered, RecoveredPlanningFreezeLease) or verified is not True
+                or recovered.operation_id != idempotency_key
+                or recovered.request_sha256 != request.request_sha256):
+            raise AuthorityError("Provider recovery does not authenticate the exact operation key and request.")
+        if recovered.status in {"pending", "conflict"}:
+            raise AuthorityError("Planning-freeze recovery is pending or conflicts with its saved provider record.")
+        operation_sha = frozen_receipt.get("operation_sha256")
+        operation_intent = json_value(_operation_intent(
+            event_type, frozen_payload, writes, frozen_receipt, validated_freeze.source_inventory,
+        ))
+        lease = recovered.lease
+        if lease is not None:
+            try:
+                principal = self._host_verifier.verify_receipt(frozen_receipt)
+            except Exception as exc:
+                raise AuthorityError("The final freeze receipt does not verify during recovery.") from exc
+            if not isinstance(principal, VerifiedPrincipal) or (principal.principal_id, principal.issuer) != (lease.principal_id, lease.issuer):
+                raise AuthorityError("The recovered lease actor differs from the authenticated final receipt.")
+            _validate_recovered_freeze_lease(
+                lease, request, idempotency_key, operation_sha, validated_freeze,
+                target, receipt_id,
+            )
+        absence_safe = recovered.status in {"held_same_fence", "not_admitted_aborted"}
+        local = self._store.reconcile_authority_transition(
+            idempotency_key=idempotency_key, stream=target.workflow_stream,
+            receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
+            event_type=event_type, payload=frozen_payload,
+            state_writes=tuple(item.to_tuple() for item in writes),
+            operation_intent=operation_intent, absence_is_safe=absence_safe,
+            provider_event_sha256=recovered.committed_event_sha256,
+        )
+        if recovered.status == "committed" and local["status"] != "committed":
+            raise AuthorityError("Provider reports commit but the exact local transition is absent.")
+        if recovered.status in {"aborted", "not_admitted_aborted"} and local["status"] != "aborted":
+            raise AuthorityError("Provider reports abort but the exact local transition exists.")
+        outcome = local["status"]
+        if lease is not None:
+            _release_freeze_lease(self._host_verifier, lease, outcome)
+        if outcome == "aborted":
+            return {"status": "aborted", "event": None}
+        event_value = local["event"]
+        event = BundleEvent(**event_value)
+        head = self._store.read_head(target.workflow_stream)
+        grant_row = self._store.authority_grant(idempotency_key)
+        grant = AuthorityGrant(receipt_id, grant_row["principal_id"], grant_row["request_digest"],
+                               idempotency_key, "read", True)
+        return {"status": "committed", "event": event, "head": head, "grant": grant}
+
     def load_verified_authority_index(self, *, policy_sha256: str):
         """Reload and recheck persisted classification receipts for one policy snapshot."""
         from .contracts import (
@@ -221,13 +557,21 @@ class AuthorityVerifier:
     def commit_transition(
         self, receipt: Mapping[str, Any], target: AuthorityTarget, *, idempotency_key: str,
         event_type: str, payload: Any, state_writes: Sequence[StateWrite] = (),
+        validated_freeze: ValidatedPlanningFreeze | None = None,
+        prepared_approval: PreparedPlanningFreezeApproval | None = None,
     ) -> AuthorityTransitionResult:
         """Recheck host admission in the local transaction, then append one CAS event."""
         expected, frozen_receipt, frozen_payload, receipt_id, writes, admission_target = _transition_intent(
             receipt, target, idempotency_key, event_type, payload, state_writes,
         )
+        freeze_lease = None
+        dependencies = (validated_freeze.source_inventory
+                       if target.action == "planning_freeze" and validated_freeze is not None else ())
+        if target.action == "source_approval" and writes:
+            raise AuthorityError("Source approvals must not write canonical state.")
         stream = target.workflow_stream
         def fresh_admission(permission, prior=None):
+            nonlocal freeze_lease, dependencies
             if prior is not None:
                 current = _historical_read_admission(
                     self._host_verifier, admission_target, idempotency_key, prior,
@@ -243,7 +587,37 @@ class AuthorityVerifier:
                     "request_digest": request_digest,
                     "read_receipt_id": current.receipt_id,
                 }
+            if target.action == "planning_freeze":
+                _require_validated_freeze(validated_freeze, target)
+                if not isinstance(prepared_approval, PreparedPlanningFreezeApproval):
+                    raise AuthorityError("A new planning freeze needs a prepared exact approval.")
+                request = _planning_freeze_request(validated_freeze, target, idempotency_key)
+                _validate_prepared_freeze_approval(prepared_approval, request, idempotency_key)
+                _verify_final_freeze_payload(frozen_payload, prepared_approval)
+                verify_approval = getattr(self._host_verifier, "verify_planning_freeze_approval", None)
+                if not callable(verify_approval) or verify_approval(prepared_approval) is not True:
+                    raise AuthorityError("The host no longer verifies the prepared freeze approval.")
+                if not callable(getattr(self._host_verifier, "admit_planning_freeze", None)):
+                    raise AuthorityError("The configured host cannot lease a planning freeze and its source proofs.")
+                operation_sha = frozen_receipt.get("operation_sha256")
+                operation = {
+                    "operation_id": idempotency_key, "operation_sha256": operation_sha,
+                    "target": expected, "event_type": event_type,
+                    "payload_sha256": sha256_bytes(canonical_json(frozen_payload)),
+                    "state_writes": [item.to_tuple() for item in writes],
+                }
+                try:
+                    freeze_lease = self._host_verifier.admit_planning_freeze(
+                        prepared_approval, frozen_receipt, operation, validated_freeze.source_inventory,
+                    )
+                except Exception as exc:
+                    raise AuthorityError("The host did not admit the exact planning freeze and dependencies.") from exc
+                _validate_freeze_lease(freeze_lease, prepared_approval, idempotency_key,
+                                       operation_sha, validated_freeze, target, receipt_id)
             current = _current_admission(self._host_verifier, frozen_receipt, admission_target, permission, idempotency_key)
+            if freeze_lease is not None:
+                _require_freeze_lease_current(self._host_verifier, freeze_lease, prepared_approval,
+                                              current, idempotency_key)
             request_digest = _transition_request_digest(
                 receipt_id, current.principal_id, current.issuer,
                 target, event_type, frozen_payload, writes,
@@ -253,6 +627,21 @@ class AuthorityVerifier:
                 "delegation_id": current.delegation_id, "delegation_version": current.delegation_version,
                 "request_digest": request_digest,
             }
+        def validate_dependencies(db):
+            if dependencies:
+                proofs = self._store.validate_freeze_dependencies(db, dependencies)
+                for dependency, evidence in zip(dependencies, proofs, strict=True):
+                    try:
+                        verified = self._host_verifier.verify_receipt(evidence["receipt"])
+                    except Exception as exc:
+                        raise AuthorityError("A required source approval receipt no longer verifies.") from exc
+                    if (not isinstance(verified, VerifiedPrincipal)
+                            or (verified.principal_id, verified.issuer)
+                            != (evidence["principal_id"], evidence["issuer"])):
+                        raise AuthorityError("A source receipt identity differs from its persisted grant.")
+
+        operation_intent = (None if target.action == "planning_freeze" and validated_freeze is None else
+                            json_value(_operation_intent(event_type, frozen_payload, writes, frozen_receipt, dependencies)))
         try:
             outcome = self._store.resolve_authority_transition(
                 idempotency_key=idempotency_key, receipt_id=receipt_id, stream=stream,
@@ -261,9 +650,34 @@ class AuthorityVerifier:
                 event_type=event_type, payload=frozen_payload, fresh_admission=fresh_admission,
                 receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
                 state_writes=tuple(item.to_tuple() for item in writes),
+                operation_intent=operation_intent, validate_dependencies=validate_dependencies,
             )
         except Exception as exc:
+            if freeze_lease is not None:
+                try:
+                    local = self._store.reconcile_authority_transition(
+                        idempotency_key=idempotency_key, stream=stream,
+                        receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
+                        event_type=event_type, payload=frozen_payload,
+                        state_writes=tuple(item.to_tuple() for item in writes),
+                        operation_intent=operation_intent, absence_is_safe=True,
+                    )
+                except Exception as reconciliation_error:
+                    raise AuthorityError("The freeze outcome is unknown. The provider fence remains held.") from reconciliation_error
+                if local["status"] == "committed":
+                    _release_freeze_lease(self._host_verifier, freeze_lease, "committed")
+                    event = BundleEvent(**local["event"])
+                    head = self._store.read_head(stream)
+                    saved_grant = self._store.authority_grant(idempotency_key)
+                    grant = AuthorityGrant(
+                        receipt_id, saved_grant["principal_id"], saved_grant["request_digest"],
+                        idempotency_key, "write", False,
+                    )
+                    return AuthorityTransitionResult(event, head, grant, False)
+                _release_freeze_lease(self._host_verifier, freeze_lease, "aborted")
             raise AuthorityError("The current authority or state parent rejected this transition.") from exc
+        if freeze_lease is not None:
+            _release_freeze_lease(self._host_verifier, freeze_lease, "committed")
         event = BundleEvent(**outcome["event"])
         head = BundleHead(stream, event.revision, event.event_sha256, event.parent_sha256)
         admission = outcome["admission"]
@@ -282,12 +696,165 @@ def _transition_intent(receipt, target, key, event_type, payload, state_writes):
     frozen_payload = freeze_json(payload)
     receipt_id = _require_receipt(frozen_receipt, expected, key)
     writes = _validated_state_writes(state_writes)
+    if target.action == "source_approval" and writes:
+        raise AuthorityError("Source approvals must not write canonical state.")
     _require_exact_claims(frozen_receipt, expected)
     intent_sha = authority_operation_sha256(target, event_type, frozen_payload, writes)
     if frozen_receipt.get("operation_sha256") != intent_sha:
         raise AuthorityError("The authenticated receipt does not bind this exact event and state-write intent.")
     _require_classification_payload(target, event_type, frozen_payload, expected)
     return expected, frozen_receipt, frozen_payload, receipt_id, writes, {**expected, "operation_sha256": intent_sha}
+
+
+def _require_validated_freeze(value, target):
+    if not isinstance(value, ValidatedPlanningFreeze) or value._seal is not _FREEZE_VALIDATION_SEAL:
+        raise AuthorityError("A new planning freeze needs sealed P1 bundle-validation evidence.")
+    if (value.target_ref != target.target_record_ref or value.policy_sha256 != target.policy_sha256
+            or value.graph_sha256 != target.graph_binding_sha256
+            or value.manifest_sha256 != target.prior_manifest_sha256):
+        raise AuthorityError("Sealed freeze validation does not match the exact target and policy.")
+    expected = {(ref.id, ref.revision, ref.content_sha256) for ref in target.source_record_refs}
+    actual = {(item.source_ref.id, item.source_ref.revision, item.source_ref.content_sha256)
+              for item in value.source_inventory}
+    context_sources = {(item.source_ref.id, item.source_ref.revision, item.source_ref.content_sha256)
+                       for item in target.classification_context.raw_source_artifacts
+                       if item.source_ref.kind == "source"}
+    if expected != actual or expected != context_sources:
+        raise AuthorityError("Freeze source inventory does not match the exact target and source context.")
+    for item in value.source_inventory:
+        raw = next((source for source in target.classification_context.raw_source_artifacts
+                    if source.source_ref == item.source_ref), None)
+        if (raw is None or (raw.raw_sha256, raw.media_type, raw.byte_length)
+                != (item.raw_artifact_ref.digest, item.raw_artifact_ref.media_type,
+                    item.raw_artifact_ref.byte_length)
+                or item.policy_sha256 != target.policy_sha256):
+            raise AuthorityError("Sealed freeze dependency differs from the exact source context.")
+
+
+def _planning_freeze_request(validated, target, operation_id):
+    return PlanningFreezeApprovalRequest(
+        operation_id=operation_id,
+        review_content_sha256=validated.review_content_sha256,
+        target_ref=validated.target_ref,
+        final_delegation_id=target.delegation_id,
+        final_delegation_version=target.delegation_version,
+        report_set_sha256=target.report_set_sha256,
+        policy_sha256=target.policy_sha256,
+        scope=target.scope,
+        source_inventory=validated.source_inventory,
+        dependencies_sha256=validated.dependencies_sha256,
+        preparatory_parent_revision=target.classification_context.preparatory_parent_revision,
+        preparatory_state_head_sha256=target.classification_context.preparatory_state_head_sha256,
+        graph_sha256=validated.graph_sha256,
+        manifest_sha256=validated.manifest_sha256,
+        validator_version=validated.validator_version,
+    )
+
+
+def _validate_prepared_freeze_approval(prepared, request, operation_id):
+    if (prepared.request_sha256 != request.request_sha256
+            or not isinstance(prepared.approval_content_record, CanonicalRecord)
+            or prepared.approval_content_record.kind != "freeze_approval_content"
+            or prepared.approval_content_record.id != f"freeze-approval-content:{operation_id}"
+            or prepared.approval_content_record.revision != 1
+            or not _nonempty_text(prepared.authenticated_actor_id)
+            or not _nonempty_text(prepared.authenticated_issuer)
+            or not isinstance(prepared.signed_approval_proof, Mapping)
+            or not prepared.signed_approval_proof):
+        raise AuthorityError("Prepared approval does not bind the exact closed request and authenticated actor.")
+    expected_record = CanonicalRecord(
+        prepared.approval_content_record.id, 1, "freeze_approval_content", 1,
+        {"approval_request": request.to_mapping(),
+         "authenticated_actor_id": prepared.authenticated_actor_id,
+         "authenticated_issuer": prepared.authenticated_issuer},
+    )
+    if canonical_record_sha256(expected_record) != prepared.approval_content_record.content_sha256:
+        raise AuthorityError("Approval content does not match its request and authenticated actor.")
+
+
+def _verify_final_freeze_payload(payload, prepared):
+    if not isinstance(payload, Mapping) or payload.get("approval_content_sha256") != prepared.approval_content_record.content_sha256:
+        raise AuthorityError("The freeze payload must bind the prepared approval content identity.")
+
+
+def _expected_freeze_delegation_refs(validated, target, receipt_id, operation_id):
+    references = [
+        (item.receipt_id, item.grant_id, item.delegation_id, item.delegation_version)
+        for item in validated.source_inventory
+    ]
+    references.append((receipt_id, operation_id, target.delegation_id, target.delegation_version))
+    return tuple(sorted(references))
+
+
+def _validate_freeze_lease(lease, prepared, operation_id, operation_sha, validated, target, receipt_id):
+    if not isinstance(lease, PlanningFreezeLease):
+        raise AuthorityError("The host must return a typed planning-freeze lease.")
+    if (not _nonempty_text(lease.lease_id) or not _nonempty_text(lease.provider_epoch)
+            or not _nonempty_text(lease.fencing_token)
+            or lease.operation_id != operation_id
+            or lease.request_sha256 != prepared.request_sha256
+            or lease.dependency_set_sha256 != validated.dependencies_sha256
+            or lease.final_operation_sha256 != operation_sha
+            or lease.principal_id != prepared.authenticated_actor_id
+            or lease.issuer != prepared.authenticated_issuer
+            or tuple(lease.delegation_refs) != _expected_freeze_delegation_refs(
+                validated, target, receipt_id, operation_id,
+            )
+            or lease.lease_guarantee != "through_commit"
+            or type(lease.expires_at) not in {int, float} or lease.expires_at <= time.time()):
+        raise AuthorityError("The host lease does not bind the exact freeze request and dependencies.")
+
+
+def _validate_recovered_freeze_lease(lease, request, operation_id, operation_sha,
+                                     validated, target, receipt_id):
+    if not isinstance(lease, PlanningFreezeLease):
+        raise AuthorityError("Provider recovery did not return the original planning-freeze lease.")
+    if (not _nonempty_text(lease.lease_id) or not _nonempty_text(lease.provider_epoch)
+            or not _nonempty_text(lease.fencing_token) or lease.operation_id != operation_id
+            or lease.request_sha256 != request.request_sha256
+            or lease.dependency_set_sha256 != validated.dependencies_sha256
+            or lease.final_operation_sha256 != operation_sha
+            or tuple(lease.delegation_refs) != _expected_freeze_delegation_refs(
+                validated, target, receipt_id, operation_id,
+            )
+            or lease.lease_guarantee != "through_commit"):
+        raise AuthorityError("Recovered provider lease differs from the exact saved freeze operation.")
+
+
+def _require_freeze_lease_current(provider, lease, prepared, admission, operation_id):
+    checker = getattr(provider, "check_planning_freeze_lease", None)
+    if not callable(checker) or checker(lease) is not True:
+        raise AuthorityError("The planning-freeze source and operation lease is not current.")
+    if ((admission.principal_id, admission.issuer) !=
+            (prepared.authenticated_actor_id, prepared.authenticated_issuer)
+            or admission.operation_id != operation_id):
+        raise AuthorityError("Current operation admission differs from the prepared freeze actor.")
+
+
+def _release_freeze_lease(provider, lease, result):
+    release = getattr(provider, "release_planning_freeze_lease", None)
+    if not callable(release):
+        raise AuthorityError("The planning-freeze provider cannot release its held fence.")
+    release(lease, result)
+
+
+def _operation_intent(event_type, payload, writes, receipt, dependencies):
+    payload_sha = sha256_bytes(canonical_json(payload))
+    dependency_values = [item.to_mapping() for item in dependencies]
+    dep_sha = context_identity_sha256("freeze_dependencies", {
+        "dependencies": dependency_values,
+    })
+    return {
+        "event_type": event_type, "payload_sha256": payload_sha,
+        "state_writes": [item.to_tuple() for item in writes],
+        "operation_sha256": receipt["operation_sha256"],
+        "dependency_set_sha256": dep_sha, "source_dependencies": dependency_values,
+    }
+
+
+def _artifact_ref_mapping(reference):
+    return {"digest": reference.digest, "media_type": reference.media_type,
+            "byte_length": reference.byte_length}
 
 
 def _require_classification_payload(target, event_type, payload, expected):
@@ -304,6 +871,8 @@ def _classification_proof(store, provider, transition, policy_sha256):
     if not _matching_classification_target(target, policy_sha256):
         return None
     if target.get("action") == "source_approval":
+        if not _source_operation_digest_matches(store, transition):
+            return None
         raw = _target_raw_source_identity(target)
         if raw is None:
             return None
@@ -315,6 +884,26 @@ def _classification_proof(store, provider, transition, policy_sha256):
             return None
     proof = _verified_classification_proof(store, provider, transition, policy_sha256, ClassificationProof)
     return proof
+
+
+def _source_operation_digest_matches(store, transition):
+    event = _classification_event(store, transition)
+    if event is None or event.get("event_type") != "source_approved":
+        return False
+    intent = transition.get("operation_intent")
+    if intent is not None and (
+        intent.get("event_type") != event["event_type"]
+        or intent.get("payload_sha256") != sha256_bytes(canonical_json(event["payload"]))
+        or intent.get("state_writes") != []
+        or intent.get("source_dependencies") != []
+        or intent.get("dependency_set_sha256") != context_identity_sha256("freeze_dependencies", {"dependencies": []})
+    ):
+        return False
+    digest = context_identity_sha256("authority_operation", {
+        "target": transition["target"], "event_type": event["event_type"],
+        "payload": event["payload"], "state_writes": [],
+    })
+    return transition["receipt"].get("operation_sha256") == digest
 
 
 def _verified_classification_proof(store, provider, transition, policy_sha256, proof_type):
