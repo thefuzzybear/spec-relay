@@ -2135,8 +2135,8 @@ class ApprovedRepairContractTests(unittest.TestCase):
         store.release_capture_lease("capture-begun")
         with self.assertRaises(ConcurrentWriteError):
             store.set_capture_state("capture-begun", CaptureState.CALLBACK_RUNNING.value, None, {})
-        with self.assertRaises(ConcurrentWriteError):
-            reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
+        result = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
+        self.assertEqual("recovery_required", result.status)
         self.assertEqual(CaptureState.BEGUN, store.capture_operation("capture-begun").state)
         self.assertEqual([], calls)
 
@@ -3654,6 +3654,182 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             self.assertEqual("unknown_after_restart", journal.outcome["category"])
             self.assertEqual([], adapter.calls)
             self.assertEqual([], store.events("workspace"))
+
+    def test_capture_begin_transaction_failure_prevents_callback_and_lease_creation(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, WorkspaceCaptureAdapter, capture_logical_edit
+
+        class Adapter(WorkspaceCaptureAdapter):
+            def admit_packet(self, packet):
+                return CapturePolicyIdentity("failure-fixture", "v1", "a" * 64)
+            def admitted_actor(self): return {"principal_id": "fixture", "issuer": "test"}
+            def snapshot(self): return b"before"
+            def acquire_edit_lease(self, operation_id): return "lease:" + operation_id
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id): return True
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id): return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "begin-failure.sqlite3")
+            db = sqlite3.connect(store.path)
+            try:
+                db.execute(
+                    "CREATE TRIGGER injected_begin_failure BEFORE INSERT ON bundle_capture_operations "
+                    "BEGIN SELECT RAISE(ABORT, 'injected begin failure'); END"
+                )
+            finally:
+                db.close()
+            called = []
+            with self.assertRaises(sqlite3.IntegrityError):
+                capture_logical_edit(
+                    store, Adapter(), packet=b"packet", edit=lambda: called.append("called"),
+                    idempotency_key="begin-transaction-failure", expected_parent_sha256=None,
+                )
+            self.assertEqual([], called)
+            self.assertIsNone(store.capture_operation("begin-transaction-failure"))
+            self.assertIsNone(store.capture_pending_recovery("begin-transaction-failure"))
+            self.assertEqual([], store.events("workspace"))
+            db = sqlite3.connect(store.path)
+            try:
+                self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM bundle_artifacts").fetchone()[0], 2)
+            finally:
+                db.close()
+
+    def test_capture_observation_and_recovery_failures_roll_back_all_pointers(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, WorkspaceCaptureAdapter, reconcile_capture
+
+        class Adapter(WorkspaceCaptureAdapter):
+            released = []
+            def admit_packet(self, packet):
+                return CapturePolicyIdentity("failure-fixture", "v1", "a" * 64)
+            def admitted_actor(self): return {"principal_id": "fixture", "issuer": "test"}
+            def snapshot(self): return b"partial-after"
+            def acquire_edit_lease(self, operation_id): return "lease:" + operation_id
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id): self.released.append(lease_id); return True
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id): return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "observation-failure.sqlite3")
+            before = store.put_artifact(b"before")
+            packet = store.put_artifact(b"packet")
+            after = store.put_artifact(b"partial-after")
+            store.begin_capture(
+                "observation-failure", {"request": "observation-failure"}, before, packet,
+                None, "lease:observation-failure", {"principal_id": "fixture", "issuer": "test"},
+            )
+            store.set_capture_state("observation-failure", "callback_running", None, {})
+            db = sqlite3.connect(store.path)
+            try:
+                db.execute(
+                    "CREATE TRIGGER injected_observation_failure BEFORE INSERT ON bundle_capture_observations "
+                    "BEGIN SELECT RAISE(ABORT, 'injected observation failure'); END"
+                )
+            finally:
+                db.close()
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.observe_capture(
+                    "observation-failure", expected_state="callback_running", next_state="incomplete",
+                    after_sha=after, category="callback_error", patch_unavailable="adapter_unavailable",
+                    policy_identity={"policy": "failure-fixture"},
+                )
+            operation = store.capture_operation("observation-failure")
+            self.assertEqual("callback_running", operation.state.value)
+            self.assertIsNone(operation.after_artifact_sha256)
+            self.assertEqual((), store.capture_observations("observation-failure"))
+            self.assertEqual(("active", None), store.capture_pending_recovery("observation-failure"))
+
+            db = sqlite3.connect(store.path)
+            try:
+                db.execute("DROP TRIGGER injected_observation_failure")
+                db.commit()
+            finally:
+                db.close()
+            store.observe_capture(
+                "observation-failure", expected_state="callback_running", next_state="incomplete",
+                after_sha=after, category="callback_error", patch_unavailable="adapter_unavailable",
+                policy_identity={"policy": "failure-fixture"},
+            )
+            self.assertEqual(1, len(store.capture_observations("observation-failure")))
+            db = sqlite3.connect(store.path)
+            try:
+                db.execute(
+                    "CREATE TRIGGER injected_recovery_failure BEFORE INSERT ON bundle_capture_observations "
+                    "BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END"
+                )
+            finally:
+                db.close()
+            adapter = Adapter()
+            result = reconcile_capture(store, adapter, idempotency_key="observation-failure")
+            self.assertEqual("recovery_required", result.status)
+            operation = store.capture_operation("observation-failure")
+            self.assertEqual("incomplete", operation.state.value)
+            self.assertEqual(1, len(store.capture_observations("observation-failure")))
+            self.assertEqual(("release_pending", None), store.capture_pending_recovery("observation-failure"))
+            self.assertEqual(["lease:recovery:observation-failure"], adapter.released)
+            self.assertEqual([], store.events("workspace"))
+            self.assertIsNone(store.read_head("workspace"))
+
+    def test_capture_publication_and_post_release_cleanup_transactions_are_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.store = BundleStore(Path(directory) / "publication-failure.sqlite3")
+            before = self.store.put_artifact(b"before")
+            packet = self.store.put_artifact(b"packet")
+            after = self.store.put_artifact(b"after")
+            actor = {"principal_id": "fixture", "issuer": "test"}
+            self.store.begin_capture(
+                "publication-failure", {"capture_policy": {}}, before, packet,
+                None, "lease:publication-failure", actor,
+            )
+            self.store.set_capture_state("publication-failure", "callback_running", None, {})
+            outcome = {"category": "completed", "workspace_artifact_sha256": after}
+            self.store.set_capture_state("publication-failure", "outcome_observed", after, outcome)
+            db = sqlite3.connect(self.store.path)
+            try:
+                db.execute(
+                    "CREATE TRIGGER injected_event_failure BEFORE INSERT ON bundle_events "
+                    "BEGIN SELECT RAISE(ABORT, 'injected event failure'); END"
+                )
+            finally:
+                db.close()
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.commit_capture("publication-failure", after, outcome)
+            operation = self.store.capture_operation("publication-failure")
+            self.assertEqual("outcome_observed", operation.state.value)
+            self.assertEqual((), self.store.capture_observations("publication-failure"))
+            self.assertEqual([], self.store.events("workspace"))
+            self.assertIsNone(self.store.read_head("workspace"))
+            self.assertEqual(("active", None), self.store.capture_pending_recovery("publication-failure"))
+
+            db = sqlite3.connect(self.store.path)
+            try:
+                db.execute("DROP TRIGGER injected_event_failure")
+                db.execute(
+                    "CREATE TRIGGER injected_cleanup_failure BEFORE DELETE ON bundle_capture_lease "
+                    "BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END"
+                )
+                db.commit()
+            finally:
+                db.close()
+            self.store.commit_capture("publication-failure", after, outcome)
+            committed_head = self.store.read_head("workspace")
+            committed_events = self.store.events("workspace")
+            self.assertEqual(1, len(committed_events))
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.finish_capture_cleanup("publication-failure")
+            self.assertEqual("cleanup_pending", self.store.capture_operation("publication-failure").state.value)
+            self.assertEqual(("release_pending", None), self.store.capture_pending_recovery("publication-failure"))
+            self.assertEqual(committed_head, self.store.read_head("workspace"))
+            self.assertEqual(committed_events, self.store.events("workspace"))
+            db = sqlite3.connect(self.store.path)
+            try:
+                db.execute("DROP TRIGGER injected_cleanup_failure")
+                db.commit()
+            finally:
+                db.close()
+            self.store.finish_capture_cleanup("publication-failure")
+            self.assertEqual("committed", self.store.capture_operation("publication-failure").state.value)
+            self.assertEqual(committed_head, self.store.read_head("workspace"))
+            self.assertEqual(committed_events, self.store.events("workspace"))
 
     def test_capture_request_rejects_extra_and_blank_actor_fields(self):
         from ub_execute.context_bundle.capture import CaptureRequest

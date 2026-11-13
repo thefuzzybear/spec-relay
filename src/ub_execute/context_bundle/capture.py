@@ -683,12 +683,18 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
     after = _snapshot(adapter)
     after_sha = store.put_artifact(after, "application/octet-stream")
     patch_sha, _ = _store_observed_patch(store, adapter, before, after)
-    status = store.recover_capture(
-        idempotency_key, expected_state=journal.state.value,
-        old_lease_id=journal.host_lease_id, recovery_lease_id=recovery_lease,
-        after_sha=after_sha, patch_sha=patch_sha,
-        patch_unavailable=_patch_unavailable(adapter),
-    )
+    try:
+        status = store.recover_capture(
+            idempotency_key, expected_state=journal.state.value,
+            old_lease_id=journal.host_lease_id, recovery_lease_id=recovery_lease,
+            after_sha=after_sha, patch_sha=patch_sha,
+            patch_unavailable=_patch_unavailable(adapter),
+        )
+    except Exception:
+        _release_host_lease(adapter, recovery_lease)
+        return Reconciliation(
+            "recovery_required", journal.after_artifact_sha256 or journal.before_artifact_sha256,
+        )
     released = _release_host_lease(adapter, recovery_lease)
     if released and same_resource(journal.host_lease_id, recovery_lease) is True:
         if status == "cleanup_pending":
