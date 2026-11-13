@@ -2731,6 +2731,44 @@ if __name__ == "__main__":
 class CorePublicMutationBoundaryTests(unittest.TestCase):
     """Exercise surviving identity and capture rules through public APIs."""
 
+    def test_git_snapshot_policy_receives_exact_binary_empty_and_missing_inventory(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter,
+        )
+
+        class Policy:
+            def __init__(self):
+                self.files = []
+            def identity(self):
+                return CapturePolicyIdentity("byte-policy", "v1", "a" * 64)
+            def admit_paths(self, paths):
+                return True
+            def admit_packet(self, packet):
+                return True
+            def admit_file(self, path, content):
+                self.files.append((path, content))
+                return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            binary = b"\x00\xffbinary\x10"
+            (root / "binary.dat").write_bytes(binary)
+            (root / "empty.dat").write_bytes(b"")
+            selected = ("binary.dat", "empty.dat", "missing.dat")
+            expected = GitWorkingTreeCaptureAdapter(root, selected, self._actor).snapshot()
+            policy = Policy()
+            actual = GitWorkingTreeCaptureAdapter(
+                root, selected, self._actor, exclusion_policy=policy,
+            ).snapshot()
+            self.assertEqual(expected, actual)
+            manifest = json.loads(actual)
+            self.assertEqual(list(selected), manifest["selected_paths"])
+            self.assertEqual(binary, base64.b64decode(manifest["files"][0]["content_base64"]))
+            self.assertEqual(b"", base64.b64decode(manifest["files"][1]["content_base64"]))
+            self.assertFalse(manifest["files"][2]["exists"])
+            self.assertEqual([("binary.dat", binary), ("empty.dat", b"")], policy.files)
+
     def test_policy_identity_and_capture_request_reject_single_bad_fields(self):
         from ub_execute.context_bundle.capture import CapturePolicyIdentity, CaptureRequest
 
@@ -2830,6 +2868,50 @@ class CorePublicMutationBoundaryTests(unittest.TestCase):
             self.assertFalse(adapter.lease_resource_matches(lease, lease))
             self.assertTrue(adapter.release_edit_lease(lease))
             self.assertFalse(adapter.edit_lease_valid(lease))
+
+    def test_git_edit_lease_validity_race_after_public_release_returns_false(self):
+        import threading
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+
+        fetched = threading.Event()
+        resume = threading.Event()
+
+        class PausingLeaseMap(dict):
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                fetched.set()
+                if not resume.wait(5):
+                    raise AssertionError("lease validity did not resume after release")
+                return value
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "owned.txt").write_bytes(b"selected bytes")
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor)
+            lease = adapter.acquire_edit_lease("concurrent-validity")
+            # Keep the real, publicly acquired handle and lease ID. The mapping
+            # only pauses its public get operation to order this race exactly.
+            adapter._leases = PausingLeaseMap(adapter._leases)
+            results, errors = [], []
+
+            def check_validity():
+                try:
+                    results.append(adapter.edit_lease_valid(lease))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            checker = threading.Thread(target=check_validity)
+            checker.start()
+            self.assertTrue(fetched.wait(5), "validity check did not fetch the active lease")
+            try:
+                self.assertTrue(adapter.release_edit_lease(lease))
+            finally:
+                resume.set()
+                checker.join(5)
+            self.assertFalse(checker.is_alive())
+            self.assertEqual([], errors)
+            self.assertEqual([False], results)
 
     def test_obligation_manifest_valid_graph_digest_and_source_proof_length_zero(self):
         from ub_execute.context_bundle.contracts import ObligationManifest, ClassificationProof
@@ -3103,6 +3185,21 @@ class CorePublicMutationBoundaryTests(unittest.TestCase):
             self.assertFalse(result.valid)
             self.assertIn("source_authority_status", {finding.code for finding in result.findings})
 
+        from ub_execute.context_bundle.contracts import VerifiedAuthorityIndex
+
+        fixture, source, _review, context, catalog, _sha, _valid_index, _policy = self._trusted_source_approval()
+        self.addCleanup(fixture.doCleanups)
+        unsealed_index = object.__new__(VerifiedAuthorityIndex)
+        malformed = validate_graph_bundle(
+            (source,), (), mode="canonical", authority_index=unsealed_index,
+            prior_manifest_sha256=None, target_inputs={}, check_catalog=catalog,
+            classification_contexts={source.id: context}, artifact_store=fixture.store,
+        )
+        authority_finding = next(
+            finding for finding in malformed.findings if finding.code == "source_authority_status"
+        )
+        self.assertEqual("Source authority needs a current trusted approval proof.", authority_finding.message)
+
     def test_source_status_needs_exact_record_and_raw_artifact_mapping(self):
         from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
         from ub_execute.context_bundle.identity import CanonicalRecord, RawSourceIdentity, graph_binding_sha256, target_snapshot_sha256
@@ -3179,6 +3276,38 @@ class CorePublicMutationBoundaryTests(unittest.TestCase):
 
             with self.assertRaises((ValidationError, DigestMismatchError)):
                 read_source_artifact(CorruptReadStore(store.path), valid)
+
+    def test_source_artifact_reader_rejects_mismatched_subclass_before_store_read(self):
+        from ub_execute.context_bundle.contracts import ArtifactReference, SourceArtifact, read_source_artifact
+
+        raw = b"source bytes"
+        other = b"target bytes"
+        self.assertEqual(len(raw), len(other))
+
+        class UncheckedSourceArtifact(SourceArtifact):
+            def __post_init__(self):
+                pass
+
+        class ReadCountingStore(BundleStore):
+            def __init__(self, path):
+                super().__init__(path)
+                self.read_count = 0
+            def read_artifact_reference(self, reference):
+                self.read_count += 1
+                return super().read_artifact_reference(reference)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ReadCountingStore(Path(directory) / "subclass-raw-read.sqlite3")
+            raw_sha = store.put_artifact(raw, "application/octet-stream")
+            other_sha = store.put_artifact(other, "application/octet-stream")
+            malformed = UncheckedSourceArtifact(
+                raw_sha, "spec.md", len(raw), (),
+                ArtifactReference(other_sha, "application/octet-stream", len(raw)),
+            )
+            with self.assertRaises(ValidationError) as caught:
+                read_source_artifact(store, malformed)
+            self.assertEqual("Artifact reference does not match its declared provenance.", str(caught.exception))
+            self.assertEqual(0, store.read_count)
 
     def test_capture_prepare_failure_cleans_only_a_released_incomplete_same_resource(self):
         from ub_execute.context_bundle.capture import (
