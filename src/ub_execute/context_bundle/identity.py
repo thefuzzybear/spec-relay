@@ -626,11 +626,6 @@ def json_value(value):
     return _plain_json(value)
 
 
-def _domain_sha256(domain: str, envelope: Mapping[str, Any]) -> str:
-    preimage = domain.encode("ascii") + b"\0" + canonical_json(envelope)
-    return sha256_bytes(preimage)
-
-
 def _validate_record_fields(record_id, revision, kind, schema_version):
     if not isinstance(record_id, str) or not record_id.strip():
         raise ValidationError("Canonical record ID must be non-empty text.")

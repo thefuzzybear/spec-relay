@@ -488,22 +488,7 @@ class BundleStore:
                 "SELECT observation_sequence,observation_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
                 (key,),
             ).fetchone()
-        result = []
-        prior = None
-        expected_sequence = 1
-        for sequence, previous, text, digest in rows:
-            value = parse_json_strict(text)
-            if sequence != expected_sequence or previous != prior:
-                raise DigestMismatchError("Capture observation lineage is not contiguous.")
-            actual = context_identity_sha256("capture_observation", value)
-            if digest != actual:
-                raise DigestMismatchError("Capture observation digest does not match its content.")
-            result.append(value)
-            expected_sequence += 1
-            prior = actual
-        if pointer is None or pointer != (expected_sequence - 1, prior):
-            raise DigestMismatchError("Capture observation tail does not match the journal pointer.")
-        return tuple(result)
+        return _capture_observation_history(rows, pointer)
 
     def observe_capture(self, key, *, expected_state, next_state, after_sha, category,
                         patch_sha=None, patch_unavailable=None, policy_identity=None):
@@ -831,6 +816,7 @@ def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease
                         after_sha, patch_sha, patch_unavailable):
     row = _capture_operation_recovery_row(db, key)
     _validate_capture_recovery_cas(row, expected_state, old_lease_id, recovery_lease_id)
+    _validate_capture_recovery_observation_history(db, key, row)
     lease = db.execute(
         "SELECT idempotency_key,lease_state FROM bundle_capture_lease WHERE lease_id=1",
     ).fetchone()
@@ -853,6 +839,33 @@ def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease
     if cleanup_only:
         return "cleanup_pending"
     return "unknown_after_restart" if category == "unknown_after_restart" else "observed_gap"
+
+
+def _validate_capture_recovery_observation_history(db, key, row):
+    observations = db.execute(
+        "SELECT sequence,prior_sha256,observation_json,observation_sha256 "
+        "FROM bundle_capture_observations WHERE operation_key=? ORDER BY sequence", (key,),
+    ).fetchall()
+    _capture_observation_history(observations, (row[2], row[3]))
+
+
+def _capture_observation_history(rows, pointer):
+    result = []
+    prior = None
+    expected_sequence = 1
+    for sequence, previous, text, digest in rows:
+        value = parse_json_strict(text)
+        if sequence != expected_sequence or previous != prior:
+            raise DigestMismatchError("Capture observation lineage is not contiguous.")
+        actual = context_identity_sha256("capture_observation", value)
+        if digest != actual:
+            raise DigestMismatchError("Capture observation digest does not match its content.")
+        result.append(value)
+        expected_sequence += 1
+        prior = actual
+    if pointer is None or pointer != (expected_sequence - 1, prior):
+        raise DigestMismatchError("Capture observation tail does not match the journal pointer.")
+    return tuple(result)
 
 
 def _capture_operation_recovery_row(db, key):

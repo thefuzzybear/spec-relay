@@ -2162,6 +2162,838 @@ class _AuthorityStorageDraftMethods:
                      event_type="classification_amended", payload=payload)
         return target, receipt, payload, source, record
 
+    def _source_approval_case(self, label="source"):
+        """Create one complete source approval through the public transition API."""
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.contracts import CheckCatalog
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, ClassificationContext, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256,
+        )
+
+        self.store = BundleStore(Path(self._temporary.name) / ("source-" + label + "-" + str(time.time_ns()) + ".sqlite"))
+        self.authority = AuthorityVerifier(self.host, self.store)
+        raw = ("approved raw bytes for " + label).encode("utf-8")
+        raw_sha = self.store.put_artifact(raw, "text/plain")
+        raw_ref = self.store.artifact_reference(raw_sha)
+        source = CanonicalRecord("SRC-" + label, 1, "source", 1, {
+            "raw_artifact_ref": {"digest": raw_ref.digest, "media_type": raw_ref.media_type,
+                                 "byte_length": raw_ref.byte_length},
+            "locator": "reviewed.md#" + label,
+        })
+        review = CanonicalRecord("REV-" + label, 1, "review", 1, {"title": "review"})
+        catalog = CheckCatalog(())
+        context = ClassificationContext(
+            (RawSourceIdentity(source.reference(), raw_sha, raw_ref.media_type, len(raw)),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+        )
+        graph_sha = graph_binding_sha256((source,), ())
+        policy_sha = "c" * 64
+        target_sha = classification_target_sha256_for(
+            source.reference(), (), graph_sha, policy_sha, None, context,
+        )
+        target = dc_replace(
+            self._target("source_approval"), target_record_ref=source.reference(),
+            independent_intent_review_ref=review.reference(), graph_binding_sha256=graph_sha,
+            prior_manifest_sha256=None, policy_sha256=policy_sha,
+            classification_context=context, classification_target_sha256=target_sha,
+        )
+        receipt = self._receipt(target, "receipt-" + label)
+        payload = {
+            "source_ref": source.reference().to_mapping(), "raw_source_sha256": raw_sha,
+            "classification_target_sha256": target_sha, "policy_sha256": policy_sha,
+            "scope": "source:approve", "independent_review_ref": review.reference().to_mapping(),
+        }
+        self._commit(receipt, target, idempotency_key="grant-" + label,
+                     event_type="source_approved", payload=payload)
+        return source, review, raw_ref, context, target, receipt, payload
+
+    def _source_freeze_case(self, label="freeze"):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.authority import SourceApprovalDependency, authority_operation_sha256
+        from ub_execute.context_bundle.contracts import CheckCatalog
+        from ub_execute.context_bundle.identity import (
+            ClassificationContext, RawSourceIdentity, classification_target_sha256_for,
+            graph_binding_sha256, target_snapshot_sha256,
+        )
+
+        source, review, raw_ref, _source_context, source_target, _source_receipt, _source_payload = self._source_approval_case(label)
+        index = self.authority.load_verified_authority_index(policy_sha256=source_target.policy_sha256)
+        proof = index.matching_source_approval(source.reference(), raw_ref.digest)[0]
+        event = next(item for item in self.store.events(proof.workflow_stream)
+                     if item["event_sha256"] == proof.event_sha256)
+        proof_sha = next(key for key, item in index.proofs.items() if item == proof)
+        dependency = SourceApprovalDependency(
+            source.reference(), raw_ref, source_target.policy_sha256, ("source:approve",),
+            review.reference(), proof.classification_target_sha256, proof.receipt_id,
+            "grant-" + label, source_target.delegation_id, source_target.delegation_version,
+            proof.workflow_stream, event["revision"], proof.event_sha256, proof_sha,
+        )
+        target = self._target("planning_freeze")
+        context = ClassificationContext(
+            (RawSourceIdentity(source.reference(), raw_ref.digest, raw_ref.media_type, raw_ref.byte_length),),
+            target_snapshot_sha256({}), CheckCatalog(()).content_sha256, {}, 0, None,
+        )
+        graph_sha = graph_binding_sha256((source,), ())
+        target_sha = classification_target_sha256_for(
+            target.target_record_ref, (source.reference(),), graph_sha,
+            target.policy_sha256, target.prior_manifest_sha256, context,
+        )
+        target = dc_replace(
+            target, source_record_refs=(source.reference(),),
+            independent_intent_review_ref=review.reference(), graph_binding_sha256=graph_sha,
+            classification_context=context, classification_target_sha256=target_sha,
+        )
+        base_payload = {"bundle_sha256": "e" * 64}
+        validated = self._validated_freeze(target, (dependency,), base_payload)
+        operation_id = "freeze-" + label
+        prepared = self.authority.prepare_planning_freeze(validated, target, operation_id=operation_id)
+        payload = {**base_payload, "approval_content_sha256": prepared.approval_content_record.content_sha256}
+        receipt = self._receipt(target, "receipt-freeze-" + label)
+        receipt["operation_sha256"] = authority_operation_sha256(
+            target, "planning_frozen", payload, (),
+        )
+        return source, review, raw_ref, source_target, dependency, target, validated, prepared, payload, receipt, operation_id
+
+    def test_a8_source_approval_event_fields_are_independently_bound(self):
+        from ub_execute.context_bundle.identity import canonical_json, context_identity_sha256, sha256_bytes
+
+        for index, field in enumerate((
+            "source_ref", "raw_source_sha256", "classification_target_sha256",
+            "policy_sha256", "scope", "independent_review_ref",
+        )):
+            source, review, raw_ref, _context, target, _receipt, _payload = self._source_approval_case(
+                "event-" + str(index),
+            )
+            key = "grant-event-" + str(index)
+            event = self.store.events(target.workflow_stream)[0]
+            changed_payload = dict(event["payload"])
+            if field == "source_ref":
+                changed_payload[field] = {**changed_payload[field], "revision": 2}
+            elif field == "independent_review_ref":
+                changed_payload[field] = {**review.reference().to_mapping(), "revision": 2}
+            elif field == "scope":
+                changed_payload[field] = "source:read"
+            else:
+                changed_payload[field] = "0" * 64
+            event_sha = context_identity_sha256("event", {
+                "revision": event["revision"], "event_type": event["event_type"],
+                "stream": event["stream"], "payload": changed_payload,
+                "parent_sha256": event["parent_sha256"],
+            })
+            operation_sha = context_identity_sha256("authority_operation", {
+                "target": target.to_claim(), "event_type": event["event_type"],
+                "payload": changed_payload, "state_writes": [],
+            })
+            request_sha = context_identity_sha256("authority_transition_request", {
+                "receipt_id": "receipt-event-" + str(index),
+                "principal_id": "host:user-42", "issuer": "test-host",
+                "delegation_id": target.delegation_id,
+                "delegation_version": target.delegation_version,
+                "target": target.to_claim(), "event_type": event["event_type"],
+                "payload": changed_payload, "state_writes": [],
+            })
+            db = sqlite3.connect(self.store.path)
+            try:
+                for table in ("bundle_events", "bundle_heads", "bundle_authority_transitions",
+                              "bundle_authority_grants"):
+                    db.execute(f"DROP TRIGGER IF EXISTS {table}_no_update")
+                db.execute(
+                    "UPDATE bundle_events SET payload=?,event_sha256=? WHERE stream=? AND revision=?",
+                    (json.dumps(changed_payload, sort_keys=True, separators=(",", ":")), event_sha,
+                     target.workflow_stream, event["revision"]),
+                )
+                db.execute("UPDATE bundle_heads SET digest=? WHERE stream=?", (event_sha, target.workflow_stream))
+                row = db.execute(
+                    "SELECT target_json,receipt_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                    (key,),
+                ).fetchone()
+                stored_target = json.loads(row[0])
+                intent = stored_target["operation_intent"]
+                intent["payload_sha256"] = sha256_bytes(canonical_json(changed_payload))
+                intent["operation_sha256"] = operation_sha
+                receipt = json.loads(row[1])
+                receipt["operation_sha256"] = operation_sha
+                db.execute(
+                    "UPDATE bundle_authority_transitions SET event_sha256=?,request_digest=?,target_json=?,receipt_json=? WHERE idempotency_key=?",
+                    (event_sha, request_sha,
+                     json.dumps(stored_target, sort_keys=True, separators=(",", ":")),
+                     json.dumps(receipt, sort_keys=True, separators=(",", ":")), key),
+                )
+                db.execute("UPDATE bundle_authority_grants SET request_digest=? WHERE idempotency_key=?",
+                           (request_sha, key))
+                db.commit()
+            finally:
+                db.close()
+            index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+                policy_sha256=target.policy_sha256,
+            )
+            self.assertEqual((), index.matching_source_approval(source.reference(), raw_ref.digest), field)
+
+    def test_a9_source_operation_intent_and_legacy_form_are_checked(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        source, _review, raw_ref, _context, target, _receipt, _payload = self._source_approval_case("intent")
+        valid_index = self.authority.load_verified_authority_index(policy_sha256=target.policy_sha256)
+        self.assertEqual(1, len(valid_index.matching_source_approval(source.reference(), raw_ref.digest)))
+        key = "grant-intent"
+        for index, field in enumerate(("event_type", "payload_sha256", "state_writes",
+                                       "dependency_set_sha256", "source_dependencies")):
+            import shutil
+            store_path = Path(self._temporary.name) / ("intent-corrupt-" + str(index) + ".sqlite")
+            shutil.copy2(self.store.path, store_path)
+            store = BundleStore(store_path)
+            db = sqlite3.connect(store.path)
+            try:
+                row = db.execute(
+                    "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?", (key,),
+                ).fetchone()
+                value = json.loads(row[0])
+                intent = value["operation_intent"]
+                if field == "event_type":
+                    intent[field] = "other_event"
+                elif field == "payload_sha256":
+                    intent[field] = "0" * 64
+                elif field == "state_writes":
+                    intent[field] = [["context-v1", "unapproved", {"wrong": True}]]
+                elif field == "dependency_set_sha256":
+                    intent[field] = "0" * 64
+                else:
+                    intent[field] = [{"forged": True}]
+                db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                           (json.dumps(value, sort_keys=True, separators=(",", ":")), key))
+                db.commit()
+            finally:
+                db.close()
+            with self.subTest(field=field):
+                try:
+                    loaded = AuthorityVerifier(self.host, BundleStore(store.path)).load_verified_authority_index(
+                        policy_sha256=target.policy_sha256,
+                    )
+                except DigestMismatchError:
+                    continue
+                self.assertEqual((), loaded.matching_source_approval(source.reference(), raw_ref.digest))
+
+        # Old target-only rows are accepted only when the receipt's signed operation still recomputes.
+        import shutil
+        legacy_path = Path(self._temporary.name) / "source-intent-legacy.sqlite"
+        shutil.copy2(self.store.path, legacy_path)
+        legacy = BundleStore(legacy_path)
+        db = sqlite3.connect(legacy.path)
+        try:
+            row = db.execute("SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                             (key,)).fetchone()
+            target_only = json.loads(row[0])
+            target_only.pop("operation_intent")
+            db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                       (json.dumps(target_only, sort_keys=True, separators=(",", ":")), key))
+            db.commit()
+        finally:
+            db.close()
+        legacy_index = AuthorityVerifier(self.host, BundleStore(legacy.path)).load_verified_authority_index(
+            policy_sha256=target.policy_sha256,
+        )
+        self.assertEqual(1, len(legacy_index.matching_source_approval(source.reference(), raw_ref.digest)))
+
+    def test_a10_source_approval_proof_rejects_each_corrupt_storage_join(self):
+        import shutil
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        for index, fault in enumerate(("grant_receipt", "grant_principal", "grant_request",
+                                       "artifact_media", "artifact_bytes")):
+            source, _review, raw_ref, _context, target, _receipt, _payload = self._source_approval_case(
+                "join-" + str(index),
+            )
+            key = "grant-join-" + str(index)
+            corrupted = Path(self._temporary.name) / ("join-corrupt-" + str(index) + ".sqlite")
+            shutil.copy2(self.store.path, corrupted)
+            db = sqlite3.connect(corrupted)
+            try:
+                if fault.startswith("grant_"):
+                    db.execute("DROP TRIGGER IF EXISTS bundle_authority_grants_no_update")
+                    column, value = {
+                        "grant_receipt": ("receipt_id", "different-receipt"),
+                        "grant_principal": ("principal_id", "different-principal"),
+                        "grant_request": ("request_digest", "0" * 64),
+                    }[fault]
+                    db.execute(f"UPDATE bundle_authority_grants SET {column}=? WHERE idempotency_key=?",
+                               (value, key))
+                else:
+                    db.execute("DROP TRIGGER IF EXISTS bundle_artifacts_no_update")
+                    if fault == "artifact_media":
+                        db.execute("UPDATE bundle_artifacts SET media_type=? WHERE digest=?",
+                                   ("application/octet-stream", raw_ref.digest))
+                    else:
+                        db.execute("UPDATE bundle_artifacts SET content=? WHERE digest=?",
+                                   (b"different approved source bytes", raw_ref.digest))
+                db.commit()
+            finally:
+                db.close()
+            with self.subTest(fault=fault):
+                reopened = BundleStore(corrupted)
+                try:
+                    index_value = AuthorityVerifier(self.host, reopened).load_verified_authority_index(
+                        policy_sha256=target.policy_sha256,
+                    )
+                    self.assertEqual((), index_value.matching_source_approval(source.reference(), raw_ref.digest))
+                except DigestMismatchError:
+                    pass
+
+    def test_a11_event_cursor_page_boundaries_and_tamper_detection(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError, DigestMismatchError
+        from ub_execute.context_bundle.storage import EventCursor, MAX_EVENT_PAGE_BYTES, MAX_EVENT_PAGE_ROWS
+
+        cursor_type = EventCursor
+        valid_sha = "a" * 64
+        invalid_cursors = (
+            (" ", 0, None), ("stream", True, None), ("stream", -1, None),
+            ("stream", 0, valid_sha), ("stream", 1, None), ("stream", 1, "A" * 64),
+            ("stream", 1, "a" * 63), ("stream", 1, "g" + "a" * 63),
+        )
+        for values in invalid_cursors:
+            with self.subTest(cursor=values), self.assertRaises(ValidationError):
+                cursor_type(*values)
+        genesis = cursor_type("page", 0, None)
+        self.assertEqual(0, genesis.revision)
+        for limit in (0, -1, True, MAX_EVENT_PAGE_ROWS + 1):
+            with self.subTest(limit=limit), self.assertRaises(ValidationError):
+                self.store.read_event_page(genesis, limit=limit)
+        for max_bytes in (0, True, MAX_EVENT_PAGE_BYTES + 1):
+            with self.subTest(max_bytes=max_bytes), self.assertRaises(ValidationError):
+                self.store.read_event_page(genesis, max_bytes=max_bytes)
+        self.assertEqual((), self.store.read_event_page(genesis).events)
+
+        for revision in range(3):
+            self.store.append_event("page", revision, "saved", {"revision": revision})
+        first = self.store.read_event_page(genesis, limit=2)
+        self.assertEqual((1, 2), tuple(item.revision for item in first.events))
+        self.assertTrue(first.has_more)
+        self.assertEqual(first.events[-1].event_sha256, first.next_cursor.event_sha256)
+        second = self.store.read_event_page(first.next_cursor, limit=2)
+        self.assertEqual((3,), tuple(item.revision for item in second.events))
+        self.assertFalse(second.has_more)
+        with self.assertRaises(ConcurrentWriteError):
+            self.store.read_event_page(cursor_type("page", 1, "0" * 64))
+
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_events_no_update")
+            db.execute("UPDATE bundle_events SET payload=? WHERE stream=? AND revision=?",
+                       (json.dumps({"revision": "tampered"}), "page", 2))
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaises(DigestMismatchError):
+            BundleStore(self.store.path).read_event_page(genesis, limit=3)
+
+    def test_a12_capture_recovery_records_gap_and_cleanup_retries_once(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+        from ub_execute.context_bundle.identity import sha256_bytes
+
+        def begin(key):
+            before = self.store.put_artifact(b"workspace before " + key.encode())
+            packet = self.store.put_artifact(b"supplied packet " + key.encode())
+            after = self.store.put_artifact(b"workspace after " + key.encode())
+            head = self.store.read_head("workspace")
+            self.store.begin_capture(key, {"request": key}, before, packet,
+                                     head.digest if head else None,
+                                     "host-lease-" + key, {"principal_id": "local-operator"})
+            self.store.set_capture_state(key, "callback_running", None, {})
+            return before, packet, after
+
+        before, packet, after = begin("capture-gap")
+        key = "capture-gap"
+        with self.assertRaises(ConcurrentWriteError):
+            self.store.recover_capture(key, expected_state="callback_running", old_lease_id="wrong-lease",
+                                       recovery_lease_id="recovery-1", after_sha=after)
+        with self.assertRaises(ConcurrentWriteError):
+            self.store.recover_capture(key, expected_state="callback_running", old_lease_id="host-lease-" + key,
+                                       recovery_lease_id=" ", after_sha=after)
+        result = self.store.recover_capture(
+            key, expected_state="callback_running", old_lease_id="host-lease-" + key,
+            recovery_lease_id="recovery-1", after_sha=after,
+        )
+        self.assertEqual("unknown_after_restart", result)
+        observations = self.store.capture_observations(key)
+        events = self.store.events("workspace")
+        self.assertEqual(1, len(observations))
+        self.assertEqual("unknown_after_restart", self.store.capture_operation(key).state.value)
+        repeated = self.store.recover_capture(
+            key, expected_state="unknown_after_restart", old_lease_id="host-lease-" + key,
+            recovery_lease_id="recovery-1", after_sha=after,
+        )
+        self.assertEqual("unknown_after_restart", repeated)
+        self.assertEqual(observations, self.store.capture_observations(key))
+        self.assertEqual(events, self.store.events("workspace"))
+        self.store.finish_capture_reconciliation(key, expected_state="unknown_after_restart")
+
+        # A published capture keeps its exact event; restart cleanup appends one observation only.
+        key = "capture-cleanup"
+        _before, _packet, after = begin(key)
+        outcome = {"category": "completed", "workspace_artifact_sha256": after}
+        self.store.set_capture_state(key, "outcome_observed", after, outcome)
+        self.store.commit_capture(key, after, outcome)
+        before_events = self.store.events("workspace")
+        result = self.store.recover_capture(
+            key, expected_state="cleanup_pending", old_lease_id="host-lease-" + key,
+            recovery_lease_id="recovery-cleanup", after_sha=after,
+        )
+        self.assertEqual("cleanup_pending", result)
+        first_observations = self.store.capture_observations(key)
+        first_operation = self.store.capture_operation(key)
+        self.assertEqual("cleanup_pending", first_operation.state.value)
+        self.assertIsNotNone(first_operation.committed_event_sha256)
+        self.assertEqual(len(before_events), len(self.store.events("workspace")))
+        self.assertEqual("cleanup_pending", self.store.recover_capture(
+            key, expected_state="cleanup_pending", old_lease_id="host-lease-" + key,
+            recovery_lease_id="recovery-cleanup", after_sha=after,
+        ))
+        self.assertEqual(first_observations, self.store.capture_observations(key))
+        self.assertEqual(before_events, self.store.events("workspace"))
+
+    def test_a13_validated_freeze_rejects_each_inconsistent_source_inventory(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.authority import SourceApprovalDependency
+        from ub_execute.context_bundle.contracts import ArtifactReference, CheckCatalog
+        from ub_execute.context_bundle.identity import (
+            ClassificationContext, RawSourceIdentity, classification_target_sha256_for,
+            RecordRef, graph_binding_sha256, target_snapshot_sha256,
+        )
+
+        source, review, raw_ref, _source_context, _source_target, _source_receipt, _payload = self._source_approval_case("freeze")
+        target = self._target("planning_freeze")
+        context = ClassificationContext(
+            (RawSourceIdentity(source.reference(), raw_ref.digest, raw_ref.media_type, raw_ref.byte_length),),
+            target_snapshot_sha256({}), CheckCatalog(()).content_sha256, {}, 0, None,
+        )
+        graph_sha = graph_binding_sha256((source,), ())
+        target_sha = classification_target_sha256_for(
+            target.target_record_ref, (source.reference(),), graph_sha, target.policy_sha256,
+            target.prior_manifest_sha256, context,
+        )
+        target = dc_replace(
+            target, source_record_refs=(source.reference(),), independent_intent_review_ref=review.reference(),
+            graph_binding_sha256=graph_sha, classification_context=context,
+            classification_target_sha256=target_sha,
+        )
+        index = self.authority.load_verified_authority_index(policy_sha256=target.policy_sha256)
+        proof = index.matching_source_approval(source.reference(), raw_ref.digest)[0]
+        event = next(item for item in self.store.events(proof.workflow_stream)
+                     if item["event_sha256"] == proof.event_sha256)
+        proof_sha = next(key for key, item in index.proofs.items() if item == proof)
+        dependency = SourceApprovalDependency(
+            source.reference(), raw_ref, target.policy_sha256, ("source:approve",), review.reference(),
+            proof.classification_target_sha256, proof.receipt_id, "grant-freeze",
+            _source_target.delegation_id, _source_target.delegation_version,
+            proof.workflow_stream, event["revision"], proof.event_sha256, proof_sha,
+        )
+        base_payload = {"bundle_sha256": "e" * 64}
+        valid = self._validated_freeze(target, (dependency,), base_payload)
+        self.authority.prepare_planning_freeze(valid, target, operation_id="freeze-source-positive")
+
+        bad_dependency_values = (
+            dc_replace(dependency, raw_artifact_ref=ArtifactReference("0" * 64, raw_ref.media_type,
+                                                                      raw_ref.byte_length)),
+            dc_replace(dependency, policy_sha256="0" * 64),
+            dc_replace(dependency, source_ref=RecordRef(
+                "SRC-OTHER", 1, "source", 1, source.reference().content_sha256,
+            )),
+        )
+        empty_context = ClassificationContext(
+            (), context.target_snapshot_sha256, context.check_catalog_sha256,
+            dict(context.proposed_changes), context.preparatory_parent_revision,
+            context.preparatory_state_head_sha256,
+        )
+        no_source_target_sha = classification_target_sha256_for(
+            target.target_record_ref, (), graph_sha, target.policy_sha256,
+            target.prior_manifest_sha256, empty_context,
+        )
+        no_source_target = dc_replace(
+            target, source_record_refs=(), classification_context=empty_context,
+            classification_target_sha256=no_source_target_sha,
+        )
+        for index_number, (candidate_target, dependencies) in enumerate((
+            (target, ()),
+            (target, (bad_dependency_values[0],)),
+            (target, (bad_dependency_values[1],)),
+            (target, (bad_dependency_values[2],)),
+            (no_source_target, (dependency,)),
+        )):
+            with self.subTest(case=index_number), self.assertRaises(AuthorityError):
+                invalid = self._validated_freeze(candidate_target, dependencies, base_payload)
+                self.authority.prepare_planning_freeze(
+                    invalid, candidate_target, operation_id="freeze-source-invalid-" + str(index_number),
+                )
+        self.assertEqual([], self.store.events(target.workflow_stream))
+        self.assertIsNone(self.store.read_head(target.workflow_stream))
+
+    def test_a14_source_dependencies_are_rechecked_atomically_before_freeze_publication(self):
+        for index, fault in enumerate(("grant_receipt", "grant_principal", "grant_request",
+                                       "revoked", "event_key", "event_payload", "artifact_media",
+                                       "artifact_bytes", "source_target")):
+            (source, _review, raw_ref, source_target, _dependency, target, validated,
+             prepared, payload, receipt, operation_id) = self._source_freeze_case("atomic-" + str(index))
+            source_key = "grant-atomic-" + str(index)
+            db = sqlite3.connect(self.store.path)
+            try:
+                if fault == "revoked":
+                    db.close()
+                    self.authority.revoke("receipt-atomic-" + str(index))
+                    db = None
+                elif fault.startswith("grant_"):
+                    db.execute("DROP TRIGGER IF EXISTS bundle_authority_grants_no_update")
+                    column, value = {
+                        "grant_receipt": ("receipt_id", "forged-receipt"),
+                        "grant_principal": ("principal_id", "forged-principal"),
+                        "grant_request": ("request_digest", "0" * 64),
+                    }[fault]
+                    db.execute(f"UPDATE bundle_authority_grants SET {column}=? WHERE idempotency_key=?",
+                               (value, source_key))
+                elif fault in {"event_key", "event_payload"}:
+                    db.execute("DROP TRIGGER IF EXISTS bundle_events_no_update")
+                    event = db.execute(
+                        "SELECT event_type,payload FROM bundle_events WHERE stream=? AND revision=1",
+                        (source_target.workflow_stream,),
+                    ).fetchone()
+                    if fault == "event_key":
+                        db.execute("UPDATE bundle_events SET idempotency_key=? WHERE stream=? AND revision=1",
+                                   ("other-key", source_target.workflow_stream))
+                    else:
+                        changed = json.loads(event[1])
+                        changed["scope"] = "source:read"
+                        db.execute("UPDATE bundle_events SET payload=? WHERE stream=? AND revision=1",
+                                   (json.dumps(changed, sort_keys=True, separators=(",", ":")),
+                                    source_target.workflow_stream))
+                elif fault.startswith("artifact_"):
+                    db.execute("DROP TRIGGER IF EXISTS bundle_artifacts_no_update")
+                    if fault == "artifact_media":
+                        db.execute("UPDATE bundle_artifacts SET media_type=? WHERE digest=?",
+                                   ("application/octet-stream", raw_ref.digest))
+                    else:
+                        db.execute("UPDATE bundle_artifacts SET content=? WHERE digest=?",
+                                   (b"changed after approval", raw_ref.digest))
+                else:
+                    row = db.execute(
+                        "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                        (source_key,),
+                    ).fetchone()
+                    changed = json.loads(row[0])
+                    changed["policy_sha256"] = "0" * 64
+                    db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                               (json.dumps(changed, sort_keys=True, separators=(",", ":")), source_key))
+                if db is not None:
+                    db.commit()
+            finally:
+                if db is not None:
+                    db.close()
+            before_events = self.store.events(target.workflow_stream)
+            before_head = self.store.read_head(target.workflow_stream)
+            with self.subTest(fault=fault), self.assertRaises(AuthorityError):
+                self.authority.commit_transition(
+                    receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+                    payload=payload, validated_freeze=validated, prepared_approval=prepared,
+                )
+            reopened = BundleStore(self.store.path)
+            self.assertIsNone(reopened.authority_grant(operation_id))
+            self.assertEqual(before_events, reopened.events(target.workflow_stream))
+            self.assertEqual(before_head, reopened.read_head(target.workflow_stream))
+
+    def test_a15_prepared_freeze_approval_fields_fail_before_any_grant(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.authority import PreparedPlanningFreezeApproval
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        target = self._target("planning_freeze")
+        base_payload = {"bundle_sha256": "e" * 64}
+        validated = self._validated_freeze(target, (), base_payload)
+        for index, variant in enumerate((
+            "blank_actor", "blank_issuer", "missing_proof", "empty_proof",
+            "record_id", "record_revision", "record_kind", "record_body",
+        )):
+            operation_id = "approval-field-" + str(index)
+            prepared = self.authority.prepare_planning_freeze(validated, target, operation_id=operation_id)
+            record = prepared.approval_content_record
+            if variant == "blank_actor":
+                change = {"authenticated_actor_id": " "}
+            elif variant == "blank_issuer":
+                change = {"authenticated_issuer": " "}
+            elif variant == "missing_proof":
+                change = {"signed_approval_proof": None}
+            elif variant == "empty_proof":
+                change = {"signed_approval_proof": {}}
+            elif variant == "record_id":
+                change = {"approval_content_record": CanonicalRecord(
+                    "other-record", record.revision, record.kind, record.schema_version, record.body,
+                )}
+            elif variant == "record_revision":
+                change = {"approval_content_record": CanonicalRecord(
+                    record.id, record.revision + 1, record.kind, record.schema_version, record.body,
+                )}
+            elif variant == "record_kind":
+                change = {"approval_content_record": CanonicalRecord(
+                    record.id, record.revision, "review", record.schema_version, record.body,
+                )}
+            else:
+                body = {**dict(record.body), "authenticated_actor_id": "host:forged"}
+                change = {"approval_content_record": CanonicalRecord(
+                    record.id, record.revision, record.kind, record.schema_version, body,
+                )}
+            malformed = dc_replace(prepared, **change)
+            payload = {
+                **base_payload,
+                "approval_content_sha256": malformed.approval_content_record.content_sha256,
+            }
+            receipt = self._receipt(target, "receipt-" + operation_id)
+            from ub_execute.context_bundle.authority import authority_operation_sha256
+            receipt["operation_sha256"] = authority_operation_sha256(
+                target, "planning_frozen", payload, (),
+            )
+            with self.subTest(variant=variant), self.assertRaises(AuthorityError):
+                self.authority.commit_transition(
+                    receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+                    payload=payload, validated_freeze=validated, prepared_approval=malformed,
+                )
+            self.assertIsNone(self.store.authority_grant(operation_id))
+            self.assertEqual([], self.store.events(target.workflow_stream))
+
+    def test_a16_freeze_lease_identity_and_scope_are_checked_fieldwise(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.authority import AuthorityVerifier, authority_operation_sha256
+
+        target = self._target("planning_freeze")
+        base_payload = {"bundle_sha256": "e" * 64}
+        for index, changes in enumerate((
+            {"lease_id": " "}, {"provider_epoch": " "}, {"fencing_token": " "},
+            {"request_sha256": "0" * 64}, {"operation_id": "other-operation"},
+            {"dependency_set_sha256": "0" * 64}, {"final_operation_sha256": "0" * 64},
+            {"principal_id": "another-actor"}, {"issuer": "another-issuer"},
+            {"delegation_refs": ()}, {"lease_guarantee": "before_commit"}, {"expires_at": 0},
+        )):
+            operation_id = "lease-field-" + str(index)
+            class ChangedLease(type(self.host)):
+                lease_changes = changes
+
+                def admit_planning_freeze(inner, prepared, final_receipt, operation, dependencies):
+                    lease = super(ChangedLease, inner).admit_planning_freeze(
+                        prepared, final_receipt, operation, dependencies,
+                    )
+                    return dc_replace(lease, **inner.lease_changes)
+
+            provider = ChangedLease()
+            authority = AuthorityVerifier(provider, self.store)
+            validated = self._validated_freeze(target, (), base_payload)
+            prepared = authority.prepare_planning_freeze(validated, target, operation_id=operation_id)
+            payload = {
+                **base_payload,
+                "approval_content_sha256": prepared.approval_content_record.content_sha256,
+            }
+            receipt = self._receipt(target, "receipt-" + operation_id)
+            receipt["operation_sha256"] = authority_operation_sha256(
+                target, "planning_frozen", payload, (),
+            )
+            with self.subTest(changes=changes), self.assertRaises(AuthorityError):
+                authority.commit_transition(
+                    receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+                    payload=payload, validated_freeze=validated, prepared_approval=prepared,
+                )
+            self.assertIsNone(self.store.authority_grant(operation_id))
+            self.assertEqual([], self.store.events(target.workflow_stream))
+
+    def test_a17_committed_freeze_recovery_rejects_corrupt_grant_intent_event_or_pointer(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError, DigestMismatchError
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+
+        for index, fault in enumerate(("grant", "intent", "event", "head", "pointer")):
+            path = Path(self._temporary.name) / ("recover-corrupt-" + str(index) + ".sqlite")
+            self.store = BundleStore(path)
+            self.host = HostVerifier()
+            self.authority = AuthorityVerifier(self.host, self.store)
+            target = self._target("planning_freeze")
+            key = "recover-corrupt-" + str(index)
+            base_payload = {"bundle_sha256": "e" * 64}
+            validated = self._validated_freeze(target, (), base_payload)
+            prepared = self.authority.prepare_planning_freeze(validated, target, operation_id=key)
+            payload = {**base_payload,
+                       "approval_content_sha256": prepared.approval_content_record.content_sha256}
+            receipt = self._receipt(target, "receipt-" + key)
+            receipt["operation_sha256"] = authority_operation_sha256(
+                target, "planning_frozen", payload, (self._state_write(key, {"version": 1}),),
+            )
+            write = self._state_write(key, {"version": 1})
+            self.host.mode = "fail_release"
+            with self.assertRaises(AuthorityError):
+                self.authority.commit_transition(
+                    receipt, target, idempotency_key=key, event_type="planning_frozen",
+                    payload=payload, state_writes=(write,), validated_freeze=validated,
+                    prepared_approval=prepared,
+                )
+            self.host.mode = None
+            events_before = self._raw_count("bundle_events")
+            db = sqlite3.connect(path)
+            try:
+                if fault == "grant":
+                    db.execute("DROP TRIGGER IF EXISTS bundle_authority_grants_no_update")
+                    db.execute("UPDATE bundle_authority_grants SET principal_id=? WHERE idempotency_key=?",
+                               ("changed-principal", key))
+                elif fault == "intent":
+                    row = db.execute(
+                        "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?", (key,),
+                    ).fetchone()
+                    stored = json.loads(row[0])
+                    stored["operation_intent"]["payload_sha256"] = "0" * 64
+                    db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                               (json.dumps(stored, sort_keys=True, separators=(",", ":")), key))
+                elif fault == "event":
+                    db.execute("DROP TRIGGER IF EXISTS bundle_events_no_update")
+                    db.execute("UPDATE bundle_events SET event_sha256=? WHERE stream=? AND revision=1",
+                               ("0" * 64, target.workflow_stream))
+                elif fault == "head":
+                    db.execute("UPDATE bundle_heads SET digest=? WHERE stream=?",
+                               ("0" * 64, target.workflow_stream))
+                else:
+                    db.execute("UPDATE bundle_context_state SET value_sha256=? WHERE namespace=? AND state_key=?",
+                               ("0" * 64, "context-v1", key))
+                db.commit()
+            finally:
+                db.close()
+            with self.subTest(fault=fault), self.assertRaises(
+                (AuthorityError, ConcurrentWriteError, DigestMismatchError),
+            ):
+                self.authority.recover_planning_freeze(
+                    receipt, target, idempotency_key=key, event_type="planning_frozen",
+                    payload=payload, validated_freeze=validated, state_writes=(write,),
+                )
+            self.assertEqual(events_before, self._raw_count("bundle_events"))
+            self.assertIsNone(self.host.freeze_operations[key]["outcome"])
+            self.assertEqual([], self.host.freeze_releases)
+
+    def _raw_count(self, table):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            return db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+    def test_a18_source_bearing_freeze_recovery_rechecks_pinned_artifact(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        (source, _review, raw_ref, _source_target, _dependency, target, validated,
+         prepared, payload, receipt, key) = self._source_freeze_case("recovery-source")
+        write = self._state_write(key, {"frozen": True})
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        receipt["operation_sha256"] = authority_operation_sha256(
+            target, "planning_frozen", payload, (write,),
+        )
+        self.host.mode = "fail_release"
+        with self.assertRaises(AuthorityError):
+            self.authority.commit_transition(
+                receipt, target, idempotency_key=key, event_type="planning_frozen",
+                payload=payload, state_writes=(write,), validated_freeze=validated,
+                prepared_approval=prepared,
+            )
+        self.host.mode = None
+        events_before = self._raw_count("bundle_events")
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_artifacts_no_update")
+            db.execute("UPDATE bundle_artifacts SET content=? WHERE digest=?",
+                       (b"source changed after the freeze commit", raw_ref.digest))
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaises((AuthorityError, DigestMismatchError)):
+            AuthorityVerifier(self.host, BundleStore(self.store.path)).recover_planning_freeze(
+                receipt, target, idempotency_key=key, event_type="planning_frozen",
+                payload=payload, validated_freeze=validated, state_writes=(write,),
+            )
+        self.assertEqual(events_before, self._raw_count("bundle_events"))
+        self.assertIsNone(self.host.freeze_operations[key]["outcome"])
+        self.assertEqual([], self.host.freeze_releases)
+
+    def test_a19_persisted_operation_intent_rejects_blank_labels_and_bad_write_tuples(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        source, _review, raw_ref, _context, target, _receipt, _payload = self._source_approval_case("shape")
+        key = "grant-shape"
+        valid = self.store.authority_transitions()[0]
+        self.assertEqual(key, valid["idempotency_key"])
+        invalid_intents = (
+            {"event_type": " "},
+            {"event_type": 5},
+            {"state_writes": "not-a-list"},
+            {"state_writes": [["context-v1", "only-two"]]},
+            {"state_writes": [[" ", "key", {}]]},
+            {"state_writes": [["namespace", " ", {}]]},
+            {"state_writes": [["namespace", "key", ["not-an-envelope"]]]},
+            {"state_writes": [["namespace", "key", {"record_ref": {}, "artifact_ref": {"digest": "a" * 64, "media_type": "x", "byte_length": 1}}]]},
+            {"state_writes": [["namespace", "key", {"record_ref": {"id": "X", "revision": 1, "kind": "bundle", "schema_version": 1, "content_sha256": "a" * 64}, "artifact_ref": {"digest": "a" * 64}}]]},
+        )
+        import shutil
+        for index, changes in enumerate(invalid_intents):
+            path = Path(self._temporary.name) / ("intent-shape-" + str(index) + ".sqlite")
+            shutil.copy2(self.store.path, path)
+            db = sqlite3.connect(path)
+            try:
+                row = db.execute("SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                                 (key,)).fetchone()
+                stored = json.loads(row[0])
+                stored["operation_intent"].update(changes)
+                db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                           (json.dumps(stored, sort_keys=True, separators=(",", ":")), key))
+                db.commit()
+            finally:
+                db.close()
+            with self.subTest(changes=changes), self.assertRaises(DigestMismatchError):
+                BundleStore(path).authority_transitions()
+
+    def test_a20_cleanup_repeat_fails_closed_on_a_corrupt_observation_tail(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        key = "capture-cleanup-corrupt-tail"
+        before = self.store.put_artifact(b"before")
+        packet = self.store.put_artifact(b"packet")
+        after = self.store.put_artifact(b"after")
+        self.store.begin_capture(key, {"request": key}, before, packet, None,
+                                 "host-" + key, {"principal_id": "local-operator"})
+        self.store.set_capture_state(key, "callback_running", None, {})
+        outcome = {"category": "completed", "workspace_artifact_sha256": after}
+        self.store.set_capture_state(key, "outcome_observed", after, outcome)
+        self.store.commit_capture(key, after, outcome)
+        self.assertEqual("cleanup_pending", self.store.recover_capture(
+            key, expected_state="cleanup_pending", old_lease_id="host-" + key,
+            recovery_lease_id="recovery-" + key, after_sha=after,
+        ))
+        before_events = self.store.events("workspace")
+        observations = self.store.capture_observations(key)
+        before_count = self._raw_count("bundle_capture_observations")
+        before_operation = self.store.capture_operation(key)
+        before_lease = self.store.capture_pending_recovery(key)
+        def state_rows():
+            with closing(sqlite3.connect(self.store.path)) as connection:
+                return tuple(
+                    connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                    for table in ("bundle_capture_operations", "bundle_capture_lease",
+                                  "bundle_heads", "bundle_context_state", "bundle_events")
+                )
+        before_pointers = state_rows()
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_capture_observations_no_update")
+            db.execute("UPDATE bundle_capture_observations SET observation_json=? WHERE operation_key=? AND sequence=1",
+                       (json.dumps({**dict(observations[0]), "category": "forged_cleanup"},
+                                   sort_keys=True, separators=(",", ":")), key))
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaises(DigestMismatchError):
+            self.store.recover_capture(
+                key, expected_state="cleanup_pending", old_lease_id="host-" + key,
+                recovery_lease_id="recovery-" + key, after_sha=after,
+            )
+        self.assertEqual(before_count, self._raw_count("bundle_capture_observations"))
+        self.assertEqual(before_events, self.store.events("workspace"))
+        self.assertEqual(before_operation, self.store.capture_operation(key))
+        self.assertEqual(before_lease, self.store.capture_pending_recovery(key))
+        self.assertEqual(before_pointers, state_rows())
+
     def test_a2_index_preserves_multiple_exact_versions_and_contexts(self):
         from ub_execute.context_bundle.contracts import CheckCatalog, validate_bundle
         from ub_execute.context_bundle.identity import GraphEdge, sha256_json
@@ -2955,6 +3787,19 @@ def bind_test_fragment(authority_module, core_module):
             "test_a5_historical_read_uses_independent_current_identity_and_parent",
             "test_a6_current_admission_field_and_expiry_boundaries_are_independent",
             "test_a7_classification_index_rejects_wrong_event_and_payload",
+            "test_a8_source_approval_event_fields_are_independently_bound",
+            "test_a9_source_operation_intent_and_legacy_form_are_checked",
+            "test_a10_source_approval_proof_rejects_each_corrupt_storage_join",
+            "test_a11_event_cursor_page_boundaries_and_tamper_detection",
+            "test_a12_capture_recovery_records_gap_and_cleanup_retries_once",
+            "test_a13_validated_freeze_rejects_each_inconsistent_source_inventory",
+            "test_a14_source_dependencies_are_rechecked_atomically_before_freeze_publication",
+            "test_a15_prepared_freeze_approval_fields_fail_before_any_grant",
+            "test_a16_freeze_lease_identity_and_scope_are_checked_fieldwise",
+            "test_a17_committed_freeze_recovery_rejects_corrupt_grant_intent_event_or_pointer",
+            "test_a18_source_bearing_freeze_recovery_rechecks_pinned_artifact",
+            "test_a19_persisted_operation_intent_rejects_blank_labels_and_bad_write_tuples",
+            "test_a20_cleanup_repeat_fails_closed_on_a_corrupt_observation_tail",
             "test_s6_completed_transition_checks_each_event_field_and_current_read",
             "test_s9_context_write_rolls_back_for_independent_artifact_and_record_faults",
         )},
@@ -2972,9 +3817,11 @@ def bind_test_fragment(authority_module, core_module):
     for name, target in {**authority_targets, **core_targets}.items():
         setattr(target, name, getattr(_AuthorityStorageDraftMethods, name))
     # Bind shared fixture builders only where the target class lacks them.
-    for name in ("_classification_case", "_draft_capture_rows"):
+    for name in ("_classification_case", "_source_approval_case", "_source_freeze_case", "_raw_count", "_draft_capture_rows"):
         setattr(authority_module.AtomicAuthorityTransitionTests if name == "_classification_case"
-                else core_module.ApprovedRepairContractTests,
+                else (authority_module.AtomicAuthorityTransitionTests
+                      if name in {"_source_approval_case", "_source_freeze_case", "_raw_count"}
+                      else core_module.ApprovedRepairContractTests),
                 name, getattr(_AuthorityStorageDraftMethods, name))
 
 
