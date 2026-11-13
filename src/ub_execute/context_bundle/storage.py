@@ -679,105 +679,13 @@ class BundleStore:
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT state,journal_version,observation_sequence,observation_sha256,host_lease_id,"
-                "expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json,committed_event_sha256,capture_policy_json "
-                "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
-            ).fetchone()
-            if (row is None or row[0] != expected_state or row[4] != old_lease_id
-                    or not isinstance(recovery_lease_id, str) or not recovery_lease_id.strip()):
-                raise ConcurrentWriteError("Capture recovery compare-and-swap failed.")
-            lease = db.execute(
-                "SELECT idempotency_key,lease_state FROM bundle_capture_lease WHERE lease_id=1",
-            ).fetchone()
-            if (lease is not None and lease[0] != key) or (lease is None and expected_state != "incomplete"):
-                raise ConcurrentWriteError("The exact stale capture lease is unavailable.")
-            cleanup_only = expected_state == "cleanup_pending"
-            began_callback = expected_state in {"callback_running", "unknown_after_restart"}
-            category = "cleanup_recovered" if cleanup_only else (
-                "unknown_after_restart" if expected_state in {"begun", "callback_running"} else "observed_gap"
+            result = _recover_capture_tx(
+                db, key, expected_state=expected_state, old_lease_id=old_lease_id,
+                recovery_lease_id=recovery_lease_id, after_sha=after_sha,
+                patch_sha=patch_sha, patch_unavailable=patch_unavailable,
             )
-            if expected_state == "unknown_after_restart" and row[2] > 0:
-                db.execute(
-                    "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
-                    (recovery_lease_id, key),
-                )
-                db.commit()
-                return "unknown_after_restart"
-            if expected_state == "reconciled" and row[2] > 0:
-                prior_after = db.execute(
-                    "SELECT after_artifact_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
-                    (key,),
-                ).fetchone()[0]
-                if prior_after == after_sha:
-                    db.execute(
-                        "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
-                        (recovery_lease_id, key),
-                    )
-                    db.commit()
-                    return "observed_gap"
-            if cleanup_only and row[2] > 0:
-                latest = db.execute(
-                    "SELECT observation_json FROM bundle_capture_observations WHERE operation_key=? AND sequence=?",
-                    (key, row[2]),
-                ).fetchone()
-                if latest is not None and parse_json_strict(latest[0]).get("category") == "cleanup_recovered":
-                    db.execute(
-                        "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
-                        (recovery_lease_id, key),
-                    )
-                    db.commit()
-                    return "cleanup_pending"
-            _append_capture_observation_tx(db, key, category, after_sha, patch_sha,
-                                           patch_unavailable, parse_json_strict(row[10]))
-            if cleanup_only:
-                event = db.execute(
-                    "SELECT event_sha256 FROM bundle_events WHERE stream='workspace' AND event_sha256=?",
-                    (row[9],),
-                ).fetchone()
-                if event is None:
-                    raise DigestMismatchError("Published capture event is unavailable during cleanup recovery.")
-                db.execute(
-                    "UPDATE bundle_capture_operations SET updated_at=?,journal_version=journal_version+1 "
-                    "WHERE idempotency_key=? AND state='cleanup_pending' AND journal_version=?",
-                    (time.time(), key, row[1]),
-                )
-            else:
-                if began_callback or after_sha != row[6]:
-                    _append_capture_gap_event(
-                        db, key, row[6], row[7], after_sha, row[8], expected_state,
-                        row[2] + 1,
-                    )
-                next_state = (
-                    "unknown_after_restart" if expected_state in {"begun", "callback_running"}
-                    else "incomplete" if expected_state == "incomplete"
-                    else "reconciled"
-                )
-                category = "unknown_after_restart" if next_state == "unknown_after_restart" else "observed_gap"
-                db.execute(
-                    "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=?,"
-                    "outcome=?,updated_at=?,journal_version=journal_version+1 "
-                    "WHERE idempotency_key=? AND state=? AND journal_version=?",
-                    (next_state, after_sha, canonical_json(_capture_outcome_value(category, after_sha, patch_sha,
-                        "adapter_unavailable" if patch_unavailable else None)).decode("utf-8"),
-                     time.time(), key, expected_state, row[1]),
-                )
-            if lease is not None:
-                db.execute(
-                    "UPDATE bundle_capture_lease SET lease_state='release_pending',recovery_lease_id=? "
-                    "WHERE lease_id=1 AND idempotency_key=?",
-                    (recovery_lease_id, key),
-                )
-            else:
-                db.execute(
-                    "INSERT INTO bundle_capture_lease(lease_id,idempotency_key,acquired_at,lease_state,recovery_lease_id) "
-                    "VALUES(1,?,?,'release_pending',?)",
-                    (key, time.time(), recovery_lease_id),
-                )
             db.commit()
-            if cleanup_only:
-                return "cleanup_pending"
-            return "unknown_after_restart" if category == "unknown_after_restart" else "observed_gap"
+            return result
         except BaseException:
             db.rollback()
             raise
@@ -856,6 +764,151 @@ class BundleStore:
     def validate_freeze_dependencies(self, db, dependencies):
         """Recheck each sealed source proof against this transition transaction."""
         return _validate_freeze_dependencies_tx(db, dependencies)
+
+
+def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease_id,
+                        after_sha, patch_sha, patch_unavailable):
+    row = _capture_operation_recovery_row(db, key)
+    _validate_capture_recovery_cas(row, expected_state, old_lease_id, recovery_lease_id)
+    lease = db.execute(
+        "SELECT idempotency_key,lease_state FROM bundle_capture_lease WHERE lease_id=1",
+    ).fetchone()
+    _validate_capture_recovery_lease(lease, key, expected_state)
+    repeated = _capture_recovery_repeat_result(
+        db, key, row, expected_state, recovery_lease_id, after_sha,
+    )
+    if repeated is not None:
+        return repeated
+    cleanup_only = expected_state == "cleanup_pending"
+    category = _capture_recovery_category(expected_state, cleanup_only)
+    _append_capture_observation_tx(
+        db, key, category, after_sha, patch_sha, patch_unavailable, parse_json_strict(row[10]),
+    )
+    if cleanup_only:
+        _recover_published_capture_cleanup(db, key, row)
+    else:
+        _recover_capture_gap(db, key, row, expected_state, after_sha, patch_sha, patch_unavailable)
+    _set_capture_recovery_lease(db, key, lease, recovery_lease_id)
+    if cleanup_only:
+        return "cleanup_pending"
+    return "unknown_after_restart" if category == "unknown_after_restart" else "observed_gap"
+
+
+def _capture_operation_recovery_row(db, key):
+    return db.execute(
+        "SELECT state,journal_version,observation_sequence,observation_sha256,host_lease_id,"
+        "expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json,committed_event_sha256,capture_policy_json "
+        "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+    ).fetchone()
+
+
+def _validate_capture_recovery_cas(row, expected_state, old_lease_id, recovery_lease_id):
+    if (row is None or row[0] != expected_state or row[4] != old_lease_id
+            or not isinstance(recovery_lease_id, str) or not recovery_lease_id.strip()):
+        raise ConcurrentWriteError("Capture recovery compare-and-swap failed.")
+
+
+def _validate_capture_recovery_lease(lease, key, expected_state):
+    if (lease is not None and lease[0] != key) or (lease is None and expected_state != "incomplete"):
+        raise ConcurrentWriteError("The exact stale capture lease is unavailable.")
+
+
+def _capture_recovery_repeat_result(db, key, row, state, recovery_lease_id, after_sha):
+    if state == "unknown_after_restart" and row[2] > 0:
+        _retain_capture_recovery_fence(db, key, recovery_lease_id)
+        return "unknown_after_restart"
+    if state == "reconciled" and row[2] > 0 and _capture_after_sha(db, key) == after_sha:
+        _retain_capture_recovery_fence(db, key, recovery_lease_id)
+        return "observed_gap"
+    if state == "cleanup_pending" and row[2] > 0 and _capture_cleanup_observed(db, key, row[2]):
+        _retain_capture_recovery_fence(db, key, recovery_lease_id)
+        return "cleanup_pending"
+    return None
+
+
+def _capture_after_sha(db, key):
+    return db.execute(
+        "SELECT after_artifact_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+        (key,),
+    ).fetchone()[0]
+
+
+def _capture_cleanup_observed(db, key, sequence):
+    latest = db.execute(
+        "SELECT observation_json FROM bundle_capture_observations WHERE operation_key=? AND sequence=?",
+        (key, sequence),
+    ).fetchone()
+    return latest is not None and parse_json_strict(latest[0]).get("category") == "cleanup_recovered"
+
+
+def _retain_capture_recovery_fence(db, key, recovery_lease_id):
+    db.execute(
+        "UPDATE bundle_capture_lease SET recovery_lease_id=? WHERE lease_id=1 AND idempotency_key=?",
+        (recovery_lease_id, key),
+    )
+
+
+def _capture_recovery_category(state, cleanup_only):
+    if cleanup_only:
+        return "cleanup_recovered"
+    if state in {"begun", "callback_running"}:
+        return "unknown_after_restart"
+    return "observed_gap"
+
+
+def _recover_published_capture_cleanup(db, key, row):
+    event = db.execute(
+        "SELECT event_sha256 FROM bundle_events WHERE stream='workspace' AND event_sha256=?",
+        (row[9],),
+    ).fetchone()
+    if event is None:
+        raise DigestMismatchError("Published capture event is unavailable during cleanup recovery.")
+    db.execute(
+        "UPDATE bundle_capture_operations SET updated_at=?,journal_version=journal_version+1 "
+        "WHERE idempotency_key=? AND state='cleanup_pending' AND journal_version=?",
+        (time.time(), key, row[1]),
+    )
+
+
+def _recover_capture_gap(db, key, row, state, after_sha, patch_sha, patch_unavailable):
+    if state in {"callback_running", "unknown_after_restart"} or after_sha != row[6]:
+        _append_capture_gap_event(db, key, row[6], row[7], after_sha, row[8], state, row[2] + 1)
+    next_state = _capture_reconciled_state(state)
+    category = "unknown_after_restart" if next_state == "unknown_after_restart" else "observed_gap"
+    outcome = _capture_outcome_value(
+        category, after_sha, patch_sha, "adapter_unavailable" if patch_unavailable else None,
+    )
+    cursor = db.execute(
+        "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=?,"
+        "outcome=?,updated_at=?,journal_version=journal_version+1 "
+        "WHERE idempotency_key=? AND state=? AND journal_version=?",
+        (next_state, after_sha, canonical_json(outcome).decode("utf-8"),
+         time.time(), key, state, row[1]),
+    )
+    if cursor.rowcount != 1:
+        raise ConcurrentWriteError("Capture recovery lost its journal compare-and-swap.")
+
+
+def _capture_reconciled_state(state):
+    if state in {"begun", "callback_running"}:
+        return "unknown_after_restart"
+    if state == "incomplete":
+        return "incomplete"
+    return "reconciled"
+
+
+def _set_capture_recovery_lease(db, key, lease, recovery_lease_id):
+    if lease is not None:
+        _retain_capture_recovery_fence(db, key, recovery_lease_id)
+        db.execute(
+            "UPDATE bundle_capture_lease SET lease_state='release_pending' "
+            "WHERE lease_id=1 AND idempotency_key=?", (key,),
+        )
+        return
+    db.execute(
+        "INSERT INTO bundle_capture_lease(lease_id,idempotency_key,acquired_at,lease_state,recovery_lease_id) "
+        "VALUES(1,?,?,'release_pending',?)", (key, time.time(), recovery_lease_id),
+    )
 
 
 def _reconcile_authority_transition_tx(db, *, idempotency_key, stream, receipt_payload,
