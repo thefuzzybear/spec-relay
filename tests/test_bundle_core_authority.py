@@ -669,7 +669,10 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             receipt, target, idempotency_key="classification-proof", event_type="classification_amended", payload=payload,
         )
         index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(policy_sha256=target.policy_sha256)
-        result = validate_graph_bundle((source, requirement), (edge,), mode="canonical", authority_index=index)
+        result = validate_graph_bundle(
+            (source, requirement), (edge,), mode="canonical", authority_index=index,
+            prior_manifest_sha256=target.prior_manifest_sha256,
+        )
         self.assertTrue(result.valid, result.findings)
         self.assertNotIn("REQ-1", result.obligations.required_ids)
 
@@ -716,6 +719,7 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         inherited = validate_graph_bundle(
             (source, required_parent, criterion, scenario, task), graph_edges,
             mode="canonical", authority_index=fresh_index,
+            prior_manifest_sha256=target.prior_manifest_sha256,
         )
         self.assertIn("inherited_obligation", {finding.code for finding in inherited.findings})
         self.assertIn("REQ-2", inherited.obligations.required_ids)
@@ -890,6 +894,7 @@ class _AuthorityStorageDraftMethods:
             edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
             result = validate_bundle(
                 (source, record), mode="canonical", edges=(edge,), authority_index=index,
+                prior_manifest_sha256=first.prior_manifest_sha256,
             )
             self.assertNotIn(record.id, result.obligations.required_ids)
             self.assertNotIn("informative_authority", {finding.code for finding in result.findings})
@@ -903,8 +908,39 @@ class _AuthorityStorageDraftMethods:
         )
         result = validate_bundle(
             (source_two, newer_without_proof), mode="canonical", edges=(edge,), authority_index=index,
+            prior_manifest_sha256=second.prior_manifest_sha256,
         )
         self.assertIn(newer_without_proof.id, result.obligations.required_ids)
+        self.assertIn("informative_authority", {finding.code for finding in result.findings})
+
+        changed_source = type(source_one)(
+            source_one.id, source_one.revision + 1, source_one.kind, source_one.schema_version,
+            {**dict(source_one.body), "locator": "spec.md#changed-source-revision"},
+        )
+        edge = GraphEdge("requirement.source_refs.v1", record_one.reference(), changed_source.reference(), {})
+        result = validate_bundle(
+            (changed_source, record_one), mode="canonical", edges=(edge,), authority_index=index,
+            prior_manifest_sha256=first.prior_manifest_sha256,
+        )
+        self.assertIn(record_one.id, result.obligations.required_ids)
+        self.assertIn("informative_authority", {finding.code for finding in result.findings})
+
+        unrelated_context = type(source_one)(
+            "CTX-UNRELATED", 1, "decision", 1, {"decision": "changes graph identity"},
+        )
+        edge = GraphEdge("requirement.source_refs.v1", record_one.reference(), source_one.reference(), {})
+        result = validate_bundle(
+            (source_one, record_one, unrelated_context), mode="canonical", edges=(edge,),
+            authority_index=index, prior_manifest_sha256=first.prior_manifest_sha256,
+        )
+        self.assertIn(record_one.id, result.obligations.required_ids)
+        self.assertIn("informative_authority", {finding.code for finding in result.findings})
+
+        result = validate_bundle(
+            (source_one, record_one), mode="canonical", edges=(edge,), authority_index=index,
+            prior_manifest_sha256="f" * 64,
+        )
+        self.assertIn(record_one.id, result.obligations.required_ids)
         self.assertIn("informative_authority", {finding.code for finding in result.findings})
 
     def test_a2_classification_index_rechecks_target_grant_and_event_bindings(self):

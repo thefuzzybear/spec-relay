@@ -6,8 +6,8 @@ from typing import Any, Mapping, Sequence
 
 from .errors import ValidationError
 from .identity import (
-    SERIALIZATION_PROFILE, CanonicalRecord, GraphEdge, RecordRef, edge_sha256, freeze_json,
-    graph_binding_sha256, sha256_bytes, sha256_json,
+    SERIALIZATION_PROFILE, CanonicalRecord, GraphEdge, RecordRef, classification_target_sha256_for,
+    edge_sha256, freeze_json, graph_binding_sha256, sha256_bytes, sha256_json,
 )
 from .storage import BundleStore
 
@@ -289,6 +289,7 @@ def validate_bundle(
     observed_evidence: Sequence["ObservedCheck"] = (),
     edges: Sequence[GraphEdge] | None = None,
     authority_index: "VerifiedAuthorityIndex | None" = None,
+    prior_manifest_sha256: str | None = None,
     stage: str = "planning",
 ) -> BundleValidation:
     """Coordinate validation stages over an explicit draft or canonical boundary."""
@@ -296,13 +297,17 @@ def validate_bundle(
         raise ValidationError("Bundle validation mode must be explicit draft or canonical.")
     if stage not in {"planning", "execution"}:
         raise ValidationError("Bundle validation stage must be planning or execution.")
+    if prior_manifest_sha256 is not None and not _is_digest_text(prior_manifest_sha256):
+        raise ValidationError("A prior manifest identity must be null or a full SHA-256 digest.")
     inputs = _prepare_validation_records(mode, records, edges)
     targets = _target_snapshot(target_inputs)
     by_id, findings = _index_records(inputs.records)
     findings.extend(inputs.graph_findings)
     coverage = _coverage_stage(declared_coverage, check_catalog, planned_coverage, observed_evidence, by_id, targets, findings, stage)
     findings.extend(_record_link_stage(by_id))
-    state = _obligation_stage(by_id, targets, coverage, findings, authority_index, inputs.canonical_digests)
+    authority_targets = _expected_classification_targets(inputs, authority_index, prior_manifest_sha256)
+    proof_context = _AuthorityProofContext(authority_index, inputs.canonical_digests, authority_targets)
+    state = _obligation_stage(by_id, targets, coverage, findings, proof_context)
     findings.extend(_policy_findings(by_id, state, coverage))
     manifest = _bind_graph_manifest(_obligation_manifest(state), inputs.graph_digest)
     return BundleValidation(tuple(findings), manifest, mode, stage)
@@ -314,12 +319,21 @@ class _ValidationInputs:
     graph_findings: tuple[Finding, ...]
     graph_digest: str | None
     canonical_digests: Mapping[str, str] | None
+    canonical_references: Mapping[str, RecordRef] | None
+    source_references: Mapping[str, tuple[RecordRef, ...]] | None
+
+
+@dataclass(frozen=True)
+class _AuthorityProofContext:
+    index: VerifiedAuthorityIndex | None
+    canonical_digests: Mapping[str, str] | None
+    classification_targets: Mapping[str, str]
 
 
 def _prepare_validation_records(mode, records, edges):
     _require_records(records)
     if mode == "draft":
-        return _ValidationInputs(tuple(records), (), None, None)
+        return _ValidationInputs(tuple(records), (), None, None, None, None)
     return _canonical_validation_inputs(records, edges)
 
 
@@ -331,8 +345,47 @@ def _canonical_validation_inputs(records, edges):
     graph_findings = tuple(_canonical_edge_findings(typed_records, typed_edges, by_id))
     graph_digest = graph_binding_sha256(typed_records, _unique_edges(typed_edges))
     digests = MappingProxyType({item.id: item.content_sha256 for item in typed_records})
+    references = MappingProxyType({item.id: item.reference() for item in typed_records})
+    source_references = MappingProxyType({
+        item.id: _typed_source_references(item, typed_edges)
+        for item in typed_records
+    })
     mappings = tuple(_canonical_record_mapping(item) for item in typed_records)
-    return _ValidationInputs(mappings, graph_findings, graph_digest, digests)
+    return _ValidationInputs(mappings, graph_findings, graph_digest, digests, references, source_references)
+
+
+def _typed_source_references(record, edges):
+    relation = _RELATIONS.get((record.kind, "source_refs"))
+    if relation is None:
+        return ()
+    relation_id = relation[1]
+    source_ref = record.reference()
+    return tuple(sorted(
+        (edge.target for edge in edges
+         if edge.relation_schema_id == relation_id and edge.source == source_ref),
+        key=_record_ref_sort_key,
+    ))
+
+
+def _record_ref_sort_key(reference):
+    return (
+        reference.id, reference.revision, reference.kind,
+        reference.schema_version, reference.content_sha256,
+    )
+
+
+def _expected_classification_targets(inputs, authority_index, prior_manifest_sha256):
+    if not _is_sealed_authority_index(authority_index) or inputs.graph_digest is None:
+        return MappingProxyType({})
+    references = inputs.canonical_references or {}
+    sources = inputs.source_references or {}
+    return MappingProxyType({
+        record_id: classification_target_sha256_for(
+            reference, sources.get(record_id, ()), inputs.graph_digest,
+            authority_index.policy_sha256, prior_manifest_sha256,
+        )
+        for record_id, reference in references.items()
+    })
 
 
 def _require_canonical_records(records):
@@ -374,8 +427,8 @@ def _record_link_stage(by_id):
     return findings
 
 
-def _obligation_stage(by_id, targets, coverage, findings, authority_index, canonical_digests):
-    return _collect_obligations(by_id, targets, coverage, findings, authority_index, canonical_digests)
+def _obligation_stage(by_id, targets, coverage, findings, authority_context):
+    return _collect_obligations(by_id, targets, coverage, findings, authority_context)
 
 
 def _policy_findings(by_id, state, coverage):
@@ -489,18 +542,18 @@ def _check_reciprocal_links(by_id, source_kind, source_field, target_kind, targe
     return findings
 
 
-def _collect_obligations(by_id, targets, coverage, findings, authority_index=None, canonical_digests=None):
+def _collect_obligations(by_id, targets, coverage, findings, authority_context=None):
     state = _ObligationState(set(), set(), {}, {}, {})
     for record_id, record in by_id.items():
-        _collect_one_obligation(record_id, record, by_id, targets, coverage, findings, state, authority_index, canonical_digests)
+        _collect_one_obligation(record_id, record, by_id, targets, coverage, findings, state, authority_context)
     return state
 
 
-def _collect_one_obligation(record_id, record, by_id, targets, coverage, findings, state, authority_index, canonical_digests):
+def _collect_one_obligation(record_id, record, by_id, targets, coverage, findings, state, authority_context):
     kind = record.get("kind")
     if not isinstance(kind, str) or kind not in _OBLIGATION_KINDS:
         return
-    if not _is_required(record_id, kind, record, by_id, findings, authority_index, canonical_digests):
+    if not _is_required(record_id, kind, record, by_id, findings, authority_context):
         return
     state.required.add(record_id)
     if kind == "acceptance_criterion":
@@ -521,33 +574,37 @@ def _collect_journey(record_id, record, coverage, findings, state):
         findings.append(Finding("missing_scenario_coverage", "Every required user journey needs scenario coverage.", record_id))
 
 
-def _is_required(record_id, kind, record, by_id, findings, authority_index=None, canonical_digests=None):
+def _is_required(record_id, kind, record, by_id, findings, authority_context=None):
     obligation = record.get("obligation", "required")
     if not isinstance(obligation, str) or obligation not in _INFORMATIVE_KINDS:
         findings.append(Finding("obligation_value", "Obligation must be required or informative.", record_id))
         return True
-    return _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_index, canonical_digests)
+    return _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_context)
 
 
-def _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_index=None, canonical_digests=None):
-    inherited = _is_inherited_required(record_id, kind, by_id, authority_index, canonical_digests)
+def _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_context=None):
+    inherited = _is_inherited_required(record_id, kind, by_id, authority_context)
     if obligation == "informative" and inherited:
         findings.append(Finding("inherited_obligation", "An informative child cannot override an inherited required obligation.", record_id))
         return True
     if obligation == "informative":
-        if not _has_informative_authority(record_id, record, authority_index, canonical_digests):
+        if not _has_informative_authority(record_id, record, authority_context):
             findings.append(Finding("informative_authority", "Informative classification needs approved source authority and independent intent review.", record_id))
             return True
         return False
     return True
 
 
-def _has_informative_authority(record_id, record, authority_index, canonical_digests=None):
-    if not _is_sealed_authority_index(authority_index):
+def _has_informative_authority(record_id, record, authority_context):
+    if authority_context is None or not _is_sealed_authority_index(authority_context.index):
         return False
-    return bool(authority_index.matching_proofs(
+    classification_target = authority_context.classification_targets.get(record_id)
+    if classification_target is None:
+        return False
+    record_digest = (authority_context.canonical_digests or {}).get(record_id, _raw_record_digest(record))
+    return bool(authority_context.index.matching_proofs(
         record_id, record.get("revision"),
-        (canonical_digests or {}).get(record_id, _raw_record_digest(record)),
+        record_digest, classification_target_sha256=classification_target,
     ))
 
 
@@ -840,9 +897,9 @@ def _has_source_link(record, sources):
     return bool(set(_ids(record, "source_refs")) & sources)
 
 
-def _is_inherited_required(record_id, kind, by_id, authority_index=None, canonical_digests=None):
+def _is_inherited_required(record_id, kind, by_id, authority_context=None):
     """Return true when a required parent links to this record."""
-    return any(_parent_is_required(parent, by_id, authority_index, canonical_digests) for parent in _required_parents(record_id, kind, by_id))
+    return any(_parent_is_required(parent, by_id, authority_context) for parent in _required_parents(record_id, kind, by_id))
 
 
 def _required_parents(record_id, kind, by_id):
@@ -875,12 +932,12 @@ def _criterion_parent_links(record_id, parent, by_id):
     return parent_lists_child or child_lists_parent
 
 
-def _parent_is_required(parent, by_id, authority_index=None, canonical_digests=None):
+def _parent_is_required(parent, by_id, authority_context=None):
     parent_id = parent.get("id")
     parent_obligation = parent.get("obligation", "required")
     if parent_obligation != "informative":
         return True
-    return not _has_informative_authority(parent_id, parent, authority_index, canonical_digests)
+    return not _has_informative_authority(parent_id, parent, authority_context)
 
 
 def _applicable(predicate, target_inputs):
@@ -1362,13 +1419,15 @@ def validate_graph_bundle(
     planned_coverage: Sequence["PlannedCoverage"] = (),
     observed_evidence: Sequence["ObservedCheck"] = (),
     authority_index: VerifiedAuthorityIndex | None = None,
+    prior_manifest_sha256: str | None = None,
     stage: str = "planning",
 ) -> BundleValidation:
     """Validate one canonical graph with obligations, authority, checks and task DAG."""
     return validate_bundle(
         records, mode=mode, edges=edges, target_inputs=target_inputs,
         check_catalog=check_catalog, planned_coverage=planned_coverage,
-        observed_evidence=observed_evidence, authority_index=authority_index, stage=stage,
+        observed_evidence=observed_evidence, authority_index=authority_index,
+        prior_manifest_sha256=prior_manifest_sha256, stage=stage,
     )
 
 
