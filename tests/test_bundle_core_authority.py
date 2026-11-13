@@ -761,3 +761,761 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+"""Proposed black-box unittest additions for the frozen 8c21 source.
+
+This is a review fragment. It does not modify configured test modules.
+Insert the final bindings after the named test classes are defined.
+"""
+
+import json
+import sqlite3
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from ub_execute.context_bundle.errors import AuthorityError, ConcurrentWriteError, ValidationError
+from ub_execute.context_bundle.storage import BundleStore
+
+
+class _AuthorityStorageDraftMethods:
+    """Methods bind to existing unittest fixtures. This class is not a TestCase."""
+
+    # Insert this method into BundleAuthorityTests.
+    def test_a1_public_authority_value_shapes_reject_each_missing_field(self):
+        from ub_execute.context_bundle.authority import (
+            AuthorityVerifier, StateWrite, VerifiedPrincipal,
+        )
+        from ub_execute.context_bundle.identity import RecordRef
+
+        for principal, issuer in ((" ", "issuer"), ("principal", " ")):
+            with self.subTest(principal=principal, issuer=issuer), self.assertRaises(AuthorityError):
+                VerifiedPrincipal(principal, issuer)
+        ref = RecordRef("state", 1, "bundle", 1, "a" * 64)
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        artifact = ArtifactReference("a" * 64, "application/json", 1)
+        for namespace, key in ((" ", "key"), ("namespace", " ")):
+            with self.subTest(namespace=namespace, key=key), self.assertRaises(AuthorityError):
+                StateWrite(namespace, key, ref, artifact)
+        with self.assertRaises(AuthorityError):
+            StateWrite("namespace", "key", ref, object())
+        class MissingHistoricalRead(type(self.host)):
+            admit_historical_read = None
+        with self.assertRaises(AuthorityError):
+            AuthorityVerifier(MissingHistoricalRead(), self.store)
+        with self.assertRaises(AuthorityError):
+            AuthorityVerifier(self.host, object())
+
+    # Insert this helper and the A2-A7 methods into AtomicAuthorityTransitionTests.
+    def _classification_case(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, GraphEdge, classification_target_sha256_for,
+            graph_binding_sha256,
+        )
+        source = CanonicalRecord("SRC-CASE", 1, "source", 1, {"locator": "spec.md#1"})
+        record = CanonicalRecord("REQ-CASE", 1, "requirement", 1, {
+            "obligation": "informative", "source_refs": ["SRC-CASE"],
+        })
+        edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
+        graph_sha = graph_binding_sha256((source, record), (edge,))
+        target = self._target("classification_amendment")
+        target = dc_replace(
+            target, workflow_stream="workflow:classification-case",
+            target_record_ref=record.reference(), source_record_refs=(source.reference(),),
+            graph_binding_sha256=graph_sha,
+            classification_target_sha256=classification_target_sha256_for(
+                record.reference(), (source.reference(),), graph_sha,
+                target.policy_sha256, target.prior_manifest_sha256,
+            ),
+        )
+        payload = {
+            "record_ref": target.target_record_ref.to_mapping(),
+            "classification_target_sha256": target.classification_target_sha256,
+            "graph_binding_sha256": target.graph_binding_sha256,
+            "policy_sha256": target.policy_sha256,
+            "report_set_sha256": target.report_set_sha256,
+            "prior_manifest_sha256": target.prior_manifest_sha256,
+            "independent_intent_review_ref": target.independent_intent_review_ref.to_mapping(),
+        }
+        receipt = self._receipt(target, "classification-case-receipt")
+        self._commit(receipt, target, idempotency_key="classification-case",
+                     event_type="classification_amended", payload=payload)
+        return target, receipt, payload
+
+    def test_a2_classification_index_rechecks_target_grant_and_event_bindings(self):
+        target, _receipt, _payload = self._classification_case()
+        baseline = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+            policy_sha256=target.policy_sha256,
+        )
+        self.assertIn("REQ-CASE", dict(baseline.proofs))
+
+        # Each store starts from a valid persisted transition. Change one stored field.
+        def fresh():
+            self.store = BundleStore(Path(self._temporary.name) / ("a2-" + str(time.time_ns()) + ".sqlite"))
+            self.authority = AuthorityVerifier(self.host, self.store)
+            return self._classification_case()
+
+        for field in ("principal_id", "request_digest", "receipt_id"):
+            t, _r, _p = fresh()
+            db = sqlite3.connect(self.store.path)
+            try:
+                db.execute("DROP TRIGGER bundle_authority_grants_no_update")
+                if field == "receipt_id":
+                    db.execute("UPDATE bundle_authority_grants SET receipt_id=? WHERE idempotency_key=?",
+                               ("other-receipt", "classification-case"))
+                elif field == "principal_id":
+                    db.execute("UPDATE bundle_authority_grants SET principal_id=? WHERE idempotency_key=?",
+                               ("other-principal", "classification-case"))
+                else:
+                    db.execute("UPDATE bundle_authority_grants SET request_digest=? WHERE idempotency_key=?",
+                               ("0" * 64, "classification-case"))
+                db.commit()
+            finally:
+                db.close()
+            index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+                policy_sha256=t.policy_sha256,
+            )
+            self.assertNotIn("REQ-CASE", dict(index.proofs), field)
+
+        for field, value in (("event_revision", 99), ("event_sha256", "0" * 64)):
+            t, _r, _p = fresh()
+            db = sqlite3.connect(self.store.path)
+            try:
+                db.execute(f"UPDATE bundle_authority_transitions SET {field}=? WHERE idempotency_key=?",
+                           (value, "classification-case"))
+                db.commit()
+            finally:
+                db.close()
+            index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+                policy_sha256=t.policy_sha256,
+            )
+            self.assertNotIn("REQ-CASE", dict(index.proofs), field)
+
+        for field, value in (("action", "other-action"), ("policy_sha256", "0" * 64)):
+            t, _r, _p = fresh()
+            db = sqlite3.connect(self.store.path)
+            try:
+                row = db.execute(
+                    "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                    ("classification-case",),
+                ).fetchone()
+                changed = json.loads(row[0])
+                changed[field] = value
+                db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                           (json.dumps(changed), "classification-case"))
+                db.commit()
+            finally:
+                db.close()
+            index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+                policy_sha256=t.policy_sha256,
+            )
+            self.assertNotIn("REQ-CASE", dict(index.proofs), field)
+
+        t, _r, _p = fresh()
+        db = sqlite3.connect(self.store.path)
+        try:
+            transition = db.execute(
+                "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                ("classification-case",),
+            ).fetchone()
+            changed = json.loads(transition[0])
+            changed["policy_sha256"] = "0" * 64
+            db.execute("UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                       (json.dumps(changed), "classification-case"))
+            db.commit()
+        finally:
+            db.close()
+        index = AuthorityVerifier(self.host, BundleStore(self.store.path)).load_verified_authority_index(
+            policy_sha256=t.policy_sha256,
+        )
+        self.assertNotIn("REQ-CASE", dict(index.proofs))
+
+    def test_a3_operation_identity_and_state_write_sequence_are_exact(self):
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        target = self._target()
+        for bad_target, event_type in ((target, " "), (None, "saved")):
+            with self.subTest(event_type=event_type), self.assertRaises(AuthorityError):
+                authority_operation_sha256(bad_target, event_type, {})
+        write = self._state_write("duplicate", {"value": 1})
+        with self.assertRaises(AuthorityError):
+            authority_operation_sha256(target, "saved", {}, [write])
+        with self.assertRaises(AuthorityError):
+            authority_operation_sha256(target, "saved", {}, (write, write))
+        first = authority_operation_sha256(target, "saved", {}, (write,))
+        self.assertEqual(first, authority_operation_sha256(target, "saved", {}, (write,)))
+
+    def test_a4_authority_target_checks_each_scalar_reference_and_bound(self):
+        base = self._target()
+        bad_cases = (
+            {"action": " "}, {"workflow_stream": " "}, {"delegation_id": " "},
+            {"delegation_version": 0}, {"expected_parent_revision": -1},
+            {"expected_parent_revision": True}, {"expected_state_head_sha256": "bad"},
+            {"scope": ()}, {"scope": (" ",)}, {"scope": ("a", "a")},
+            {"policy_sha256": "bad"}, {"report_set_sha256": "bad"},
+            {"graph_binding_sha256": "bad"}, {"prior_manifest_sha256": "bad"},
+        )
+        for changes in bad_cases:
+            with self.subTest(changes=changes), self.assertRaises((AuthorityError, ValidationError)):
+                replace(base, **changes)
+        self.assertEqual(1, replace(base, delegation_version=1).delegation_version)
+        self.assertEqual(0, replace(base, expected_parent_revision=0).expected_parent_revision)
+        self.assertEqual(64, len(replace(base, expected_state_head_sha256="a" * 64).expected_state_head_sha256))
+        from ub_execute.context_bundle.identity import RecordRef
+        invalid_refs = (
+            {"independent_intent_review_ref": RecordRef("x", 1, "source", 1, "a" * 64)},
+            {"action": "classification_amendment", "source_record_refs": ()},
+            {"target_record_ref": {"id": "unbound"}},
+            {"source_record_refs": (RecordRef("x", 1, "bundle", 1, "a" * 64),)},
+            {"source_record_refs": (base.source_record_refs[0], base.source_record_refs[0])},
+        )
+        for changes in invalid_refs:
+            with self.subTest(changes=changes), self.assertRaises((AuthorityError, ValidationError)):
+                replace(base, **changes)
+
+    def test_a5_historical_read_uses_independent_current_identity_and_parent(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+
+        target = self._target("task_review")
+        receipt = self._receipt(target, "historical-write")
+        first = self._commit(receipt, target, idempotency_key="history-case",
+                             event_type="reviewed", payload={"v": 1})
+        class AlteredHistoricalRead(type(self.host)):
+            changes = {}
+            def admit_historical_read(inner, expected, *, operation_id, historical_result):
+                admission = super(AlteredHistoricalRead, inner).admit_historical_read(
+                    expected, operation_id=operation_id, historical_result=historical_result)
+                return dc_replace(admission, **inner.changes)
+        bad_values = (
+            {"principal_id": "host:other"}, {"issuer": "other-issuer"},
+            {"action": "other-action"}, {"policy_sha256": "0" * 64},
+            {"scope": ("other:scope",)}, {"exact_target_sha256": "0" * 64},
+            {"expected_parent_revision": 1},
+            {"expected_state_head_sha256": "0" * 64},
+            {"permission": "write"}, {"expires_at": 0},
+        )
+        for changes in bad_values:
+            provider = AlteredHistoricalRead()
+            provider.changes = changes
+            with self.subTest(changes=changes), self.assertRaises(AuthorityError):
+                AuthorityVerifier(provider, self.store).commit_transition(
+                    receipt, target, idempotency_key="history-case", event_type="reviewed", payload={"v": 1})
+            self.assertEqual(first.event.event_sha256, BundleStore(self.store.path).read_head(target.workflow_stream).digest)
+        advanced_target = replace(target, expected_parent_revision=1,
+                                  expected_state_head_sha256=first.head.digest)
+        advanced_receipt = self._receipt(advanced_target, "historical-advance-write")
+        second = self._commit(advanced_receipt, advanced_target, idempotency_key="history-advance",
+                              event_type="reviewed", payload={"v": 2})
+        unchanged = self._commit(receipt, target, idempotency_key="history-case",
+                                 event_type="reviewed", payload={"v": 1})
+        self.assertTrue(unchanged.replayed)
+        self.assertEqual(first.event.event_sha256, unchanged.event.event_sha256)
+        self.assertEqual(second.head, BundleStore(self.store.path).read_head(target.workflow_stream))
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+        wrong_target = replace(target, report_set_sha256="f" * 64)
+        with self.assertRaises(AuthorityError):
+            AuthorityVerifier(self.host, self.store).commit_transition(
+                receipt, wrong_target, idempotency_key="history-case",
+                event_type="reviewed", payload={"v": 1})
+
+        for column, value in (("target_json", json.dumps({"changed": True})),
+                              ("receipt_json", json.dumps({"changed": True}))):
+            key = "history-stored-" + column
+            local_store = BundleStore(Path(self._temporary.name) / (key + ".sqlite"))
+            local_host = type(self.host)()
+            local_authority = AuthorityVerifier(local_host, local_store)
+            original_store, original_authority, original_host = self.store, self.authority, self.host
+            self.store, self.authority, self.host = local_store, local_authority, local_host
+            try:
+                local_target = self._target("task_review")
+                local_receipt = self._receipt(local_target, key + "-write")
+                self._commit(local_receipt, local_target, idempotency_key=key,
+                             event_type="reviewed", payload={"v": 1})
+                db = sqlite3.connect(local_store.path)
+                try:
+                    db.execute(f"UPDATE bundle_authority_transitions SET {column}=? WHERE idempotency_key=?",
+                               (value, key))
+                    db.commit()
+                finally:
+                    db.close()
+                with self.assertRaises(AuthorityError):
+                    local_authority.commit_transition(local_receipt, local_target, idempotency_key=key,
+                                                      event_type="reviewed", payload={"v": 1})
+            finally:
+                self.store, self.authority, self.host = original_store, original_authority, original_host
+        # The fixture's current READ identity is independent from the original WRITE receipt.
+        self.host.mode = None
+        replay = self._commit(receipt, target, idempotency_key="history-case",
+                              event_type="reviewed", payload={"v": 1})
+        self.assertTrue(replay.replayed)
+        self.assertEqual(first.event.stream, replay.event.stream)
+        self.assertEqual(first.event.revision, replay.event.revision)
+        self.assertEqual(first.event.event_type, replay.event.event_type)
+        self.assertEqual(dict(first.event.payload), dict(replay.event.payload))
+        self.assertEqual(first.event.event_sha256, replay.event.event_sha256)
+
+    def test_a6_current_admission_field_and_expiry_boundaries_are_independent(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+        target = self._target("task_review")
+        receipt = self._receipt(target, "admission-shape")
+        class AlteredAdmission(type(self.host)):
+            changes = {}
+            def admit_current(inner, receipt, expected, *, permission, operation_id):
+                admission = super(AlteredAdmission, inner).admit_current(
+                    receipt, expected, permission=permission, operation_id=operation_id)
+                return dc_replace(admission, **inner.changes)
+        valid_admission = type(self.host)().admit_current(
+            receipt, target.to_claim(), permission="write", operation_id="shape")
+        shape_failures = (
+            {"principal_id": " "}, {"issuer": " "}, {"receipt_id": " "},
+            {"delegation_id": " "}, {"action": " "}, {"permission": " "},
+            {"operation_id": " "}, {"lease_id": " "}, {"scope": ()},
+            {"scope": (" ",)}, {"delegation_version": 0},
+            {"delegation_version": True}, {"expected_parent_revision": -1},
+            {"expected_parent_revision": True}, {"policy_sha256": "bad"},
+            {"exact_target_sha256": "bad"}, {"expected_state_head_sha256": "bad"},
+            {"lease_guarantee": None}, {"delegation_status": None}, {"expires_at": True},
+        )
+        for bad_shape in shape_failures:
+            with self.subTest(bad_shape=bad_shape), self.assertRaises(AuthorityError):
+                dc_replace(valid_admission, **bad_shape)
+        accepted = dc_replace(valid_admission, delegation_version=1, expected_parent_revision=0)
+        self.assertEqual((1, 0), (accepted.delegation_version, accepted.expected_parent_revision))
+        changes = (
+            {"principal_id": "host:other"}, {"issuer": "other-issuer"},
+            {"receipt_id": "other-receipt"}, {"action": "other-action"},
+            {"permission": "read"}, {"operation_id": "other-op"},
+            {"delegation_id": "other-delegation"}, {"delegation_version": 8},
+            {"scope": ("other:scope",)}, {"policy_sha256": "0" * 64},
+            {"exact_target_sha256": "0" * 64}, {"expected_parent_revision": 1},
+            {"lease_id": " "},
+            {"expected_state_head_sha256": "0" * 64},
+            {"lease_guarantee": "before_callback_only"}, {"delegation_status": "revoked"},
+        )
+        for index, changed in enumerate(changes):
+            provider = AlteredAdmission()
+            provider.changes = changed
+            key = "admission-deny-" + str(index)
+            local_store = BundleStore(Path(self._temporary.name) / (key + ".sqlite"))
+            candidate = self._receipt(target, key)
+            from ub_execute.context_bundle.authority import authority_operation_sha256
+            candidate["operation_sha256"] = authority_operation_sha256(target, "reviewed", {"ok": True})
+            with self.subTest(changed=changed), self.assertRaises(AuthorityError):
+                AuthorityVerifier(provider, local_store).commit_transition(
+                    candidate, target, idempotency_key=key, event_type="reviewed", payload={"ok": True})
+            self.assertIsNone(BundleStore(local_store.path).authority_grant(key))
+        from unittest.mock import patch
+        for expiry, denied in ((1000.0, True), (1001.0, False)):
+            provider = AlteredAdmission()
+            provider.changes = {"expires_at": expiry}
+            key = "expiry-" + str(int(expiry))
+            local_store = BundleStore(Path(self._temporary.name) / (key + ".sqlite"))
+            candidate = self._receipt(target, key)
+            from ub_execute.context_bundle.authority import authority_operation_sha256
+            candidate["operation_sha256"] = authority_operation_sha256(target, "reviewed", {"ok": True})
+            with patch("ub_execute.context_bundle.authority.time.time", return_value=1000.0):
+                try:
+                    result = AuthorityVerifier(provider, local_store).commit_transition(
+                        candidate, target, idempotency_key=key,
+                        event_type="reviewed", payload={"ok": True})
+                except AuthorityError:
+                    self.assertTrue(denied)
+                else:
+                    self.assertFalse(denied)
+                    self.assertEqual(1, result.head.revision)
+
+    def test_a7_classification_index_rejects_wrong_event_and_payload(self):
+        from ub_execute.context_bundle.identity import sha256_json
+        for index, fault in enumerate(("wrong_type", "nonmapping_payload", "mismatched_claim")):
+            self.store = BundleStore(Path(self._temporary.name) / ("a7-" + str(index) + ".sqlite"))
+            self.authority = AuthorityVerifier(self.host, self.store)
+            target, _receipt, _payload = self._classification_case()
+            db = sqlite3.connect(self.store.path)
+            try:
+                db.execute("DROP TRIGGER bundle_events_no_update")
+                row = db.execute(
+                    "SELECT revision,event_type,payload,parent_sha256 FROM bundle_events WHERE stream=?",
+                    (target.workflow_stream,),
+                ).fetchone()
+                event_type, payload = row[1], json.loads(row[2])
+                if fault == "wrong_type":
+                    event_type = "other_event"
+                elif fault == "nonmapping_payload":
+                    payload = ["not", "a", "mapping"]
+                else:
+                    payload["policy_sha256"] = "0" * 64
+                event_sha = sha256_json({
+                    "identity_version": "bundle-event-v1", "stream": target.workflow_stream,
+                    "revision": row[0], "event_type": event_type, "payload": payload,
+                    "parent_sha256": row[3],
+                })
+                db.execute("UPDATE bundle_events SET event_type=?,payload=?,event_sha256=? WHERE stream=? AND revision=?",
+                           (event_type, json.dumps(payload), event_sha, target.workflow_stream, row[0]))
+                db.execute("UPDATE bundle_heads SET digest=? WHERE stream=?", (event_sha, target.workflow_stream))
+                db.execute("UPDATE bundle_authority_transitions SET event_sha256=? WHERE idempotency_key=?",
+                           (event_sha, "classification-case"))
+                db.commit()
+            finally:
+                db.close()
+            reopened = BundleStore(self.store.path)
+            index = AuthorityVerifier(self.host, reopened).load_verified_authority_index(
+                policy_sha256=target.policy_sha256)
+            self.assertNotIn("REQ-CASE", dict(index.proofs), fault)
+
+    # Insert S1-S2 in BundleStoreTests.
+    def test_s1_public_artifact_reference_reports_exact_bytes(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        with tempfile.TemporaryDirectory() as directory:
+            self.store = BundleStore(Path(directory) / "s1.sqlite")
+            digest = self.store.put_artifact(b"payload", "application/octet-stream")
+            ref = self.store.artifact_reference(digest)
+            self.assertEqual((digest, "application/octet-stream", 7),
+                             (ref.digest, ref.media_type, ref.byte_length))
+            reopened = BundleStore(self.store.path).artifact_reference(digest)
+            self.assertEqual(ref, reopened)
+            with self.assertRaises((DigestMismatchError, ValidationError)):
+                self.store.artifact_reference("0" * 64)
+
+    def test_s2_public_authority_grant_distinguishes_write_and_exact_read_replay(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+        with tempfile.TemporaryDirectory() as directory:
+            self.store = BundleStore(Path(directory) / "s2.sqlite")
+            self._s2_grant_cases(ConcurrentWriteError)
+
+    def _s2_grant_cases(self, ConcurrentWriteError):
+        admission = {"principal_id": "principal-A", "issuer": "issuer-A", "request_digest": "a" * 64}
+        calls = []
+        def fresh(permission):
+            calls.append(permission)
+            return dict(admission)
+        first = self.store.resolve_authority_grant("grant-key", "receipt-A", fresh_admission=fresh)
+        self.assertEqual(("write", False), (first["permission"], first["replayed"]))
+        replay = self.store.resolve_authority_grant("grant-key", "receipt-A", fresh_admission=fresh)
+        self.assertEqual(("read", True), (replay["permission"], replay["replayed"]))
+        self.assertEqual(first["request_digest"], replay["request_digest"])
+        self.assertEqual(["write", "read"], calls)
+        with self.assertRaises(ConcurrentWriteError):
+            self.store.resolve_authority_grant("grant-key", "receipt-B", fresh_admission=fresh)
+        for field, value in (("principal_id", "principal-B"), ("issuer", "issuer-B"),
+                             ("request_digest", "b" * 64)):
+            changed = dict(admission)
+            changed[field] = value
+            with self.subTest(field=field), self.assertRaises(ConcurrentWriteError):
+                self.store.resolve_authority_grant(
+                    "grant-key", "receipt-A", fresh_admission=lambda _permission, changed=changed: changed)
+        self.store.revoke_authority_receipt("receipt-A")
+        with self.assertRaises(ConcurrentWriteError):
+            self.store.resolve_authority_grant("new-key", "receipt-A", fresh_admission=fresh)
+
+    # Insert S3-S8 into ApprovedRepairContractTests.
+    def _draft_capture_rows(self, key, expected_parent=None):
+        """Create a valid observed capture using public store calls."""
+        from ub_execute.context_bundle.identity import sha256_bytes
+        before = self.store.put_artifact(b"before")
+        packet = self.store.put_artifact(b"packet")
+        after = self.store.put_artifact(b"after")
+        self.store.begin_capture(key, {"request": key}, before, packet, expected_parent,
+                                 "lease:" + key, {"principal_id": "fixture", "issuer": "test"})
+        self.store.set_capture_state(key, "callback_running", None, {})
+        outcome = {"category": "completed", "workspace_artifact_sha256": after}
+        self.store.set_capture_state(key, "outcome_observed", after, outcome)
+        return before, packet, after, outcome
+
+    def test_s3_cleanup_requires_one_published_pending_row_and_event(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        for corrupt in ("missing", "state", "event"):
+            store = BundleStore(Path(self._temporary.name) / ("s3-" + corrupt + ".sqlite"))
+            self.store = store
+            before, packet, after, outcome = self._draft_capture_rows("cleanup-" + corrupt)
+            store.commit_capture("cleanup-" + corrupt, after, outcome)
+            store.release_capture_lease("cleanup-" + corrupt)
+            if corrupt != "missing":
+                db = sqlite3.connect(store.path)
+                try:
+                    if corrupt == "state":
+                        db.execute("UPDATE bundle_capture_operations SET state='incomplete' WHERE idempotency_key=?",
+                                   ("cleanup-" + corrupt,))
+                    else:
+                        db.execute("UPDATE bundle_capture_operations SET committed_event_sha256=NULL WHERE idempotency_key=?",
+                                   ("cleanup-" + corrupt,))
+                    db.commit()
+                finally:
+                    db.close()
+            key = "missing-row"
+            if corrupt == "missing":
+                with self.assertRaises(ConcurrentWriteError):
+                    store.finish_capture_cleanup(key)
+            else:
+                with self.assertRaises(ConcurrentWriteError):
+                    store.finish_capture_cleanup("cleanup-" + corrupt)
+                self.assertEqual(1, len(BundleStore(store.path).events("workspace")))
+
+        ok = BundleStore(Path(self._temporary.name) / "s3-ok.sqlite")
+        self.store = ok
+        _before, _packet, after, outcome = self._draft_capture_rows("cleanup-ok")
+        ok.commit_capture("cleanup-ok", after, outcome)
+        ok.release_capture_lease("cleanup-ok")
+        ok.finish_capture_cleanup("cleanup-ok")
+        self.assertEqual("committed", BundleStore(ok.path).capture_operation("cleanup-ok").state.value)
+
+    def test_s4_capture_publication_checks_each_observed_input_and_revision(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        for corrupt in ("missing", "state", "outcome", "after", "lease", "parent", "success"):
+            store = BundleStore(Path(self._temporary.name) / ("s4-" + corrupt + ".sqlite"))
+            self.store = store
+            if corrupt == "parent":
+                store.append_event("workspace", 0, "seed", {"v": 1})
+            key = "publish-" + corrupt
+            if corrupt == "missing":
+                with self.assertRaises(ConcurrentWriteError):
+                    store.commit_capture(key, "a" * 64, {"category": "completed", "workspace_artifact_sha256": "a" * 64})
+                self.assertEqual([], store.events("workspace"))
+                continue
+            before, packet, after, outcome = self._draft_capture_rows(
+                key, store.read_head("workspace").digest if corrupt == "parent" else None)
+            if corrupt == "state":
+                db = sqlite3.connect(store.path)
+                try:
+                    db.execute("UPDATE bundle_capture_operations SET state='incomplete' WHERE idempotency_key=?", (key,))
+                    db.commit()
+                finally:
+                    db.close()
+                with self.assertRaises(ConcurrentWriteError):
+                    store.commit_capture(key, after, outcome)
+            elif corrupt == "outcome":
+                with self.assertRaises(ConcurrentWriteError):
+                    store.commit_capture(key, after, {**outcome, "workspace_artifact_sha256": "0" * 64})
+            elif corrupt == "after":
+                with self.assertRaises(ConcurrentWriteError):
+                    store.commit_capture(key, "0" * 64, outcome)
+            elif corrupt == "lease":
+                store.release_capture_lease(key)
+                with self.assertRaises(ConcurrentWriteError):
+                    store.commit_capture(key, after, outcome)
+            elif corrupt == "parent":
+                store.append_event("workspace", 1, "concurrent", {"v": 2})
+                with self.assertRaises(ConcurrentWriteError):
+                    store.commit_capture(key, after, outcome)
+            else:
+                store.commit_capture(key, after, outcome)
+                head = BundleStore(store.path).read_head("workspace")
+                self.assertEqual(2, head.revision)
+                self.assertEqual(2, len(store.events("workspace")))
+            if corrupt != "success":
+                self.assertEqual(1 if corrupt == "parent" else 0, len(store.events("workspace")))
+
+    def test_s6_completed_transition_checks_each_event_field_and_current_read(self):
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+        from unittest.mock import patch
+        original_temp = self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(original_temp.cleanup)
+        for corrupt in ("missing", "event_sha256", "event_type", "payload"):
+            store = BundleStore(Path(original_temp.name) / ("s6-" + corrupt + ".sqlite"))
+            target = self._target("task_review")
+            receipt = self._receipt(target, "s6-write-" + corrupt)
+            authority = AuthorityVerifier(self.host, store)
+            from ub_execute.context_bundle.authority import authority_operation_sha256
+            event_type, payload = "reviewed", {"ok": True}
+            receipt["operation_sha256"] = authority_operation_sha256(target, event_type, payload)
+            first = authority.commit_transition(receipt, target, idempotency_key="s6-" + corrupt,
+                                                event_type=event_type, payload=payload)
+            db = sqlite3.connect(store.path)
+            try:
+                db.execute("DROP TRIGGER bundle_events_no_update")
+                if corrupt == "missing":
+                    db.execute("DROP TRIGGER bundle_events_no_delete")
+                    db.execute("DELETE FROM bundle_events WHERE stream=? AND revision=?",
+                               (target.workflow_stream, first.event.revision))
+                elif corrupt == "event_sha256":
+                    db.execute("UPDATE bundle_events SET event_sha256=? WHERE stream=? AND revision=?",
+                               ("0" * 64, target.workflow_stream, first.event.revision))
+                elif corrupt == "event_type":
+                    db.execute("UPDATE bundle_events SET event_type=? WHERE stream=? AND revision=?",
+                               ("other", target.workflow_stream, first.event.revision))
+                else:
+                    db.execute("UPDATE bundle_events SET payload=? WHERE stream=? AND revision=?",
+                               (json.dumps({"ok": False}), target.workflow_stream, first.event.revision))
+                db.commit()
+            finally:
+                db.close()
+            with self.assertRaises(AuthorityError):
+                authority.commit_transition(receipt, target, idempotency_key="s6-" + corrupt,
+                                            event_type=event_type, payload=payload)
+
+        # A distinct current READ receipt must remain live for an exact replay.
+        store = BundleStore(Path(original_temp.name) / "s6-read.sqlite")
+        target = self._target("task_review")
+        receipt = self._receipt(target, "s6-read-write")
+        authority = AuthorityVerifier(self.host, store)
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        receipt["operation_sha256"] = authority_operation_sha256(target, "reviewed", {"ok": True})
+        authority.commit_transition(receipt, target, idempotency_key="s6-read", event_type="reviewed", payload={"ok": True})
+        self.host.mode = None
+        authority.commit_transition(receipt, target, idempotency_key="s6-read", event_type="reviewed", payload={"ok": True})
+        read_id = self.host.admissions[-1].receipt_id
+        class BlankReadReceipt(type(self.host)):
+            def admit_historical_read(inner, expected, *, operation_id, historical_result):
+                admission = super(BlankReadReceipt, inner).admit_historical_read(
+                    expected, operation_id=operation_id, historical_result=historical_result)
+                object.__setattr__(admission, "receipt_id", " ")
+                return admission
+        with self.assertRaises(AuthorityError):
+            AuthorityVerifier(BlankReadReceipt(), store).commit_transition(
+                receipt, target, idempotency_key="s6-read", event_type="reviewed", payload={"ok": True})
+        authority.revoke(read_id)
+        before = BundleStore(store.path).read_head(target.workflow_stream)
+        with self.assertRaises(AuthorityError):
+            authority.commit_transition(receipt, target, idempotency_key="s6-read", event_type="reviewed", payload={"ok": True})
+        self.assertEqual(before, BundleStore(store.path).read_head(target.workflow_stream))
+
+    def test_s7_public_capture_state_and_patch_fields_are_exact(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        valid = "a" * 64
+        accepted = (
+            ("callback_running", None, {}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid}),
+            ("incomplete", valid, {"category": "callback_error", "workspace_artifact_sha256": valid}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid,
+                                          "patch_sha256": valid, "patch_artifact_sha256": valid}),
+        )
+        for i, (state, after, outcome) in enumerate(accepted):
+            store = BundleStore(Path(self._temporary.name) / ("s7-ok-" + str(i) + ".sqlite"))
+            self.store = store
+            before = store.put_artifact(b"before")
+            packet = store.put_artifact(b"packet")
+            store.begin_capture("s7", {}, before, packet, None, "lease", {})
+            if state != "callback_running":
+                store.set_capture_state("s7", "callback_running", None, {})
+            store.set_capture_state("s7", state, after, outcome)
+            self.assertEqual(state, store.capture_operation("s7").state.value)
+        for i, (state, after, outcome) in enumerate((
+            ("callback_running", valid, {}),
+            ("callback_running", None, {"category": "completed", "workspace_artifact_sha256": valid}),
+            ("outcome_observed", "bad", {"category": "completed", "workspace_artifact_sha256": valid}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid, "patch_artifact_sha256": valid}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid,
+                                          "patch_sha256": valid, "patch_artifact_sha256": "b" * 64}),
+            (1, valid, {"category": "completed", "workspace_artifact_sha256": valid}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid, "extra": 1}),
+            ("outcome_observed", valid, {"category": "wrong", "workspace_artifact_sha256": valid}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": "b" * 64}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid, "callback_return": 1}),
+            ("outcome_observed", valid, {"category": "completed", "workspace_artifact_sha256": valid,
+                                          "patch_sha256": "bad", "patch_artifact_sha256": "bad"}),
+        )):
+            with self.subTest(i=i), self.assertRaises(ValidationError):
+                self.store.set_capture_state("absent", state, after, outcome)
+
+        for bad_key in (None, " "):
+            with self.subTest(bad_key=bad_key), self.assertRaises(ValidationError):
+                self.store.set_capture_state(bad_key, "callback_running", None, {})
+
+    def test_s8_capture_digest_boundary_rejects_length_case_and_alphabet_independently(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        valid = "a" * 64
+        invalid = ("a" * 63, "a" * 65, "A" * 64, "g" + "a" * 63)
+        for value in (valid, *invalid):
+            store = BundleStore(Path(self._temporary.name) / ("s8-" + str(len(value)) + value[:1] + ".sqlite"))
+            before = store.put_artifact(b"before")
+            packet = store.put_artifact(b"packet")
+            store.begin_capture("digest", {}, before, packet, None, "lease", {})
+            store.set_capture_state("digest", "callback_running", None, {})
+            outcome = {"category": "completed", "workspace_artifact_sha256": value}
+            if value == valid:
+                after = store.put_artifact(b"after")
+                outcome["workspace_artifact_sha256"] = after
+                store.set_capture_state("digest", "outcome_observed", after, outcome)
+            else:
+                with self.assertRaises(ValidationError):
+                    store.set_capture_state("digest", "outcome_observed", value, outcome)
+
+    # Insert S9 into AtomicAuthorityTransitionTests.
+    def test_s9_context_write_rolls_back_for_independent_artifact_and_record_faults(self):
+        from ub_execute.context_bundle.authority import StateWrite
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.identity import RecordRef
+        target = self._target("task_review")
+        payload = {"ok": True}
+        faults = ("media_type", "byte_length", "record_id", "record_revision", "record_digest")
+        for i, fault in enumerate(faults):
+            # Each subcase receives an independent stream and idempotency key.
+            key = "s9-" + str(i)
+            valid = self._state_write(key, {"v": i})
+            ref = valid.artifact_ref
+            record_ref = valid.record_ref
+            if fault == "media_type":
+                bad_artifact = ArtifactReference(ref.digest, "text/plain", ref.byte_length)
+                bad_record = record_ref
+            elif fault == "byte_length":
+                bad_artifact = ArtifactReference(ref.digest, ref.media_type, ref.byte_length + 1)
+                bad_record = record_ref
+            else:
+                bad_artifact = ref
+                if fault == "record_id":
+                    bad_record = RecordRef("other", record_ref.revision, record_ref.kind,
+                                           record_ref.schema_version, record_ref.content_sha256)
+                elif fault == "record_revision":
+                    bad_record = RecordRef(record_ref.id, record_ref.revision + 1, record_ref.kind,
+                                           record_ref.schema_version, record_ref.content_sha256)
+                else:
+                    bad_record = RecordRef(record_ref.id, record_ref.revision, record_ref.kind,
+                                           record_ref.schema_version, "0" * 64)
+            write = StateWrite(valid.namespace, key, bad_record, bad_artifact)
+            receipt = self._receipt(target, "receipt-" + key)
+            with self.subTest(fault=fault), self.assertRaises(AuthorityError):
+                self._commit(receipt, target, idempotency_key=key, event_type="reviewed",
+                             payload=payload, state_writes=(write,))
+            reopened = BundleStore(self.store.path)
+            self.assertIsNone(reopened.authority_grant(key))
+            self.assertIsNone(reopened.read_head(target.workflow_stream))
+            self.assertIsNone(reopened.read_context_state(valid.namespace, key))
+
+
+# A mixin would copy inherited test methods into discovery. Bind only these new methods.
+# These target classes already define setUp and fixture builders in the frozen test files.
+def bind_test_fragment(authority_module, core_module):
+    authority_targets = {
+        "test_a1_public_authority_value_shapes_reject_each_missing_field": authority_module.BundleAuthorityTests,
+        **{name: authority_module.AtomicAuthorityTransitionTests for name in (
+            "test_a2_classification_index_rechecks_target_grant_and_event_bindings",
+            "test_a3_operation_identity_and_state_write_sequence_are_exact",
+            "test_a4_authority_target_checks_each_scalar_reference_and_bound",
+            "test_a5_historical_read_uses_independent_current_identity_and_parent",
+            "test_a6_current_admission_field_and_expiry_boundaries_are_independent",
+            "test_a7_classification_index_rejects_wrong_event_and_payload",
+            "test_s6_completed_transition_checks_each_event_field_and_current_read",
+            "test_s9_context_write_rolls_back_for_independent_artifact_and_record_faults",
+        )},
+    }
+    core_targets = {
+        "test_s1_public_artifact_reference_reports_exact_bytes": core_module.BundleStoreTests,
+        "test_s2_public_authority_grant_distinguishes_write_and_exact_read_replay": core_module.BundleStoreTests,
+        **{name: core_module.ApprovedRepairContractTests for name in (
+            "test_s3_cleanup_requires_one_published_pending_row_and_event",
+            "test_s4_capture_publication_checks_each_observed_input_and_revision",
+            "test_s7_public_capture_state_and_patch_fields_are_exact",
+            "test_s8_capture_digest_boundary_rejects_length_case_and_alphabet_independently",
+        )},
+    }
+    for name, target in {**authority_targets, **core_targets}.items():
+        setattr(target, name, getattr(_AuthorityStorageDraftMethods, name))
+    # Bind shared fixture builders only where the target class lacks them.
+    for name in ("_classification_case", "_draft_capture_rows"):
+        setattr(authority_module.AtomicAuthorityTransitionTests if name == "_classification_case"
+                else core_module.ApprovedRepairContractTests,
+                name, getattr(_AuthorityStorageDraftMethods, name))
+
+
+import sys as _sys
+import test_bundle_core as _core_test_module
+
+bind_test_fragment(_sys.modules[__name__], _core_test_module)

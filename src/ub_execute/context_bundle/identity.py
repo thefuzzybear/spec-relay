@@ -15,6 +15,7 @@ from .errors import ValidationError
 IDENTITY_VERSION = 2
 SERIALIZATION_PROFILE = "spec-relay-jcs-v1"
 MAX_JSON_BYTES = 1_048_576
+MAX_CAPTURE_JSON_BYTES = 10 * 1024 * 1024
 MAX_JSON_DEPTH = 64
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _ENVELOPE_ONLY_FIELDS = frozenset({
@@ -109,24 +110,32 @@ class GraphEdge:
 
 def canonical_json(value: Any) -> bytes:
     """Serialize the accepted JSON subset with RFC 8785 JCS."""
-    _validate_json(value, set(), 0, [0])
+    return _canonical_json_with_limit(value, MAX_JSON_BYTES)
+
+
+def _canonical_json_with_limit(value, max_bytes):
+    _validate_json(value, set(), 0, [0], max_bytes)
     try:
         import rfc8785
 
         encoded = rfc8785.dumps(_plain_json(value))
     except Exception as exc:
         raise ValidationError("The value cannot be serialized with the JCS profile.") from exc
-    if len(encoded) > MAX_JSON_BYTES:
+    if len(encoded) > max_bytes:
         raise ValidationError("Canonical JSON exceeds the maximum byte size.")
     return encoded
 
 
 def parse_json_strict(data: bytes | str) -> Any:
     """Parse JSON while rejecting duplicate keys and non-I-JSON values."""
-    text = _decode_json_text(data)
+    return _parse_json_strict_with_limit(data, MAX_JSON_BYTES)
+
+
+def _parse_json_strict_with_limit(data, max_bytes):
+    text = _decode_json_text(data, max_bytes)
     try:
         value = json.loads(text, object_pairs_hook=_object_without_duplicate_keys, parse_constant=_reject_constant)
-        _validate_json(value, set(), 0, [0])
+        _validate_json(value, set(), 0, [0], max_bytes)
         return value
     except ValidationError:
         raise
@@ -134,9 +143,9 @@ def parse_json_strict(data: bytes | str) -> Any:
         raise ValidationError("JSON input is malformed or outside the accepted JSON subset.") from exc
 
 
-def _decode_json_text(data):
+def _decode_json_text(data, max_bytes=MAX_JSON_BYTES):
     if isinstance(data, bytes):
-        if len(data) > MAX_JSON_BYTES:
+        if len(data) > max_bytes:
             raise ValidationError("JSON input exceeds the maximum byte size.")
         try:
             return data.decode("utf-8", "strict")
@@ -147,7 +156,7 @@ def _decode_json_text(data):
             encoded = data.encode("utf-8", "strict")
         except UnicodeEncodeError as exc:
             raise ValidationError("JSON input contains malformed Unicode.") from exc
-        if len(encoded) > MAX_JSON_BYTES:
+        if len(encoded) > max_bytes:
             raise ValidationError("JSON input exceeds the maximum byte size.")
         return data
     raise ValidationError("JSON input must be UTF-8 bytes or text.")
@@ -352,21 +361,21 @@ def _reject_constant(value):
     raise ValidationError(f"JSON input contains unsupported numeric constant {value}.")
 
 
-def _validate_json(value, seen, depth, budget):
+def _validate_json(value, seen, depth, budget, max_bytes=MAX_JSON_BYTES):
     if depth > MAX_JSON_DEPTH:
         raise ValidationError("JSON input exceeds the maximum nesting depth.")
-    if _validate_json_scalar(value, budget):
+    if _validate_json_scalar(value, budget, max_bytes):
         return
     if isinstance(value, Mapping):
-        _validate_json_object(value, seen, depth, budget)
+        _validate_json_object(value, seen, depth, budget, max_bytes)
         return
     if isinstance(value, (list, tuple)):
-        _validate_json_array(value, seen, depth, budget)
+        _validate_json_array(value, seen, depth, budget, max_bytes)
         return
     raise ValidationError("Values must be JSON-compatible and use the accepted data model.")
 
 
-def _validate_json_scalar(value, budget):
+def _validate_json_scalar(value, budget, max_bytes):
     if value is None or isinstance(value, bool):
         return True
     if isinstance(value, str):
@@ -374,51 +383,51 @@ def _validate_json_scalar(value, budget):
             size = len(value.encode("utf-8", "strict"))
         except UnicodeEncodeError as exc:
             raise ValidationError("JSON strings must contain Unicode scalar values.") from exc
-        _add_size(budget, size + 2)
+        _add_size(budget, size + 2, max_bytes)
         return True
     if isinstance(value, int):
         if abs(value) > MAX_SAFE_INTEGER:
             raise ValidationError("JSON integers must fit the interoperable safe-integer range.")
-        _add_size(budget, 16)
+        _add_size(budget, 16, max_bytes)
         return True
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValidationError("JSON numbers must be finite.")
-        _add_size(budget, 32)
+        _add_size(budget, 32, max_bytes)
         return True
     return False
 
 
-def _validate_json_object(value, seen, depth, budget):
-    _enter_container(value, seen, budget)
+def _validate_json_object(value, seen, depth, budget, max_bytes):
+    _enter_container(value, seen, budget, max_bytes)
     try:
         for key, child in value.items():
             if not isinstance(key, str):
                 raise ValidationError("JSON object keys must be strings.")
-            _validate_json(key, seen, depth + 1, budget)
-            _add_size(budget, 2)
-            _validate_json(child, seen, depth + 1, budget)
+            _validate_json(key, seen, depth + 1, budget, max_bytes)
+            _add_size(budget, 2, max_bytes)
+            _validate_json(child, seen, depth + 1, budget, max_bytes)
     finally:
         seen.remove(id(value))
 
 
-def _validate_json_array(value, seen, depth, budget):
-    _enter_container(value, seen, budget)
+def _validate_json_array(value, seen, depth, budget, max_bytes):
+    _enter_container(value, seen, budget, max_bytes)
     try:
         for child in value:
-            _validate_json(child, seen, depth + 1, budget)
+            _validate_json(child, seen, depth + 1, budget, max_bytes)
     finally:
         seen.remove(id(value))
 
 
-def _enter_container(value, seen, budget):
-    _add_size(budget, 2)
+def _enter_container(value, seen, budget, max_bytes):
+    _add_size(budget, 2, max_bytes)
     _guard_cycle(value, seen)
 
 
-def _add_size(budget, size):
+def _add_size(budget, size, max_bytes=MAX_JSON_BYTES):
     budget[0] += size
-    if budget[0] > MAX_JSON_BYTES:
+    if budget[0] > max_bytes:
         raise ValidationError("JSON input exceeds the maximum byte size.")
 
 

@@ -96,6 +96,9 @@ class BundleIdentityTests(unittest.TestCase):
                 GraphEdge(*values)
         with self.assertRaises(ValidationError):
             graph_binding_sha256("not-records", ())
+        for invalid_records, invalid_edges in (("", ()), ((), ""), (b"", ())):
+            with self.subTest(records=invalid_records, edges=invalid_edges), self.assertRaises(ValidationError):
+                graph_binding_sha256(invalid_records, invalid_edges)
         with self.assertRaises(ValidationError):
             graph_binding_sha256((source, source), ())
         with self.assertRaises(ValidationError):
@@ -118,7 +121,7 @@ class BundleIdentityTests(unittest.TestCase):
         self.assertEqual(b'{"a":1,"z":2}', canonical_json({"z": 2, "a": 1}))
 
     def test_jcs_size_depth_safe_integer_and_non_json_boundaries(self):
-        from ub_execute.context_bundle.identity import MAX_JSON_DEPTH, MAX_JSON_BYTES, MAX_SAFE_INTEGER
+        from ub_execute.context_bundle.identity import MAX_JSON_DEPTH, MAX_JSON_BYTES, MAX_SAFE_INTEGER, parse_json_strict
 
         self.assertEqual(MAX_SAFE_INTEGER, int(canonical_json(MAX_SAFE_INTEGER)))
         self.assertEqual(-MAX_SAFE_INTEGER, int(canonical_json(-MAX_SAFE_INTEGER)))
@@ -131,8 +134,166 @@ class BundleIdentityTests(unittest.TestCase):
         canonical_json(accepted)
         with self.assertRaises(ValidationError):
             canonical_json([accepted])
+        exact_text = "x" * (MAX_JSON_BYTES - 2)
+        exact_bytes = canonical_json(exact_text)
+        self.assertEqual(MAX_JSON_BYTES, len(exact_bytes))
+        self.assertEqual(exact_text, parse_json_strict(exact_bytes))
+        with self.assertRaises(ValidationError):
+            canonical_json("x" * (MAX_JSON_BYTES - 1))
+        with self.assertRaises(ValidationError):
+            parse_json_strict(b'"' + b"x" * (MAX_JSON_BYTES - 1) + b'"')
         with self.assertRaises(ValidationError):
             canonical_json("x" * MAX_JSON_BYTES)
+
+    def test_record_and_reference_exact_boundary_contract(self):
+        from ub_execute.context_bundle.identity import CanonicalRecord, RecordRef
+
+        valid = CanonicalRecord("REC-1", 1, "requirement", 1, {"title": "valid"})
+        self.assertEqual(valid.reference(), RecordRef.from_value(valid.reference().to_mapping()))
+        for revision in (0, -1, True, 1.0, "1"):
+            with self.subTest(revision=revision), self.assertRaises(ValidationError):
+                CanonicalRecord("REC-1", revision, "requirement", 1, {})
+        for schema_version in (0, -1, True, 1.0, "1"):
+            with self.subTest(schema_version=schema_version), self.assertRaises(ValidationError):
+                CanonicalRecord("REC-1", 1, "requirement", schema_version, {})
+        for record_id, kind in (("", "requirement"), ("REC-1", " ")):
+            with self.subTest(record_id=record_id, kind=kind), self.assertRaises(ValidationError):
+                CanonicalRecord(record_id, 1, kind, 1, {})
+        for digest in ("", "A" * 64, "g" * 64, "a" * 63, "a" * 65):
+            with self.subTest(digest=digest), self.assertRaises(ValidationError):
+                RecordRef("REC-1", 1, "requirement", 1, digest)
+        for revision in (0, True, 1.0, "1"):
+            with self.subTest(reference_revision=revision), self.assertRaises(ValidationError):
+                RecordRef("REC-1", revision, "requirement", 1, valid.content_sha256)
+
+    def test_capture_json_rules_allow_declared_snapshot_budget_without_changing_identity_default(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+        from ub_execute.context_bundle.identity import MAX_JSON_BYTES, MAX_CAPTURE_JSON_BYTES, canonical_json
+
+        self.assertEqual(10 * 1024 * 1024, MAX_CAPTURE_JSON_BYTES)
+        self.assertEqual(1_048_576, MAX_JSON_BYTES)
+        with self.assertRaises(ValidationError):
+            canonical_json("x" * (MAX_JSON_BYTES + 10))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            content_limit = GitWorkingTreeCaptureAdapter.MAX_FILE_CONTENT_BYTES
+            (root / "large.bin").write_bytes(b"x" * content_limit)
+            adapter = GitWorkingTreeCaptureAdapter(root, ("large.bin",), lambda: {"principal_id": "host:test", "issuer": "fixture"})
+            snapshot = adapter.snapshot()
+            self.assertGreater(len(snapshot), MAX_JSON_BYTES)
+            self.assertLessEqual(len(snapshot), GitWorkingTreeCaptureAdapter.MAX_SNAPSHOT_BYTES)
+            manifest = json.loads(snapshot)
+            self.assertEqual(content_limit, len(base64.b64decode(manifest["files"][0]["content_base64"])))
+            self.assertIsNone(adapter.patch_bytes(snapshot, snapshot))
+            self.assertEqual("git-working-tree-snapshot-v2", manifest["snapshot_version"])
+            self.assertEqual(MAX_CAPTURE_JSON_BYTES, manifest["snapshot_rules"]["max_snapshot_bytes"])
+            self.assertEqual(content_limit, manifest["snapshot_rules"]["max_file_content_bytes"])
+            (root / "second.bin").write_bytes(b"y" * (content_limit // 2))
+            (root / "large.bin").write_bytes(b"x" * (content_limit // 2))
+            aggregate_adapter = GitWorkingTreeCaptureAdapter(
+                root, ("large.bin", "second.bin"), lambda: {"principal_id": "host:test", "issuer": "fixture"},
+            )
+            aggregate = aggregate_adapter.snapshot()
+            self.assertGreater(len(aggregate), MAX_JSON_BYTES)
+            (root / "second.bin").write_bytes(b"y" * (content_limit // 2 + 1))
+            with self.assertRaises(ValidationError):
+                aggregate_adapter.snapshot()
+
+            (root / "large.bin").write_bytes(b"x" * (content_limit + 1))
+            with self.assertRaises(ValidationError):
+                adapter.snapshot()
+
+    def test_git_inventory_cardinality_sorting_and_lease_lifecycle(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            base = GitWorkingTreeCaptureAdapter(root, ("z.txt", "a.txt", "m.txt"), lambda: {"principal_id": "host:test", "issuer": "fixture"})
+            self.assertEqual(["a.txt", "m.txt", "z.txt"], json.loads(base.snapshot())["selected_paths"])
+            self.assertEqual(512, len(GitWorkingTreeCaptureAdapter(root, ("x" * 512,), lambda: {}).paths[0]))
+            full_inventory = tuple(f"missing/{index:03}" for index in range(512))
+            full = GitWorkingTreeCaptureAdapter(root, full_inventory, lambda: {})
+            self.assertEqual(512, len(json.loads(full.snapshot())["selected_paths"]))
+            for invalid in (None, 0, "x", b"x", (), tuple(f"f-{index:03}" for index in range(513)), ("",), (None,)):
+                with self.subTest(inventory=repr(invalid)), self.assertRaises(ValidationError):
+                    GitWorkingTreeCaptureAdapter(root, invalid, lambda: {})
+            two_component_512 = "a" * 250 + "/" + "b" * 261
+            two_component_513 = "a" * 250 + "/" + "b" * 262
+            GitWorkingTreeCaptureAdapter(root, (two_component_512,), lambda: {})
+            with self.assertRaises(ValidationError):
+                GitWorkingTreeCaptureAdapter(root, (two_component_513,), lambda: {})
+            with self.assertRaises(ValidationError):
+                GitWorkingTreeCaptureAdapter(root, ("a.txt",), None)
+            with tempfile.TemporaryDirectory() as non_git:
+                with self.assertRaises(ValidationError):
+                    GitWorkingTreeCaptureAdapter(non_git, ("file",), lambda: {})
+
+            first = GitWorkingTreeCaptureAdapter(root, ("a.txt",), lambda: {})
+            second = GitWorkingTreeCaptureAdapter(root, ("a.txt",), lambda: {})
+            for operation in ("", "   "):
+                with self.subTest(operation=operation), self.assertRaises(ConcurrentWriteError):
+                    first.acquire_edit_lease(operation)
+            token = first.acquire_edit_lease("owned-edit")
+            self.assertTrue(first.edit_lease_valid(token))
+            self.assertFalse(first.edit_lease_valid("unknown"))
+            with self.assertRaises(ConcurrentWriteError):
+                second.acquire_edit_lease("rival-edit")
+            self.assertTrue(first.release_edit_lease(token))
+            self.assertFalse(first.release_edit_lease(token))
+            self.assertFalse(first.edit_lease_valid(token))
+            self.assertFalse(second.release_edit_lease("unknown"))
+
+    def test_git_snapshot_patch_preserves_binary_and_executable_changes(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            nested = root / "nested"
+            nested.mkdir()
+            binary = nested / "payload.bin"
+            binary.write_bytes(b"before\x00\xff")
+            mode = root / "run.sh"
+            mode.write_bytes(b"#!/bin/sh\necho before\n")
+            before_adapter = GitWorkingTreeCaptureAdapter(root, ("nested/payload.bin", "run.sh", "gone.txt"), lambda: {})
+            before = before_adapter.snapshot()
+            binary.write_bytes(b"after\x00\xfe")
+            mode.chmod(0o755)
+            (root / "gone.txt").write_bytes(b"created")
+            after = before_adapter.snapshot()
+            patch = before_adapter.patch_bytes(before, after)
+            self.assertIsNotNone(patch)
+            self.assertIn(b"diff --git a/nested/payload.bin b/nested/payload.bin", patch)
+            self.assertIn(b"diff --git a/run.sh b/run.sh", patch)
+            self.assertIn(b"100644", patch)
+            self.assertIn(b"100755", patch)
+            self.assertIn(b"GIT binary patch", patch)
+            self.assertIn(b"diff --git a/gone.txt b/gone.txt", patch)
+            self.assertIsNone(before_adapter.patch_bytes(before, before))
+
+    def test_git_capture_fails_closed_without_nofollow_support_and_rejects_directories(self):
+        from unittest.mock import patch
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "folder").mkdir()
+            (Path(outside) / "sentinel.txt").write_bytes(b"outside")
+            adapter = GitWorkingTreeCaptureAdapter(root, ("folder",), lambda: {})
+            with self.assertRaises(ValidationError):
+                adapter.snapshot()
+            parent_link = root / "linked-parent"
+            parent_link.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValidationError):
+                GitWorkingTreeCaptureAdapter(root, ("linked-parent/sentinel.txt",), lambda: {}).snapshot()
+            regular_file_adapter = GitWorkingTreeCaptureAdapter(root, ("missing.txt",), lambda: {})
+            with patch("os.O_NOFOLLOW", None):
+                with self.assertRaises(ValidationError):
+                    regular_file_adapter.snapshot()
 
     def test_frozen_digest_binds_report_approval_policy_and_metadata(self):
         args = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
@@ -160,6 +321,12 @@ class BundleIdentityTests(unittest.TestCase):
             self.assertNotEqual(base, classification_target_sha256_for(target, sources, graph, policy, prior))
         with self.assertRaises(ValidationError):
             classification_target_sha256_for(target, (sources[0], sources[0]), "d" * 64, "e" * 64, "f" * 64)
+        no_prior = classification_target_sha256_for(target, sources, "d" * 64, "e" * 64, None)
+        self.assertNotEqual(no_prior, base)
+        changed_target = RecordRef("AC-1", 2, "acceptance_criterion", 1, "a" * 64)
+        changed_source = (RecordRef("SRC-2", 1, "source", 1, "0" * 64), sources[1])
+        self.assertNotEqual(base, classification_target_sha256_for(changed_target, sources, "d" * 64, "e" * 64, "f" * 64))
+        self.assertNotEqual(base, classification_target_sha256_for(target, changed_source, "d" * 64, "e" * 64, "f" * 64))
 
     def test_classification_target_invalid_contract_matrix(self):
         from ub_execute.context_bundle.identity import RecordRef, classification_target_sha256_for
@@ -169,6 +336,7 @@ class BundleIdentityTests(unittest.TestCase):
         for args in (
             ({}, (source,), "c" * 64, "d" * 64, None),
             (target, "not-a-sequence", "c" * 64, "d" * 64, None),
+            (target, "", "c" * 64, "d" * 64, None),
             (target, ("untyped",), "c" * 64, "d" * 64, None),
             (target, (source,), "bad", "d" * 64, None),
             (target, (source,), "c" * 64, "bad", None),
@@ -1127,6 +1295,8 @@ class ApprovedRepairContractTests(unittest.TestCase):
         self.assertEqual("callback_error", journal.outcome["category"])
         self.assertEqual(journal.after_artifact_sha256, journal.outcome["workspace_artifact_sha256"])
         self.assertNotIn("exception_type", journal.outcome)
+        self.assertNotIn("SECRET_SENTINEL", json.dumps(journal.outcome))
+        self.assertEqual({"category", "workspace_artifact_sha256"}, set(journal.outcome))
         self.assertEqual({"principal_id": "host:fixture", "issuer": "host-test"}, journal.actor)
         self.assertEqual(b"partial", store.read_artifact(journal.after_artifact_sha256))
         restarted = BundleStore(store.path)
@@ -1218,7 +1388,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         calls = []
         result = capture_logical_edit(
             store, adapter, packet={"id": "P-1"},
-            edit=lambda: (calls.append("once"), setattr(adapter, "data", b"after"), {"changed": True})[-1],
+            edit=lambda: (calls.append("once"), setattr(adapter, "data", b"after"), object())[-1],
             idempotency_key="capture-success", expected_parent_sha256=None,
         )
         head = store.read_head("workspace")
@@ -1243,6 +1413,78 @@ class ApprovedRepairContractTests(unittest.TestCase):
         self.assertEqual(result, retry)
         self.assertEqual(["once"], calls)
         self.assertEqual(1, len(store.events("workspace")))
+        second = capture_logical_edit(
+            store, adapter, packet={"id": "P-2"},
+            edit=lambda: (setattr(adapter, "data", b"after-second"), {"ignored": True})[-1],
+            idempotency_key="capture-success-second", expected_parent_sha256=head.digest,
+        )
+        events = store.events("workspace")
+        self.assertEqual([1, 2], [event["revision"] for event in events])
+        self.assertEqual(head.digest, events[1]["parent_sha256"])
+        self.assertEqual(second.committed_event_sha256, store.read_head("workspace").digest)
+
+    def test_capture_exceptional_lease_paths_keep_observed_state_and_do_not_republish(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
+
+        class LeaseAdapter(WorkspaceCaptureAdapter):
+            data = b"before"
+            release_calls = 0
+            release_throws = True
+            validation_throws = False
+            def admitted_actor(self): return {"principal_id": "host:lease", "issuer": "fixture"}
+            def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id): return "lease:" + operation_id
+            def edit_lease_valid(self, lease_id):
+                if self.validation_throws:
+                    raise OSError("host lease provider failed")
+                return True
+            def release_edit_lease(self, lease_id):
+                self.release_calls += 1
+                if self.release_throws:
+                    raise OSError("sensitive host error text")
+                return True
+
+        store = BundleStore(Path(tempfile.mkdtemp()) / "capture-exceptional-lease.sqlite3")
+        adapter = LeaseAdapter()
+        committed = capture_logical_edit(
+            store, adapter, packet={"id": "packet"},
+            edit=lambda: setattr(adapter, "data", b"committed bytes"),
+            idempotency_key="capture-release-exception", expected_parent_sha256=None,
+        )
+        self.assertEqual(CaptureState.CLEANUP_PENDING, committed.state)
+        saved_head = store.read_head("workspace")
+        self.assertEqual(1, len(store.events("workspace")))
+        self.assertNotIn("sensitive host error text", json.dumps(committed.outcome))
+        retry = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-release-exception")
+        self.assertEqual("cleanup_pending", retry.status)
+        self.assertEqual(saved_head, store.read_head("workspace"))
+        self.assertEqual(1, len(store.events("workspace")))
+        adapter.release_throws = False
+        retry = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-release-exception")
+        self.assertEqual("committed", retry.status)
+        self.assertEqual(saved_head, store.read_head("workspace"))
+        self.assertEqual(1, len(store.events("workspace")))
+
+        adapter.validation_throws = True
+        with self.assertRaises(ConcurrentWriteError):
+            capture_logical_edit(
+                store, adapter, packet={"id": "packet-2"},
+                edit=lambda: setattr(adapter, "data", b"lease provider lost"),
+                idempotency_key="capture-validation-exception", expected_parent_sha256=saved_head.digest,
+            )
+        incomplete = store.capture_operation("capture-validation-exception")
+        self.assertEqual(CaptureState.INCOMPLETE, incomplete.state)
+        self.assertEqual("lease_lost", incomplete.outcome["category"])
+        self.assertEqual(saved_head, store.read_head("workspace"))
+        adapter.validation_throws = False
+        adapter.release_throws = True
+        blocked = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-validation-exception")
+        self.assertEqual("cleanup_pending", blocked.status)
+        self.assertEqual(CaptureState.INCOMPLETE, store.capture_operation("capture-validation-exception").state)
+        adapter.release_throws = False
+        observed = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-validation-exception")
+        self.assertEqual("observed_gap", observed.status)
+        self.assertEqual(CaptureState.RECONCILED, store.capture_operation("capture-validation-exception").state)
 
     def test_host_lease_release_failure_stays_blocked_and_reconciles_without_republishing(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
@@ -1546,6 +1788,46 @@ class ApprovedRepairContractTests(unittest.TestCase):
         with self.assertRaises(Exception):
             capture_logical_edit(store, NoLeaseAdapter(), packet=b"packet", edit=lambda: None, idempotency_key="no-lease", expected_parent_sha256=None)
 
+        class InvalidAdmissionAdapter(WorkspaceCaptureAdapter):
+            def __init__(self, actor, lease="host-lease"):
+                self.actor, self.lease, self.data = actor, lease, b"before"
+            def admitted_actor(self): return self.actor
+            def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id): return self.lease
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id): return True
+
+        for index, actor in enumerate((
+            {"principal_id": " ", "issuer": "fixture"},
+            {"principal_id": "host:user", "issuer": ""},
+            {"principal_id": "host:user"},
+        )):
+            key = f"bad-actor-{index}"
+            with self.subTest(actor=actor), self.assertRaises(ValidationError):
+                capture_logical_edit(
+                    store, InvalidAdmissionAdapter(actor), packet={"id": "p"}, edit=lambda: self.fail("must not run"),
+                    idempotency_key=key, expected_parent_sha256=None,
+                )
+            self.assertIsNone(store.capture_operation(key))
+        with self.assertRaises(ValidationError):
+            capture_logical_edit(
+                store, InvalidAdmissionAdapter({"principal_id": "host:user", "issuer": "fixture"}),
+                packet=object(), edit=lambda: self.fail("must not run"), idempotency_key="bad-packet",
+                expected_parent_sha256=None,
+            )
+        with self.assertRaises(ValidationError):
+            capture_logical_edit(
+                store, InvalidAdmissionAdapter({"principal_id": "host:user", "issuer": "fixture"}),
+                packet={"id": "p"}, edit=lambda: self.fail("must not run"), idempotency_key="bad-parent",
+                expected_parent_sha256="bad",
+            )
+        with self.assertRaises(ConcurrentWriteError):
+            capture_logical_edit(
+                store, InvalidAdmissionAdapter({"principal_id": "host:user", "issuer": "fixture"}, lease=" "),
+                packet={"id": "p"}, edit=lambda: self.fail("must not run"), idempotency_key="bad-lease",
+                expected_parent_sha256=None,
+            )
+
         class LostLeaseAdapter:
             valid = True
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
@@ -1573,3 +1855,378 @@ class ApprovedRepairContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+"""Private unittest additions for the frozen P0 contracts/compatibility source.
+
+Paste this class into tests/test_bundle_core.py after its existing imports and
+fixture helpers. It uses only public contract APIs and owned temporary stores.
+"""
+
+import hashlib
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from ub_execute.context_bundle.errors import ValidationError
+from ub_execute.context_bundle.storage import BundleStore
+
+
+class ContractsCompatibilitySurvivorDraftTests(unittest.TestCase):
+    def _check_definition(self, **changes):
+        from ub_execute.context_bundle.contracts import CheckDefinition
+
+        values = {
+            "id": "CHECK-1", "revision": 1, "check_type": "unit",
+            "owner": "TASK-1", "requirement_ids": ("REQ-1",),
+            "criterion_ids": ("AC-1",), "profile": "context_acceptance_v1",
+            "applicability": {"equals": {"platform": "web"}},
+        }
+        values.update(changes)
+        return CheckDefinition.create(**values)
+
+    def test_c1_manifest_proof_and_authority_index_public_boundaries(self):
+        from ub_execute.context_bundle.contracts import (
+            ClassificationProof, VerifiedAuthorityIndex,
+        )
+
+        manifest = validate_bundle(_records(), target_inputs={"platform": "web"}).obligations
+        invalid = (
+            {"policy_version": " "},
+            {"digest": "0" * 63},
+            {"owners": {" ": "TASK-1"}},
+            {"applicability": {"SC-1": 1}},
+        )
+        for fields in invalid:
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                replace(manifest, **fields)
+        proof_fields = (
+            ("AC-1", True, "a" * 64, "b" * 64, "c" * 64, "receipt", "stream", "d" * 64),
+            ("AC-1", 1, "A" * 64, "b" * 64, "c" * 64, "receipt", "stream", "d" * 64),
+            ("AC-1", 1, "a" * 64, "b" * 64, "c" * 64, " ", "stream", "d" * 64),
+        )
+        for fields in proof_fields:
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                ClassificationProof(*fields)
+        with self.assertRaises(ValidationError):
+            VerifiedAuthorityIndex()
+
+        records = _records()
+        records[1]["obligation"] = "informative"
+        records[1]["authority"] = {
+            "decision_status": "approved", "independent_intent_review": True,
+        }
+        for untrusted_index in (None, object()):
+            result = validate_bundle(
+                records, target_inputs={"platform": "web"},
+                authority_index=untrusted_index,
+            )
+            self.assertIn("REQ-1", result.obligations.required_ids)
+
+    def test_c2_public_canonical_edge_sequence_boundaries(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        task = CanonicalRecord("TASK-1", 1, "task", 1, {"depends_on": []})
+        valid = validate_graph_bundle((task,), (), mode="canonical")
+        self.assertFalse(any(f.code == "edge_shape" for f in valid.findings))
+        for edges in ("bad", b"bad"):
+            with self.subTest(edges=edges), self.assertRaises(ValidationError):
+                validate_graph_bundle((task,), edges, mode="canonical")
+
+    def test_c3_informative_proof_and_record_digest_each_bind_exact_content(self):
+        records = _records()
+        records[1]["obligation"] = "informative"
+        records[1]["authority"] = {
+            "decision_status": "approved", "independent_intent_review": True,
+        }
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertIn("REQ-1", result.obligations.required_ids)
+        self.assertIn("informative_authority", {f.code for f in result.findings})
+
+        records = _records()
+        records[0]["content_digest"] = "1" * 64
+        records[0]["locator"] = "spec.md#changed"
+        records[1]["source_refs"] = [{
+            "id": "SRC-1", "revision": 1, "digest": "1" * 64,
+        }]
+        result = validate_bundle(records, target_inputs={"platform": "web"})
+        self.assertIn("record_digest_mismatch", {f.code for f in result.findings})
+
+    def test_c4_scenario_applicability_and_check_coverage_boundaries(self):
+        for platform, expected, expected_finding in (
+            ("web", True, None),
+            ("ios", False, "inapplicable_scenario_coverage"),
+        ):
+            records = _records()
+            result = validate_bundle(records, target_inputs={"platform": platform})
+            self.assertEqual(expected, "SC-1" in result.obligations.applicable_scenario_ids)
+            codes = {f.code for f in result.findings}
+            if expected_finding:
+                self.assertIn(expected_finding, codes)
+            else:
+                self.assertNotIn("inapplicable_scenario_coverage", codes)
+
+        journey_records = _records()
+        journey_records.append({
+            "id": "UJ-1", "kind": "user_journey", "revision": 1,
+            "scenario_ids": ["SC-1"],
+        })
+        planning = validate_bundle(journey_records, target_inputs={"platform": "web"})
+        self.assertTrue(planning.valid, planning.findings)
+        self.assertEqual(("SC-1",), planning.obligations.evidence_mappings["UJ-1"])
+
+        records = _records()
+        records[3]["applicability"] = {"equals": {"platform": "ios"}}
+        for coverage in (None, {"AC-1": ["CHECK-1"]}):
+            result = validate_bundle(
+                records, target_inputs={"platform": "web"},
+                declared_coverage=coverage,
+            )
+            self.assertIn("inapplicable_scenario_coverage", {f.code for f in result.findings})
+            self.assertNotIn("CHECK-1", result.obligations.evidence_mappings["AC-1"])
+
+    def test_c5_public_identifier_and_coverage_sequence_boundaries(self):
+        for coverage, expected in (
+            ({"AC-1": []}, "coverage_shape"),
+            ({"AC-1": [" "]}, "coverage_shape"),
+            ({"MISSING": ["CHECK-1"]}, "coverage_unknown_criterion"),
+            ({1: ["CHECK-1"]}, "coverage_unknown_criterion"),
+        ):
+            result = validate_bundle(
+                _records(), target_inputs={"platform": "web"},
+                declared_coverage=coverage,
+            )
+            self.assertIn(expected, {f.code for f in result.findings})
+        manifest = validate_bundle(_records(), target_inputs={"platform": "web"}).obligations
+        with self.assertRaises(ValidationError):
+            replace(manifest, owners={"AC-1": "TASK-1", " ": "TASK-1"})
+
+    def test_c6_parent_kind_link_reciprocity_and_requiredness_boundaries(self):
+        cases = (
+            ("wrong-kind", lambda r: r[1].update({"kind": "task"})),
+            ("missing-parent-link", lambda r: r[1].update({"criterion_ids": []})),
+        )
+        for label, change in cases:
+            records = _records()
+            change(records)
+            result = validate_bundle(records, target_inputs={"platform": "web"})
+            with self.subTest(label=label):
+                self.assertIn("AC-1", result.obligations.required_ids)
+
+        for parent_obligation in ("required", "informative", "invalid"):
+            records = _records()
+            records[1]["obligation"] = parent_obligation
+            records[2]["obligation"] = "informative"
+            records[2]["authority"] = {
+                "decision_status": "approved", "independent_intent_review": True,
+            }
+            result = validate_bundle(records, target_inputs={"platform": "web"})
+            with self.subTest(parent_obligation=parent_obligation):
+                self.assertIn("AC-1", result.obligations.required_ids)
+
+    def test_c7_artifact_reference_accepts_zero_and_rejects_bad_length_types(self):
+        from ub_execute.context_bundle.contracts import ArtifactReference
+
+        empty = ArtifactReference(hashlib.sha256(b"").hexdigest(), "application/octet-stream", 0)
+        self.assertEqual(0, empty.byte_length)
+        for length in (True, 0.0, -1):
+            with self.subTest(length=length), self.assertRaises(ValidationError):
+                ArtifactReference("a" * 64, "application/octet-stream", length)
+        for media_type, digest in ((" ", "a" * 64), ("application/octet-stream", "A" * 64)):
+            with self.subTest(media_type=media_type, digest=digest), self.assertRaises(ValidationError):
+                ArtifactReference(digest, media_type, 0)
+
+    def test_c8_raw_and_derivative_artifacts_keep_distinct_provenance(self):
+        from ub_execute.context_bundle.contracts import (
+            SourceArtifact, normalized_source_derivative,
+            read_normalized_derivative, read_source_artifact,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "source.sqlite3")
+            raw = b"line one\r\nline two\r\n"
+            source = SourceArtifact.from_bytes(raw, locator="spec.md", artifact_store=store)
+            derivative_bytes = b"line one\nline two\n"
+            derivative = normalized_source_derivative(
+                source, derivative_bytes, transform_id="line-ending-normalizer",
+                transform_version="1", artifact_store=store,
+            )
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), source.raw_sha256)
+            self.assertEqual(source.raw_sha256, derivative.parent_raw_sha256)
+            self.assertEqual(hashlib.sha256(derivative_bytes).hexdigest(), derivative.derivative_sha256)
+            self.assertEqual(raw, read_source_artifact(store, source))
+            self.assertEqual(derivative_bytes, read_normalized_derivative(store, derivative))
+            for locator in ("", " "):
+                with self.subTest(locator=locator), self.assertRaises(ValidationError):
+                    SourceArtifact.from_bytes(b"x", locator=locator, artifact_store=store)
+            for transform_id, version in ((" ", "1"), ("normalize", "")):
+                with self.subTest(transform_id=transform_id, version=version), self.assertRaises(ValidationError):
+                    normalized_source_derivative(
+                        source, b"x", transform_id=transform_id,
+                        transform_version=version, artifact_store=store,
+                    )
+            with self.assertRaises(ValidationError):
+                read_source_artifact(object(), source)
+
+    def test_c9_source_spans_accept_exact_byte_boundaries(self):
+        from ub_execute.context_bundle.contracts import SourceArtifact
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "spans.sqlite3")
+            for span in ((0, 0), (3, 3), (0, 3)):
+                source = SourceArtifact.from_bytes(
+                    b"abc", locator="spec.md", artifact_store=store, spans=(span,),
+                )
+                self.assertEqual((span,), source.spans)
+            for span in ((-1, 0), (2, 1), (0, 4), (True, 2), ("0", 1), (0,)):
+                with self.subTest(span=span), self.assertRaises(ValidationError):
+                    SourceArtifact.from_bytes(
+                        b"abc", locator="spec.md", artifact_store=store, spans=(span,),
+                    )
+
+    def test_c10_check_contract_types_revisions_and_pinned_refs(self):
+        from ub_execute.context_bundle.contracts import (
+            CheckCatalog, CheckDefinition, CheckRef, ObservedCheck, PlannedCoverage,
+        )
+
+        definition = self._check_definition()
+        catalog = CheckCatalog((definition,))
+        self.assertEqual(definition.reference(), catalog.definitions[0].reference())
+        with self.assertRaises(ValidationError):
+            CheckCatalog((definition, definition))
+        with self.assertRaises(ValidationError):
+            CheckCatalog(("CHECK-1",))
+        for revision in (True, 0):
+            with self.subTest(revision=revision), self.assertRaises(ValidationError):
+                self._check_definition(revision=revision)
+        with self.assertRaises(ValidationError):
+            CheckRef("CHECK-1", True, definition.content_sha256)
+        with self.assertRaises(ValidationError):
+            ObservedCheck("CHECK-1", True, definition.content_sha256, "passed", "e" * 64)
+        with self.assertRaises(ValidationError):
+            PlannedCoverage("AC-1", ("CHECK-1",))
+
+    def test_c11_planning_uses_valid_pins_and_execution_requires_observations(self):
+        from ub_execute.context_bundle.contracts import (
+            CheckCatalog, ObservedCheck, PlannedCoverage,
+        )
+
+        records = _records()
+        records[2]["scenario_ids"] = []
+        definition = self._check_definition()
+        catalog = CheckCatalog((definition,))
+        plan = (PlannedCoverage("AC-1", (definition.reference(),)),)
+        planned = validate_bundle(
+            records, target_inputs={"platform": "web"}, check_catalog=catalog,
+            planned_coverage=plan, stage="planning",
+        )
+        self.assertTrue(planned.valid, planned.findings)
+        execution_blocked = validate_bundle(
+            records, target_inputs={"platform": "web"}, check_catalog=catalog,
+            planned_coverage=plan, stage="execution",
+        )
+        self.assertIn("unobserved_check", {f.code for f in execution_blocked.findings})
+        self.assertEqual(planned.obligations.digest, execution_blocked.obligations.digest)
+        observed = (ObservedCheck(
+            definition.id, definition.revision, definition.content_sha256,
+            "passed", "e" * 64,
+        ),)
+        execution = validate_bundle(
+            records, target_inputs={"platform": "web"}, check_catalog=catalog,
+            planned_coverage=plan, observed_evidence=observed, stage="execution",
+        )
+        self.assertTrue(execution.valid, execution.findings)
+        self.assertEqual(planned.obligations.digest, execution.obligations.digest)
+
+    def test_c12_current_observation_must_match_exact_pinned_definition(self):
+        from ub_execute.context_bundle.contracts import (
+            CheckCatalog, ObservedCheck, PlannedCoverage,
+        )
+
+        records = _records()
+        records[2]["scenario_ids"] = []
+        definition = self._check_definition()
+        catalog = CheckCatalog((definition,))
+        plan = (PlannedCoverage("AC-1", (definition.reference(),)),)
+        valid = ObservedCheck(
+            definition.id, definition.revision, definition.content_sha256,
+            "passed", "e" * 64,
+        )
+        stale = ObservedCheck(
+            definition.id, definition.revision + 1, definition.content_sha256,
+            "passed", "e" * 64,
+        )
+        failed = replace(valid, outcome="failed")
+        for observation, expected in ((stale, "unobserved_check"), (failed, "invalid_check_evidence")):
+            result = validate_bundle(
+                records, target_inputs={"platform": "web"}, check_catalog=catalog,
+                planned_coverage=plan, observed_evidence=(observation,), stage="execution",
+            )
+            with self.subTest(observation=observation):
+                self.assertIn(expected, {f.code for f in result.findings})
+        conflict = replace(valid, outcome="failed", evidence_sha256="f" * 64)
+        result = validate_bundle(
+            records, target_inputs={"platform": "web"}, check_catalog=catalog,
+            planned_coverage=plan, observed_evidence=(valid, conflict), stage="execution",
+        )
+        self.assertIn("conflicting_check_evidence", {f.code for f in result.findings})
+
+    def test_c13_check_owner_links_and_predicate_boundaries(self):
+        from ub_execute.context_bundle.contracts import CheckCatalog, PlannedCoverage
+
+        for target, expected in (("web", True), ("ios", False), (None, None)):
+            records = _records()
+            definition = self._check_definition()
+            result = validate_bundle(
+                records, target_inputs={} if target is None else {"platform": target},
+                check_catalog=CheckCatalog((definition,)),
+                planned_coverage=(PlannedCoverage("AC-1", (definition.reference(),)),),
+            )
+            finding = "inapplicable_check" in {f.code for f in result.findings}
+            if expected is False:
+                self.assertTrue(finding)
+            else:
+                self.assertFalse(finding)
+
+        wrong_owner = self._check_definition(owner="TASK-OTHER")
+        result = validate_bundle(
+            _records(), target_inputs={"platform": "web"},
+            check_catalog=CheckCatalog((wrong_owner,)),
+            planned_coverage=(PlannedCoverage("AC-1", (wrong_owner.reference(),)),),
+        )
+        self.assertIn("check_ownership", {f.code for f in result.findings})
+
+    def test_k1_legacy_barrier_requires_exact_minimal_table_and_view_sets(self):
+        import sqlite3
+        from contextlib import closing
+        from ub_execute.context_bundle.compatibility import (
+            install_legacy_barrier, verify_legacy_barrier,
+        )
+
+        expected_tables = ("context_records", "context_events", "context_tool_spans")
+        expected_views = ("objects", "events", "tool_spans")
+        for object_type, name in (
+            [("table", item) for item in expected_tables]
+            + [("view", item) for item in expected_views]
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "profile.sqlite3"
+                BundleStore(path)
+                install_legacy_barrier(path)
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute(f'DROP {object_type.upper()} "{name}"')
+                    db.commit()
+                if name == "objects":
+                    with self.assertRaises(ValidationError):
+                        verify_legacy_barrier(path)
+                else:
+                    result = verify_legacy_barrier(path)
+                    self.assertFalse(result.profile_tables_separate, (object_type, name))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.sqlite3"
+            BundleStore(path)
+            install_legacy_barrier(path)
+            result = verify_legacy_barrier(path)
+            self.assertEqual("views may not be indexed", result.error)
+            self.assertTrue(result.profile_tables_separate)

@@ -13,7 +13,10 @@ from typing import Any, Callable, Mapping, Protocol
 import uuid
 
 from .errors import ConcurrentWriteError, ValidationError
-from .identity import canonical_json, freeze_json, json_value, sha256_bytes, sha256_json
+from .identity import (
+    MAX_CAPTURE_JSON_BYTES, SERIALIZATION_PROFILE, _canonical_json_with_limit,
+    _parse_json_strict_with_limit, canonical_json, freeze_json, json_value, sha256_bytes, sha256_json,
+)
 
 
 class CaptureState(StrEnum):
@@ -48,8 +51,8 @@ class GitWorkingTreeCaptureAdapter:
     The host actor provider and advisory Git-directory lock come from composition.
     """
 
-    SNAPSHOT_VERSION = "git-working-tree-snapshot-v1"
-    MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024
+    SNAPSHOT_VERSION = "git-working-tree-snapshot-v2"
+    MAX_SNAPSHOT_BYTES = MAX_CAPTURE_JSON_BYTES
     MAX_FILE_CONTENT_BYTES = 6 * 1024 * 1024
 
     def __init__(self, repo_root: str | Path, selected_paths, actor_provider: Callable[[], Mapping[str, Any]]):
@@ -77,7 +80,7 @@ class GitWorkingTreeCaptureAdapter:
             "snapshot_rules": _snapshot_rules(),
             "files": files,
         }
-        encoded = canonical_json(manifest)
+        encoded = _canonical_json_with_limit(manifest, self.MAX_SNAPSHOT_BYTES)
         if len(encoded) > self.MAX_SNAPSHOT_BYTES:
             raise ValidationError("The selected Git snapshot exceeds its byte limit.")
         return encoded
@@ -140,7 +143,7 @@ def _normalize_git_patch_paths(patch):
     normalized = []
     for line in patch.splitlines(keepends=True):
         if line.startswith((b"diff --git ", b"--- ", b"+++ ", b"Binary files ")):
-            line = line.replace(b"a/a/", b"a/").replace(b"b/b/", b"b/")
+            line = line.replace(b"a/a/", b"a/").replace(b"a/b/", b"a/").replace(b"b/b/", b"b/")
         normalized.append(line)
     return b"".join(normalized)
 
@@ -201,7 +204,7 @@ def _snapshot_file(root, relative, remaining_bytes):
 
 
 def _open_selected_file(root, relative):
-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_flags = os.O_RDONLY | _required_open_flag("O_DIRECTORY") | _required_open_flag("O_NOFOLLOW")
     current = os.open(root, directory_flags)
     parts = Path(relative).parts
     try:
@@ -226,13 +229,20 @@ def _open_child_directory(parent, name, flags):
 
 
 def _open_child_file(parent, name):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | _required_open_flag("O_NOFOLLOW")
     try:
         return os.open(name, flags, dir_fd=parent)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise ValidationError("Git capture rejects symlinks and unreadable selected files.") from exc
+
+
+def _required_open_flag(name):
+    value = getattr(os, name, None)
+    if not isinstance(value, int) or value <= 0:
+        raise ValidationError("Git capture requires no-follow directory and file opens.")
+    return value
 
 
 def _missing_snapshot_entry(relative):
@@ -269,8 +279,9 @@ def _selected_file_signature(root, relative):
 
 
 def _parse_snapshot(raw, expected_paths):
-    from .identity import parse_json_strict
-    value = parse_json_strict(raw)
+    value = _parse_json_strict_with_limit(raw, GitWorkingTreeCaptureAdapter.MAX_SNAPSHOT_BYTES)
+    if _canonical_json_with_limit(value, GitWorkingTreeCaptureAdapter.MAX_SNAPSHOT_BYTES) != raw:
+        raise ValidationError("Git capture snapshot must use canonical JCS bytes.")
     _validate_snapshot_envelope(value)
     _validate_snapshot_inventory(value, expected_paths)
     _validate_snapshot_files(value, expected_paths)
@@ -299,8 +310,11 @@ def _validate_snapshot_files(value, expected_paths):
         raise ValidationError("Git capture snapshot file entries do not match its inventory.")
     if tuple(item.get("path") for item in files) != tuple(expected_paths):
         raise ValidationError("Git capture snapshot file entries do not match its inventory.")
+    total = 0
     for item in files:
-        _validate_snapshot_entry(item)
+        total += _validate_snapshot_entry(item)
+        if total > GitWorkingTreeCaptureAdapter.MAX_FILE_CONTENT_BYTES:
+            raise ValidationError("Git capture file contents exceed the aggregate byte limit.")
 
 
 def _validate_snapshot_entry(item):
@@ -308,14 +322,22 @@ def _validate_snapshot_entry(item):
         raise ValidationError("Git capture snapshot entry has an invalid shape.")
     if type(item["exists"]) is not bool or type(item["executable"]) is not bool:
         raise ValidationError("Git capture file flags must be booleans.")
-    if not isinstance(item["content_base64"], str):
-        raise ValidationError("Git capture file contents must be base64 text.")
-    try:
-        decoded = base64.b64decode(item["content_base64"], validate=True)
-    except (ValueError, base64.binascii.Error) as exc:
-        raise ValidationError("Git capture file contents must be valid base64.") from exc
+    decoded = _decode_snapshot_content(item["content_base64"])
     if not item["exists"] and (item["executable"] or decoded):
         raise ValidationError("Missing Git capture files cannot carry mode or content.")
+    return len(decoded)
+
+
+def _decode_snapshot_content(encoded):
+    if not isinstance(encoded, str):
+        raise ValidationError("Git capture file contents must be base64 text.")
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValidationError("Git capture file contents must be valid base64.") from exc
+    if len(decoded) > GitWorkingTreeCaptureAdapter.MAX_FILE_CONTENT_BYTES:
+        raise ValidationError("Git capture file content exceeds the per-file byte limit.")
+    return decoded
 
 
 def _materialize_snapshot(manifest, root):
@@ -331,6 +353,9 @@ def _materialize_snapshot(manifest, root):
 
 def _snapshot_rules():
     return {
+        "serialization_profile": SERIALIZATION_PROFILE,
+        "max_snapshot_bytes": GitWorkingTreeCaptureAdapter.MAX_SNAPSHOT_BYTES,
+        "max_file_content_bytes": GitWorkingTreeCaptureAdapter.MAX_FILE_CONTENT_BYTES,
         "entries": "selected regular files only; missing files are explicit",
         "mode": "regular-file executable bit",
         "symlinks": "rejected",
