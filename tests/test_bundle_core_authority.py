@@ -2994,6 +2994,50 @@ class _AuthorityStorageDraftMethods:
         self.assertEqual(before_lease, self.store.capture_pending_recovery(key))
         self.assertEqual(before_pointers, state_rows())
 
+    def test_a21_capture_observation_history_rejects_damaged_lineage_fields(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        corruptions = (
+            ("sequence", "UPDATE bundle_capture_observations SET sequence=2 WHERE operation_key=?"),
+            ("prior", "UPDATE bundle_capture_observations SET prior_sha256=? WHERE operation_key=?"),
+            ("pointer_sequence", "UPDATE bundle_capture_operations SET observation_sequence=2 WHERE idempotency_key=?"),
+            ("pointer_sha", "UPDATE bundle_capture_operations SET observation_sha256=? WHERE idempotency_key=?"),
+        )
+        for index, (label, statement) in enumerate(corruptions):
+            with self.subTest(label=label):
+                key = "capture-lineage-" + label
+                store = BundleStore(Path(self._temporary.name) / ("capture-lineage-" + str(index) + ".sqlite3"))
+                before = store.put_artifact(b"before")
+                packet = store.put_artifact(b"packet")
+                after = store.put_artifact(b"after")
+                store.begin_capture(
+                    key, {"request": key}, before, packet, None, "host-" + key,
+                    {"principal_id": "local-operator"},
+                )
+                store.set_capture_state(key, "callback_running", None, {})
+                store.set_capture_state(
+                    key, "outcome_observed", after,
+                    {"category": "completed", "workspace_artifact_sha256": after},
+                )
+                store.commit_capture(
+                    key, after, {"category": "completed", "workspace_artifact_sha256": after},
+                )
+                self.assertEqual(1, len(store.capture_observations(key)))
+                db = sqlite3.connect(store.path)
+                try:
+                    db.execute("DROP TRIGGER IF EXISTS bundle_capture_observations_no_update")
+                    if label == "prior":
+                        db.execute(statement, ("f" * 64, key))
+                    elif label == "pointer_sha":
+                        db.execute(statement, ("f" * 64, key))
+                    else:
+                        db.execute(statement, (key,))
+                    db.commit()
+                finally:
+                    db.close()
+                with self.assertRaises(DigestMismatchError):
+                    store.capture_observations(key)
+
     def test_a2_index_preserves_multiple_exact_versions_and_contexts(self):
         from ub_execute.context_bundle.contracts import CheckCatalog, validate_bundle
         from ub_execute.context_bundle.identity import GraphEdge, sha256_json
@@ -3800,6 +3844,7 @@ def bind_test_fragment(authority_module, core_module):
             "test_a18_source_bearing_freeze_recovery_rechecks_pinned_artifact",
             "test_a19_persisted_operation_intent_rejects_blank_labels_and_bad_write_tuples",
             "test_a20_cleanup_repeat_fails_closed_on_a_corrupt_observation_tail",
+            "test_a21_capture_observation_history_rejects_damaged_lineage_fields",
             "test_s6_completed_transition_checks_each_event_field_and_current_read",
             "test_s9_context_write_rolls_back_for_independent_artifact_and_record_faults",
         )},
