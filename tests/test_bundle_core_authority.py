@@ -2448,7 +2448,8 @@ class _AuthorityStorageDraftMethods:
         cursor_type = EventCursor
         valid_sha = "a" * 64
         invalid_cursors = (
-            (" ", 0, None), ("stream", True, None), ("stream", -1, None),
+            (" ", 0, None), ("stream", True, None), ("stream", True, valid_sha),
+            ("stream", -1, None),
             ("stream", 0, valid_sha), ("stream", 1, None), ("stream", 1, "A" * 64),
             ("stream", 1, "a" * 63), ("stream", 1, "g" + "a" * 63),
         )
@@ -2463,16 +2464,23 @@ class _AuthorityStorageDraftMethods:
         for max_bytes in (0, True, MAX_EVENT_PAGE_BYTES + 1):
             with self.subTest(max_bytes=max_bytes), self.assertRaises(ValidationError):
                 self.store.read_event_page(genesis, max_bytes=max_bytes)
-        self.assertEqual((), self.store.read_event_page(genesis).events)
+        empty_page = self.store.read_event_page(
+            genesis, limit=1, max_bytes=MAX_EVENT_PAGE_BYTES,
+        )
+        self.assertEqual((), empty_page.events)
+        self.assertTrue(empty_page.page_chain_verified)
+        with self.assertRaisesRegex(ValidationError, "Canonical JSON exceeds the maximum byte size"):
+            self.store.read_event_page(genesis, max_bytes=1)
 
         for revision in range(3):
             self.store.append_event("page", revision, "saved", {"revision": revision})
-        first = self.store.read_event_page(genesis, limit=2)
-        self.assertEqual((1, 2), tuple(item.revision for item in first.events))
+        first = self.store.read_event_page(genesis, limit=1)
+        self.assertEqual((1,), tuple(item.revision for item in first.events))
         self.assertTrue(first.has_more)
+        self.assertTrue(first.page_chain_verified)
         self.assertEqual(first.events[-1].event_sha256, first.next_cursor.event_sha256)
         second = self.store.read_event_page(first.next_cursor, limit=2)
-        self.assertEqual((3,), tuple(item.revision for item in second.events))
+        self.assertEqual((2, 3), tuple(item.revision for item in second.events))
         self.assertFalse(second.has_more)
         with self.assertRaises(ConcurrentWriteError):
             self.store.read_event_page(cursor_type("page", 1, "0" * 64))
@@ -2490,7 +2498,7 @@ class _AuthorityStorageDraftMethods:
 
     def test_a12_capture_recovery_records_gap_and_cleanup_retries_once(self):
         from ub_execute.context_bundle.errors import ConcurrentWriteError
-        from ub_execute.context_bundle.identity import sha256_bytes
+        from ub_execute.context_bundle.identity import context_identity_sha256, sha256_bytes
 
         def begin(key):
             before = self.store.put_artifact(b"workspace before " + key.encode())
@@ -2545,6 +2553,11 @@ class _AuthorityStorageDraftMethods:
         first_operation = self.store.capture_operation(key)
         self.assertEqual("cleanup_pending", first_operation.state.value)
         self.assertIsNotNone(first_operation.committed_event_sha256)
+        self.assertEqual(2, len(first_observations))
+        self.assertEqual(
+            context_identity_sha256("capture_observation", first_observations[0]),
+            first_observations[1]["prior_observation_sha256"],
+        )
         self.assertEqual(len(before_events), len(self.store.events("workspace")))
         self.assertEqual("cleanup_pending", self.store.recover_capture(
             key, expected_state="cleanup_pending", old_lease_id="host-lease-" + key,
@@ -2552,6 +2565,36 @@ class _AuthorityStorageDraftMethods:
         ))
         self.assertEqual(first_observations, self.store.capture_observations(key))
         self.assertEqual(before_events, self.store.events("workspace"))
+
+    def test_a22_first_capture_gap_starts_workspace_event_lineage_at_revision_one(self):
+        from ub_execute.context_bundle.storage import EventCursor
+
+        store = BundleStore(Path(self._temporary.name) / "first-gap.sqlite3")
+        key = "first-workspace-gap"
+        before = store.put_artifact(b"initial workspace state")
+        packet = store.put_artifact(b"supplied edit packet")
+        after = store.put_artifact(b"observed workspace state after process loss")
+        store.begin_capture(
+            key, {"request": "first gap"}, before, packet, None,
+            "host-" + key, {"principal_id": "local-operator"},
+        )
+        store.set_capture_state(key, "callback_running", None, {})
+
+        result = store.recover_capture(
+            key, expected_state="callback_running", old_lease_id="host-" + key,
+            recovery_lease_id="recovery-" + key, after_sha=after,
+        )
+
+        self.assertEqual("unknown_after_restart", result)
+        events = store.events("workspace")
+        self.assertEqual(1, len(events))
+        self.assertEqual(1, events[0].revision)
+        self.assertEqual("workspace_capture_gap", events[0].event_type)
+        head = store.read_head("workspace")
+        self.assertEqual((1, events[0].event_sha256), (head.revision, head.digest))
+        page = store.read_event_page(EventCursor("workspace", 0, None))
+        self.assertTrue(page.page_chain_verified)
+        self.assertEqual((events[0],), page.events)
 
     def test_a13_validated_freeze_rejects_each_inconsistent_source_inventory(self):
         from dataclasses import replace as dc_replace
@@ -2804,6 +2847,7 @@ class _AuthorityStorageDraftMethods:
     def test_a17_committed_freeze_recovery_rejects_corrupt_grant_intent_event_or_pointer(self):
         from ub_execute.context_bundle.errors import ConcurrentWriteError, DigestMismatchError
         from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
 
         for index, fault in enumerate(("grant", "intent", "event", "head", "pointer")):
             path = Path(self._temporary.name) / ("recover-corrupt-" + str(index) + ".sqlite")
@@ -2831,6 +2875,15 @@ class _AuthorityStorageDraftMethods:
                 )
             self.host.mode = None
             events_before = self._raw_count("bundle_events")
+            alternate_pointer = None
+            if fault == "pointer":
+                alternate_pointer = canonical_json(
+                    self._state_write(key, {"version": 2}).to_tuple()[2],
+                ).decode("utf-8")
+            alternate_pointer_sha = (
+                sha256_bytes(alternate_pointer.encode("utf-8"))
+                if alternate_pointer is not None else None
+            )
             db = sqlite3.connect(path)
             try:
                 if fault == "grant":
@@ -2852,19 +2905,32 @@ class _AuthorityStorageDraftMethods:
                 elif fault == "head":
                     db.execute("UPDATE bundle_heads SET digest=? WHERE stream=?",
                                ("0" * 64, target.workflow_stream))
+                elif fault == "pointer":
+                    db.execute("UPDATE bundle_context_state SET value_json=?,value_sha256=? WHERE namespace=? AND state_key=?",
+                               (alternate_pointer, alternate_pointer_sha, "context-v1", key))
                 else:
                     db.execute("UPDATE bundle_context_state SET value_sha256=? WHERE namespace=? AND state_key=?",
                                ("0" * 64, "context-v1", key))
                 db.commit()
             finally:
                 db.close()
-            with self.subTest(fault=fault), self.assertRaises(
-                (AuthorityError, ConcurrentWriteError, DigestMismatchError),
-            ):
-                self.authority.recover_planning_freeze(
-                    receipt, target, idempotency_key=key, event_type="planning_frozen",
-                    payload=payload, validated_freeze=validated, state_writes=(write,),
-                )
+            with self.subTest(fault=fault):
+                if fault == "pointer":
+                    with self.assertRaisesRegex(
+                        DigestMismatchError, "original operation pointer differs",
+                    ):
+                        self.authority.recover_planning_freeze(
+                            receipt, target, idempotency_key=key, event_type="planning_frozen",
+                            payload=payload, validated_freeze=validated, state_writes=(write,),
+                        )
+                else:
+                    with self.assertRaises(
+                        (AuthorityError, ConcurrentWriteError, DigestMismatchError),
+                    ):
+                        self.authority.recover_planning_freeze(
+                            receipt, target, idempotency_key=key, event_type="planning_frozen",
+                            payload=payload, validated_freeze=validated, state_writes=(write,),
+                        )
             self.assertEqual(events_before, self._raw_count("bundle_events"))
             self.assertIsNone(self.host.freeze_operations[key]["outcome"])
             self.assertEqual([], self.host.freeze_releases)

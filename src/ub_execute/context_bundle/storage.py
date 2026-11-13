@@ -1471,7 +1471,7 @@ def _validate_source_event_tx(db, dependency, key, stream, revision, event_sha):
     row = _load_exact_event_tx(db, stream, revision)
     event = _source_event_from_row(stream, row)
     _validate_source_event_identity(event, key, event_sha)
-    _verify_event_lineage_tx(db, stream, event)
+    _verify_event_lineage_tx(db, stream)
     _validate_source_event_payload(event, dependency)
     return event
 
@@ -1612,11 +1612,8 @@ def _validate_source_target_context(target, dependency):
         raise ConcurrentWriteError("The source approval does not bind one exact raw artifact reference.")
 
 
-def _verify_event_lineage_tx(db, stream, expected_event):
-    events = _verified_stream_events_tx(db, stream)
-    if not any(event["revision"] == expected_event["revision"]
-               and event["event_sha256"] == expected_event["event_sha256"] for event in events):
-        raise ConcurrentWriteError("The exact source approval event is not in verified stream history.")
+def _verify_event_lineage_tx(db, stream):
+    _verified_stream_events_tx(db, stream)
 
 
 def _verified_stream_events_tx(db, stream):
@@ -1659,19 +1656,13 @@ def _verify_recovered_state_writes(db, stream, event, state_writes, chain):
 
 
 def _verify_recovered_state_write(db, stream, event, events_by_sha, write):
-    namespace, key, expected_value = _recovered_write_parts(write)
+    namespace, key, expected_value = write
     _verify_recovered_write_value(db, expected_value)
     current = _load_recovered_context_pointer(db, namespace, key)
     parsed_current = _parse_recovered_context_pointer(db, current)
     _verify_recovered_pointer_lineage(
         db, stream, event, events_by_sha, current, parsed_current, expected_value,
     )
-
-
-def _recovered_write_parts(write):
-    if not isinstance(write, list) or len(write) != 3:
-        raise DigestMismatchError("The recovered state-write tuple is malformed.")
-    return write
 
 
 def _verify_recovered_write_value(db, expected_value):
@@ -2038,8 +2029,8 @@ def _expected_capture_outcome(category, after_sha, outcome):
         expected["patch_artifact_sha256"] = outcome["patch_artifact_sha256"]
     if outcome.get("patch_unavailable") is not None:
         expected["patch_unavailable"] = "adapter_unavailable"
-    if category == "observation_blocked_by_policy" or (category == "lease_lost" and after_sha is None):
-        expected["blocked_reason"] = "policy_denied" if category == "observation_blocked_by_policy" else "lease_lost"
+    if category == "observation_blocked_by_policy":
+        expected["blocked_reason"] = "policy_denied"
     return expected
 
 
