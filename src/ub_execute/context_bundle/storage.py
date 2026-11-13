@@ -835,89 +835,18 @@ class BundleStore:
                                        operation_intent, absence_is_safe,
                                        provider_event_sha256=None):
         """Reconcile one provider-fenced operation without replaying its writes."""
-        payload_text = canonical_json(payload).decode("utf-8")
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
-            row = _select_one(
-                db,
-                "SELECT stream,request_digest,receipt_id,principal_id,issuer,event_revision,event_sha256,receipt_json,target_json "
-                "FROM bundle_authority_transitions WHERE idempotency_key=?", idempotency_key,
+            result = _reconcile_authority_transition_tx(
+                db, idempotency_key=idempotency_key, stream=stream,
+                receipt_payload=receipt_payload, target_payload=target_payload,
+                event_type=event_type, payload=payload, state_writes=state_writes,
+                operation_intent=operation_intent, absence_is_safe=absence_is_safe,
+                provider_event_sha256=provider_event_sha256,
             )
-            if row is None:
-                if not absence_is_safe:
-                    raise ConcurrentWriteError("An absent transition is not proof of abort without the same provider fence.")
-                db.commit()
-                return {"status": "aborted", "event": None}
-            stored_stream, request_sha, receipt_id, principal, issuer, revision, event_sha, receipt_text, target_text = row
-            stored_target, stored_intent = _split_transition_payload(parse_json_strict(target_text))
-            if stored_stream != stream:
-                raise ConcurrentWriteError("The recovered operation has a different stored stream.")
-            if stored_target != target_payload:
-                raise ConcurrentWriteError("The recovered operation has a different stored target claim.")
-            if stored_intent != operation_intent:
-                raise ConcurrentWriteError("The recovered operation has a different stored operation intent.")
-            if parse_json_strict(receipt_text) != receipt_payload:
-                raise ConcurrentWriteError("The recovered operation has a different stored receipt.")
-            grant = _select_one(
-                db,
-                "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
-                idempotency_key,
-            )
-            if grant != (receipt_id, principal, request_sha, issuer):
-                raise ConcurrentWriteError("The recovered transition grant does not match its immutable record.")
-            expected_writes = json_value(state_writes)
-            expected_intent = json_value(operation_intent)
-            if stored_intent != expected_intent:
-                raise ConcurrentWriteError("The persisted operation intent differs from the recovery request.")
-            stored_event_payload = parse_json_strict(payload_text)
-            if (stored_intent["event_type"] != event_type
-                    or stored_intent["payload_sha256"] != sha256_bytes(canonical_json(stored_event_payload))
-                    or stored_intent["state_writes"] != expected_writes):
-                raise ConcurrentWriteError("The stored intent does not match the recovered event and writes.")
-            operation_sha = context_identity_sha256("authority_operation", {
-                "target": stored_target, "event_type": event_type,
-                "payload": stored_event_payload, "state_writes": expected_writes,
-            })
-            if (stored_intent["operation_sha256"] != operation_sha
-                    or parse_json_strict(receipt_text).get("operation_sha256") != operation_sha):
-                raise DigestMismatchError("The stored signed operation digest does not recompute.")
-            request_sha_check = context_identity_sha256("authority_transition_request", {
-                "receipt_id": receipt_id, "principal_id": principal, "issuer": issuer,
-                "delegation_id": stored_target["delegation_id"],
-                "delegation_version": stored_target["delegation_version"],
-                "target": stored_target, "event_type": event_type,
-                "payload": stored_event_payload, "state_writes": expected_writes,
-            })
-            if request_sha_check != request_sha:
-                raise DigestMismatchError("The durable transition request digest does not recompute.")
-            persisted_dependencies = stored_intent["source_dependencies"]
-            if persisted_dependencies != expected_intent["source_dependencies"]:
-                raise DigestMismatchError("The recovered source dependency tuple differs from persisted intent.")
-            if persisted_dependencies:
-                from .authority import SourceApprovalDependency
-                _validate_freeze_dependencies_tx(
-                    db, tuple(SourceApprovalDependency.from_mapping(item) for item in persisted_dependencies),
-                    allow_revoked=True,
-                )
-            event_row = db.execute(
-                "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
-                "FROM bundle_events WHERE stream=? AND revision=?", (stream, revision),
-            ).fetchone()
-            if event_row is None:
-                raise ConcurrentWriteError("The committed operation event is missing.")
-            event = _event_from_row(stream, event_row)
-            if (event["event_sha256"] != event_sha or event["event_type"] != event_type
-                    or event["payload"] != parse_json_strict(payload_text)
-                    or event["idempotency_key"] != idempotency_key
-                    or (provider_event_sha256 is not None and provider_event_sha256 != event_sha)):
-                raise ConcurrentWriteError("The committed event does not match the provider operation outcome.")
-            chain = _verified_stream_events_tx(db, stream)
-            if event_sha not in {item["event_sha256"] for item in chain}:
-                raise ConcurrentWriteError("The committed event is not in the verified stream lineage.")
-            _verify_recovered_state_writes(db, stream, event, expected_writes, chain)
             db.commit()
-            return {"status": "committed", "event": event}
+            return result
         except BaseException:
             db.rollback()
             raise
@@ -927,6 +856,155 @@ class BundleStore:
     def validate_freeze_dependencies(self, db, dependencies):
         """Recheck each sealed source proof against this transition transaction."""
         return _validate_freeze_dependencies_tx(db, dependencies)
+
+
+def _reconcile_authority_transition_tx(db, *, idempotency_key, stream, receipt_payload,
+                                      target_payload, event_type, payload, state_writes,
+                                      operation_intent, absence_is_safe, provider_event_sha256):
+    row = _authority_transition_row_tx(db, idempotency_key)
+    if row is None:
+        if not absence_is_safe:
+            raise ConcurrentWriteError("An absent transition is not proof of abort without the same provider fence.")
+        return {"status": "aborted", "event": None}
+    event = _verify_saved_transition_tx(
+        db, row, idempotency_key=idempotency_key, stream=stream,
+        receipt_payload=receipt_payload, target_payload=target_payload,
+        event_type=event_type, payload=payload, state_writes=state_writes,
+        operation_intent=operation_intent, provider_event_sha256=provider_event_sha256,
+    )
+    return {"status": "committed", "event": event}
+
+
+def _verify_saved_transition_tx(db, row, *, idempotency_key, stream, receipt_payload,
+                                target_payload, event_type, payload, state_writes,
+                                operation_intent, provider_event_sha256):
+    stored_stream, request_sha, receipt_id, principal, issuer, revision, event_sha, receipt_text, target_text = row
+    stored_target, stored_intent = _split_transition_payload(parse_json_strict(target_text))
+    _validate_recovered_claim(row, stored_stream, stored_target, stored_intent,
+                              stream, receipt_payload, target_payload, operation_intent)
+    _validate_recovered_grant_tx(db, idempotency_key, receipt_id, principal, request_sha, issuer)
+    expected_writes = json_value(state_writes)
+    _validate_recovered_operation_intent(
+        stored_target, stored_intent, receipt_text, request_sha, receipt_id, principal, issuer,
+        event_type, payload, expected_writes, operation_intent,
+    )
+    _validate_recovered_dependencies_tx(db, stored_intent)
+    event = _load_recovered_event_tx(
+        db, stream, revision, event_sha, event_type, payload, idempotency_key, provider_event_sha256,
+    )
+    chain = _verified_stream_events_tx(db, stream)
+    if event_sha not in {item["event_sha256"] for item in chain}:
+        raise ConcurrentWriteError("The committed event is not in the verified stream lineage.")
+    _verify_recovered_state_writes(db, stream, event, expected_writes, chain)
+    return event
+
+
+def _validate_recovered_claim(row, stored_stream, stored_target, stored_intent,
+                              stream, receipt_payload, target_payload, operation_intent):
+    if stored_stream != stream:
+        raise ConcurrentWriteError("The recovered operation has a different stored stream.")
+    if stored_target != target_payload:
+        raise ConcurrentWriteError("The recovered operation has a different stored target claim.")
+    if stored_intent != operation_intent:
+        raise ConcurrentWriteError("The recovered operation has a different stored operation intent.")
+    if parse_json_strict(row[7]) != receipt_payload:
+        raise ConcurrentWriteError("The recovered operation has a different stored receipt.")
+
+
+def _validate_recovered_grant_tx(db, key, receipt_id, principal, request_sha, issuer):
+    grant = _authority_grant_row_tx(db, key)
+    if grant != (receipt_id, principal, request_sha, issuer):
+        raise ConcurrentWriteError("The recovered transition grant does not match its immutable record.")
+
+
+def _validate_recovered_operation_intent(stored_target, stored_intent, receipt_text, request_sha,
+                                         receipt_id, principal, issuer, event_type, payload,
+                                         expected_writes, operation_intent):
+    if not isinstance(stored_intent, dict):
+        raise ConcurrentWriteError("A recovered transition must contain the exact operation intent.")
+    expected_intent = json_value(operation_intent)
+    if stored_intent != expected_intent:
+        raise ConcurrentWriteError("The persisted operation intent differs from the recovery request.")
+    event_payload = json_value(payload)
+    if not _stored_intent_matches_event(stored_intent, event_type, event_payload, expected_writes):
+        raise ConcurrentWriteError("The stored intent does not match the recovered event and writes.")
+    operation_sha = context_identity_sha256("authority_operation", {
+        "target": stored_target, "event_type": event_type,
+        "payload": event_payload, "state_writes": expected_writes,
+    })
+    receipt = parse_json_strict(receipt_text)
+    if (stored_intent["operation_sha256"] != operation_sha
+            or receipt.get("operation_sha256") != operation_sha):
+        raise DigestMismatchError("The stored signed operation digest does not recompute.")
+    request_sha_check = context_identity_sha256("authority_transition_request", {
+        "receipt_id": receipt_id, "principal_id": principal, "issuer": issuer,
+        "delegation_id": stored_target["delegation_id"],
+        "delegation_version": stored_target["delegation_version"],
+        "target": stored_target, "event_type": event_type,
+        "payload": event_payload, "state_writes": expected_writes,
+    })
+    if request_sha_check != request_sha:
+        raise DigestMismatchError("The durable transition request digest does not recompute.")
+
+
+def _stored_intent_matches_event(intent, event_type, payload, expected_writes):
+    return all((
+        intent["event_type"] == event_type,
+        intent["payload_sha256"] == sha256_bytes(canonical_json(payload)),
+        intent["state_writes"] == expected_writes,
+    ))
+
+
+def _validate_recovered_dependencies_tx(db, stored_intent):
+    dependencies = stored_intent["source_dependencies"]
+    if not dependencies:
+        return
+    from .authority import SourceApprovalDependency
+    _validate_freeze_dependencies_tx(
+        db, tuple(SourceApprovalDependency.from_mapping(item) for item in dependencies),
+        allow_revoked=True,
+    )
+
+
+def _load_recovered_event_tx(db, stream, revision, event_sha, event_type,
+                             payload, idempotency_key, provider_event_sha256):
+    row = db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream=? AND revision=?", (stream, revision),
+    ).fetchone()
+    if row is None:
+        raise ConcurrentWriteError("The committed operation event is missing.")
+    event = _event_from_row(stream, row)
+    if not _recovered_event_matches(event, event_sha, event_type, payload,
+                                    idempotency_key, provider_event_sha256):
+        raise ConcurrentWriteError("The committed event does not match the provider operation outcome.")
+    return event
+
+
+def _recovered_event_matches(event, event_sha, event_type, payload, key, provider_event_sha256):
+    return all((
+        event["event_sha256"] == event_sha,
+        event["event_type"] == event_type,
+        event["payload"] == json_value(payload),
+        event["idempotency_key"] == key,
+        provider_event_sha256 is None or provider_event_sha256 == event_sha,
+    ))
+
+
+def _authority_transition_row_tx(db, key):
+    return _select_one(
+        db,
+        "SELECT stream,request_digest,receipt_id,principal_id,issuer,event_revision,event_sha256,receipt_json,target_json "
+        "FROM bundle_authority_transitions WHERE idempotency_key=?", key,
+    )
+
+
+def _authority_grant_row_tx(db, key):
+    return _select_one(
+        db,
+        "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
+        key,
+    )
 
 
 def _capture_row_for_publication(db, key, after_sha, outcome):
@@ -1210,17 +1288,35 @@ def _validate_source_grant_tx(db, dependency, target, receipt, grant, receipt_id
 
 
 def _validate_source_event_tx(db, dependency, key, stream, revision, event_sha):
-    row = db.execute(
+    row = _load_exact_event_tx(db, stream, revision)
+    event = _source_event_from_row(stream, row)
+    _validate_source_event_identity(event, key, event_sha)
+    _verify_event_lineage_tx(db, stream, event)
+    _validate_source_event_payload(event, dependency)
+    return event
+
+
+def _load_exact_event_tx(db, stream, revision):
+    return db.execute(
         "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
         "FROM bundle_events WHERE stream=? AND revision=?", (stream, revision),
     ).fetchone()
+
+
+def _source_event_from_row(stream, row):
     if row is None:
         raise ConcurrentWriteError("The source approval event is missing.")
-    event = _event_from_row(stream, row)
+
+    return _event_from_row(stream, row)
+
+
+def _validate_source_event_identity(event, key, event_sha):
     if (event["event_sha256"] != event_sha or event["idempotency_key"] != key
             or event["event_type"] != "source_approved"):
         raise ConcurrentWriteError("The source approval event identity differs from its transition.")
-    _verify_event_lineage_tx(db, stream, event)
+
+
+def _validate_source_event_payload(event, dependency):
     expected_payload = {
         "source_ref": dependency.source_ref.to_mapping(),
         "raw_source_sha256": dependency.raw_artifact_ref.digest,
@@ -1231,7 +1327,6 @@ def _validate_source_event_tx(db, dependency, key, stream, revision, event_sha):
     }
     if event["payload"] != expected_payload:
         raise ConcurrentWriteError("The source approval payload differs from its sealed dependency.")
-    return event
 
 
 def _validate_source_operation_tx(dependency, target, intent, receipt, event,
@@ -1270,10 +1365,20 @@ def _validate_source_artifact_and_proof_tx(db, dependency, receipt_id, stream, e
         "SELECT media_type,content FROM bundle_artifacts WHERE digest=?",
         (dependency.raw_artifact_ref.digest,),
     ).fetchone()
+    _validate_source_artifact_row(artifact, dependency)
+    proof_sha = _source_proof_sha(dependency, receipt_id, stream, event_sha)
+    if proof_sha != dependency.proof_sha256:
+        raise ConcurrentWriteError("The source proof digest does not match its exact stored evidence.")
+
+
+def _validate_source_artifact_row(artifact, dependency):
     if (artifact is None or artifact[0] != dependency.raw_artifact_ref.media_type
             or len(artifact[1]) != dependency.raw_artifact_ref.byte_length
             or sha256_bytes(artifact[1]) != dependency.raw_artifact_ref.digest):
         raise DigestMismatchError("The source approval raw artifact does not match its pinned reference.")
+
+
+def _source_proof_sha(dependency, receipt_id, stream, event_sha):
     proof = {
         "record_id": dependency.source_ref.id,
         "record_revision": dependency.source_ref.revision,
@@ -1288,8 +1393,7 @@ def _validate_source_artifact_and_proof_tx(db, dependency, receipt_id, stream, e
         "approval_scope": "source:approve",
         "independent_review_ref": dependency.independent_review_ref.to_mapping(),
     }
-    if context_identity_sha256("classification_proof", proof) != dependency.proof_sha256:
-        raise ConcurrentWriteError("The source proof digest does not match its exact stored evidence.")
+    return context_identity_sha256("classification_proof", proof)
 
 
 def _validate_source_target(target, dependency):
