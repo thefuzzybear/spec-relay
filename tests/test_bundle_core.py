@@ -1428,6 +1428,8 @@ class ApprovedRepairContractTests(unittest.TestCase):
             )
             with self.subTest(check=definition.id):
                 self.assertTrue(any(f.code == code and f.record_id == "AC-1" for f in result.findings))
+                if code == "inapplicable_check":
+                    self.assertTrue(any(f.code == code and "does not apply" in f.message for f in result.findings))
 
     def test_unknown_check_applicability_never_counts_as_planned_coverage(self):
         from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, ObservedCheck, PlannedCoverage
@@ -2724,6 +2726,661 @@ class ContractsCompatibilityV2BoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CorePublicMutationBoundaryTests(unittest.TestCase):
+    """Exercise surviving identity and capture rules through public APIs."""
+
+    def test_policy_identity_and_capture_request_reject_single_bad_fields(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, CaptureRequest
+
+        identity = CapturePolicyIdentity("policy", "v1", "a" * 64)
+        self.assertEqual("policy", identity.policy_id)
+        invalid_identities = (
+            {"policy_id": " ", "version": "v1", "policy_sha256": "a" * 64},
+            {"policy_id": 3, "version": "v1", "policy_sha256": "a" * 64},
+            {"policy_id": "policy", "version": "v1", "policy_sha256": "bad"},
+        )
+        for fields in invalid_identities:
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                CapturePolicyIdentity(**fields)
+
+        valid = CaptureRequest("capture-valid", self._actor(), "b" * 64, None, identity)
+        self.assertEqual("capture-valid", valid.key)
+        invalid_requests = (
+            {"key": " ", "actor": self._actor(), "packet_sha256": "b" * 64, "parent_sha256": None},
+            {"key": "capture-bad-packet", "actor": self._actor(), "packet_sha256": "bad", "parent_sha256": None},
+            {"key": "capture-bad-parent", "actor": self._actor(), "packet_sha256": "b" * 64, "parent_sha256": "bad"},
+            {"key": "capture-bad-actor", "actor": {"principal_id": 4, "issuer": "issuer"}, "packet_sha256": "b" * 64, "parent_sha256": None},
+        )
+        for fields in invalid_requests:
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                CaptureRequest(**fields, policy_identity=identity)
+        with self.assertRaises(ValidationError):
+            CaptureRequest("capture-bad-actor-shape", ("principal_id", "issuer"), "b" * 64, None, identity)
+
+    @staticmethod
+    def _actor():
+        return {"principal_id": "host:test", "issuer": "fixture"}
+
+    def test_git_capture_policy_denial_is_explicit_and_preserves_allowed_bytes(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter,
+        )
+
+        class Policy(_TestGitCapturePolicy):
+            def __init__(self, *, paths=True, packet=True, file=True):
+                self.paths_ok, self.packet_ok, self.file_ok = paths, packet, file
+                self.seen = []
+            def admit_paths(self, requested):
+                self.seen.append(("paths", requested))
+                return self.paths_ok
+            def admit_packet(self, packet):
+                self.seen.append(("packet", packet))
+                return self.packet_ok
+            def admit_file(self, path, content):
+                self.seen.append(("file", path, content))
+                return self.file_ok
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "owned.txt").write_bytes(b"allowed bytes")
+            self._git_root(root)
+            policy = Policy()
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            snapshot = json.loads(adapter.snapshot())
+            self.assertEqual(b"allowed bytes", base64.b64decode(snapshot["files"][0]["content_base64"]))
+            self.assertIn(("file", "owned.txt", b"allowed bytes"), policy.seen)
+            self.assertEqual(identity := CapturePolicyIdentity("test-git-policy", "v1", "b" * 64), adapter.admit_packet(b"packet"))
+
+            for denied in (Policy(paths=False), Policy(packet=False)):
+                denied_adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=denied)
+                with self.subTest(denial=denied):
+                    with self.assertRaises(ValidationError):
+                        denied_adapter.admit_packet(b"packet")
+            no_policy = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor)
+            with self.assertRaises(ValidationError):
+                no_policy.admit_packet(b"packet")
+            denied_file = Policy(file=False)
+            denied_adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=denied_file)
+            with self.assertRaises(ValidationError):
+                denied_adapter.snapshot()
+            self.assertIn(("file", "owned.txt", b"allowed bytes"), denied_file.seen)
+
+    def _git_root(self, path):
+        subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+
+    def test_git_edit_lease_public_methods_check_live_handle_and_inode(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "owned.txt").write_bytes(b"selected bytes")
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor)
+            lease = adapter.acquire_edit_lease("lease-test")
+            self.assertTrue(adapter.edit_lease_valid(lease))
+            self.assertTrue(adapter.lease_resource_matches(lease, lease))
+            device, inode = map(int, lease.rsplit(":", 2)[1:])
+            self.assertFalse(adapter.lease_resource_matches(lease, f"other:{device + 1}:{inode}"))
+            self.assertFalse(adapter.lease_resource_matches("malformed", lease))
+            lock_path = root / ".git" / "spec-relay-capture.lock"
+            lock_path.unlink()
+            self.assertFalse(adapter.edit_lease_valid(lease))
+            self.assertFalse(adapter.lease_resource_matches(lease, lease))
+            self.assertTrue(adapter.release_edit_lease(lease))
+            self.assertFalse(adapter.edit_lease_valid(lease))
+
+    def test_obligation_manifest_valid_graph_digest_and_source_proof_length_zero(self):
+        from ub_execute.context_bundle.contracts import ObligationManifest, ClassificationProof
+        from ub_execute.context_bundle.identity import RecordRef, context_identity_sha256
+
+        valid = validate_bundle(_records(), target_inputs={"platform": "web"}).obligations
+        graph = "c" * 64
+        body = {
+            "required_ids": valid.required_ids,
+            "applicable_scenario_ids": valid.applicable_scenario_ids,
+            "owners": dict(valid.owners),
+            "evidence_mappings": {key: tuple(value) for key, value in valid.evidence_mappings.items()},
+            "applicability": dict(valid.applicability),
+            "policy_version": valid.policy_version,
+            "graph_binding_sha256": graph,
+        }
+        with_graph = ObligationManifest(
+            required_ids=valid.required_ids,
+            applicable_scenario_ids=valid.applicable_scenario_ids,
+            owners=dict(valid.owners), evidence_mappings=dict(valid.evidence_mappings),
+            applicability=dict(valid.applicability), policy_version=valid.policy_version,
+            digest=context_identity_sha256("obligation_manifest", body), graph_binding_sha256=graph,
+        )
+        self.assertEqual(graph, with_graph.graph_binding_sha256)
+
+        proof = ClassificationProof(
+            "SRC-ZERO", 1, "a" * 64, "b" * 64, "c" * 64, "receipt-zero",
+            "workflow:zero", "d" * 64, action="source_approval", raw_source_sha256="e" * 64,
+            raw_source_media_type="text/plain", raw_source_byte_length=0,
+            approval_scope="source:approve",
+            independent_review_ref=RecordRef("REV-ZERO", 1, "review", 1, "f" * 64).to_mapping(),
+        )
+        self.assertEqual(0, proof.raw_source_byte_length)
+        with self.assertRaises(ValidationError):
+            replace(proof, raw_source_byte_length=-1)
+
+    def test_identity_context_and_source_reference_boundaries(self):
+        from ub_execute.context_bundle.identity import (
+            ClassificationContext, RawSourceIdentity, RecordRef,
+            classification_target_sha256_for, context_identity_sha256,
+            verify_context_identity_envelope,
+        )
+
+        source = RecordRef("SRC-IDENTITY", 1, "source", 1, "a" * 64)
+        raw = RawSourceIdentity(source, "b" * 64, "text/plain", 0)
+        self.assertEqual(0, raw.byte_length)
+        for digest in (None, "A" * 64, "g" * 64, "a" * 63, 5):
+            with self.subTest(digest=digest), self.assertRaises(ValidationError):
+                RecordRef("SRC-BAD-SHA", 1, "source", 1, digest)
+        for changes in (
+            {"media_type": None},
+            {"byte_length": True},
+            {"byte_length": 1.5},
+            {"byte_length": -1},
+        ):
+            values = {"source_ref": source, "raw_sha256": "b" * 64, "media_type": "text/plain", "byte_length": 0}
+            values.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                RawSourceIdentity(**values)
+
+        context_args = ("1" * 64, "2" * 64, {}, 0, None)
+        self.assertEqual(0, ClassificationContext((raw,), *context_args).preparatory_parent_revision)
+        for sources in ([raw], (object(),)):
+            with self.subTest(sources=sources), self.assertRaises(ValidationError):
+                ClassificationContext(sources, *context_args)
+        with self.assertRaises(ValidationError):
+            RawSourceIdentity(source, "g" * 64, "text/plain", 0)
+        for parent in (-1, True):
+            args = ("1" * 64, "2" * 64, {}, parent, None)
+            with self.subTest(parent=parent), self.assertRaises(ValidationError):
+                ClassificationContext((raw,), *args)
+
+        valid_envelope = {
+            "identity_version": 3, "serialization_profile": "spec-relay-jcs-v1",
+            "product_value_domain": "spec-relay-safe-number-v3", "purpose": "record", "payload": {},
+        }
+        self.assertEqual(context_identity_sha256("record", {}), verify_context_identity_envelope(valid_envelope, "record"))
+        for invalid in (
+            {**valid_envelope, "extra": "field"},
+            {key: value for key, value in valid_envelope.items() if key != "payload"},
+            {**valid_envelope, "identity_version": 2},
+            {**valid_envelope, "serialization_profile": "other"},
+            {**valid_envelope, "product_value_domain": "other"},
+            {**valid_envelope, "purpose": "edge"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                verify_context_identity_envelope(invalid, "record")
+
+        classification_context = ClassificationContext((raw,), *context_args)
+        for graph, policy in (("bad", "d" * 64), ("c" * 64, "bad")):
+            with self.subTest(graph=graph, policy=policy), self.assertRaises(ValidationError):
+                classification_target_sha256_for(source, (), graph, policy, None, classification_context)
+        for values in ({}, "", "not-a-reference", ("bad",)):
+            with self.subTest(values=values), self.assertRaises(ValidationError):
+                classification_target_sha256_for(source, values, "c" * 64, "d" * 64, None, classification_context)
+
+    def test_public_jcs_number_bytes_preserve_zero_sign_and_exponent_edges(self):
+        from ub_execute.context_bundle.identity import MAX_SAFE_INTEGER, canonical_json
+
+        expected = (
+            (0, b"0"), (-0.0, b"0"), (0.0, b"0"),
+            (1e-7, b"1e-7"), (1e-6, b"0.000001"),
+            (float(2**53 - 1), b"9007199254740991"), (1e21, b"1e+21"),
+            (-1e21, b"-1e+21"),
+        )
+        for value, encoded in expected:
+            with self.subTest(value=value):
+                self.assertEqual(encoded, canonical_json(value))
+        self.assertEqual(b'{"x":0}', canonical_json({"x": -0.0}))
+        with self.assertRaises(ValidationError):
+            canonical_json(1e20)
+        with self.assertRaises(ValidationError):
+            canonical_json(-1e20)
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "number-bytes.sqlite3")
+            zero = store.put_artifact(canonical_json({"x": 0}), "application/json")
+            self.assertEqual(7, store.artifact_reference(zero).byte_length)
+        with self.assertRaises(ValidationError):
+            canonical_json(MAX_SAFE_INTEGER + 1)
+
+    def _trusted_source_approval(self, *, body_media_type=None):
+        """Create a proof with the real host-verifier and durable-ledger path."""
+        from ub_execute.context_bundle.authority import AuthorityTarget, AuthorityVerifier
+        from ub_execute.context_bundle.contracts import CheckCatalog
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, ClassificationContext, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256,
+        )
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+
+        fixture = AtomicAuthorityTransitionTests("test_source_approval_requires_trusted_receipt_and_exact_raw_artifact")
+        fixture.setUp()
+        raw = b"approved source bytes"
+        raw_sha = fixture.store.put_artifact(raw, "text/plain")
+        artifact = fixture.store.artifact_reference(raw_sha)
+        source = CanonicalRecord("SRC-PUBLIC", 1, "source", 1, {
+            "raw_artifact_ref": {
+                "digest": artifact.digest, "media_type": body_media_type or artifact.media_type,
+                "byte_length": artifact.byte_length,
+            },
+            "authority": {"decision_status": "draft"}, "locator": "spec.md#public",
+        })
+        review = CanonicalRecord("REV-PUBLIC", 1, "review", 1, {"title": "Independent review"})
+        catalog = CheckCatalog(())
+        context = ClassificationContext(
+            (RawSourceIdentity(source.reference(), raw_sha, artifact.media_type, artifact.byte_length),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+        )
+        graph_sha = graph_binding_sha256((source,), ())
+        policy_sha = "c" * 64
+        classification_sha = classification_target_sha256_for(
+            source.reference(), (), graph_sha, policy_sha, None, context,
+        )
+        target = AuthorityTarget(
+            action="source_approval", workflow_stream="workflow:source-approval-public",
+            target_record_ref=source.reference(), source_record_refs=(),
+            independent_intent_review_ref=review.reference(),
+            classification_target_sha256=classification_sha, graph_binding_sha256=graph_sha,
+            prior_manifest_sha256=None, report_set_sha256="d" * 64, policy_sha256=policy_sha,
+            scope=("source:approve",), expected_parent_revision=0,
+            expected_state_head_sha256=None, delegation_id="delegation-1", delegation_version=7,
+            classification_context=context,
+        )
+        receipt = fixture._receipt(target, "public-source-receipt")
+        payload = {
+            "source_ref": source.reference().to_mapping(), "raw_source_sha256": raw_sha,
+            "classification_target_sha256": classification_sha, "policy_sha256": policy_sha,
+            "scope": "source:approve", "independent_review_ref": review.reference().to_mapping(),
+        }
+        fixture._commit(
+            receipt, target, idempotency_key="public-source-approval",
+            event_type="source_approved", payload=payload,
+        )
+        index = AuthorityVerifier(fixture.host, BundleStore(fixture.store.path)).load_verified_authority_index(
+            policy_sha256=policy_sha,
+        )
+        return fixture, source, review, context, catalog, raw_sha, index, policy_sha
+
+    def test_source_approval_queries_bind_each_public_field_and_current_policy(self):
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+        from ub_execute.context_bundle.identity import RecordRef
+
+        fixture, source, _review, _context, _catalog, raw_sha, index, policy_sha = self._trusted_source_approval()
+        self.addCleanup(fixture.doCleanups)
+        reference = source.reference()
+        self.assertEqual(1, len(index.matching_source_approval(reference, raw_sha)))
+        mismatches = (
+            (RecordRef("SRC-OTHER", reference.revision, reference.kind, reference.schema_version, reference.content_sha256), raw_sha, "source:approve", index),
+            (RecordRef(reference.id, reference.revision + 1, reference.kind, reference.schema_version, reference.content_sha256), raw_sha, "source:approve", index),
+            (RecordRef(reference.id, reference.revision, reference.kind, reference.schema_version, "e" * 64), raw_sha, "source:approve", index),
+            (reference, "f" * 64, "source:approve", index),
+            (reference, raw_sha, "source:read", index),
+        )
+        wrong_policy = AuthorityVerifier(fixture.host, BundleStore(fixture.store.path)).load_verified_authority_index(
+            policy_sha256="f" * 64,
+        )
+        mismatches += ((reference, raw_sha, "source:approve", wrong_policy),)
+        self.assertEqual(policy_sha, index.policy_sha256)
+        for mismatched_reference, mismatched_raw, scope, candidate_index in mismatches:
+            with self.subTest(reference=mismatched_reference, raw=mismatched_raw, scope=scope):
+                self.assertEqual((), candidate_index.matching_source_approval(mismatched_reference, mismatched_raw, scope))
+
+    def test_classification_target_generation_requires_current_raw_artifact_bytes(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+
+        fixture, source, _review, context, catalog, _raw_sha, index, _policy = self._trusted_source_approval()
+        self.addCleanup(fixture.doCleanups)
+        missing_store = BundleStore(Path(fixture._temporary.name) / "missing-artifacts.sqlite3")
+        result = validate_graph_bundle(
+            (source,), (), mode="canonical", authority_index=index,
+            prior_manifest_sha256=None, target_inputs={}, check_catalog=catalog,
+            classification_contexts={source.id: context}, artifact_store=missing_store,
+        )
+        self.assertFalse(result.valid)
+        self.assertIn("source_authority_status", {finding.code for finding in result.findings})
+
+    def test_source_approval_requires_current_target_and_exact_artifact_metadata(self):
+        from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+
+        fixture, source, _review, context, catalog, _raw_sha, index, _policy = self._trusted_source_approval()
+        self.addCleanup(fixture.doCleanups)
+        changed_context = dc_replace(context, proposed_changes={"change": "different target"})
+        stale_target = validate_graph_bundle(
+            (source,), (), mode="canonical", authority_index=index,
+            prior_manifest_sha256=None, target_inputs={}, check_catalog=catalog,
+            classification_contexts={source.id: changed_context}, artifact_store=fixture.store,
+        )
+        self.assertIn("source_authority_status", {finding.code for finding in stale_target.findings})
+
+        mismatch_fixture, mismatch_source, _review, mismatch_context, mismatch_catalog, _sha, mismatch_index, _policy = (
+            self._trusted_source_approval(body_media_type="application/octet-stream")
+        )
+        self.addCleanup(mismatch_fixture.doCleanups)
+        metadata_mismatch = validate_graph_bundle(
+            (mismatch_source,), (), mode="canonical", authority_index=mismatch_index,
+            prior_manifest_sha256=None, target_inputs={}, check_catalog=mismatch_catalog,
+            classification_contexts={mismatch_source.id: mismatch_context},
+            artifact_store=mismatch_fixture.store,
+        )
+        self.assertIn("source_authority_status", {finding.code for finding in metadata_mismatch.findings})
+
+    def test_classification_target_readiness_requires_loaded_authority(self):
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, ClassificationContext, RawSourceIdentity,
+            graph_binding_sha256, target_snapshot_sha256,
+        )
+
+        raw = b"unapproved but present source bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "present-artifact.sqlite3")
+            raw_sha = store.put_artifact(raw, "application/octet-stream")
+            artifact = store.artifact_reference(raw_sha)
+            source = CanonicalRecord("SRC-NO-AUTHORITY", 1, "source", 1, {
+                "raw_artifact_ref": {
+                    "digest": artifact.digest, "media_type": artifact.media_type,
+                    "byte_length": artifact.byte_length,
+                },
+                "authority": {"decision_status": "approved"}, "locator": "spec.md#unapproved",
+            })
+            catalog = CheckCatalog(())
+            context = ClassificationContext(
+                (RawSourceIdentity(source.reference(), raw_sha, artifact.media_type, artifact.byte_length),),
+                target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+            )
+            result = validate_graph_bundle(
+                (source,), (), mode="canonical", target_inputs={}, check_catalog=catalog,
+                classification_contexts={source.id: context}, artifact_store=store,
+            )
+            self.assertFalse(result.valid)
+            self.assertIn("source_authority_status", {finding.code for finding in result.findings})
+
+    def test_source_status_needs_exact_record_and_raw_artifact_mapping(self):
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord, RawSourceIdentity, graph_binding_sha256, target_snapshot_sha256
+
+        raw = b"not approved"
+        digest = hashlib.sha256(raw).hexdigest()
+        source = CanonicalRecord("SRC-STATUS", 1, "source", 1, {
+            "raw_artifact_ref": {"digest": digest, "media_type": "text/plain", "byte_length": len(raw)},
+            "authority": {"decision_status": "approved"}, "locator": "spec.md#status",
+        })
+        reference = source.reference()
+        result = validate_graph_bundle((source,), (), mode="canonical", target_inputs={}, check_catalog=CheckCatalog(()))
+        self.assertIn("source_authority_status", {finding.code for finding in result.findings})
+
+        missing_reference = CanonicalRecord("SRC-STATUS-MISSING", 1, "source", 1, {
+            "authority": {"decision_status": "approved"}, "locator": "spec.md#missing",
+        })
+        result = validate_graph_bundle((missing_reference,), (), mode="canonical", target_inputs={}, check_catalog=CheckCatalog(()))
+        source_status = next(finding for finding in result.findings if finding.code == "source_authority_status")
+        self.assertIn("trusted exact approval proof", source_status.message)
+        self.assertEqual("SRC-STATUS", reference.id)
+
+    def test_manifest_mapping_rejects_one_bad_owner_field_at_a_time(self):
+        from ub_execute.context_bundle.contracts import ObligationManifest
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        valid = validate_bundle(_records(), target_inputs={"platform": "web"}).obligations
+        for owners in ({"": "TASK-1"}, {"REQ-1": " "}, {"REQ-1": 3}):
+            with self.subTest(owners=owners), self.assertRaises(ValidationError):
+                replace(valid, owners=owners)
+
+        # Recompute the identity so the malformed owner reaches its own guard.
+        owners = {"REQ-1": " "}
+        body = {
+            "policy_version": valid.policy_version,
+            "required_ids": valid.required_ids,
+            "applicable_scenario_ids": valid.applicable_scenario_ids,
+            "owners": owners,
+            "evidence_mappings": dict(valid.evidence_mappings),
+            "applicability": dict(valid.applicability),
+        }
+        if valid.graph_binding_sha256 is not None:
+            body["graph_binding_sha256"] = valid.graph_binding_sha256
+        with self.assertRaises(ValidationError):
+            ObligationManifest(
+                valid.required_ids, valid.applicable_scenario_ids, owners,
+                valid.evidence_mappings, valid.applicability, valid.policy_version,
+                context_identity_sha256("obligation_manifest", body), valid.graph_binding_sha256,
+            )
+        blank_version_body = dict(body, owners=dict(valid.owners), policy_version=" ")
+        with self.assertRaises(ValidationError):
+            replace(valid, policy_version=" ", digest=context_identity_sha256("obligation_manifest", blank_version_body))
+
+    def test_public_source_artifact_reader_checks_bytes_digest_and_length(self):
+        import hashlib
+        from ub_execute.context_bundle.contracts import ArtifactReference, SourceArtifact, read_source_artifact
+
+        content = b"stored raw bytes"
+        digest = hashlib.sha256(content).hexdigest()
+        reference = ArtifactReference(digest, "application/octet-stream", len(content))
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "raw-read.sqlite3")
+            store.put_artifact(content, "application/octet-stream")
+            valid = SourceArtifact(digest, "spec.md", len(content), (), reference)
+            self.assertEqual(content, read_source_artifact(store, valid))
+            false_length_ref = ArtifactReference(digest, "application/octet-stream", len(content) + 1)
+            false_length = SourceArtifact(digest, "spec.md", len(content) + 1, (), false_length_ref)
+            with self.assertRaises((ValidationError, DigestMismatchError)):
+                read_source_artifact(store, false_length)
+
+            class CorruptReadStore(BundleStore):
+                def read_artifact_reference(self, reference):
+                    return content[:-1] + (b"!" if content[-1:] != b"!" else b"?")
+
+            with self.assertRaises((ValidationError, DigestMismatchError)):
+                read_source_artifact(CorruptReadStore(store.path), valid)
+
+    def test_capture_prepare_failure_cleans_only_a_released_incomplete_same_resource(self):
+        from ub_execute.context_bundle.capture import (
+            CaptureJournal, CapturePolicyIdentity, CaptureState, capture_logical_edit,
+        )
+
+        class Adapter:
+            def __init__(self, resource_result=None):
+                self.resource_result = resource_result
+                self.released = []
+            def __getattribute__(self, name):
+                if name == "lease_resource_matches" and object.__getattribute__(self, "resource_result") is None:
+                    raise AttributeError(name)
+                return object.__getattribute__(self, name)
+            def admitted_actor(self): return CorePublicMutationBoundaryTests._actor()
+            def admit_packet(self, packet): return CapturePolicyIdentity("policy", "v1", "a" * 64)
+            def snapshot(self): return b"before"
+            def acquire_edit_lease(self, operation_id): return "lease-1"
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id):
+                self.released.append(lease_id)
+                return True
+            def lease_resource_matches(self, old, new): return self.resource_result is True
+
+        class Store:
+            def __init__(self):
+                self.journal = None
+                self.cleaned = []
+            def capture_operation(self, key): return self.journal
+            def put_artifact(self, content, media): return hashlib.sha256(content).hexdigest()
+            def begin_capture(self, key, *args):
+                self.journal = CaptureJournal(
+                    key, "a" * 64, CaptureState.INCOMPLETE, "b" * 64, "c" * 64,
+                    None, None, {}, CorePublicMutationBoundaryTests._actor(), "lease-1", None,
+                )
+                raise RuntimeError("injected begin failure")
+            def finish_capture_failure_cleanup(self, key): self.cleaned.append(key)
+
+        for resource_result, expected_cleanup in ((None, True), (True, True), (False, False)):
+            with self.subTest(resource_result=resource_result):
+                adapter, store = Adapter(resource_result), Store()
+                with self.assertRaises(RuntimeError):
+                    capture_logical_edit(
+                        store, adapter, packet={"change": "one"},
+                        edit=lambda: self.fail("preparation failure must block the callback"),
+                        idempotency_key="prepare-" + str(resource_result), expected_parent_sha256=None,
+                    )
+                self.assertEqual(["lease-1"], adapter.released)
+                self.assertEqual(expected_cleanup, bool(store.cleaned))
+
+    def test_capture_requires_each_callable_host_lease_operation(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, capture_logical_edit
+
+        class Adapter:
+            def __init__(self, missing):
+                self.missing = missing
+                self.acquired = []
+            def __getattribute__(self, name):
+                if name == object.__getattribute__(self, "missing"):
+                    raise AttributeError(name)
+                return object.__getattribute__(self, name)
+            def admitted_actor(self): return CorePublicMutationBoundaryTests._actor()
+            def admit_packet(self, packet): return CapturePolicyIdentity("policy", "v1", "a" * 64)
+            def snapshot(self): return b"before"
+            def acquire_edit_lease(self, operation_id):
+                self.acquired.append(operation_id)
+                return "lease"
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id): return True
+
+        class Store:
+            def __init__(self): self.journals = []
+            def capture_operation(self, key): return None
+            def put_artifact(self, content, media): return hashlib.sha256(content).hexdigest()
+            def begin_capture(self, *args): self.journals.append(args)
+
+        for missing in ("acquire_edit_lease", "edit_lease_valid", "release_edit_lease"):
+            adapter, store = Adapter(missing), Store()
+            with self.subTest(missing=missing), self.assertRaises(ValidationError):
+                capture_logical_edit(
+                    store, adapter, packet={"change": "one"}, edit=lambda: self.fail("must not run"),
+                    idempotency_key="missing-" + missing, expected_parent_sha256=None,
+                )
+            self.assertEqual([], adapter.acquired)
+            self.assertEqual([], store.journals)
+
+    def test_reconcile_pending_release_accepts_adapter_without_optional_resource_matcher(self):
+        from ub_execute.context_bundle.capture import CaptureJournal, CaptureState, reconcile_capture
+
+        class Store:
+            def __init__(self, journal): self.journal, self.finished = journal, []
+            def capture_operation(self, key): return self.journal
+            def capture_pending_recovery(self, key): return ("release_pending", "host-lease")
+            def finish_capture_cleanup(self, key): self.finished.append(key)
+
+        class AdapterWithoutMatcher:
+            def __getattribute__(self, name):
+                if name == "lease_resource_matches":
+                    raise AttributeError(name)
+                return object.__getattribute__(self, name)
+            def admitted_actor(self): return CorePublicMutationBoundaryTests._actor()
+            def edit_lease_valid(self, lease_id): return lease_id == "host-lease"
+            def release_edit_lease(self, lease_id): return lease_id == "host-lease"
+
+        journal = CaptureJournal(
+            "no-matcher", "a" * 64, CaptureState.CLEANUP_PENDING, "b" * 64, "c" * 64,
+            None, None, {}, self._actor(), "host-lease", "d" * 64,
+        )
+        store = Store(journal)
+        result = reconcile_capture(store, AdapterWithoutMatcher(), idempotency_key="no-matcher")
+        self.assertEqual("committed", result.status)
+        self.assertEqual(["no-matcher"], store.finished)
+
+    def test_reconcile_uses_recorded_digests_and_exact_pending_lease(self):
+        from ub_execute.context_bundle.capture import (
+            CaptureJournal, CaptureState, reconcile_capture,
+        )
+
+        class Store:
+            def __init__(self, journal, pending):
+                self.journal, self.pending = journal, pending
+                self.finished = []
+            def capture_operation(self, key): return self.journal
+            def capture_pending_recovery(self, key): return self.pending
+            def finish_capture_cleanup(self, key): self.finished.append(("cleanup", key))
+            def finish_capture_reconciliation(self, key, *, expected_state):
+                self.finished.append(("reconcile", key, expected_state))
+            def read_artifact(self, digest): return b"before snapshot"
+            def put_artifact(self, content, media): return hashlib.sha256(content).hexdigest()
+            def recover_capture(self, *args, **kwargs): raise RuntimeError("transaction unavailable")
+
+        class Adapter:
+            def __init__(self, valid=True):
+                self.valid = valid
+                self.validated = []
+                self.released = []
+            def admitted_actor(self): return CorePublicMutationBoundaryTests._actor()
+            def edit_lease_valid(self, lease_id):
+                self.validated.append(lease_id)
+                return self.valid
+            def release_edit_lease(self, lease_id):
+                self.released.append(lease_id)
+                return lease_id in {"host-lease", "recovery-lease"}
+            def lease_resource_matches(self, old, new): return old == "host-lease" and new in {"host-lease", "recovery-lease"}
+            def acquire_edit_lease(self, operation_id): return "recovery-lease"
+            def snapshot(self): return b"after snapshot"
+            def patch_bytes(self, before, after): return None
+
+        committed = CaptureJournal(
+            "saved", "a" * 64, CaptureState.COMMITTED, "b" * 64, "c" * 64,
+            None, None, {}, self._actor(), "host-lease", "d" * 64,
+        )
+        saved = reconcile_capture(Store(committed, None), Adapter(), idempotency_key="saved")
+        self.assertEqual("already_recorded", saved.status)
+        self.assertEqual("b" * 64, saved.observed_artifact_sha256)
+
+        pending_journal = replace(committed, state=CaptureState.CLEANUP_PENDING, after_artifact_sha256="e" * 64)
+        pending_store = Store(pending_journal, ("release_pending", "host-lease"))
+        pending_adapter = Adapter()
+        finished = reconcile_capture(pending_store, pending_adapter, idempotency_key="saved")
+        self.assertEqual("committed", finished.status)
+        self.assertEqual(["host-lease"], pending_adapter.validated)
+        self.assertEqual(["host-lease"], pending_adapter.released)
+        self.assertEqual([("cleanup", "saved")], pending_store.finished)
+
+        invalid_adapter = Adapter(valid=False)
+        invalid_store = Store(pending_journal, ("release_pending", "host-lease"))
+        invalid_result = reconcile_capture(invalid_store, invalid_adapter, idempotency_key="saved")
+        self.assertEqual("recovery_required", invalid_result.status)
+        self.assertEqual(["host-lease"], invalid_adapter.validated)
+        self.assertEqual(["recovery-lease"], invalid_adapter.released)
+        self.assertEqual([], invalid_store.finished)
+
+    def test_recovery_required_outcome_uses_before_digest_when_after_is_missing(self):
+        from ub_execute.context_bundle.capture import (
+            CaptureJournal, CaptureState, reconcile_capture,
+        )
+
+        class Store:
+            def __init__(self, journal): self.journal = journal
+            def capture_operation(self, key): return self.journal
+            def capture_pending_recovery(self, key): return None
+            def read_artifact(self, digest): return b"before snapshot"
+            def put_artifact(self, data, media): return hashlib.sha256(data).hexdigest()
+            def recover_capture(self, *args, **kwargs): raise RuntimeError("injected transaction failure")
+
+        class Adapter:
+            def admitted_actor(self): return CorePublicMutationBoundaryTests._actor()
+            def acquire_edit_lease(self, operation_id): return "recovery-lease"
+            def release_edit_lease(self, lease_id): return True
+            def lease_resource_matches(self, old, new): return old == "host-lease" and new == "recovery-lease"
+            def snapshot(self): return b"after snapshot"
+            def patch_bytes(self, before, after): return None
+
+        journal = CaptureJournal(
+            "recover", "a" * 64, CaptureState.UNKNOWN_AFTER_RESTART, "b" * 64,
+            "c" * 64, None, None, {}, self._actor(), "host-lease", None,
+        )
+        result = reconcile_capture(Store(journal), Adapter(), idempotency_key="recover")
+        self.assertEqual("recovery_required", result.status)
+        self.assertEqual("b" * 64, result.observed_artifact_sha256)
+
 """Private unittest additions for the frozen P0 contracts/compatibility source.
 
 Paste this class into tests/test_bundle_core.py after its existing imports and
