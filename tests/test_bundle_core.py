@@ -2996,7 +2996,7 @@ class CorePublicMutationBoundaryTests(unittest.TestCase):
 
     def test_git_capture_policy_denial_is_explicit_and_preserves_allowed_bytes(self):
         from ub_execute.context_bundle.capture import (
-            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter,
+            CapturePolicyDenied, CapturePolicyIdentity, GitWorkingTreeCaptureAdapter,
         )
 
         class Policy(_TestGitCapturePolicy):
@@ -3037,6 +3037,24 @@ class CorePublicMutationBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 denied_adapter.snapshot()
             self.assertIn(("file", "owned.txt", b"allowed bytes"), denied_file.seen)
+
+            denied_inventory = Policy(paths=False)
+            denied_snapshot = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), self._actor, exclusion_policy=denied_inventory,
+            )
+            with self.assertRaises(CapturePolicyDenied):
+                denied_snapshot.snapshot()
+            self.assertEqual([("paths", ("owned.txt",))], denied_inventory.seen)
+
+            mismatched_policy = Policy()
+            mismatched_snapshot = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), self._actor, exclusion_policy=mismatched_policy,
+            )
+            with self.assertRaises(CapturePolicyDenied):
+                mismatched_snapshot.snapshot_for_policy(
+                    CapturePolicyIdentity("different-policy", "v1", "c" * 64),
+                )
+            self.assertEqual([], mismatched_policy.seen)
 
     def _git_root(self, path):
         subprocess.run(["git", "init", "-q"], cwd=path, check=True)

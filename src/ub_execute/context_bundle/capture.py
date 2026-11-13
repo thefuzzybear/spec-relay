@@ -101,8 +101,6 @@ class GitWorkingTreeCaptureAdapter:
     def snapshot_for_policy(self, expected_identity: CapturePolicyIdentity) -> bytes:
         """Snapshot only when the current host policy matches the journal."""
         policy = self._capture_policy(required=True)
-        if policy.identity() != expected_identity:
-            raise CapturePolicyDenied("The host capture policy does not match the saved operation.")
         return self._snapshot_with_policy(policy, expected_identity)
 
     def capture_policy_identity(self) -> CapturePolicyIdentity:
