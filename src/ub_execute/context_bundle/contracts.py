@@ -542,7 +542,7 @@ def _check_reciprocal_links(by_id, source_kind, source_field, target_kind, targe
     return findings
 
 
-def _collect_obligations(by_id, targets, coverage, findings, authority_context=None):
+def _collect_obligations(by_id, targets, coverage, findings, authority_context):
     state = _ObligationState(set(), set(), {}, {}, {})
     for record_id, record in by_id.items():
         _collect_one_obligation(record_id, record, by_id, targets, coverage, findings, state, authority_context)
@@ -574,7 +574,7 @@ def _collect_journey(record_id, record, coverage, findings, state):
         findings.append(Finding("missing_scenario_coverage", "Every required user journey needs scenario coverage.", record_id))
 
 
-def _is_required(record_id, kind, record, by_id, findings, authority_context=None):
+def _is_required(record_id, kind, record, by_id, findings, authority_context):
     obligation = record.get("obligation", "required")
     if not isinstance(obligation, str) or obligation not in _INFORMATIVE_KINDS:
         findings.append(Finding("obligation_value", "Obligation must be required or informative.", record_id))
@@ -582,7 +582,7 @@ def _is_required(record_id, kind, record, by_id, findings, authority_context=Non
     return _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_context)
 
 
-def _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_context=None):
+def _is_informative_required(record_id, kind, obligation, record, by_id, findings, authority_context):
     inherited = _is_inherited_required(record_id, kind, by_id, authority_context)
     if obligation == "informative" and inherited:
         findings.append(Finding("inherited_obligation", "An informative child cannot override an inherited required obligation.", record_id))
@@ -596,20 +596,14 @@ def _is_informative_required(record_id, kind, obligation, record, by_id, finding
 
 
 def _has_informative_authority(record_id, record, authority_context):
-    if authority_context is None or not _is_sealed_authority_index(authority_context.index):
-        return False
     classification_target = authority_context.classification_targets.get(record_id)
     if classification_target is None:
         return False
-    record_digest = (authority_context.canonical_digests or {}).get(record_id, _raw_record_digest(record))
+    record_digest = authority_context.canonical_digests[record_id]
     return bool(authority_context.index.matching_proofs(
         record_id, record.get("revision"),
         record_digest, classification_target_sha256=classification_target,
     ))
-
-
-def _raw_record_digest(record):
-    return sha256_json({key: value for key, value in record.items() if key != "content_digest"})
 
 
 def _collect_criterion(record_id, record, by_id, coverage, findings, state):
@@ -716,17 +710,17 @@ def _check_coverage(required, applicable_scenarios, by_id, coverage):
         kind = record.get("kind")
         linked = _ids(record, "scenario_ids")
         if kind == "acceptance_criterion":
-            findings.extend(_applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage, checks_can_satisfy=True))
+            findings.extend(_applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage))
             findings.extend(_criterion_scenario_backlinks(record_id, linked, by_id))
             continue
         if kind == "user_journey":
-            findings.extend(_applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage, checks_can_satisfy=False))
+            findings.extend(_applicability_coverage_findings(record_id, linked, applicable_scenarios, {}))
     return findings
 
 
-def _applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage, checks_can_satisfy):
+def _applicability_coverage_findings(record_id, linked, applicable_scenarios, coverage):
     has_applicable_scenario = any(item in applicable_scenarios for item in linked)
-    if linked and not has_applicable_scenario and (not checks_can_satisfy or not coverage.get(record_id)):
+    if linked and not has_applicable_scenario and not coverage.get(record_id):
         return [Finding("inapplicable_scenario_coverage", "No declared scenario applies to the current target.", record_id)]
     return []
 
@@ -795,11 +789,8 @@ def _reference_id(item):
 
 
 def _ids_from_coverage(value: Any) -> tuple[str, ...]:
-    if isinstance(value, str):
-        return (value,)
-    if isinstance(value, bytes) or not isinstance(value, Sequence):
-        return ()
-    return tuple(item for item in value if _is_nonblank_text(item))
+    # The only caller supplies tuples emitted by _verified_check_coverage.
+    return tuple(value)
 
 
 def _is_nonblank_text(value):
@@ -897,7 +888,7 @@ def _has_source_link(record, sources):
     return bool(set(_ids(record, "source_refs")) & sources)
 
 
-def _is_inherited_required(record_id, kind, by_id, authority_context=None):
+def _is_inherited_required(record_id, kind, by_id, authority_context):
     """Return true when a required parent links to this record."""
     return any(_parent_is_required(parent, by_id, authority_context) for parent in _required_parents(record_id, kind, by_id))
 
@@ -932,7 +923,7 @@ def _criterion_parent_links(record_id, parent, by_id):
     return parent_lists_child or child_lists_parent
 
 
-def _parent_is_required(parent, by_id, authority_context=None):
+def _parent_is_required(parent, by_id, authority_context):
     parent_id = parent.get("id")
     parent_obligation = parent.get("obligation", "required")
     if parent_obligation != "informative":

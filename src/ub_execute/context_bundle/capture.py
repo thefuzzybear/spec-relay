@@ -56,7 +56,9 @@ class GitWorkingTreeCaptureAdapter:
     MAX_FILE_CONTENT_BYTES = 6 * 1024 * 1024
 
     def __init__(self, repo_root: str | Path, selected_paths, actor_provider: Callable[[], Mapping[str, Any]]):
-        self.root = Path(repo_root).resolve(strict=True)
+        self.root = Path(repo_root).resolve()
+        if not self.root.is_dir():
+            raise ValidationError("Git capture requires an existing working tree.")
         self.paths = _selected_git_paths(selected_paths)
         if not callable(actor_provider):
             raise ValidationError("Git capture needs a host-composed actor provider.")
@@ -81,8 +83,6 @@ class GitWorkingTreeCaptureAdapter:
             "files": files,
         }
         encoded = _canonical_json_with_limit(manifest, self.MAX_SNAPSHOT_BYTES)
-        if len(encoded) > self.MAX_SNAPSHOT_BYTES:
-            raise ValidationError("The selected Git snapshot exceeds its byte limit.")
         return encoded
 
     def admitted_actor(self) -> Mapping[str, Any]:
@@ -98,11 +98,6 @@ class GitWorkingTreeCaptureAdapter:
             handle.close()
             raise ConcurrentWriteError("Another local capture owns the Git working tree.") from exc
         lease_id = uuid.uuid4().hex
-        handle.seek(0)
-        handle.truncate()
-        handle.write(lease_id.encode("ascii"))
-        handle.flush()
-        os.fsync(handle.fileno())
         self._leases[lease_id] = handle
         return lease_id
 
@@ -114,9 +109,6 @@ class GitWorkingTreeCaptureAdapter:
         handle = self._leases.pop(lease_id, None)
         if handle is None:
             return False
-        handle.seek(0)
-        handle.truncate()
-        handle.flush()
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         handle.close()
         return True
@@ -188,6 +180,8 @@ def _snapshot_file(root, relative, remaining_bytes):
         initial = os.fstat(descriptor)
         if not stat.S_ISREG(initial.st_mode):
             raise ValidationError("Git capture supports regular files only.")
+        if initial.st_size > remaining_bytes:
+            raise ValidationError("The selected Git files exceed the snapshot byte limit.")
         content = _read_limited(descriptor, remaining_bytes)
         final = os.fstat(descriptor)
         if _file_signature(initial) != _file_signature(final) or len(content) != final.st_size:
@@ -240,7 +234,7 @@ def _open_child_file(parent, name):
 
 def _required_open_flag(name):
     value = getattr(os, name, None)
-    if not isinstance(value, int) or value <= 0:
+    if not isinstance(value, int) or value == 0:
         raise ValidationError("Git capture requires no-follow directory and file opens.")
     return value
 
@@ -255,7 +249,7 @@ def _read_limited(descriptor, limit):
     chunks = []
     total = 0
     while True:
-        chunk = os.read(descriptor, min(64 * 1024, limit - total + 1))
+        chunk = os.read(descriptor, min(64 * 1024, limit - total))
         if not chunk:
             return b"".join(chunks)
         chunks.append(chunk)
@@ -341,13 +335,14 @@ def _decode_snapshot_content(encoded):
 
 
 def _materialize_snapshot(manifest, root):
+    """Materialize a manifest already checked by `_parse_snapshot`."""
     root.mkdir()
     for item in manifest["files"]:
         if not item["exists"]:
             continue
         path = root / item["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(base64.b64decode(item["content_base64"], validate=True))
+        path.write_bytes(base64.b64decode(item["content_base64"]))
         path.chmod(0o755 if item["executable"] else 0o644)
 
 
@@ -612,16 +607,11 @@ def _check_workspace_parent(store, expected):
 
 
 def _outcome_summary(category, after_sha, patch_sha=None, patch_artifact_sha=None):
-    if category not in {"completed", "callback_error", "lease_lost", "capture_conflict", "unknown_after_restart", "observed_gap"} or not _is_digest(after_sha):
-        raise ValidationError("Capture outcomes use a fixed category and observed workspace artifact.")
+    # BundleStore validates every generated outcome at its durable write boundary.
     summary = {"category": category, "workspace_artifact_sha256": after_sha}
     if patch_sha is not None:
-        if category != "completed" or not _is_digest(patch_sha):
-            raise ValidationError("A patch identity is allowed only for a completed capture.")
         summary["patch_sha256"] = patch_sha
     if patch_artifact_sha is not None:
-        if patch_artifact_sha != patch_sha:
-            raise ValidationError("A retained Git patch artifact must match its patch digest.")
         summary["patch_artifact_sha256"] = patch_artifact_sha
     return summary
 

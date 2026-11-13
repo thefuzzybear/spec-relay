@@ -237,6 +237,44 @@ class BundleAuthorityTests(unittest.TestCase):
             with self.subTest(receipt_id=receipt_id), self.assertRaises(AuthorityError):
                 self.authority.revoke(receipt_id)
 
+    def test_planning_freeze_allows_no_source_records(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+
+        sources = ()
+        target = replace(
+            self.expected,
+            source_record_refs=sources,
+            classification_target_sha256=classification_target_sha256_for(
+                self.expected.target_record_ref, sources,
+                self.expected.graph_binding_sha256, self.expected.policy_sha256,
+                self.expected.prior_manifest_sha256,
+            ),
+        )
+        evidence = self.authority.verify(
+            self._receipt(target), target, idempotency_key="planning-no-sources",
+        )
+        self.assertEqual("read", evidence.permission)
+        self.assertIsNone(self.store.authority_grant("planning-no-sources"))
+
+    def test_classification_amendment_requires_source_record(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.errors import AuthorityError
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+
+        sources = ()
+        with self.assertRaises(AuthorityError):
+            replace(
+                self.expected,
+                action="classification_amendment",
+                source_record_refs=sources,
+                classification_target_sha256=classification_target_sha256_for(
+                    self.expected.target_record_ref, sources,
+                    self.expected.graph_binding_sha256, self.expected.policy_sha256,
+                    self.expected.prior_manifest_sha256,
+                ),
+            )
+
 
 class AtomicAuthorityTransitionTests(unittest.TestCase):
     def setUp(self):
@@ -738,6 +776,35 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
     def _target_variant(target, **changes):
         from dataclasses import replace
         return replace(target, **changes)
+
+    def test_historical_admission_receives_exact_prior_request_digest(self):
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+
+        class RecordingHost(HostVerifier):
+            def __init__(self):
+                super().__init__()
+                self.historical_results = []
+
+            def admit_historical_read(self, expected, *, operation_id, historical_result):
+                self.historical_results.append(historical_result)
+                return super().admit_historical_read(
+                    expected, operation_id=operation_id, historical_result=historical_result,
+                )
+
+        self.host = RecordingHost()
+        self.authority = AuthorityVerifier(self.host, self.store)
+        target = self._target()
+        receipt = self._receipt(target)
+        first = self._commit(
+            receipt, target, idempotency_key="prior-identity-selected", event_type="planning_frozen",
+            payload={"bundle_sha256": "e" * 64},
+        )
+        replay = self._commit(
+            receipt, target, idempotency_key="prior-identity-selected", event_type="planning_frozen",
+            payload={"bundle_sha256": "e" * 64},
+        )
+        self.assertTrue(replay.replayed)
+        self.assertEqual(first.grant.request_digest, self.host.historical_results[0]["request_digest"])
 
 
 if __name__ == "__main__":
@@ -1634,3 +1701,191 @@ import sys as _sys
 import test_bundle_core as _core_test_module
 
 bind_test_fragment(_sys.modules[__name__], _core_test_module)
+
+
+class AuthorityParentContractBoundaryTests(unittest.TestCase):
+    def test_informative_parent_authority_does_not_create_required_inheritance(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, GraphEdge, classification_target_sha256_for,
+            graph_binding_sha256,
+        )
+
+        fixture = AtomicAuthorityTransitionTests(
+            "test_store_loaded_current_review_proof_authorizes_informative_root_only"
+        )
+        fixture.setUp()
+        try:
+            source = CanonicalRecord("SRC-PARENT", 1, "source", 1, {
+                "authority": {"decision_status": "approved"}, "locator": "spec.md#parent",
+            })
+            parent = CanonicalRecord("REQ-PARENT", 1, "requirement", 1, {
+                "obligation": "informative", "criterion_ids": ["AC-CHILD"],
+                "source_refs": ["SRC-PARENT"],
+            })
+            child = CanonicalRecord("AC-CHILD", 1, "acceptance_criterion", 1, {
+                "obligation": "informative", "requirement_ids": ["REQ-PARENT"],
+                "scenario_ids": ["SC-CHILD"], "accountable_task": "TASK-CHILD",
+            })
+            scenario = CanonicalRecord("SC-CHILD", 1, "scenario", 1, {
+                "criterion_ids": ["AC-CHILD"], "applicability": {},
+            })
+            task = CanonicalRecord("TASK-CHILD", 1, "task", 1, {
+                "requirement_ids": ["REQ-PARENT"], "criterion_ids": ["AC-CHILD"],
+                "depends_on": [],
+            })
+            records = (source, parent, child, scenario, task)
+            refs = {item.id: item.reference() for item in records}
+            edges = (
+                GraphEdge("requirement.source_refs.v1", refs["REQ-PARENT"], refs["SRC-PARENT"], {}),
+                GraphEdge("requirement.criterion_ids.v1", refs["REQ-PARENT"], refs["AC-CHILD"], {}),
+                GraphEdge("criterion.requirement_ids.v1", refs["AC-CHILD"], refs["REQ-PARENT"], {}),
+                GraphEdge("criterion.scenario_ids.v1", refs["AC-CHILD"], refs["SC-CHILD"], {}),
+                GraphEdge("criterion.accountable_task.v1", refs["AC-CHILD"], refs["TASK-CHILD"], {}),
+                GraphEdge("scenario.criterion_ids.v1", refs["SC-CHILD"], refs["AC-CHILD"], {}),
+                GraphEdge("task.requirement_ids.v1", refs["TASK-CHILD"], refs["REQ-PARENT"], {}),
+                GraphEdge("task.criterion_ids.v1", refs["TASK-CHILD"], refs["AC-CHILD"], {}),
+            )
+            graph_sha = graph_binding_sha256(records, edges)
+            target = fixture._target("classification_amendment")
+            target = replace(
+                target, workflow_stream="workflow:informative-parent",
+                target_record_ref=refs["REQ-PARENT"], source_record_refs=(refs["SRC-PARENT"],),
+                graph_binding_sha256=graph_sha,
+                classification_target_sha256=classification_target_sha256_for(
+                    refs["REQ-PARENT"], (refs["SRC-PARENT"],), graph_sha,
+                    target.policy_sha256, target.prior_manifest_sha256,
+                ),
+            )
+            payload = {
+                "record_ref": target.target_record_ref.to_mapping(),
+                "classification_target_sha256": target.classification_target_sha256,
+                "graph_binding_sha256": target.graph_binding_sha256,
+                "policy_sha256": target.policy_sha256,
+                "report_set_sha256": target.report_set_sha256,
+                "prior_manifest_sha256": target.prior_manifest_sha256,
+                "independent_intent_review_ref": target.independent_intent_review_ref.to_mapping(),
+            }
+            receipt = fixture._receipt(target, "informative-parent-proof")
+            fixture._commit(
+                receipt, target, idempotency_key="informative-parent-proof",
+                event_type="classification_amended", payload=payload,
+            )
+            index = fixture.authority.load_verified_authority_index(
+                policy_sha256=target.policy_sha256,
+            )
+            result = validate_graph_bundle(
+                records, edges, mode="canonical", authority_index=index,
+                prior_manifest_sha256=target.prior_manifest_sha256,
+            )
+            self.assertNotIn("REQ-PARENT", result.obligations.required_ids)
+            self.assertIn("AC-CHILD", result.obligations.required_ids)
+            self.assertNotIn("inherited_obligation", {item.code for item in result.findings})
+        finally:
+            fixture.doCleanups()
+
+
+class AuthorityDraftProofBoundaryTests(unittest.TestCase):
+    def test_draft_record_without_target_cannot_use_any_loaded_proof_context(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import validate_bundle
+        from ub_execute.context_bundle.identity import (
+            RecordRef, classification_target_sha256_for, sha256_json,
+        )
+
+        fixture = AtomicAuthorityTransitionTests(
+            "test_store_loaded_current_review_proof_authorizes_informative_root_only"
+        )
+        fixture.setUp()
+        try:
+            source = {
+                "id": "SRC-DRAFT", "kind": "source", "revision": 1,
+                "authority": {"decision_status": "approved"},
+            }
+            requirement = {
+                "id": "REQ-DRAFT", "kind": "requirement", "revision": 1,
+                "obligation": "informative", "source_refs": ["SRC-DRAFT"],
+            }
+            raw_digest = sha256_json(requirement)
+            target_ref = RecordRef(
+                "REQ-DRAFT", 1, "requirement", 1, raw_digest,
+            )
+            source_ref = RecordRef(
+                "SRC-DRAFT", 1, "source", 1, "f" * 64,
+            )
+            target = fixture._target("classification_amendment")
+            graph_sha = "e" * 64
+            target = replace(
+                target, workflow_stream="workflow:draft-no-target",
+                target_record_ref=target_ref, source_record_refs=(source_ref,),
+                graph_binding_sha256=graph_sha,
+                classification_target_sha256=classification_target_sha256_for(
+                    target_ref, (source_ref,), graph_sha,
+                    target.policy_sha256, target.prior_manifest_sha256,
+                ),
+            )
+            payload = {
+                "record_ref": target.target_record_ref.to_mapping(),
+                "classification_target_sha256": target.classification_target_sha256,
+                "graph_binding_sha256": target.graph_binding_sha256,
+                "policy_sha256": target.policy_sha256,
+                "report_set_sha256": target.report_set_sha256,
+                "prior_manifest_sha256": target.prior_manifest_sha256,
+                "independent_intent_review_ref": target.independent_intent_review_ref.to_mapping(),
+            }
+            receipt = fixture._receipt(target, "draft-no-target-proof")
+            fixture._commit(
+                receipt, target, idempotency_key="draft-no-target-proof",
+                event_type="classification_amended", payload=payload,
+            )
+            index = fixture.authority.load_verified_authority_index(
+                policy_sha256=target.policy_sha256,
+            )
+            result = validate_bundle(
+                (source, requirement), mode="draft", authority_index=index,
+                prior_manifest_sha256=target.prior_manifest_sha256,
+            )
+            self.assertIn("REQ-DRAFT", result.obligations.required_ids)
+            self.assertIn("informative_authority", {item.code for item in result.findings})
+        finally:
+            fixture.doCleanups()
+
+
+class PublicAuthorityIndexSubclassBoundaryTests(unittest.TestCase):
+    def test_unsealed_public_subclass_cannot_remove_informative_requirement(self):
+        from ub_execute.context_bundle.contracts import (
+            VerifiedAuthorityIndex, validate_graph_bundle,
+        )
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        class CallerSuppliedAuthorityIndex(VerifiedAuthorityIndex):
+            def __init__(self):
+                pass
+
+            @property
+            def policy_sha256(self):
+                return "a" * 64
+
+            def matching_proofs(self, *args, **kwargs):
+                return ("caller-asserted-proof",)
+
+        source = CanonicalRecord(
+            "SRC-SUBCLASS", 1, "source", 1,
+            {"authority": {"decision_status": "approved"}, "locator": "spec.md#req"},
+        )
+        requirement = CanonicalRecord(
+            "REQ-SUBCLASS", 1, "requirement", 1,
+            {"obligation": "informative", "source_refs": ["SRC-SUBCLASS"]},
+        )
+        edge = GraphEdge(
+            "requirement.source_refs.v1", requirement.reference(), source.reference(), {},
+        )
+
+        result = validate_graph_bundle(
+            (source, requirement), (edge,), mode="canonical",
+            authority_index=CallerSuppliedAuthorityIndex(),
+        )
+
+        self.assertIn("REQ-SUBCLASS", result.obligations.required_ids)
+        self.assertIn("informative_authority", {item.code for item in result.findings})
