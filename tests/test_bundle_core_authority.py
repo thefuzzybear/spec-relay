@@ -2606,13 +2606,113 @@ class _AuthorityStorageDraftMethods:
         self.assertEqual("unknown_after_restart", result)
         events = store.events("workspace")
         self.assertEqual(1, len(events))
-        self.assertEqual(1, events[0].revision)
-        self.assertEqual("workspace_capture_gap", events[0].event_type)
+        self.assertEqual(1, events[0]["revision"])
+        self.assertEqual("workspace_capture_gap", events[0]["event_type"])
         head = store.read_head("workspace")
-        self.assertEqual((1, events[0].event_sha256), (head.revision, head.digest))
+        self.assertEqual((1, events[0]["event_sha256"]), (head.revision, head.digest))
         page = store.read_event_page(EventCursor("workspace", 0, None))
         self.assertTrue(page.page_chain_verified)
-        self.assertEqual((events[0],), page.events)
+        self.assertEqual((events[0]["event_sha256"],), tuple(item.event_sha256 for item in page.events))
+
+    def test_a23_cleanup_recovery_requires_its_exact_published_workspace_event(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        path = Path(self._temporary.name) / "cleanup-event-reference.sqlite3"
+        store = BundleStore(path)
+
+        def publish(key):
+            before = store.put_artifact(("before " + key).encode())
+            packet = store.put_artifact(("packet " + key).encode())
+            after = store.put_artifact(("after " + key).encode())
+            head = store.read_head("workspace")
+            lease_id = "host-" + key
+            store.begin_capture(
+                key, {"request": key}, before, packet,
+                head.digest if head else None, lease_id,
+                {"principal_id": "local-operator"},
+            )
+            store.set_capture_state(key, "callback_running", None, {})
+            outcome = {"category": "completed", "workspace_artifact_sha256": after}
+            store.set_capture_state(key, "outcome_observed", after, outcome)
+            store.commit_capture(key, after, outcome)
+            return key, lease_id, after
+
+        first_key, first_lease, _first_after = publish("capture-first")
+        first_event = store.events("workspace")[0]
+        store.finish_capture_cleanup(first_key)
+        second_key, second_lease, second_after = publish("capture-second")
+        expected_second_event = store.capture_operation(second_key).committed_event_sha256
+        self.assertNotEqual(first_event["event_sha256"], expected_second_event)
+        # Add later valid workspace lineage while B still awaits cleanup.
+        store.append_event(
+            "workspace", 2, "workspace_observation_recorded", {"source": "external"},
+            idempotency_key="later-workspace-observation",
+        )
+        events_before_cleanup = store.events("workspace")
+
+        # B's journal now points at A's valid event. Recovery must reject the wrong owner.
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                (first_event["event_sha256"], second_key),
+            )
+            connection.commit()
+
+        def snapshot(table, order_by):
+            with closing(sqlite3.connect(path)) as connection:
+                return tuple(connection.execute(
+                    f"SELECT * FROM {table} ORDER BY {order_by}",
+                ).fetchall())
+
+        protected_tables = {
+            "bundle_capture_operations": "idempotency_key",
+            "bundle_capture_observations": "operation_key,sequence",
+            "bundle_capture_lease": "lease_id",
+            "bundle_heads": "stream",
+            "bundle_events": "stream,revision",
+        }
+        before_state = {table: snapshot(table, order) for table, order in protected_tables.items()}
+        with self.assertRaises(DigestMismatchError):
+            store.recover_capture(
+                second_key, expected_state="cleanup_pending", old_lease_id=second_lease,
+                recovery_lease_id="recovery-second", after_sha=second_after,
+            )
+        self.assertEqual(
+            before_state,
+            {table: snapshot(table, order) for table, order in protected_tables.items()},
+        )
+        self.assertEqual(events_before_cleanup, store.events("workspace"))
+
+        # The exact B event remains valid even after later workspace history.
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                (expected_second_event, second_key),
+            )
+            connection.commit()
+        self.assertEqual("cleanup_pending", store.recover_capture(
+            second_key, expected_state="cleanup_pending", old_lease_id=second_lease,
+            recovery_lease_id="recovery-second", after_sha=second_after,
+        ))
+        self.assertEqual(events_before_cleanup, store.events("workspace"))
+
+        # A repeat must recheck the event after its cleanup observation exists.
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                (first_event["event_sha256"], second_key),
+            )
+            connection.commit()
+        repeat_before = {table: snapshot(table, order) for table, order in protected_tables.items()}
+        with self.assertRaises(DigestMismatchError):
+            store.recover_capture(
+                second_key, expected_state="cleanup_pending", old_lease_id=second_lease,
+                recovery_lease_id="recovery-second", after_sha=second_after,
+            )
+        self.assertEqual(
+            repeat_before,
+            {table: snapshot(table, order) for table, order in protected_tables.items()},
+        )
 
     def test_a13_validated_freeze_rejects_each_inconsistent_source_inventory(self):
         from dataclasses import replace as dc_replace
@@ -3929,6 +4029,8 @@ def bind_test_fragment(authority_module, core_module):
             "test_a19_persisted_operation_intent_rejects_blank_labels_and_bad_write_tuples",
             "test_a20_cleanup_repeat_fails_closed_on_a_corrupt_observation_tail",
             "test_a21_capture_observation_history_rejects_damaged_lineage_fields",
+            "test_a22_first_capture_gap_starts_workspace_event_lineage_at_revision_one",
+            "test_a23_cleanup_recovery_requires_its_exact_published_workspace_event",
             "test_s6_completed_transition_checks_each_event_field_and_current_read",
             "test_s9_context_write_rolls_back_for_independent_artifact_and_record_faults",
         )},
