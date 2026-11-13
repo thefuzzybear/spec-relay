@@ -631,11 +631,11 @@ class BundleStore:
             ).fetchone()
             if row is None or row[0] != expected_state:
                 raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
-            if expected_state == "unknown_after_restart":
+            if expected_state in {"unknown_after_restart", "incomplete"}:
                 db.execute(
                     "UPDATE bundle_capture_operations SET state='reconciled',updated_at=?,journal_version=journal_version+1 "
-                    "WHERE idempotency_key=? AND state='unknown_after_restart' AND journal_version=?",
-                    (time.time(), key, row[1]),
+                    "WHERE idempotency_key=? AND state=? AND journal_version=?",
+                    (time.time(), key, expected_state, row[1]),
                 )
             db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
             db.commit()
@@ -744,7 +744,11 @@ class BundleStore:
                         db, key, row[6], row[7], after_sha, row[8], expected_state,
                         row[2] + 1,
                     )
-                next_state = "unknown_after_restart" if expected_state in {"begun", "callback_running"} else "reconciled"
+                next_state = (
+                    "unknown_after_restart" if expected_state in {"begun", "callback_running"}
+                    else "incomplete" if expected_state == "incomplete"
+                    else "reconciled"
+                )
                 category = "unknown_after_restart" if next_state == "unknown_after_restart" else "observed_gap"
                 db.execute(
                     "UPDATE bundle_capture_operations SET state=?,after_artifact_sha256=?,"
@@ -759,6 +763,12 @@ class BundleStore:
                     "UPDATE bundle_capture_lease SET lease_state='release_pending',recovery_lease_id=? "
                     "WHERE lease_id=1 AND idempotency_key=?",
                     (recovery_lease_id, key),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO bundle_capture_lease(lease_id,idempotency_key,acquired_at,lease_state,recovery_lease_id) "
+                    "VALUES(1,?,?,'release_pending',?)",
+                    (key, time.time(), recovery_lease_id),
                 )
             db.commit()
             if cleanup_only:
@@ -1172,7 +1182,7 @@ def _validate_observed_capture(state, after_sha, outcome):
 def _capture_outcome_categories():
     return {
         "outcome_observed": {"completed"},
-        "incomplete": {"callback_error", "lease_lost", "capture_conflict", "observation_blocked_by_policy"},
+        "incomplete": {"callback_error", "lease_lost", "capture_conflict", "observation_blocked_by_policy", "observed_gap"},
         "unknown_after_restart": {"unknown_after_restart"},
         "reconciled": {"observed_gap"},
         "cleanup_pending": {"completed"},

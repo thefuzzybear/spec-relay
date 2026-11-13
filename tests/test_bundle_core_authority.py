@@ -937,19 +937,32 @@ class _AuthorityStorageDraftMethods:
     # Insert this helper and the A2-A7 methods into AtomicAuthorityTransitionTests.
     def _classification_case(self, revision=1, context="case"):
         from dataclasses import replace as dc_replace
+        from ub_execute.context_bundle.contracts import CheckCatalog
         from ub_execute.context_bundle.identity import (
-            CanonicalRecord, GraphEdge, classification_target_sha256_for,
-            graph_binding_sha256,
+            CanonicalRecord, ClassificationContext, GraphEdge, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256,
         )
         source_id = "SRC-" + context.upper()
-        source = CanonicalRecord(source_id, 1, "source", 1, {"locator": "spec.md#" + context})
+        source_bytes = ("source bytes for " + context).encode()
+        source_sha = self.store.put_artifact(source_bytes, "application/octet-stream")
+        source_artifact = self.store.artifact_reference(source_sha)
+        source = CanonicalRecord(source_id, 1, "source", 1, {
+            "locator": "spec.md#" + context,
+            "raw_artifact_ref": {"digest": source_artifact.digest,
+                                 "media_type": source_artifact.media_type,
+                                 "byte_length": source_artifact.byte_length},
+        })
         record = CanonicalRecord("REQ-CASE", revision, "requirement", 1, {
             "obligation": "informative", "source_refs": [source_id], "context": context,
         })
         edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
         graph_sha = graph_binding_sha256((source, record), (edge,))
         target = self._target("classification_amendment")
-        context_value = _classification_context(record.reference(), (source.reference(),))
+        catalog = CheckCatalog(())
+        context_value = ClassificationContext(
+            (RawSourceIdentity(source.reference(), source_sha, source_artifact.media_type, len(source_bytes)),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+        )
         target = dc_replace(
             target, workflow_stream="workflow:classification-" + context,
             target_record_ref=record.reference(), source_record_refs=(source.reference(),),
@@ -975,7 +988,7 @@ class _AuthorityStorageDraftMethods:
         return target, receipt, payload, source, record
 
     def test_a2_index_preserves_multiple_exact_versions_and_contexts(self):
-        from ub_execute.context_bundle.contracts import validate_bundle
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_bundle
         from ub_execute.context_bundle.identity import GraphEdge, sha256_json
 
         first, _, _, source_one, record_one = self._classification_case(1, "first")
@@ -1049,9 +1062,12 @@ class _AuthorityStorageDraftMethods:
 
         for source, record in ((source_one, record_one), (source_two, record_two)):
             edge = GraphEdge("requirement.source_refs.v1", record.reference(), source.reference(), {})
+            context = first.classification_context if record is record_one else second.classification_context
             result = validate_bundle(
                 (source, record), mode="canonical", edges=(edge,), authority_index=index,
                 prior_manifest_sha256=first.prior_manifest_sha256,
+                classification_contexts={record.id: context}, artifact_store=self.store,
+                target_inputs={}, check_catalog=CheckCatalog(()),
             )
             self.assertNotIn(record.id, result.obligations.required_ids)
             self.assertNotIn("informative_authority", {finding.code for finding in result.findings})
@@ -1395,6 +1411,7 @@ class _AuthorityStorageDraftMethods:
                     self.assertEqual(1, result.head.revision)
 
     def test_a7_classification_index_rejects_wrong_event_and_payload(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
         from ub_execute.context_bundle.identity import sha256_json
         for index, fault in enumerate(("wrong_type", "nonmapping_payload", "mismatched_claim")):
             self.store = BundleStore(Path(self._temporary.name) / ("a7-" + str(index) + ".sqlite"))
@@ -1428,11 +1445,9 @@ class _AuthorityStorageDraftMethods:
             finally:
                 db.close()
             reopened = BundleStore(self.store.path)
-            index = AuthorityVerifier(self.host, reopened).load_verified_authority_index(
-                policy_sha256=target.policy_sha256)
-            self.assertFalse(index.matching_proofs(
-                "REQ-CASE", target.target_record_ref.revision, target.target_record_ref.content_sha256,
-            ), fault)
+            with self.subTest(fault=fault), self.assertRaises(DigestMismatchError):
+                AuthorityVerifier(self.host, reopened).load_verified_authority_index(
+                    policy_sha256=target.policy_sha256)
 
     # Insert S1-S2 in BundleStoreTests.
     def test_s1_public_artifact_reference_reports_exact_bytes(self):
@@ -1798,17 +1813,24 @@ class AuthorityParentContractBoundaryTests(unittest.TestCase):
         from dataclasses import replace
         from ub_execute.context_bundle.contracts import validate_graph_bundle
         from ub_execute.context_bundle.identity import (
-            CanonicalRecord, GraphEdge, classification_target_sha256_for,
-            graph_binding_sha256,
+            CanonicalRecord, ClassificationContext, GraphEdge, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256,
         )
+        from ub_execute.context_bundle.contracts import CheckCatalog
 
         fixture = AtomicAuthorityTransitionTests(
             "test_store_loaded_current_review_proof_authorizes_informative_root_only"
         )
         fixture.setUp()
         try:
+            source_bytes = b"parent source evidence"
+            source_sha = fixture.store.put_artifact(source_bytes, "application/octet-stream")
+            source_artifact = fixture.store.artifact_reference(source_sha)
             source = CanonicalRecord("SRC-PARENT", 1, "source", 1, {
                 "authority": {"decision_status": "approved"}, "locator": "spec.md#parent",
+                "raw_artifact_ref": {"digest": source_artifact.digest,
+                                     "media_type": source_artifact.media_type,
+                                     "byte_length": source_artifact.byte_length},
             })
             parent = CanonicalRecord("REQ-PARENT", 1, "requirement", 1, {
                 "obligation": "informative", "criterion_ids": ["AC-CHILD"],
@@ -1839,7 +1861,11 @@ class AuthorityParentContractBoundaryTests(unittest.TestCase):
             )
             graph_sha = graph_binding_sha256(records, edges)
             target = fixture._target("classification_amendment")
-            context_value = _classification_context(refs["REQ-PARENT"], (refs["SRC-PARENT"],))
+            catalog = CheckCatalog(())
+            context_value = ClassificationContext(
+                (RawSourceIdentity(refs["SRC-PARENT"], source_sha, source_artifact.media_type, len(source_bytes)),),
+                target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None,
+            )
             target = replace(
                 target, workflow_stream="workflow:informative-parent",
                 target_record_ref=refs["REQ-PARENT"], source_record_refs=(refs["SRC-PARENT"],),
@@ -1870,6 +1896,8 @@ class AuthorityParentContractBoundaryTests(unittest.TestCase):
             result = validate_graph_bundle(
                 records, edges, mode="canonical", authority_index=index,
                 prior_manifest_sha256=target.prior_manifest_sha256,
+                classification_contexts={parent.id: context_value}, artifact_store=fixture.store,
+                target_inputs={}, check_catalog=catalog,
             )
             self.assertNotIn("REQ-PARENT", result.obligations.required_ids)
             self.assertIn("AC-CHILD", result.obligations.required_ids)

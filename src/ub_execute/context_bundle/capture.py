@@ -697,7 +697,7 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
         else:
             store.finish_capture_reconciliation(
                 idempotency_key, expected_state=(
-                    "unknown_after_restart" if status == "unknown_after_restart" else "reconciled"
+                    "unknown_after_restart" if status == "unknown_after_restart" else journal.state.value
                 ),
             )
     elif status != "cleanup_pending":

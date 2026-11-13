@@ -1149,10 +1149,20 @@ class ApprovedRepairContractTests(unittest.TestCase):
         raw = fixture.read_bytes()
         self.assertEqual("02b36516f47559bb72bcf9485311a709d7d87fc87f52fd1c91dee7b0ebdc1434", hashlib.sha256(raw).hexdigest())
         vectors = json.loads(raw)
-        for vector in vectors["vectors"]:
+        import rfc8785
+        for vector in vectors["rfc_vectors"]:
             with self.subTest(vector=vector["name"]):
-                self.assertEqual(vector["canonical_utf8"].encode(), canonical_json(vector["input"]))
-                self.assertEqual(vector["sha256"], sha256_bytes(canonical_json(vector["input"])))
+                if "ieee754_hex" in vector:
+                    value = struct.unpack(">d", bytes.fromhex(vector["ieee754_hex"]))[0]
+                else:
+                    value = vector["input"]
+                if "expected_rejection" in vector:
+                    with self.assertRaises(Exception):
+                        rfc8785.dumps(value)
+                else:
+                    encoded = vector["canonical_utf8"].encode()
+                    self.assertEqual(encoded, rfc8785.dumps(value))
+                    self.assertEqual(vector["sha256"], sha256_bytes(encoded))
         node = os.environ["UB_P0_REFERENCE_NODE"]
         result = subprocess.run(
             [node, str(Path(__file__).parent / "fixtures/context_bundle/verify_jcs_v1.mjs"), str(fixture)],
@@ -1742,7 +1752,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         self.assertEqual(CaptureState.INCOMPLETE, store.capture_operation("capture-validation-exception").state)
         adapter.release_throws = False
         observed = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-validation-exception")
-        self.assertEqual("observed_gap", observed.status)
+        self.assertEqual("already_recorded", observed.status)
         self.assertEqual(CaptureState.RECONCILED, store.capture_operation("capture-validation-exception").state)
 
     def test_reconcile_preserves_incomplete_gap_when_host_release_fails(self):
@@ -1787,8 +1797,14 @@ class ApprovedRepairContractTests(unittest.TestCase):
             result = reconcile_capture(store, adapter, idempotency_key="incomplete-gap")
 
             self.assertEqual("cleanup_pending", result.status)
-            self.assertEqual(before_reconcile, store.capture_operation("incomplete-gap"))
-            self.assertEqual([], store.events("workspace"))
+            recovered = store.capture_operation("incomplete-gap")
+            self.assertEqual(CaptureState.INCOMPLETE, recovered.state)
+            self.assertEqual("observed_gap", recovered.outcome["category"])
+            self.assertEqual(2, len(store.capture_observations("incomplete-gap")))
+            events = store.events("workspace")
+            self.assertEqual(1, len(events))
+            self.assertEqual("workspace_capture_gap", events[0]["event_type"])
+            self.assertEqual("incomplete-gap", events[0]["payload"]["capture_key"])
             self.assertEqual(["once"], adapter.calls)
 
     def test_host_lease_release_failure_stays_blocked_and_reconciles_without_republishing(self):
@@ -2046,8 +2062,8 @@ class ApprovedRepairContractTests(unittest.TestCase):
 
                     return CapturePolicyIdentity('test-host-policy', 'v1', 'a' * 64)
 
-            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
-                return True
+                def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                    return True
                 def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
                 def snapshot(self): return target.read_bytes()
                 def acquire_edit_lease(self, operation_id):
@@ -2076,7 +2092,9 @@ class ApprovedRepairContractTests(unittest.TestCase):
             self.assertEqual(CaptureState.INCOMPLETE, journal.state)
             self.assertEqual({"principal_id": "host:fixture", "issuer": "host-test"}, journal.actor)
             self.assertEqual(b"before", store.read_artifact(journal.before_artifact_sha256))
-            self.assertEqual(b"after with lost lock", store.read_artifact(journal.after_artifact_sha256))
+            self.assertIsNone(journal.after_artifact_sha256)
+            self.assertEqual("lease_lost", journal.outcome["category"])
+            self.assertEqual("lease_lost", journal.outcome["blocked_reason"])
             self.assertEqual(packet, __import__("json").loads(store.read_artifact(journal.packet_artifact_sha256)))
             self.assertIsNone(store.read_head("workspace"))
 
@@ -2183,6 +2201,9 @@ class ApprovedRepairContractTests(unittest.TestCase):
 
         class LostLeaseAdapter:
             valid = True
+            def admit_packet(self, packet):
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+                return CapturePolicyIdentity("test-host-policy", "v1", "a" * 64)
             def admitted_actor(self): return {"principal_id": "host:fixture", "issuer": "host-test"}
             def snapshot(self): return b"before" if self.valid else b"after"
             def acquire_edit_lease(self, operation_id): return "host-lease"
@@ -3779,7 +3800,7 @@ except KeyboardInterrupt:
             environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(source_path), os.environ["UB_P0_CONTEXT_DEPS"]))}
             subprocess.run([sys.executable, "-B", "-c", child, str(root), str(database)], check=True, env=environment)
             recovery = '''
-import json, sys
+import base64, json, sys
 from pathlib import Path
 from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
 from ub_execute.context_bundle.storage import BundleStore
@@ -3794,7 +3815,9 @@ store = BundleStore(database)
 result = reconcile_capture(store, adapter, idempotency_key="subprocess-crash")
 again = reconcile_capture(store, adapter, idempotency_key="subprocess-crash")
 operation = store.capture_operation("subprocess-crash")
-print(json.dumps({"status":result.status,"again":again.status,"state":operation.state.value,"events":len(store.events("workspace")),"observations":len(store.capture_observations("subprocess-crash")),"after":store.read_artifact(operation.after_artifact_sha256).decode()}))
+snapshot = json.loads(store.read_artifact(operation.after_artifact_sha256))
+after = base64.b64decode(snapshot["files"][0]["content_base64"]).decode()
+print(json.dumps({"status":result.status,"again":again.status,"state":operation.state.value,"events":len(store.events("workspace")),"observations":len(store.capture_observations("subprocess-crash")),"after":after}))
 '''
             result = subprocess.run([sys.executable, "-B", "-c", recovery, str(root), str(database)],
                                     check=True, capture_output=True, text=True, env=environment)
