@@ -2,21 +2,32 @@
 
 from dataclasses import dataclass
 import time
-from typing import Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 
 from .errors import AuthorityError
-from .identity import RecordRef, classification_target_sha256_for, freeze_json, sha256_json
+from .identity import RecordRef, classification_target_sha256_for, freeze_json, json_value, sha256_json
 from .storage import BundleEvent, BundleHead, BundleStore
+
+if TYPE_CHECKING:
+    from .contracts import ArtifactReference
 
 
 class ReceiptVerifier(Protocol):
+    def verify_receipt(self, receipt: Mapping[str, Any]) -> "VerifiedPrincipal": ...
     def admit_current(self, receipt: Mapping[str, Any], expected: Mapping[str, Any], *, permission: str, operation_id: str) -> "CurrentAdmission": ...
+    def admit_historical_read(self, expected: Mapping[str, Any], *, operation_id: str, historical_result: Mapping[str, Any]) -> "CurrentAdmission": ...
 
 
 @dataclass(frozen=True)
 class VerifiedPrincipal:
+    """Identity returned by the trusted verifier after receipt authentication."""
+
     principal_id: str
     issuer: str
+
+    def __post_init__(self):
+        if not _nonempty_text(self.principal_id) or not _nonempty_text(self.issuer):
+            raise AuthorityError("The authenticated receipt identity is incomplete.")
 
 
 @dataclass(frozen=True)
@@ -42,7 +53,51 @@ class CurrentAdmission:
     expires_at: float
 
     def __post_init__(self):
+        if not _valid_current_admission_shape(self):
+            raise AuthorityError("The current authority admission has invalid immutable fields.")
         object.__setattr__(self, "scope", tuple(self.scope))
+
+
+@dataclass(frozen=True)
+class StateWrite:
+    namespace: str
+    key: str
+    record_ref: RecordRef
+    artifact_ref: "ArtifactReference"
+
+    def __post_init__(self):
+        if not _nonempty_text(self.namespace) or not _nonempty_text(self.key):
+            raise AuthorityError("Context state writes need a namespace and key.")
+        from .contracts import ArtifactReference
+
+        object.__setattr__(self, "record_ref", RecordRef.from_value(self.record_ref))
+        if not isinstance(self.artifact_ref, ArtifactReference):
+            raise AuthorityError("Context state writes must pin an immutable artifact reference.")
+
+    def to_tuple(self):
+        return (
+            self.namespace,
+            self.key,
+            {
+                "record_ref": self.record_ref.to_mapping(),
+                "artifact_ref": {
+                    "digest": self.artifact_ref.digest,
+                    "media_type": self.artifact_ref.media_type,
+                    "byte_length": self.artifact_ref.byte_length,
+                },
+            },
+        )
+
+
+@dataclass(frozen=True)
+class VerifiedAuthorityEvidence:
+    """Observed current receipt evidence; it does not grant or persist authority."""
+
+    receipt_id: str
+    principal_id: str
+    issuer: str
+    request_digest: str
+    permission: str
 
 
 @dataclass(frozen=True)
@@ -59,9 +114,9 @@ class AuthorityGrant:
 class AuthorityTarget:
     action: str
     workflow_stream: str
-    target_record_ref: Mapping[str, Any]
-    source_record_refs: tuple[Mapping[str, Any], ...]
-    independent_intent_review_ref: Mapping[str, Any]
+    target_record_ref: RecordRef
+    source_record_refs: tuple[RecordRef, ...]
+    independent_intent_review_ref: RecordRef
     classification_target_sha256: str
     graph_binding_sha256: str
     prior_manifest_sha256: str | None
@@ -74,17 +129,22 @@ class AuthorityTarget:
     delegation_version: int
 
     def __post_init__(self):
-        for name in ("target_record_ref", "independent_intent_review_ref"):
-            object.__setattr__(self, name, freeze_json(getattr(self, name)))
-        object.__setattr__(self, "source_record_refs", tuple(freeze_json(item) for item in self.source_record_refs))
-        object.__setattr__(self, "scope", tuple(self.scope))
+        target_ref = RecordRef.from_value(self.target_record_ref)
+        review_ref = RecordRef.from_value(self.independent_intent_review_ref)
+        sources = tuple(RecordRef.from_value(item) for item in self.source_record_refs)
+        scope = tuple(self.scope)
+        _validate_authority_target(self, target_ref, review_ref, sources, scope)
+        object.__setattr__(self, "target_record_ref", target_ref)
+        object.__setattr__(self, "independent_intent_review_ref", review_ref)
+        object.__setattr__(self, "source_record_refs", sources)
+        object.__setattr__(self, "scope", scope)
 
     def to_claim(self):
         return {
             "action": self.action, "workflow_stream": self.workflow_stream,
-            "target_record_ref": _plain(self.target_record_ref),
-            "source_record_refs": [_plain(item) for item in self.source_record_refs],
-            "independent_intent_review_ref": _plain(self.independent_intent_review_ref),
+            "target_record_ref": self.target_record_ref.to_mapping(),
+            "source_record_refs": [item.to_mapping() for item in self.source_record_refs],
+            "independent_intent_review_ref": self.independent_intent_review_ref.to_mapping(),
             "classification_target_sha256": self.classification_target_sha256,
             "graph_binding_sha256": self.graph_binding_sha256,
             "prior_manifest_sha256": self.prior_manifest_sha256,
@@ -108,8 +168,8 @@ class AuthorityVerifier:
     """Verify receipts and write grants only with durable current-state transitions."""
 
     def __init__(self, host_verifier: ReceiptVerifier, store: BundleStore):
-        if not callable(getattr(host_verifier, "admit_current", None)) or not isinstance(store, BundleStore):
-            raise AuthorityError("A composed current-admission provider and durable authority ledger are required.")
+        if not all(callable(getattr(host_verifier, name, None)) for name in ("verify_receipt", "admit_current", "admit_historical_read")) or not isinstance(store, BundleStore):
+            raise AuthorityError("A composed receipt verifier, live admission provider, and durable ledger are required.")
         self._host_verifier = host_verifier
         self._store = store
 
@@ -120,93 +180,66 @@ class AuthorityVerifier:
 
     def load_verified_authority_index(self, *, policy_sha256: str):
         """Reload and recheck persisted classification receipts for one policy snapshot."""
-        from .contracts import ClassificationProof, VerifiedAuthorityIndex
+        from .contracts import _AUTHORITY_INDEX_SEAL, _make_verified_authority_index
 
         if not _is_sha256(policy_sha256):
             raise AuthorityError("A full current policy digest is required.")
         proofs = {}
         evidence = []
         for transition in self._store.authority_transitions():
-            target = transition["target"]
-            if target.get("action") != "classification_amendment" or target.get("policy_sha256") != policy_sha256:
-                continue
-            receipt_id = transition["receipt_id"]
-            if self._store.authority_receipt_revoked(receipt_id):
-                continue
-            receipt = transition["receipt"]
-            key = transition["idempotency_key"]
-            admission = _current_admission(self._host_verifier, receipt, target, "read", key)
-            grant = self._store.authority_grant(key)
-            if grant is None or (grant["receipt_id"], grant["principal_id"], grant["request_digest"]) != (
-                receipt_id, admission.principal_id, transition["request_digest"],
-            ):
-                continue
-            events = self._store.events(transition["stream"])
-            event = next((item for item in events if item["revision"] == transition["event_revision"]), None)
-            if event is None or event["event_sha256"] != transition["event_sha256"] or not _classification_event_matches(event, target):
-                continue
-            reference = target.get("target_record_ref", {})
-            proof = ClassificationProof(
-                reference.get("id"), reference.get("revision"), reference.get("content_sha256"),
-                target.get("classification_target_sha256"), policy_sha256, receipt_id,
-                transition["stream"], event["event_sha256"],
-            )
-            if not all((proof.record_id, proof.record_revision, proof.record_sha256)):
+            proof, proof_evidence = _classification_proof(self._store, self._host_verifier, transition, policy_sha256)
+            if proof is None:
                 continue
             proofs[proof.record_id] = proof
-            evidence.append({
-                "record_id": proof.record_id, "record_revision": proof.record_revision,
-                "record_sha256": proof.record_sha256,
-                "classification_target_sha256": proof.classification_target_sha256,
-                "policy_sha256": proof.policy_sha256, "receipt_id": proof.receipt_id,
-                "workflow_stream": proof.workflow_stream, "event_sha256": proof.event_sha256,
-            })
+            evidence.append(proof_evidence)
         snapshot = sha256_json({"authority_index_version": "verified-authority-index-v1", "policy_sha256": policy_sha256, "proofs": sorted(evidence, key=lambda item: item["record_id"])})
-        return VerifiedAuthorityIndex(proofs, policy_sha256, snapshot)
+        return _make_verified_authority_index(proofs, policy_sha256, snapshot, seal=_AUTHORITY_INDEX_SEAL)
 
-    def verify(self, receipt: Mapping[str, Any] | None, expected: Mapping[str, Any], *, idempotency_key: str) -> AuthorityGrant:
-        receipt_id = _require_receipt(receipt, expected, idempotency_key)
+    def verify(self, receipt: Mapping[str, Any] | None, expected: AuthorityTarget, *, idempotency_key: str) -> VerifiedAuthorityEvidence:
+        if not isinstance(expected, AuthorityTarget):
+            raise AuthorityError("Receipt verification requires a typed exact authority target.")
+        claim = freeze_json(expected.to_claim())
+        if isinstance(receipt, Mapping) and "principal_id" in receipt:
+            raise AuthorityError("Principal identity must come from the admitted host verifier.")
+        frozen_receipt = freeze_json(receipt) if isinstance(receipt, Mapping) else receipt
+        receipt_id = _require_receipt(frozen_receipt, claim, idempotency_key)
         if self._store.authority_receipt_revoked(receipt_id):
             raise AuthorityError("The host receipt is revoked.")
-        _require_exact_claims(receipt, expected)
-        def current_admission(permission):
-            admission = _current_admission(self._host_verifier, receipt, expected, permission, idempotency_key)
-            return _grant_binding(receipt_id, expected, admission)
-        try:
-            stored = self._store.resolve_authority_grant(
-                idempotency_key, receipt_id, fresh_admission=current_admission,
-            )
-        except Exception as exc:
-            raise AuthorityError("The authority grant was revoked or changed concurrently.") from exc
-        return AuthorityGrant(stored["receipt_id"], stored["principal_id"], stored["request_digest"], idempotency_key, stored["permission"], stored["replayed"])
+        _require_exact_claims(frozen_receipt, claim)
+        admission = _current_admission(self._host_verifier, frozen_receipt, claim, "read", idempotency_key)
+        digest = _grant_binding(receipt_id, claim, admission)["request_digest"]
+        return VerifiedAuthorityEvidence(receipt_id, admission.principal_id, admission.issuer, digest, admission.permission)
 
     def commit_transition(
         self, receipt: Mapping[str, Any], target: AuthorityTarget, *, idempotency_key: str,
-        event_type: str, payload: Any, state_writes: tuple[tuple[str, str, Any], ...] = (),
+        event_type: str, payload: Any, state_writes: Sequence[StateWrite] = (),
     ) -> AuthorityTransitionResult:
         """Recheck host admission in the local transaction, then append one CAS event."""
-        if not isinstance(target, AuthorityTarget):
-            raise AuthorityError("A typed exact authority target is required.")
-        expected = target.to_claim()
-        if isinstance(receipt, Mapping) and "principal_id" in receipt:
-            raise AuthorityError("Principal identity must come from the admitted host verifier.")
-        receipt_id = _require_receipt(receipt, expected, idempotency_key)
-        _require_transition_target(target, event_type, state_writes)
-        _require_exact_claims(receipt, expected)
-        if target.action == "classification_amendment" and not _classification_event_matches(
-            {"event_type": event_type, "payload": payload}, expected,
-        ):
-            raise AuthorityError("Classification amendments must publish the exact record, target, policy, and report proof.")
+        expected, frozen_receipt, frozen_payload, receipt_id, writes, admission_target = _transition_intent(
+            receipt, target, idempotency_key, event_type, payload, state_writes,
+        )
         stream = target.workflow_stream
-        def fresh_admission(permission):
-            current = _current_admission(self._host_verifier, receipt, expected, permission, idempotency_key)
-            request_digest = sha256_json({
-                "receipt_id": receipt_id, "principal_id": current.principal_id,
-                "issuer": current.issuer, "delegation_id": current.delegation_id,
-                "delegation_version": current.delegation_version,
-                "target": expected, "event_type": event_type,
-                "payload": payload, "state_writes": state_writes,
-            })
+        def fresh_admission(permission, prior=None):
+            if prior is not None:
+                current = _historical_read_admission(
+                    self._host_verifier, admission_target, idempotency_key, prior,
+                )
+                request_digest = _transition_request_digest(
+                    prior["receipt_id"], current.principal_id, current.issuer,
+                    target, event_type, frozen_payload, writes,
+                )
+                return {
+                    "principal_id": current.principal_id, "issuer": current.issuer,
+                    "delegation_id": current.delegation_id,
+                    "delegation_version": current.delegation_version,
+                    "request_digest": request_digest,
+                    "read_receipt_id": current.receipt_id,
+                }
+            current = _current_admission(self._host_verifier, frozen_receipt, admission_target, permission, idempotency_key)
+            request_digest = _transition_request_digest(
+                receipt_id, current.principal_id, current.issuer,
+                target, event_type, frozen_payload, writes,
+            )
             return {
                 "principal_id": current.principal_id, "issuer": current.issuer,
                 "delegation_id": current.delegation_id, "delegation_version": current.delegation_version,
@@ -217,9 +250,9 @@ class AuthorityVerifier:
                 idempotency_key=idempotency_key, receipt_id=receipt_id, stream=stream,
                 expected_revision=target.expected_parent_revision,
                 expected_head_sha256=target.expected_state_head_sha256,
-                event_type=event_type, payload=payload, fresh_admission=fresh_admission,
-                receipt_payload=_plain(freeze_json(receipt)), target_payload=expected,
-                state_writes=state_writes,
+                event_type=event_type, payload=frozen_payload, fresh_admission=fresh_admission,
+                receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
+                state_writes=tuple(item.to_tuple() for item in writes),
             )
         except Exception as exc:
             raise AuthorityError("The current authority or state parent rejected this transition.") from exc
@@ -231,97 +264,194 @@ class AuthorityVerifier:
         return AuthorityTransitionResult(event, head, grant, outcome["replayed"])
 
 
-def _require_transition_target(target, event_type, state_writes):
-    claim = target.to_claim()
-    if not _nonempty_text(target.action) or not _nonempty_text(target.workflow_stream) or not _nonempty_text(event_type):
-        raise AuthorityError("The authority action, workflow stream, and event type must be non-empty.")
-    if type(target.expected_parent_revision) is not int or target.expected_parent_revision < 0:
-        raise AuthorityError("The expected parent revision is invalid.")
-    if target.expected_state_head_sha256 is not None and not _is_sha256(target.expected_state_head_sha256):
-        raise AuthorityError("The expected state head must be a full SHA-256 digest or null.")
-    for field in ("classification_target_sha256", "graph_binding_sha256", "report_set_sha256", "policy_sha256"):
-        if not _is_sha256(claim[field]):
-            raise AuthorityError("The authority target has an invalid policy or classification identity.")
-    if target.prior_manifest_sha256 is not None and not _is_sha256(target.prior_manifest_sha256):
-        raise AuthorityError("The prior manifest identity is invalid.")
-    if not isinstance(target.scope, tuple) or not target.scope or not all(_nonempty_text(item) for item in target.scope):
-        raise AuthorityError("The expected authority scope is invalid.")
-    if not _nonempty_text(target.delegation_id) or not isinstance(target.target_record_ref, Mapping):
-        raise AuthorityError("The exact authority target is incomplete.")
-    if type(target.delegation_version) is not int or target.delegation_version < 1:
-        raise AuthorityError("The current delegation version is required.")
-    _require_pinned_ref(target.target_record_ref)
-    _require_pinned_ref(target.independent_intent_review_ref)
-    for ref in target.source_record_refs:
-        _require_pinned_ref(ref)
-    expected_classification = classification_target_sha256_for(
-        target.target_record_ref, target.source_record_refs, target.graph_binding_sha256,
-        target.policy_sha256, target.prior_manifest_sha256,
+def _transition_intent(receipt, target, key, event_type, payload, state_writes):
+    if not isinstance(target, AuthorityTarget):
+        raise AuthorityError("A typed exact authority target is required.")
+    expected = freeze_json(target.to_claim())
+    if isinstance(receipt, Mapping) and "principal_id" in receipt:
+        raise AuthorityError("Principal identity must come from the admitted host verifier.")
+    frozen_receipt = freeze_json(receipt) if isinstance(receipt, Mapping) else receipt
+    frozen_payload = freeze_json(payload)
+    receipt_id = _require_receipt(frozen_receipt, expected, key)
+    writes = _validated_state_writes(state_writes)
+    _require_exact_claims(frozen_receipt, expected)
+    intent_sha = authority_operation_sha256(target, event_type, frozen_payload, writes)
+    if frozen_receipt.get("operation_sha256") != intent_sha:
+        raise AuthorityError("The authenticated receipt does not bind this exact event and state-write intent.")
+    _require_classification_payload(target, event_type, frozen_payload, expected)
+    return expected, frozen_receipt, frozen_payload, receipt_id, writes, {**expected, "operation_sha256": intent_sha}
+
+
+def _require_classification_payload(target, event_type, payload, expected):
+    candidate = {"event_type": event_type, "payload": payload}
+    if target.action == "classification_amendment" and not _classification_event_matches(candidate, expected):
+        raise AuthorityError("Classification amendments must publish the exact record, target, policy, and report proof.")
+
+
+def _classification_proof(store, provider, transition, policy_sha256):
+    from .contracts import ClassificationProof, _classification_proof_mapping
+    target = transition["target"]
+    if not _matching_classification_target(target, policy_sha256):
+        return None, None
+    proof = _verified_classification_proof(store, provider, transition, policy_sha256, ClassificationProof)
+    return (proof, _classification_proof_mapping(proof)) if proof is not None else (None, None)
+
+
+def _verified_classification_proof(store, provider, transition, policy_sha256, proof_type):
+    if store.authority_receipt_revoked(transition["receipt_id"]):
+        return None
+    admission = _proof_read_admission(provider, transition)
+    if store.authority_receipt_revoked(admission.receipt_id):
+        return None
+    if not _classification_grant_matches(store, transition, admission):
+        return None
+    return _classification_event_proof(store, transition, policy_sha256, proof_type)
+
+
+def _classification_event_proof(store, transition, policy_sha256, proof_type):
+    target = transition["target"]
+    event = _classification_event(store, transition)
+    if event is None or not _classification_event_matches(event, target):
+        return None
+    return _proof_from_event(proof_type, transition, event, policy_sha256)
+
+
+def _matching_classification_target(target, policy_sha256):
+    return target.get("action") == "classification_amendment" and target.get("policy_sha256") == policy_sha256
+
+
+def _proof_read_admission(provider, transition):
+    target = transition["target"]
+    receipt = transition["receipt"]
+    key = transition["idempotency_key"]
+    prior = {
+        "idempotency_key": key, "receipt_id": transition["receipt_id"],
+        "principal_id": transition["principal_id"], "issuer": transition["issuer"],
+        "request_digest": transition["request_digest"], "receipt": receipt,
+        "target": target, "event_revision": transition["event_revision"],
+        "event_sha256": transition["event_sha256"],
+    }
+    read_target = {**target, "operation_sha256": receipt.get("operation_sha256")}
+    return _historical_read_admission(provider, read_target, key, prior)
+
+
+def _classification_grant_matches(store, transition, admission):
+    grant = store.authority_grant(transition["idempotency_key"])
+    return grant is not None and (
+        grant["receipt_id"], grant["principal_id"], grant["request_digest"]
+    ) == (transition["receipt_id"], admission.principal_id, transition["request_digest"])
+
+
+def _classification_event(store, transition):
+    for event in store.events(transition["stream"]):
+        if event["revision"] == transition["event_revision"] and event["event_sha256"] == transition["event_sha256"]:
+            return event
+    return None
+
+
+def _proof_from_event(proof_type, transition, event, policy_sha256):
+    target = transition["target"]
+    reference = target.get("target_record_ref", {})
+    proof = proof_type(
+        reference.get("id"), reference.get("revision"), reference.get("content_sha256"),
+        target.get("classification_target_sha256"), policy_sha256, transition["receipt_id"],
+        transition["stream"], event["event_sha256"],
     )
-    if target.classification_target_sha256 != expected_classification:
+    return proof if all((proof.record_id, proof.record_revision, proof.record_sha256)) else None
+
+
+def _validated_state_writes(values):
+    if not isinstance(values, tuple) or not all(isinstance(item, StateWrite) for item in values):
+        raise AuthorityError("State writes must use immutable typed values.")
+    keys = [(item.namespace, item.key) for item in values]
+    if len(keys) != len(set(keys)):
+        raise AuthorityError("A transition cannot write the same context key twice.")
+    return values
+
+
+def _transition_request_digest(receipt_id, principal_id, issuer, target, event_type, payload, writes):
+    return sha256_json({
+        "receipt_id": receipt_id, "principal_id": principal_id, "issuer": issuer,
+        "delegation_id": target.delegation_id, "delegation_version": target.delegation_version,
+        "target": target.to_claim(), "event_type": event_type,
+        "payload": payload, "state_writes": [item.to_tuple() for item in writes],
+    })
+
+
+def authority_operation_sha256(target, event_type, payload, state_writes=()):
+    """Identity of the complete event and canonical state-write intent."""
+    if not isinstance(target, AuthorityTarget) or not _nonempty_text(event_type):
+        raise AuthorityError("An operation identity needs a typed target and event type.")
+    writes = _validated_state_writes(state_writes)
+    return sha256_json({
+        "identity_version": "authority-operation-v1", "target": target.to_claim(),
+        "event_type": event_type, "payload": payload,
+        "state_writes": [item.to_tuple() for item in writes],
+    })
+
+
+def _validate_authority_target(target, target_ref, review_ref, sources, scope):
+    _validate_target_labels(target)
+    _validate_target_digests(target)
+    _validate_target_parent_and_scope(target, scope)
+    _validate_target_references(target_ref, review_ref, sources, target.action)
+    expected = classification_target_sha256_for(
+        target_ref, sources, target.graph_binding_sha256, target.policy_sha256,
+        target.prior_manifest_sha256,
+    )
+    if target.classification_target_sha256 != expected:
         raise AuthorityError("The preparatory classification target does not match its exact preimage.")
-    if not isinstance(state_writes, tuple):
-        raise AuthorityError("State writes must use an immutable sequence.")
 
 
-def _require_pinned_ref(reference):
-    if not isinstance(reference, Mapping):
-        raise AuthorityError("Authority record references must be pinned objects.")
-    required = {"id", "revision", "kind", "schema_version", "content_sha256"}
-    if set(reference) != required:
-        raise AuthorityError("Authority references must bind ID, revision, kind, schema, and content SHA.")
-    try:
-        RecordRef(**dict(reference))
-    except Exception as exc:
-        raise AuthorityError("Authority references must bind a valid exact record identity.") from exc
+def _validate_target_labels(target):
+    if not all(_nonempty_text(value) for value in (target.action, target.workflow_stream, target.delegation_id)):
+        raise AuthorityError("Authority action, workflow stream, and delegation ID must be non-empty.")
+    if type(target.delegation_version) is not int or target.delegation_version < 1:
+        raise AuthorityError("A positive current delegation version is required.")
+
+
+def _validate_target_digests(target):
+    identities = (target.classification_target_sha256, target.graph_binding_sha256, target.report_set_sha256, target.policy_sha256)
+    if not all(_is_sha256(value) for value in identities):
+        raise AuthorityError("The authority target needs full classification, graph, report, and policy digests.")
+    if target.prior_manifest_sha256 is not None and not _is_sha256(target.prior_manifest_sha256):
+        raise AuthorityError("A prior manifest identity must be a full SHA-256 digest or null.")
+
+
+def _validate_target_parent_and_scope(target, scope):
+    if type(target.expected_parent_revision) is not int or target.expected_parent_revision < 0:
+        raise AuthorityError("The expected parent revision must be non-negative.")
+    parent = target.expected_state_head_sha256
+    if parent is not None and not _is_sha256(parent):
+        raise AuthorityError("The expected state head must be a full SHA-256 digest or null.")
+    if not scope or not all(_nonempty_text(item) for item in scope) or len(scope) != len(set(scope)):
+        raise AuthorityError("Authority scope must contain unique non-empty identifiers.")
+
+
+def _validate_target_references(target_ref, review_ref, sources, action):
+    if not isinstance(target_ref, RecordRef) or review_ref.kind != "review":
+        raise AuthorityError("Authority targets require a pinned target and review record.")
+    if (action == "classification_amendment" and not sources) or any(reference.kind != "source" for reference in sources):
+        raise AuthorityError("Classification authority needs pinned source records.")
+    source_keys = [(item.id, item.revision, item.content_sha256) for item in sources]
+    if len(source_keys) != len(set(source_keys)):
+        raise AuthorityError("Authority source references must be unique.")
 
 
 def _require_receipt(receipt, expected, key):
     if not isinstance(receipt, Mapping):
         raise AuthorityError("An admitted host receipt is required.")
     if not _nonempty_text(key):
-        raise AuthorityError("A complete operation target and idempotency key are required.")
-    if "target" in expected:
-        _require_expected_contract(expected)
-    elif not {"workflow_stream", "target_record_ref", "independent_intent_review_ref", "classification_target_sha256", "graph_binding_sha256", "report_set_sha256", "policy_sha256", "scope", "expected_parent_revision", "expected_state_head_sha256", "delegation_id", "delegation_version"} <= set(expected):
-        raise AuthorityError("The expected authority target is incomplete.")
+        raise AuthorityError("An idempotency key is required.")
     receipt_id = receipt.get("receipt_id")
     if not _nonempty_text(receipt_id):
         raise AuthorityError("The host receipt has no stable ID.")
     return receipt_id
 
 
-def _require_expected_contract(expected):
-    if not isinstance(expected, Mapping):
-        raise AuthorityError("The expected authority target must be an object.")
-    required = {"action", "target", "policy_sha256", "scope", "expected_parent_revision"}
-    if not required <= set(expected):
-        raise AuthorityError("The expected authority target is incomplete.")
-    if not _nonempty_text(expected.get("action")):
-        raise AuthorityError("The expected authority action is invalid.")
-    if not _is_sha256(expected.get("policy_sha256")):
-        raise AuthorityError("The expected policy identity must be a full SHA-256 digest.")
-    target = expected.get("target")
-    if not isinstance(target, Mapping) or not all(_is_sha256(target.get(key)) for key in ("content_sha256", "report_set_sha256")):
-        raise AuthorityError("The expected content and report identities must be full SHA-256 digests.")
-    if not _valid_scope(expected.get("scope")):
-        raise AuthorityError("The expected authority scope is invalid.")
-    if type(expected.get("expected_parent_revision")) is not int or expected["expected_parent_revision"] < 0:
-        raise AuthorityError("The expected parent revision is invalid.")
-
-
-def _verified_principal(host_verifier, receipt):
-    try:
-        principal = host_verifier.verify_receipt(receipt)
-    except Exception as exc:
-        raise AuthorityError("The host receipt verifier rejected the receipt.") from exc
-    if not isinstance(principal, VerifiedPrincipal) or not _nonempty_text(principal.principal_id) or not _nonempty_text(principal.issuer):
-        raise AuthorityError("The host verifier did not establish a principal.")
-    return principal
-
-
 def _current_admission(provider, receipt, expected, permission, operation_id):
     try:
+        verified = provider.verify_receipt(receipt)
         admission = provider.admit_current(
             receipt, expected, permission=permission, operation_id=operation_id,
         )
@@ -329,58 +459,138 @@ def _current_admission(provider, receipt, expected, permission, operation_id):
         raise AuthorityError("The current authority provider rejected this operation.") from exc
     if not isinstance(admission, CurrentAdmission):
         raise AuthorityError("The current authority provider returned no admitted context.")
-    fields = (
-        admission.principal_id, admission.issuer, admission.receipt_id,
-        admission.delegation_id, admission.delegation_status, admission.action, admission.permission,
-        admission.operation_id, admission.lease_id,
-    )
-    if not all(_nonempty_text(item) for item in fields):
-        raise AuthorityError("The current authority admission is incomplete.")
-    if admission.receipt_id != receipt.get("receipt_id"):
-        raise AuthorityError("The current admission is for another receipt.")
-    if type(admission.delegation_version) is not int or admission.delegation_version < 1:
-        raise AuthorityError("The current delegation version is invalid.")
-    if admission.delegation_status != "active":
-        raise AuthorityError("The current delegation is not active.")
-    if admission.action != expected.get("action") or admission.policy_sha256 != expected.get("policy_sha256"):
-        raise AuthorityError("The current admission does not bind the requested action and policy.")
-    if tuple(admission.scope) != tuple(expected.get("scope", ())):
-        raise AuthorityError("The current admission does not bind the requested scope.")
+    if not isinstance(verified, VerifiedPrincipal):
+        raise AuthorityError("The receipt verifier returned no authenticated principal and issuer.")
+    if (admission.principal_id, admission.issuer) != (verified.principal_id, verified.issuer):
+        raise AuthorityError("Current delegation admission disagrees with the authenticated receipt identity.")
+    _validate_admission_identity(admission, receipt, expected)
+    _validate_admission_lease(admission, expected, permission, operation_id)
+    return admission
+
+
+def _historical_read_admission(provider, expected, operation_id, prior):
+    try:
+        admission = provider.admit_historical_read(
+            expected, operation_id=operation_id, historical_result=prior,
+        )
+    except Exception as exc:
+        raise AuthorityError("The current provider rejected this historical read.") from exc
+    if not isinstance(admission, CurrentAdmission):
+        raise AuthorityError("A historical read needs a current authenticated admission.")
+    target = expected.to_claim() if isinstance(expected, AuthorityTarget) else expected
+    _validate_historical_identity(admission, target, prior)
+    _validate_historical_scope(admission, target)
+    _validate_admission_lease(admission, target, "read", operation_id)
+    return admission
+
+
+def _validate_historical_identity(admission, target, prior):
+    if (admission.principal_id, admission.issuer) != (prior["principal_id"], prior["issuer"]):
+        raise AuthorityError("The historical reader differs from the original authenticated principal or issuer.")
+    if admission.action != target["action"] or admission.policy_sha256 != target["policy_sha256"]:
+        raise AuthorityError("The historical read admission has a different action or policy.")
+
+
+def _validate_historical_scope(admission, target):
+    if not set(target["scope"]) <= set(admission.scope):
+        raise AuthorityError("The current read delegation does not cover the historical operation scope.")
+    if admission.exact_target_sha256 != sha256_json(dict(target)):
+        raise AuthorityError("The current read delegation does not bind the historical target.")
+    if admission.expected_parent_revision != target["expected_parent_revision"] or admission.expected_state_head_sha256 != target["expected_state_head_sha256"]:
+        raise AuthorityError("The historical read admission does not bind the original parent.")
+
+
+def _validate_admission_identity(admission, receipt, expected):
+    if admission.receipt_id != receipt.get("receipt_id") or admission.action != expected.get("action"):
+        raise AuthorityError("The current admission belongs to another receipt or action.")
+    _validate_admission_target_fields(admission, expected)
+    _validate_admission_parent_fields(admission, expected)
+    _validate_admission_delegation_fields(admission, expected)
+
+
+def _validate_admission_target_fields(admission, expected):
+    if admission.policy_sha256 != expected.get("policy_sha256") or tuple(admission.scope) != tuple(expected["scope"]):
+        raise AuthorityError("The current admission does not bind the requested scope and policy.")
     if admission.exact_target_sha256 != sha256_json(dict(expected)):
         raise AuthorityError("The current admission does not bind the exact operation target.")
-    if admission.expected_parent_revision != expected.get("expected_parent_revision"):
+
+
+def _validate_admission_parent_fields(admission, expected):
+    if admission.expected_parent_revision != expected["expected_parent_revision"]:
         raise AuthorityError("The current admission does not bind the expected parent revision.")
-    if admission.expected_state_head_sha256 != expected.get("expected_state_head_sha256"):
+    if admission.expected_state_head_sha256 != expected["expected_state_head_sha256"]:
         raise AuthorityError("The current admission does not bind the expected parent head.")
-    if "delegation_id" in expected and admission.delegation_id != expected["delegation_id"]:
-        raise AuthorityError("The current delegation ID does not match the exact target.")
-    if "delegation_version" in expected and admission.delegation_version != expected["delegation_version"]:
-        raise AuthorityError("The current delegation version does not match the exact target.")
+
+
+def _validate_admission_delegation_fields(admission, expected):
+    if admission.delegation_id != expected["delegation_id"] or admission.delegation_version != expected["delegation_version"]:
+        raise AuthorityError("The current delegation identity does not match the exact target.")
+
+
+def _validate_admission_lease(admission, expected, permission, operation_id):
+    if admission.delegation_status != "active":
+        raise AuthorityError("The current delegation is not active.")
     if permission not in {"read", "write"} or admission.permission != permission:
         raise AuthorityError("The current delegation does not grant the required permission.")
     if admission.operation_id != operation_id or admission.lease_guarantee != "through_commit":
         raise AuthorityError("The provider lease does not cover this exact operation through commit.")
     if type(admission.expires_at) not in {int, float} or admission.expires_at <= time.time():
         raise AuthorityError("The current authority lease has expired.")
-    if not _is_sha256(admission.exact_target_sha256):
-        raise AuthorityError("The exact admission target identity is malformed.")
-    return admission
+
+
+def _valid_current_admission_shape(admission):
+    return all((
+        _admission_labels_valid(admission), _admission_scope_valid(admission.scope),
+        _admission_versions_valid(admission), _admission_digests_valid(admission),
+        _admission_lease_fields_valid(admission),
+    ))
+
+
+def _admission_labels_valid(admission):
+    labels = (admission.principal_id, admission.issuer, admission.receipt_id, admission.delegation_id,
+              admission.action, admission.permission, admission.operation_id, admission.lease_id)
+    return all(_nonempty_text(item) for item in labels)
+
+
+def _admission_scope_valid(scope):
+    return isinstance(scope, (tuple, list)) and bool(scope) and all(_nonempty_text(item) for item in scope)
+
+
+def _admission_versions_valid(admission):
+    version = admission.delegation_version
+    parent_revision = admission.expected_parent_revision
+    return type(version) is int and version > 0 and type(parent_revision) is int and parent_revision >= 0
+
+
+def _admission_digests_valid(admission):
+    parent_sha = admission.expected_state_head_sha256
+    return (
+        _is_sha256(admission.policy_sha256) and _is_sha256(admission.exact_target_sha256)
+        and (parent_sha is None or _is_sha256(parent_sha))
+    )
+
+
+def _admission_lease_fields_valid(admission):
+    return (
+        isinstance(admission.lease_guarantee, str)
+        and isinstance(admission.delegation_status, str)
+        and type(admission.expires_at) in {int, float}
+    )
 
 
 def _require_exact_claims(receipt, expected):
-    if "target_record_ref" in expected:
-        if receipt.get("target") != dict(expected):
-            raise AuthorityError("The receipt does not bind the complete exact authority target.")
-        mirrored = (
-            "action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
-            "expected_state_head_sha256", "delegation_id", "delegation_version", "classification_target_sha256", "graph_binding_sha256",
-            "report_set_sha256", "prior_manifest_sha256", "independent_intent_review_ref", "source_record_refs",
-        )
-        if any(receipt.get(key) != expected.get(key) for key in mirrored):
-            raise AuthorityError("The receipt does not authorize the exact requested action, target, scope, and parent.")
-        return
-    if {key: receipt.get(key) for key in expected} != dict(expected):
+    if receipt.get("target") != dict(expected) or not _mirrored_claims_match(receipt, expected):
         raise AuthorityError("The receipt does not authorize the exact requested action, target, scope, and parent.")
+
+
+def _mirrored_claims_match(receipt, expected):
+    fields = (
+        "action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
+        "expected_state_head_sha256", "delegation_id", "delegation_version",
+        "classification_target_sha256", "graph_binding_sha256", "report_set_sha256",
+        "prior_manifest_sha256", "independent_intent_review_ref", "source_record_refs",
+    )
+    return all(receipt.get(field) == expected.get(field) for field in fields)
 
 
 def _grant_binding(receipt_id, expected, admission):
@@ -395,10 +605,6 @@ def _grant_binding(receipt_id, expected, admission):
     }
 
 
-def _valid_scope(scope):
-    return isinstance(scope, (list, tuple)) and bool(scope) and all(_nonempty_text(item) for item in scope)
-
-
 def _nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -407,24 +613,21 @@ def _is_sha256(value):
     return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
 
-def _plain(value):
-    if isinstance(value, Mapping):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_plain(item) for item in value]
-    return value
-
-
 def _classification_event_matches(event, target):
-    if event.get("event_type") != "classification_amended" or not isinstance(event.get("payload"), Mapping):
+    if not _is_classification_payload(event):
         return False
-    payload = event["payload"]
-    return (
-        payload.get("record_ref") == target.get("target_record_ref")
-        and payload.get("classification_target_sha256") == target.get("classification_target_sha256")
-        and payload.get("graph_binding_sha256") == target.get("graph_binding_sha256")
-        and payload.get("policy_sha256") == target.get("policy_sha256")
-        and payload.get("report_set_sha256") == target.get("report_set_sha256")
-        and payload.get("prior_manifest_sha256") == target.get("prior_manifest_sha256")
-        and payload.get("independent_intent_review_ref") == target.get("independent_intent_review_ref")
+    return _classification_claims_match(event["payload"], target)
+
+
+def _is_classification_payload(event):
+    return event.get("event_type") == "classification_amended" and isinstance(event.get("payload"), Mapping)
+
+
+def _classification_claims_match(payload, target):
+    fields = (
+        ("record_ref", "target_record_ref"), ("classification_target_sha256", "classification_target_sha256"),
+        ("graph_binding_sha256", "graph_binding_sha256"), ("policy_sha256", "policy_sha256"),
+        ("report_set_sha256", "report_set_sha256"), ("prior_manifest_sha256", "prior_manifest_sha256"),
+        ("independent_intent_review_ref", "independent_intent_review_ref"),
     )
+    return all(payload.get(left) == target.get(right) for left, right in fields)

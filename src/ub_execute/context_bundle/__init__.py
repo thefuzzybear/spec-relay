@@ -5,8 +5,9 @@ This additive package does not change the legacy execution bundle or runtime.
 
 from .authority import (
     AuthorityGrant, AuthorityTarget, AuthorityTransitionResult,
-    AuthorityVerifier, CurrentAdmission, VerifiedPrincipal,
+    AuthorityVerifier, CurrentAdmission, StateWrite, VerifiedAuthorityEvidence, VerifiedPrincipal,
 )
+from .capture import CaptureJournal, CaptureRequest, CaptureState, GitWorkingTreeCaptureAdapter, capture_logical_edit, reconcile_capture
 from .contracts import (
     CONTEXT_BUNDLE_CONTRACT,
     ArtifactReference,
@@ -38,10 +39,19 @@ from .storage import BundleEvent, BundleHead, BundleStore
 
 __all__ = [
     "AuthorityGrant",
+    "VerifiedAuthorityEvidence",
     "AuthorityTarget",
     "AuthorityTransitionResult",
     "AuthorityVerifier",
     "CurrentAdmission",
+    "StateWrite",
+    "VerifiedPrincipal",
+    "CaptureJournal",
+    "CaptureRequest",
+    "CaptureState",
+    "GitWorkingTreeCaptureAdapter",
+    "capture_logical_edit",
+    "reconcile_capture",
     "BundleIdentity",
     "ArtifactReference",
     "BundleHead",
@@ -64,7 +74,6 @@ __all__ = [
     "SERIALIZATION_PROFILE",
     "SourceArtifact",
     "VerifiedAuthorityIndex",
-    "VerifiedPrincipal",
     "frozen_bundle_sha256",
     "canonical_json",
     "canonical_record_sha256",

@@ -45,6 +45,20 @@ class RecordRef:
     def __post_init__(self):
         _validate_ref_fields(self.id, self.revision, self.kind, self.schema_version, self.content_sha256)
 
+    @classmethod
+    def from_value(cls, value: "RecordRef | Mapping[str, Any]") -> "RecordRef":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping) or set(value) != {"id", "revision", "kind", "schema_version", "content_sha256"}:
+            raise ValidationError("Pinned references must bind ID, revision, kind, schema, and content SHA.")
+        return cls(**dict(value))
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "id": self.id, "revision": self.revision, "kind": self.kind,
+            "schema_version": self.schema_version, "content_sha256": self.content_sha256,
+        }
+
 
 @dataclass(frozen=True)
 class CanonicalRecord:
@@ -109,23 +123,7 @@ def canonical_json(value: Any) -> bytes:
 
 def parse_json_strict(data: bytes | str) -> Any:
     """Parse JSON while rejecting duplicate keys and non-I-JSON values."""
-    if isinstance(data, bytes):
-        if len(data) > MAX_JSON_BYTES:
-            raise ValidationError("JSON input exceeds the maximum byte size.")
-        try:
-            text = data.decode("utf-8", "strict")
-        except UnicodeDecodeError as exc:
-            raise ValidationError("JSON input must use valid UTF-8.") from exc
-    elif isinstance(data, str):
-        try:
-            encoded = data.encode("utf-8", "strict")
-        except UnicodeEncodeError as exc:
-            raise ValidationError("JSON input contains malformed Unicode.") from exc
-        if len(encoded) > MAX_JSON_BYTES:
-            raise ValidationError("JSON input exceeds the maximum byte size.")
-        text = data
-    else:
-        raise ValidationError("JSON input must be UTF-8 bytes or text.")
+    text = _decode_json_text(data)
     try:
         value = json.loads(text, object_pairs_hook=_object_without_duplicate_keys, parse_constant=_reject_constant)
         _validate_json(value, set(), 0, [0])
@@ -134,6 +132,25 @@ def parse_json_strict(data: bytes | str) -> Any:
         raise
     except (json.JSONDecodeError, UnicodeError, TypeError, ValueError) as exc:
         raise ValidationError("JSON input is malformed or outside the accepted JSON subset.") from exc
+
+
+def _decode_json_text(data):
+    if isinstance(data, bytes):
+        if len(data) > MAX_JSON_BYTES:
+            raise ValidationError("JSON input exceeds the maximum byte size.")
+        try:
+            return data.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise ValidationError("JSON input must use valid UTF-8.") from exc
+    if isinstance(data, str):
+        try:
+            encoded = data.encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:
+            raise ValidationError("JSON input contains malformed Unicode.") from exc
+        if len(encoded) > MAX_JSON_BYTES:
+            raise ValidationError("JSON input exceeds the maximum byte size.")
+        return data
+    raise ValidationError("JSON input must be UTF-8 bytes or text.")
 
 
 def freeze_json(value: Any) -> Any:
@@ -232,67 +249,70 @@ def canonical_record_sha256(record: CanonicalRecord | Mapping[str, Any]) -> str:
 
 def edge_sha256(edge: GraphEdge | Mapping[str, Any]) -> str:
     """Hash all exact edge endpoints and typed edge properties."""
-    if isinstance(edge, GraphEdge):
-        relation, source, target, properties = edge.relation_schema_id, edge.source, edge.target, edge.properties
-    elif isinstance(edge, Mapping):
-        if set(edge) != {"relation_schema_id", "source", "target", "properties"}:
-            raise ValidationError("Graph edge mappings must use the closed edge schema.")
-        relation, source, target, properties = (edge.get(key) for key in ("relation_schema_id", "source", "target", "properties"))
-    else:
-        raise ValidationError("Graph edge input must be a typed edge or object.")
-    source_ref = _ref_mapping(source)
-    target_ref = _ref_mapping(target)
-    if not isinstance(relation, str) or not relation.strip() or not isinstance(properties, Mapping):
-        raise ValidationError("Graph edge fields do not match the closed schema.")
-    envelope = {
+    if not isinstance(edge, GraphEdge):
+        raise ValidationError("Graph edge identity requires an immutable typed edge.")
+    return _domain_sha256("spec-relay/edge/v1", _edge_envelope(edge))
+
+
+def _edge_envelope(edge):
+    return {
         "identity_version": "spec-relay-edge-v1",
         "serialization_profile": SERIALIZATION_PROFILE,
-        "relation_schema_id": relation,
-        "source": source_ref,
-        "target": target_ref,
-        "properties": properties,
+        "relation_schema_id": edge.relation_schema_id,
+        "source": edge.source.to_mapping(),
+        "target": edge.target.to_mapping(),
+        "properties": edge.properties,
     }
-    return _domain_sha256("spec-relay/edge/v1", envelope)
 
 
 def graph_binding_sha256(records: Sequence[CanonicalRecord], edges: Sequence[GraphEdge]) -> str:
     """Hash unique, sorted record refs and edge identities."""
-    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
-        raise ValidationError("Graph records must be a sequence.")
-    if not isinstance(edges, Sequence) or isinstance(edges, (str, bytes)):
-        raise ValidationError("Graph edges must be a sequence.")
-    refs = [record.reference() if isinstance(record, CanonicalRecord) else None for record in records]
-    if any(ref is None for ref in refs):
-        raise ValidationError("Graph records must be canonical records.")
-    record_keys = [_ref_sort_key(ref) for ref in refs]
-    if len(set(record_keys)) != len(record_keys):
-        raise ValidationError("Graph record identities must be unique.")
-    if any(not isinstance(edge, GraphEdge) for edge in edges):
-        raise ValidationError("Graph edges must use the typed edge contract.")
-    edge_keys = [_edge_sort_key(edge) for edge in edges]
-    if len(set(edge_keys)) != len(edge_keys):
-        raise ValidationError("Graph edge sort keys must be unique.")
+    records_sorted = _sorted_graph_records(records)
+    edges_sorted = _sorted_graph_edges(edges)
     body = {
         "identity_version": "spec-relay-graph-v1",
         "serialization_profile": SERIALIZATION_PROFILE,
-        "records": [ref.__dict__ for _, ref in sorted(zip(record_keys, refs), key=lambda item: item[0])],
-        "edges": [edge.edge_sha256 for _, edge in sorted(zip(edge_keys, edges), key=lambda item: item[0])],
+        "records": [ref.to_mapping() for ref in records_sorted],
+        "edges": [edge.edge_sha256 for edge in edges_sorted],
     }
     return _domain_sha256("spec-relay/graph/v1", body)
 
 
+def _sorted_graph_records(records):
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+        raise ValidationError("Graph records must be a sequence.")
+    refs = tuple(record.reference() for record in records if isinstance(record, CanonicalRecord))
+    if len(refs) != len(records):
+        raise ValidationError("Graph records must be canonical records.")
+    keys = tuple(_ref_sort_key(ref) for ref in refs)
+    if len(set(keys)) != len(keys):
+        raise ValidationError("Graph record identities must be unique.")
+    return tuple(ref for _, ref in sorted(zip(keys, refs), key=lambda pair: pair[0]))
+
+
+def _sorted_graph_edges(edges):
+    if not isinstance(edges, Sequence) or isinstance(edges, (str, bytes)):
+        raise ValidationError("Graph edges must be a sequence.")
+    if not all(isinstance(edge, GraphEdge) for edge in edges):
+        raise ValidationError("Graph edges must use the typed edge contract.")
+    keyed = tuple((_edge_sort_key(edge), edge) for edge in edges)
+    keys = tuple(key for key, _ in keyed)
+    if len(set(keys)) != len(keys):
+        raise ValidationError("Graph edge sort keys must be unique.")
+    return tuple(edge for _, edge in sorted(keyed, key=lambda pair: pair[0]))
+
+
 def classification_target_sha256_for(
-    record_ref: RecordRef | Mapping[str, Any], source_record_refs: Sequence[RecordRef | Mapping[str, Any]],
+    record_ref: RecordRef, source_record_refs: Sequence[RecordRef],
     graph_digest: str, policy_digest: str, prior_manifest_digest: str | None,
 ) -> str:
     """Build a non-circular preimage for a preparatory classification review."""
-    target = _ref_mapping(record_ref)
+    if not isinstance(record_ref, RecordRef):
+        raise ValidationError("Classification targets need an immutable pinned record reference.")
+    target = record_ref.to_mapping()
     if not isinstance(source_record_refs, Sequence) or isinstance(source_record_refs, (str, bytes)):
         raise ValidationError("Classification source references must be a sequence.")
-    sources = [_ref_mapping(reference) for reference in source_record_refs]
-    source_keys = [tuple(_ref_sort_key(RecordRef(**reference))) for reference in sources]
-    if len(source_keys) != len(set(source_keys)):
-        raise ValidationError("Classification source references must be unique.")
+    sources = _sorted_source_references(source_record_refs)
     if not _is_full_sha256(graph_digest) or not _is_full_sha256(policy_digest):
         raise ValidationError("Classification targets need graph and policy SHA-256 identities.")
     if prior_manifest_digest is not None and not _is_full_sha256(prior_manifest_digest):
@@ -301,12 +321,22 @@ def classification_target_sha256_for(
         "identity_version": "spec-relay-classification-target-v1",
         "serialization_profile": SERIALIZATION_PROFILE,
         "record_ref": target,
-        "source_record_refs": [reference for _, reference in sorted(zip(source_keys, sources), key=lambda pair: pair[0])],
+        "source_record_refs": [reference.to_mapping() for reference in sources],
         "graph_binding_sha256": graph_digest,
         "policy_sha256": policy_digest,
         "prior_manifest_sha256": prior_manifest_digest,
     }
     return _domain_sha256("spec-relay/classification-target/v1", envelope)
+
+
+def _sorted_source_references(values):
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or not all(isinstance(item, RecordRef) for item in values):
+        raise ValidationError("Classification source references must be pinned records.")
+    keyed = tuple((_ref_sort_key(item), item) for item in values)
+    keys = tuple(key for key, _ in keyed)
+    if len(set(keys)) != len(keys):
+        raise ValidationError("Classification source references must be unique.")
+    return tuple(item for _, item in sorted(keyed, key=lambda pair: pair[0]))
 
 
 def _object_without_duplicate_keys(pairs):
@@ -325,48 +355,65 @@ def _reject_constant(value):
 def _validate_json(value, seen, depth, budget):
     if depth > MAX_JSON_DEPTH:
         raise ValidationError("JSON input exceeds the maximum nesting depth.")
-    if value is None or isinstance(value, bool):
+    if _validate_json_scalar(value, budget):
         return
+    if isinstance(value, Mapping):
+        _validate_json_object(value, seen, depth, budget)
+        return
+    if isinstance(value, (list, tuple)):
+        _validate_json_array(value, seen, depth, budget)
+        return
+    raise ValidationError("Values must be JSON-compatible and use the accepted data model.")
+
+
+def _validate_json_scalar(value, budget):
+    if value is None or isinstance(value, bool):
+        return True
     if isinstance(value, str):
         try:
             size = len(value.encode("utf-8", "strict"))
         except UnicodeEncodeError as exc:
             raise ValidationError("JSON strings must contain Unicode scalar values.") from exc
         _add_size(budget, size + 2)
-        return
+        return True
     if isinstance(value, int):
         if abs(value) > MAX_SAFE_INTEGER:
             raise ValidationError("JSON integers must fit the interoperable safe-integer range.")
         _add_size(budget, 16)
-        return
+        return True
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValidationError("JSON numbers must be finite.")
         _add_size(budget, 32)
-        return
-    if isinstance(value, Mapping):
-        _add_size(budget, 2)
-        _guard_cycle(value, seen)
-        try:
-            for key, child in value.items():
-                if not isinstance(key, str):
-                    raise ValidationError("JSON object keys must be strings.")
-                _validate_json(key, seen, depth + 1, budget)
-                _add_size(budget, 2)
-                _validate_json(child, seen, depth + 1, budget)
-        finally:
-            seen.remove(id(value))
-        return
-    if isinstance(value, (list, tuple)):
-        _add_size(budget, 2)
-        _guard_cycle(value, seen)
-        try:
-            for child in value:
-                _validate_json(child, seen, depth + 1, budget)
-        finally:
-            seen.remove(id(value))
-        return
-    raise ValidationError("Values must be JSON-compatible and use the accepted data model.")
+        return True
+    return False
+
+
+def _validate_json_object(value, seen, depth, budget):
+    _enter_container(value, seen, budget)
+    try:
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ValidationError("JSON object keys must be strings.")
+            _validate_json(key, seen, depth + 1, budget)
+            _add_size(budget, 2)
+            _validate_json(child, seen, depth + 1, budget)
+    finally:
+        seen.remove(id(value))
+
+
+def _validate_json_array(value, seen, depth, budget):
+    _enter_container(value, seen, budget)
+    try:
+        for child in value:
+            _validate_json(child, seen, depth + 1, budget)
+    finally:
+        seen.remove(id(value))
+
+
+def _enter_container(value, seen, budget):
+    _add_size(budget, 2)
+    _guard_cycle(value, seen)
 
 
 def _add_size(budget, size):
@@ -398,6 +445,11 @@ def _plain_json(value):
     return value
 
 
+def json_value(value):
+    """Return a detached JSON tree from the package's immutable containers."""
+    return _plain_json(value)
+
+
 def _domain_sha256(domain: str, envelope: Mapping[str, Any]) -> str:
     preimage = domain.encode("ascii") + b"\0" + canonical_json(envelope)
     return sha256_bytes(preimage)
@@ -418,21 +470,6 @@ def _validate_ref_fields(record_id, revision, kind, schema_version, digest):
     _validate_record_fields(record_id, revision, kind, schema_version)
     if not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None:
         raise ValidationError("Record references need a full lowercase content SHA-256.")
-
-
-def _ref_mapping(value):
-    if isinstance(value, RecordRef):
-        return {
-            "id": value.id, "revision": value.revision, "kind": value.kind,
-            "schema_version": value.schema_version, "content_sha256": value.content_sha256,
-        }
-    if isinstance(value, Mapping):
-        fields = ("id", "revision", "kind", "schema_version", "content_sha256")
-        if set(value) != set(fields):
-            raise ValidationError("Pinned references must bind ID, revision, kind, schema, and content SHA.")
-        _validate_ref_fields(*(value[key] for key in fields))
-        return dict(value)
-    raise ValidationError("Graph edge endpoints must be exact record references.")
 
 
 def _is_full_sha256(value):

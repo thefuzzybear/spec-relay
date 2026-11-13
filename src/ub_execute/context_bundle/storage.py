@@ -15,9 +15,10 @@ from .identity import canonical_json, sha256_bytes, sha256_json
 _CAPTURE_TRANSITIONS = {
     "begun": {"callback_running", "incomplete", "unknown_after_restart"},
     "callback_running": {"outcome_observed", "incomplete", "unknown_after_restart"},
-    "outcome_observed": {"committed", "incomplete", "reconciled"},
-    "incomplete": {"reconciled"},
+    "outcome_observed": {"incomplete", "reconciled"},
+    "incomplete": {"reconciled", "unknown_after_restart"},
     "unknown_after_restart": {"reconciled"},
+    "cleanup_pending": {"incomplete"},
     "committed": set(), "reconciled": set(),
 }
 
@@ -153,6 +154,16 @@ class BundleStore:
             row = db.execute("SELECT content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
         _verify_artifact_row(row, digest, missing_message="The requested artifact is unavailable.")
         return row[0]
+
+    def artifact_reference(self, digest: str):
+        """Return a verified typed reference for stored immutable bytes."""
+        from .contracts import ArtifactReference
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT media_type,content FROM bundle_artifacts WHERE digest=?", (digest,),
+            ).fetchone()
+        _verify_artifact_row((row[1],) if row else None, digest)
+        return ArtifactReference(digest, row[0], len(row[1]))
 
     def read_context_state(self, namespace: str, key: str) -> Any:
         with closing(self._connect()) as db:
@@ -317,8 +328,7 @@ class BundleStore:
             db.close()
 
     def set_capture_state(self, key, state, after_sha, outcome):
-        if not isinstance(state, str) or not isinstance(key, str) or not key.strip():
-            raise ValidationError("Capture state updates need a valid key and state.")
+        _validate_capture_update(key, state, after_sha, outcome)
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -351,36 +361,37 @@ class BundleStore:
         return _capture_from_row(key, row)
 
     def commit_capture(self, key, after_sha, outcome):
+        _validate_capture_outcome("cleanup_pending", after_sha, outcome)
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT state,expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json FROM bundle_capture_operations WHERE idempotency_key=?", (key,)).fetchone()
-            if row is None or row[0] != "outcome_observed":
-                raise ConcurrentWriteError("Capture outcome is not ready for commit.")
-            if db.execute("SELECT 1 FROM bundle_capture_lease WHERE idempotency_key=?", (key,)).fetchone() is None:
-                raise ConcurrentWriteError("The durable capture lease was lost before publication.")
-            for digest in (after_sha, row[2], row[3]):
-                artifact = db.execute("SELECT content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
-                _verify_artifact_row(artifact, digest)
-            current = db.execute("SELECT digest FROM bundle_heads WHERE stream='workspace'").fetchone()
-            current_sha = current[0] if current else None
-            if current_sha != row[1]:
-                raise ConcurrentWriteError("The workspace head changed during capture.")
-            current_revision = db.execute("SELECT revision FROM bundle_heads WHERE stream='workspace'").fetchone()
-            revision = current_revision[0] if current_revision else 0
-            payload = {
-                "capture_key": key, "before_artifact_sha256": row[2],
-                "packet_artifact_sha256": row[3], "after_artifact_sha256": after_sha,
-                "actor": json.loads(row[4]), "outcome": outcome,
-            }
-            payload_text = canonical_json(payload).decode("utf-8")
-            _, event_sha, request_sha = _event_identity("workspace", revision, "workspace_edit_captured", payload_text, current_sha)
-            _insert_event(db, "workspace", revision, "workspace_edit_captured", payload_text,
-                          "capture:" + key, request_sha, event_sha, current_sha)
-            db.execute(
-                "UPDATE bundle_capture_operations SET state='committed',after_artifact_sha256=?,outcome=?,updated_at=?,committed_event_sha256=? WHERE idempotency_key=?",
-                (after_sha, canonical_json(outcome).decode("utf-8"), time.time(), event_sha, key),
+            row = _capture_row_for_publication(db, key, after_sha, outcome)
+            _publish_capture_event(db, key, row, after_sha, outcome)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+
+    def finish_capture_cleanup(self, key):
+        """Mark publication complete only after the host lease is released."""
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT state,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if row is None or row[0] != "cleanup_pending" or not row[1]:
+                raise ConcurrentWriteError("Capture cleanup is not pending for a published event.")
+            cursor = db.execute(
+                "UPDATE bundle_capture_operations SET state='committed',updated_at=? WHERE idempotency_key=? AND state='cleanup_pending'",
+                (time.time(), key),
             )
+            if cursor.rowcount != 1:
+                raise ConcurrentWriteError("Capture cleanup state changed concurrently.")
             db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
             db.commit()
         except BaseException:
@@ -403,54 +414,30 @@ class BundleStore:
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
-            prior = db.execute(
-                "SELECT stream,request_digest,receipt_id,principal_id,issuer,event_revision,event_sha256 FROM bundle_authority_transitions WHERE idempotency_key=?",
-                (idempotency_key,),
-            ).fetchone()
+            prior = _select_one(
+                db,
+                "SELECT stream,request_digest,receipt_id,principal_id,issuer,event_revision,event_sha256,receipt_json,target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                idempotency_key,
+            )
             permission = "read" if prior else "write"
-            admission = fresh_admission(permission)
-            principal_id = admission["principal_id"]
-            issuer = admission["issuer"]
-            request_digest = admission["request_digest"]
-            if db.execute("SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,)).fetchone():
-                raise ConcurrentWriteError("A revoked receipt cannot authorize or replay a transition.")
+            prior_identity = _prior_identity(prior)
+            admission = fresh_admission(permission, prior_identity)
             if prior:
-                if prior[:5] != (stream, request_digest, receipt_id, principal_id, issuer):
-                    raise ConcurrentWriteError("The idempotency key names another authority transition.")
-                row = db.execute(
-                    "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events WHERE stream=? AND revision=?",
-                    (stream, prior[5]),
-                ).fetchone()
-                if row is None or row[5] != prior[6] or row[1] != event_type or row[2] != payload_text:
-                    raise ConcurrentWriteError("The completed transition record does not match its request.")
-                grant = db.execute(
-                    "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
-                    (idempotency_key,),
-                ).fetchone()
-                if grant != (receipt_id, principal_id, request_digest, issuer):
-                    raise ConcurrentWriteError("The completed authority grant does not match its transition.")
+                result = _resolve_completed_transition(
+                    db, prior, admission, stream, request_digest=admission["request_digest"],
+                    receipt_id=receipt_id, event_type=event_type, payload_text=payload_text,
+                    receipt_payload=receipt_payload, target_payload=target_payload,
+                    idempotency_key=idempotency_key,
+                )
                 db.commit()
-                return {"replayed": True, "admission": admission, "event": _event_from_row(stream, (row[0], row[1], row[2], row[3], row[4], row[5], row[6]))}
-            head = db.execute("SELECT revision,digest FROM bundle_heads WHERE stream=?", (stream,)).fetchone()
-            current_revision, current_sha = (head if head else (0, None))
-            if current_revision != expected_revision or current_sha != expected_head_sha256:
-                raise ConcurrentWriteError("The authority transition parent is stale.")
-            identity, event_sha, request = _event_identity(stream, expected_revision, event_type, payload_text, current_sha)
-            _insert_event(db, stream, expected_revision, event_type, payload_text, idempotency_key, request_digest, event_sha, current_sha)
-            db.execute(
-                "INSERT INTO bundle_authority_grants(idempotency_key,receipt_id,principal_id,request_digest,created_at,issuer) VALUES(?,?,?,?,?,?)",
-                (idempotency_key, receipt_id, principal_id, request_digest, time.time(), issuer),
+                return result
+            result = _publish_new_transition(
+                db, admission, stream, expected_revision, expected_head_sha256, receipt_id,
+                event_type, payload, payload_text, idempotency_key, receipt_payload,
+                target_payload, state_writes,
             )
-            revision = expected_revision + 1
-            db.execute(
-                "INSERT INTO bundle_authority_transitions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (idempotency_key, stream, request_digest, receipt_id, principal_id, issuer,
-                 revision, event_sha, time.time(), canonical_json(receipt_payload).decode("utf-8"),
-                 canonical_json(target_payload).decode("utf-8")),
-            )
-            _apply_context_writes(db, state_writes, event_sha)
             db.commit()
-            return {"replayed": False, "admission": admission, "event": {"stream": stream, "revision": revision, "event_type": event_type, "payload": payload, "idempotency_key": idempotency_key, "created_at": time.time(), "event_sha256": event_sha, "parent_sha256": current_sha}}
+            return result
         except sqlite3.IntegrityError as exc:
             db.rollback()
             raise ConcurrentWriteError("The transition conflicts with durable state.") from exc
@@ -459,6 +446,178 @@ class BundleStore:
             raise
         finally:
             db.close()
+
+
+def _capture_row_for_publication(db, key, after_sha, outcome):
+    row = db.execute(
+        "SELECT state,expected_parent_sha256,before_artifact_sha256,packet_artifact_sha256,actor_json,outcome FROM bundle_capture_operations WHERE idempotency_key=?",
+        (key,),
+    ).fetchone()
+    if row is None or row[0] != "outcome_observed":
+        raise ConcurrentWriteError("Capture outcome is not ready for commit.")
+    _require_matching_capture_outcome(row, after_sha, outcome)
+    _require_capture_lease(db, key)
+    _verify_capture_artifacts(db, _capture_artifact_digests(after_sha, row[2], row[3], outcome))
+    _require_capture_parent(db, row[1])
+    return row
+
+
+def _require_matching_capture_outcome(row, after_sha, outcome):
+    if json.loads(row[5]) != outcome or after_sha != outcome["workspace_artifact_sha256"]:
+        raise ConcurrentWriteError("Published capture outcome must match its observed journal state.")
+
+
+def _require_capture_lease(db, key):
+    if db.execute("SELECT 1 FROM bundle_capture_lease WHERE idempotency_key=?", (key,)).fetchone() is None:
+        raise ConcurrentWriteError("The durable capture lease was lost before publication.")
+
+
+def _verify_capture_artifacts(db, digests):
+    for digest in digests:
+        artifact = db.execute("SELECT content FROM bundle_artifacts WHERE digest=?", (digest,)).fetchone()
+        _verify_artifact_row(artifact, digest)
+
+
+def _capture_artifact_digests(after_sha, before_sha, packet_sha, outcome):
+    values = [after_sha, before_sha, packet_sha]
+    patch_sha = outcome.get("patch_artifact_sha256")
+    if patch_sha is not None:
+        values.append(patch_sha)
+    return tuple(values)
+
+
+def _require_capture_parent(db, expected_sha):
+    current = db.execute("SELECT digest FROM bundle_heads WHERE stream='workspace'").fetchone()
+    current_sha = current[0] if current else None
+    if current_sha != expected_sha:
+        raise ConcurrentWriteError("The workspace head changed during capture.")
+
+
+def _publish_capture_event(db, key, row, after_sha, outcome):
+    current = db.execute("SELECT revision,digest FROM bundle_heads WHERE stream='workspace'").fetchone()
+    revision, current_sha = current if current else (0, None)
+    payload = {
+        "capture_key": key, "before_artifact_sha256": row[2],
+        "packet_artifact_sha256": row[3], "after_artifact_sha256": after_sha,
+        "actor": json.loads(row[4]), "outcome": outcome,
+    }
+    payload_text = canonical_json(payload).decode("utf-8")
+    _, event_sha, request_sha = _event_identity("workspace", revision, "workspace_edit_captured", payload_text, current_sha)
+    _insert_event(db, "workspace", revision, "workspace_edit_captured", payload_text,
+                  "capture:" + key, request_sha, event_sha, current_sha)
+    db.execute(
+        "UPDATE bundle_capture_operations SET state='cleanup_pending',after_artifact_sha256=?,outcome=?,updated_at=?,committed_event_sha256=? WHERE idempotency_key=?",
+        (after_sha, canonical_json(outcome).decode("utf-8"), time.time(), event_sha, key),
+    )
+
+
+def _select_one(db, statement, key):
+    return db.execute(statement, (key,)).fetchone()
+
+
+def _prior_identity(prior):
+    if prior is None:
+        return None
+    return {
+        "receipt_id": prior[2], "principal_id": prior[3], "issuer": prior[4],
+        "request_digest": prior[1], "receipt": json.loads(prior[7]),
+        "target": json.loads(prior[8]), "event_revision": prior[5], "event_sha256": prior[6],
+    }
+
+
+def _resolve_completed_transition(db, prior, admission, stream, *, request_digest, receipt_id,
+                                  event_type, payload_text, receipt_payload, target_payload,
+                                  idempotency_key):
+    principal_id, issuer = admission["principal_id"], admission["issuer"]
+    if prior[:5] != (stream, request_digest, receipt_id, principal_id, issuer):
+        raise ConcurrentWriteError("The idempotency key names another authority transition.")
+    if json.loads(prior[7]) != receipt_payload or json.loads(prior[8]) != target_payload:
+        raise ConcurrentWriteError("A retry must preserve the original receipt and exact target.")
+    _require_current_read(db, admission)
+    row = _completed_event_row(db, prior, stream, event_type, payload_text)
+    grant = _select_one(
+        db, "SELECT receipt_id,principal_id,request_digest,issuer FROM bundle_authority_grants WHERE idempotency_key=?",
+        idempotency_key,
+    )
+    if grant != (receipt_id, principal_id, request_digest, issuer):
+        raise ConcurrentWriteError("The completed authority grant does not match its transition.")
+    event = _event_from_row(stream, (row[0], row[1], row[2], row[3], row[4], row[5], row[6]))
+    return {"replayed": True, "admission": admission, "event": event}
+
+
+def _require_current_read(db, admission):
+    receipt_id = admission.get("read_receipt_id")
+    if not isinstance(receipt_id, str) or not receipt_id.strip():
+        raise ConcurrentWriteError("A historical retry needs a distinct current read receipt.")
+    if db.execute("SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,)).fetchone():
+        raise ConcurrentWriteError("A revoked current read receipt cannot read a completed result.")
+
+
+def _completed_event_row(db, prior, stream, event_type, payload_text):
+    row = db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events WHERE stream=? AND revision=?",
+        (stream, prior[5]),
+    ).fetchone()
+    if row is None or row[5] != prior[6] or row[1] != event_type or row[2] != payload_text:
+        raise ConcurrentWriteError("The completed transition record does not match its request.")
+    return row
+
+
+def _publish_new_transition(db, admission, stream, expected_revision, expected_head_sha256,
+                            receipt_id, event_type, payload, payload_text, idempotency_key,
+                            receipt_payload, target_payload, state_writes):
+    if db.execute("SELECT 1 FROM bundle_authority_revocations WHERE receipt_id=?", (receipt_id,)).fetchone():
+        raise ConcurrentWriteError("A revoked receipt cannot authorize a new transition.")
+    current_revision, current_sha = _read_head(db, stream)
+    if (current_revision, current_sha) != (expected_revision, expected_head_sha256):
+        raise ConcurrentWriteError("The authority transition parent is stale.")
+    revision = expected_revision + 1
+    event_sha = _insert_authority_event(
+        db, stream, expected_revision, event_type, payload_text, idempotency_key,
+        admission["request_digest"], current_sha,
+    )
+    _insert_authority_grant(db, idempotency_key, receipt_id, admission)
+    _insert_transition_record(
+        db, idempotency_key, stream, admission, receipt_id, revision, event_sha,
+        receipt_payload, target_payload,
+    )
+    _apply_context_writes(db, state_writes, event_sha)
+    event = _new_event(stream, revision, event_type, payload, idempotency_key, event_sha, current_sha)
+    return {"replayed": False, "admission": admission, "event": event}
+
+
+def _read_head(db, stream):
+    row = db.execute("SELECT revision,digest FROM bundle_heads WHERE stream=?", (stream,)).fetchone()
+    return row if row else (0, None)
+
+
+def _insert_authority_event(db, stream, revision, event_type, payload_text, key, request_digest, parent_sha):
+    _, event_sha, _ = _event_identity(stream, revision, event_type, payload_text, parent_sha)
+    _insert_event(db, stream, revision, event_type, payload_text, key, request_digest, event_sha, parent_sha)
+    return event_sha
+
+
+def _insert_authority_grant(db, key, receipt_id, admission):
+    db.execute(
+        "INSERT INTO bundle_authority_grants(idempotency_key,receipt_id,principal_id,request_digest,created_at,issuer) VALUES(?,?,?,?,?,?)",
+        (key, receipt_id, admission["principal_id"], admission["request_digest"], time.time(), admission["issuer"]),
+    )
+
+
+def _insert_transition_record(db, key, stream, admission, receipt_id, revision, event_sha,
+                              receipt_payload, target_payload):
+    db.execute(
+        "INSERT INTO bundle_authority_transitions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (key, stream, admission["request_digest"], receipt_id, admission["principal_id"], admission["issuer"],
+         revision, event_sha, time.time(), canonical_json(receipt_payload).decode("utf-8"),
+         canonical_json(target_payload).decode("utf-8")),
+    )
+
+
+def _new_event(stream, revision, event_type, payload, key, event_sha, parent_sha):
+    return {"stream": stream, "revision": revision, "event_type": event_type, "payload": payload,
+            "idempotency_key": key, "created_at": time.time(), "event_sha256": event_sha,
+            "parent_sha256": parent_sha}
 
 
 def _require_media_type(media_type):
@@ -543,6 +702,68 @@ def _capture_from_row(key, row):
     return CaptureJournal(key, request_sha, CaptureState(state), before_sha, packet_sha, after_sha, parent_sha, json.loads(outcome), json.loads(actor), host_lease_id, event_sha)
 
 
+def _validate_capture_outcome(state, after_sha, outcome):
+    if state == "callback_running":
+        _validate_running_capture(after_sha, outcome)
+        return
+    _validate_observed_capture(state, after_sha, outcome)
+
+
+def _validate_running_capture(after_sha, outcome):
+    if after_sha is not None or outcome != {}:
+        raise ValidationError("A running capture has no observed outcome yet.")
+
+
+def _validate_observed_capture(state, after_sha, outcome):
+    allowed = _capture_outcome_categories()
+    if state not in allowed or not isinstance(outcome, dict):
+        raise ValidationError("Capture state and outcome are not a supported pair.")
+    category = outcome.get("category")
+    if category not in allowed[state] or not _is_sha256_text(after_sha):
+        raise ValidationError("Capture outcomes need a fixed category and observed artifact digest.")
+    _validate_capture_patch(category, outcome)
+    if outcome != _expected_capture_outcome(category, after_sha, outcome):
+        raise ValidationError("Capture outcomes cannot persist callback data or arbitrary labels.")
+
+
+def _capture_outcome_categories():
+    return {
+        "outcome_observed": {"completed"},
+        "incomplete": {"callback_error", "lease_lost", "capture_conflict"},
+        "unknown_after_restart": {"unknown_after_restart"},
+        "reconciled": {"observed_gap"},
+        "cleanup_pending": {"completed"},
+    }
+
+
+def _validate_capture_patch(category, outcome):
+    patch = outcome.get("patch_sha256")
+    if patch is not None and (category != "completed" or not _is_sha256_text(patch)):
+        raise ValidationError("Capture patch identity must be a SHA-256 digest.")
+    artifact = outcome.get("patch_artifact_sha256")
+    if artifact is not None and (artifact != patch or not _is_sha256_text(artifact)):
+        raise ValidationError("Capture patch artifact must be its exact immutable patch digest.")
+
+
+def _expected_capture_outcome(category, after_sha, outcome):
+    expected = {"category": category, "workspace_artifact_sha256": after_sha}
+    if outcome.get("patch_sha256") is not None:
+        expected["patch_sha256"] = outcome["patch_sha256"]
+    if outcome.get("patch_artifact_sha256") is not None:
+        expected["patch_artifact_sha256"] = outcome["patch_artifact_sha256"]
+    return expected
+
+
+def _validate_capture_update(key, state, after_sha, outcome):
+    if not isinstance(state, str) or not isinstance(key, str) or not key.strip():
+        raise ValidationError("Capture state updates need a valid key and state.")
+    _validate_capture_outcome(state, after_sha, outcome)
+
+
+def _is_sha256_text(value):
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
 def _apply_context_writes(db, writes, event_sha):
     for item in writes:
         if not isinstance(item, (tuple, list)) or len(item) != 3:
@@ -550,7 +771,7 @@ def _apply_context_writes(db, writes, event_sha):
         namespace, key, value = item
         if not all(isinstance(part, str) and part.strip() for part in (namespace, key)):
             raise ValidationError("Context state write namespace and key must be non-empty text.")
-        value_text = canonical_json(value).decode("utf-8")
+        value_text = canonical_json(_validated_context_references(db, value)).decode("utf-8")
         value_sha = sha256_bytes(value_text.encode("utf-8"))
         db.execute(
             "INSERT INTO bundle_context_state VALUES(?,?,?,?,?) ON CONFLICT(namespace,state_key) DO UPDATE SET value_json=excluded.value_json,value_sha256=excluded.value_sha256,updated_event_sha256=excluded.updated_event_sha256",
@@ -558,22 +779,68 @@ def _apply_context_writes(db, writes, event_sha):
         )
 
 
+def _validated_context_references(db, value):
+    from .identity import RecordRef
+    _require_context_envelope(value)
+    record_ref = RecordRef.from_value(value["record_ref"])
+    reference = value["artifact_ref"]
+    artifact_ref = _context_artifact_reference(reference)
+    row = _read_context_artifact(db, artifact_ref)
+    record, envelope = _decode_context_record(row[1])
+    _match_context_record(record, envelope, row[1], record_ref)
+    return {"record_ref": record_ref.to_mapping(), "artifact_ref": reference}
+
+
+def _require_context_envelope(value):
+    if not isinstance(value, dict) or set(value) != {"record_ref", "artifact_ref"}:
+        raise ValidationError("Context writes must store an exact record and immutable artifact reference.")
+
+
+def _context_artifact_reference(value):
+    if not isinstance(value, dict) or set(value) != {"digest", "media_type", "byte_length"}:
+        raise ValidationError("Context writes need a complete artifact reference.")
+    from .contracts import ArtifactReference
+    return ArtifactReference(**value)
+
+
+def _read_context_artifact(db, reference):
+    row = db.execute(
+        "SELECT media_type,content FROM bundle_artifacts WHERE digest=?", (reference.digest,),
+    ).fetchone()
+    if row is None or row[0] != reference.media_type or len(row[1]) != reference.byte_length:
+        raise DigestMismatchError("Context artifact reference does not match stored immutable bytes.")
+    _verify_artifact_row((row[1],), reference.digest)
+    return row
+
+
+def _decode_context_record(raw):
+    from .identity import parse_json_strict
+    if not raw.startswith(b"{"):
+        raise DigestMismatchError("Canonical state artifacts must contain their pinned record envelope.")
+    envelope = parse_json_strict(raw)
+    if not isinstance(envelope, dict) or set(envelope) != {"id", "revision", "kind", "schema_version", "body"}:
+        raise DigestMismatchError("State artifact record identity does not match its pinned reference.")
+    from .identity import CanonicalRecord
+    return CanonicalRecord(**envelope), envelope
+
+
+def _match_context_record(record, envelope, raw, record_ref):
+    from .identity import canonical_json
+    if record.reference() != record_ref or canonical_json(envelope) != raw:
+        raise DigestMismatchError("State artifact record identity does not match its pinned reference.")
+
+
 def _existing_event(db, key, stream, event_type, payload_text, request_digest):
     if key is None:
         return None
-    prior = _find_event_by_key(db, key)
+    prior = _select_one(
+        db, "SELECT stream, revision, event_type, payload, request_digest FROM bundle_events WHERE idempotency_key=?", key,
+    )
     if prior is None:
         return None
     if not _event_request_matches(prior, stream, event_type, payload_text, request_digest):
         raise ConcurrentWriteError("The idempotency key names a different operation.")
     return prior[1]
-
-
-def _find_event_by_key(db, key):
-    return db.execute(
-        "SELECT stream, revision, event_type, payload, request_digest FROM bundle_events WHERE idempotency_key=?",
-        (key,),
-    ).fetchone()
 
 
 def _event_request_matches(prior, stream, event_type, payload_text, request_digest):
