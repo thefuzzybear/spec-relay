@@ -1450,15 +1450,26 @@ def _source_proof_sha(dependency, receipt_id, stream, event_sha):
 
 
 def _validate_source_target(target, dependency):
-    if (target.get("action") != "source_approval"
-            or target.get("target_record_ref") != dependency.source_ref.to_mapping()
-            or target.get("policy_sha256") != dependency.policy_sha256
-            or target.get("scope") != ["source:approve"]
-            or target.get("delegation_id") != dependency.delegation_id
-            or target.get("delegation_version") != dependency.delegation_version
-            or target.get("classification_target_sha256") != dependency.classification_target_sha256
-            or target.get("independent_intent_review_ref") != dependency.independent_review_ref.to_mapping()):
+    _validate_source_target_fields(target, dependency)
+    _validate_source_target_context(target, dependency)
+
+
+def _validate_source_target_fields(target, dependency):
+    expected = {
+        "action": "source_approval",
+        "target_record_ref": dependency.source_ref.to_mapping(),
+        "policy_sha256": dependency.policy_sha256,
+        "scope": ["source:approve"],
+        "delegation_id": dependency.delegation_id,
+        "delegation_version": dependency.delegation_version,
+        "classification_target_sha256": dependency.classification_target_sha256,
+        "independent_intent_review_ref": dependency.independent_review_ref.to_mapping(),
+    }
+    if any(target.get(field) != value for field, value in expected.items()):
         raise ConcurrentWriteError("The source approval target differs from its sealed dependency.")
+
+
+def _validate_source_target_context(target, dependency):
     context = target.get("classification_context")
     if not isinstance(context, dict):
         raise ConcurrentWriteError("The source approval target has no exact raw-source context.")
@@ -1506,38 +1517,74 @@ def _verified_stream_events_tx(db, stream):
 def _verify_recovered_state_writes(db, stream, event, state_writes, chain):
     events_by_sha = {item["event_sha256"]: item for item in chain}
     for write in state_writes:
-        if not isinstance(write, list) or len(write) != 3:
-            raise DigestMismatchError("The recovered state-write tuple is malformed.")
-        namespace, key, expected_value = write
-        _require_context_envelope(expected_value)
-        validated_value = _validated_context_references(db, expected_value)
-        if validated_value != expected_value:
-            raise DigestMismatchError("The recovered write no longer resolves to its exact immutable record and artifact.")
-        current = db.execute(
-            "SELECT value_json,value_sha256,updated_event_sha256 FROM bundle_context_state "
-            "WHERE namespace=? AND state_key=?", (namespace, key),
-        ).fetchone()
-        if current is None or sha256_bytes(current[0].encode("utf-8")) != current[1]:
-            raise DigestMismatchError("A recovered context pointer is missing or has a bad digest.")
-        parsed_current = parse_json_strict(current[0])
-        if _validated_context_references(db, parsed_current) != parsed_current:
-            raise DigestMismatchError("The current context pointer no longer resolves to its immutable record.")
-        updater = events_by_sha.get(current[2])
-        if updater is None:
-            raise DigestMismatchError("The current context pointer updater is not in the verified workflow lineage.")
-        if updater["revision"] < event["revision"]:
-            raise DigestMismatchError("The current context pointer predates the recovered operation.")
-        if updater["revision"] == event["revision"]:
-            if (updater["event_sha256"] != event["event_sha256"] or parsed_current != expected_value):
-                raise DigestMismatchError("The original operation pointer differs from its exact state write.")
-        else:
-            updater_row = db.execute(
-                "SELECT idempotency_key FROM bundle_authority_transitions WHERE stream=? AND event_revision=? AND event_sha256=?",
-                (stream, updater["revision"], updater["event_sha256"]),
-            ).fetchone()
-            if updater_row is None:
-                raise DigestMismatchError("A superseding context pointer has no authority transition lineage.")
+        _verify_recovered_state_write(db, stream, event, events_by_sha, write)
 
+
+def _verify_recovered_state_write(db, stream, event, events_by_sha, write):
+    namespace, key, expected_value = _recovered_write_parts(write)
+    _verify_recovered_write_value(db, expected_value)
+    current = _load_recovered_context_pointer(db, namespace, key)
+    parsed_current = _parse_recovered_context_pointer(db, current)
+    _verify_recovered_pointer_lineage(
+        db, stream, event, events_by_sha, current, parsed_current, expected_value,
+    )
+
+
+def _recovered_write_parts(write):
+    if not isinstance(write, list) or len(write) != 3:
+        raise DigestMismatchError("The recovered state-write tuple is malformed.")
+    return write
+
+
+def _verify_recovered_write_value(db, expected_value):
+    _require_context_envelope(expected_value)
+    if _validated_context_references(db, expected_value) != expected_value:
+        raise DigestMismatchError("The recovered write no longer resolves to its exact immutable record and artifact.")
+
+
+def _load_recovered_context_pointer(db, namespace, key):
+    current = db.execute(
+        "SELECT value_json,value_sha256,updated_event_sha256 FROM bundle_context_state "
+        "WHERE namespace=? AND state_key=?", (namespace, key),
+    ).fetchone()
+    if current is None or sha256_bytes(current[0].encode("utf-8")) != current[1]:
+        raise DigestMismatchError("A recovered context pointer is missing or has a bad digest.")
+    return current
+
+
+def _parse_recovered_context_pointer(db, current):
+    parsed = parse_json_strict(current[0])
+    if _validated_context_references(db, parsed) != parsed:
+        raise DigestMismatchError("The current context pointer no longer resolves to its exact immutable record.")
+    return parsed
+
+
+def _verify_recovered_pointer_lineage(db, stream, event, events_by_sha, current,
+                                     parsed_current, expected_value):
+    updater = events_by_sha.get(current[2])
+    if updater is None:
+        raise DigestMismatchError("The current context pointer updater is not in the verified workflow lineage.")
+    if updater["revision"] < event["revision"]:
+        raise DigestMismatchError("The current context pointer predates the recovered operation.")
+    if updater["revision"] == event["revision"]:
+        _verify_original_recovered_pointer(updater, event, parsed_current, expected_value)
+        return
+    _require_authorized_pointer_successor(db, stream, updater)
+
+
+def _verify_original_recovered_pointer(updater, event, parsed_current, expected_value):
+    if updater["event_sha256"] != event["event_sha256"] or parsed_current != expected_value:
+        raise DigestMismatchError("The original operation pointer differs from its exact state write.")
+
+
+def _require_authorized_pointer_successor(db, stream, updater):
+    row = db.execute(
+        "SELECT idempotency_key FROM bundle_authority_transitions "
+        "WHERE stream=? AND event_revision=? AND event_sha256=?",
+        (stream, updater["revision"], updater["event_sha256"]),
+    ).fetchone()
+    if row is None:
+        raise DigestMismatchError("A superseding context pointer has no authority transition lineage.")
 
 def _resolve_completed_transition(db, prior, admission, stream, *, request_digest, receipt_id,
                                   event_type, payload_text, receipt_payload, target_payload,
