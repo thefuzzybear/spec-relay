@@ -490,7 +490,7 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
     if journal.state in (CaptureState.INCOMPLETE, CaptureState.OUTCOME_OBSERVED, CaptureState.UNKNOWN_AFTER_RESTART):
         return _recover_observed_capture(
             store, adapter, journal, idempotency_key, observed_sha,
-            CaptureState.RECONCILED, "observed_gap", persist_on_lease_loss=False,
+            CaptureState.RECONCILED, "observed_gap",
         )
     if journal.after_artifact_sha256:
         return Reconciliation("already_recorded", journal.after_artifact_sha256)
