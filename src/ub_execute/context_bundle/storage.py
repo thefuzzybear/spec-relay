@@ -466,7 +466,7 @@ class BundleStore:
         try:
             db.execute("BEGIN")
             row = db.execute(
-                "SELECT request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,actor_json,host_lease_id,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+                "SELECT request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,actor_json,host_lease_id,committed_event_sha256,capture_policy_json FROM bundle_capture_operations WHERE idempotency_key=?",
                 (key,),
             ).fetchone()
             if row is not None and row[1] in {"cleanup_pending", "committed"}:
@@ -1035,7 +1035,7 @@ def _advance_published_capture_cleanup(db, key, row):
 
 
 def _recover_capture_gap(db, key, row, state, after_sha, patch_sha, patch_unavailable):
-    if state in {"callback_running", "unknown_after_restart"} or after_sha != row[6]:
+    if state in {"begun", "callback_running", "unknown_after_restart"} or after_sha != row[6]:
         observation_sequence = row[2] + 1
         _append_capture_gap_event(
             db, key, row[6], row[7], after_sha, row[8], state, observation_sequence,
@@ -2035,8 +2035,12 @@ def _capture_from_row(key, row):
     if row is None:
         return None
     from .capture import CaptureJournal, CaptureState
-    request_sha, state, before_sha, packet_sha, after_sha, parent_sha, outcome, actor, host_lease_id, event_sha = row
-    return CaptureJournal(key, request_sha, CaptureState(state), before_sha, packet_sha, after_sha, parent_sha, parse_json_strict(outcome), parse_json_strict(actor), host_lease_id, event_sha)
+    request_sha, state, before_sha, packet_sha, after_sha, parent_sha, outcome, actor, host_lease_id, event_sha, policy_json = row
+    return CaptureJournal(
+        key, request_sha, CaptureState(state), before_sha, packet_sha, after_sha, parent_sha,
+        parse_json_strict(outcome), parse_json_strict(actor), host_lease_id, event_sha,
+        parse_json_strict(policy_json),
+    )
 
 
 def _validate_capture_outcome(state, after_sha, outcome):

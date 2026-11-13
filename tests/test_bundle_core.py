@@ -74,6 +74,24 @@ class _TestGitCapturePolicy:
         return True
 
 
+class _TestWorkspaceCaptureAdapter:
+    """Small in-memory adapter with the same explicit policy seam as Git."""
+
+    from ub_execute.context_bundle.capture import CapturePolicyIdentity as _PolicyIdentity
+
+    TEST_POLICY = _PolicyIdentity("test-host-policy", "v1", "a" * 64)
+
+    def capture_policy_identity(self):
+        return self.TEST_POLICY
+
+    def snapshot_for_policy(self, expected_identity):
+        from ub_execute.context_bundle.capture import CapturePolicyDenied
+
+        if self.capture_policy_identity() != expected_identity:
+            raise CapturePolicyDenied("The test adapter policy changed.")
+        return self.snapshot()
+
+
 def _test_classification_context(record, sources, *, target_sha="1" * 64, catalog_sha="2" * 64,
                                  changes=None, parent=0, head=None):
     from ub_execute.context_bundle.identity import ClassificationContext, RawSourceIdentity
@@ -95,6 +113,92 @@ def _records():
 
 
 class BundleIdentityTests(unittest.TestCase):
+    def test_in_memory_capture_fixture_declares_policy_without_empty_packet_admission(self):
+        class PacketSensitiveAdapter(_TestWorkspaceCaptureAdapter):
+            def admit_packet(self, packet):
+                if packet == b"":
+                    raise AssertionError("policy identity must not be inferred from an empty packet")
+                return self.TEST_POLICY
+
+        adapter = PacketSensitiveAdapter()
+        self.assertEqual(adapter.TEST_POLICY, adapter.capture_policy_identity())
+
+    def test_draft_source_labels_never_resolve_authority(self):
+        for status in ("approved", "accepted"):
+            with self.subTest(status=status):
+                result = validate_bundle([
+                    {
+                        "id": "SRC-DRAFT-AUTH",
+                        "kind": "source",
+                        "revision": 1,
+                        "authority": {"decision_status": status},
+                    }
+                ])
+                self.assertFalse(result.valid, result.findings)
+                self.assertEqual(
+                    [("source_authority_unverified", "SRC-DRAFT-AUTH")],
+                    [
+                        (finding.code, finding.record_id)
+                        for finding in getattr(result, "unresolved_authority", ())
+                    ],
+                )
+                self.assertIs(getattr(result, "authority_resolved", None), False)
+                self.assertFalse(result.canonicalizable)
+                self.assertEqual((), result.structural_findings)
+                self.assertEqual((), result.coverage_findings)
+                self.assertEqual(result.unresolved_authority, result.authority_findings)
+                self.assertEqual(result.authority_findings, result.findings)
+                self.assertIn("record-body labels", getattr(result, "unresolved_authority", ())[0].message)
+                self.assertFalse(result.freeze_ready)
+
+    def test_validation_views_partition_findings_and_unknown_codes_fail_closed(self):
+        from dataclasses import replace
+        from collections import Counter
+        from ub_execute.context_bundle.contracts import Finding
+
+        records = _records()
+        records[1]["source_refs"] = ["SRC-MISSING"]
+        result = validate_bundle(
+            records, target_inputs={"platform": "web"}, declared_coverage={"AC-1": True},
+        )
+        categories = (
+            ("structural", result.structural_findings),
+            ("authority", result.authority_findings),
+            ("coverage", result.coverage_findings),
+        )
+        flattened = tuple(item for _, findings in categories for item in findings)
+        self.assertEqual(Counter(result.findings), Counter(flattened))
+        self.assertTrue(all(findings for _, findings in categories))
+        category_codes = {item.code: category for category, findings in categories for item in findings}
+        for category, findings in categories:
+            self.assertEqual(
+                findings,
+                tuple(item for item in result.findings if category_codes.get(item.code) == category),
+            )
+        self.assertFalse(result.valid)
+        self.assertFalse(result.authority_resolved)
+        self.assertFalse(result.freeze_ready)
+
+        with self.assertRaisesRegex(ValidationError, "Unclassified validation finding"):
+            replace(result, findings=(Finding("unknown_code", "unclassified"),), unresolved_authority=())
+        with self.assertRaisesRegex(ValidationError, "Unresolved authority entries must be authority findings"):
+            replace(result, findings=(), unresolved_authority=(Finding("dangling_reference", "not authority"),))
+
+    def test_draft_validation_is_not_canonicalizable_and_canonical_coverage_is_separate(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        draft = validate_bundle(_records(), target_inputs={"platform": "web"})
+        self.assertFalse(draft.canonicalizable)
+        self.assertTrue(draft.authority_findings)
+
+        journey = CanonicalRecord("UJ-COVERAGE", 1, "user_journey", 1, {"scenario_ids": []})
+        canonical = validate_graph_bundle((journey,), (), mode="canonical")
+        self.assertTrue(canonical.canonicalizable)
+        self.assertTrue(any(item.code == "missing_scenario_coverage" for item in canonical.coverage_findings))
+        self.assertFalse(canonical.valid)
+        self.assertFalse(canonical.freeze_ready)
+
     def test_canonical_json_and_invalid_inputs(self):
         self.assertEqual('{"a":1,"é":"ok"}'.encode(), canonical_json({"é": "ok", "a": 1}))
         with self.assertRaises(ValidationError):
@@ -597,12 +701,18 @@ class BundleGraphTests(unittest.TestCase):
             _validate_bundle(_records())
         draft = validate_bundle(_records(), target_inputs={"platform": "web"})
         self.assertEqual("draft", draft.mode)
-        self.assertTrue(draft.valid, draft.findings)
+        self.assertFalse(draft.valid, draft.findings)
+        self.assertEqual((), draft.structural_findings)
+        self.assertEqual((), draft.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in draft.authority_findings})
         self.assertFalse(draft.freeze_ready)
 
     def test_valid_graph_publishes_inherited_manifest(self):
         result = validate_bundle(_records(), target_inputs={"platform": "web"})
-        self.assertTrue(result.valid, result.findings)
+        self.assertFalse(result.valid, result.findings)
+        self.assertEqual((), result.structural_findings)
+        self.assertEqual((), result.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in result.authority_findings})
         self.assertEqual({"REQ-1", "AC-1", "SC-1"}, set(result.obligations.required_ids))
         self.assertIn("SC-1", result.obligations.applicable_scenario_ids)
         self.assertEqual({"AC-1": "TASK-1"}, dict(result.obligations.owners))
@@ -710,7 +820,10 @@ class BundleGraphTests(unittest.TestCase):
         pinned = validate_bundle(pinned_graph, target_inputs={"platform": "web"})
         self.assertEqual(set(plain.obligations.required_ids), set(pinned.obligations.required_ids))
         self.assertEqual(plain.obligations.evidence_mappings, pinned.obligations.evidence_mappings)
-        self.assertTrue(pinned.valid, pinned.findings)
+        self.assertFalse(pinned.valid, pinned.findings)
+        self.assertEqual((), pinned.structural_findings)
+        self.assertEqual((), pinned.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in pinned.authority_findings})
 
     def test_coverage_must_be_well_formed_and_cannot_reference_unknown_criteria(self):
         records = _records()
@@ -725,7 +838,9 @@ class BundleGraphTests(unittest.TestCase):
         with_coverage = validate_bundle(records, target_inputs={"platform": "web"})
         self.assertIn("UJ-1", with_coverage.obligations.required_ids)
         self.assertIn("SC-1", with_coverage.obligations.evidence_mappings["UJ-1"])
-        self.assertTrue(with_coverage.valid, with_coverage.findings)
+        self.assertFalse(with_coverage.valid, with_coverage.findings)
+        self.assertEqual((), with_coverage.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in with_coverage.authority_findings})
         observed = validate_bundle(records, target_inputs={"platform": "web"}, declared_coverage={"UJ-1": ["browser-check-1"]})
         self.assertTrue(any(f.code == "unverified_coverage" for f in observed.findings))
         self.assertEqual(("SC-1",), observed.obligations.evidence_mappings["UJ-1"])
@@ -1482,7 +1597,9 @@ class ApprovedRepairContractTests(unittest.TestCase):
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
             planned_coverage=planned, stage="planning",
         )
-        self.assertTrue(plan.valid, plan.findings)
+        self.assertFalse(plan.valid, plan.findings)
+        self.assertEqual((), plan.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in plan.authority_findings})
         observation = (ObservedCheck("BACKEND-PLAN", 1, definition.content_sha256, "passed", "e" * 64),)
         execution = validate_bundle(
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
@@ -1550,7 +1667,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
             CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture,
         )
 
-        class MemoryAdapter(WorkspaceCaptureAdapter):
+        class MemoryAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -1589,7 +1706,11 @@ class ApprovedRepairContractTests(unittest.TestCase):
         self.assertEqual(journal.after_artifact_sha256, journal.outcome["workspace_artifact_sha256"])
         self.assertNotIn("exception_type", journal.outcome)
         self.assertNotIn("SECRET_SENTINEL", json.dumps(journal.outcome))
-        self.assertEqual({"category", "workspace_artifact_sha256"}, set(journal.outcome))
+        self.assertEqual(
+            {"category", "workspace_artifact_sha256", "patch_unavailable"},
+            set(journal.outcome),
+        )
+        self.assertEqual("adapter_unavailable", journal.outcome["patch_unavailable"])
         self.assertEqual({"principal_id": "host:fixture", "issuer": "host-test"}, journal.actor)
         self.assertEqual(b"partial", store.read_artifact(journal.after_artifact_sha256))
         restarted = BundleStore(store.path)
@@ -1605,7 +1726,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
     def test_capture_restart_marks_unknown_and_does_not_replay_callback(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
-        class MemoryAdapter(WorkspaceCaptureAdapter):
+        class MemoryAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -1645,7 +1766,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
     def test_capture_stale_head_records_actual_state_without_completion(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
 
-        class MemoryAdapter(WorkspaceCaptureAdapter):
+        class MemoryAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -1683,7 +1804,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
     def test_capture_success_publishes_one_atomic_workspace_event_and_retry_is_read_only(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit
 
-        class MemoryAdapter(WorkspaceCaptureAdapter):
+        class MemoryAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -1748,7 +1869,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
     def test_capture_exceptional_lease_paths_keep_observed_state_and_do_not_republish(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
-        class LeaseAdapter(WorkspaceCaptureAdapter):
+        class LeaseAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -1820,7 +1941,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
     def test_reconcile_preserves_incomplete_gap_when_host_release_fails(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
-        class Adapter(WorkspaceCaptureAdapter):
+        class Adapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -1869,10 +1990,10 @@ class ApprovedRepairContractTests(unittest.TestCase):
             self.assertEqual("incomplete-gap", events[0]["payload"]["capture_key"])
             self.assertEqual(["once"], adapter.calls)
 
-    def test_host_lease_release_failure_stays_blocked_and_reconciles_without_republishing(self):
+    def test_host_lease_release_false_report_after_unlock_reconciles_without_republishing(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
-        class ReleaseFailureAdapter(WorkspaceCaptureAdapter):
+        class ReleaseFailureAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -2116,7 +2237,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
             target, lock = root / "owned.txt", root / ".capture-lock"
             target.write_bytes(b"before")
 
-            class FileAdapter(WorkspaceCaptureAdapter):
+            class FileAdapter(_TestWorkspaceCaptureAdapter):
 
                 def admit_packet(self, packet):
 
@@ -2160,10 +2281,10 @@ class ApprovedRepairContractTests(unittest.TestCase):
             self.assertEqual(packet, __import__("json").loads(store.read_artifact(journal.packet_artifact_sha256)))
             self.assertIsNone(store.read_head("workspace"))
 
-    def test_capture_begin_crash_is_reconciled_without_running_callback(self):
+    def test_same_process_begin_with_missing_durable_lease_still_blocks_recovery(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
-        class MemoryAdapter(WorkspaceCaptureAdapter):
+        class MemoryAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -2196,11 +2317,83 @@ class ApprovedRepairContractTests(unittest.TestCase):
         store.set_capture_state = original
         store.release_capture_lease("capture-begun")
         with self.assertRaises(ConcurrentWriteError):
-            store.set_capture_state("capture-begun", CaptureState.CALLBACK_RUNNING.value, None, {})
-        result = reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
-        self.assertEqual("recovery_required", result.status)
+            reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
         self.assertEqual(CaptureState.BEGUN, store.capture_operation("capture-begun").state)
         self.assertEqual([], calls)
+
+    def test_child_process_begin_death_recovers_as_unknown_gap_without_replay(self):
+        from ub_execute.context_bundle.capture import CaptureState, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.storage import BundleStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            owned = root / "owned.txt"
+            owned.write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-ran"
+            key = "process-begin-death"
+            source_path = Path(__file__).resolve().parents[1] / "src"
+            environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(source_path), os.environ["UB_P0_CONTEXT_DEPS"]))}
+            child = (
+                "import os,sys\n"
+                "from pathlib import Path\n"
+                "from ub_execute.context_bundle.capture import CapturePolicyIdentity,GitWorkingTreeCaptureAdapter,capture_logical_edit\n"
+                "from ub_execute.context_bundle.storage import BundleStore\n"
+                "class Policy:\n"
+                " def identity(self): return CapturePolicyIdentity('begin-death-policy','v1','f'*64)\n"
+                " def admit_paths(self,paths): return True\n"
+                " def admit_packet(self,packet): return True\n"
+                " def admit_file(self,path,content): return True\n"
+                "root,database,marker=map(Path,sys.argv[1:])\n"
+                "adapter=GitWorkingTreeCaptureAdapter(root,('owned.txt',),lambda:{'principal_id':'operator','issuer':'local'},exclusion_policy=Policy())\n"
+                "store=BundleStore(database)\n"
+                "original=store.set_capture_state\n"
+                "def die_after_begin(key,state,after,outcome):\n"
+                " if state=='callback_running': os._exit(77)\n"
+                " return original(key,state,after,outcome)\n"
+                "store.set_capture_state=die_after_begin\n"
+                "capture_logical_edit(store,adapter,packet={'op':'begin-death'},edit=lambda:marker.write_text('ran'),"
+                "idempotency_key='process-begin-death',expected_parent_sha256=None)\n"
+            )
+            child_result = subprocess.run(
+                [sys.executable, "-B", "-c", child, str(root), str(database), str(marker)],
+                env=environment, capture_output=True, text=True,
+            )
+            self.assertEqual(77, child_result.returncode, child_result.stderr)
+
+            store = BundleStore(database)
+            begun = store.capture_operation(key)
+            self.assertEqual(CaptureState.BEGUN, begun.state)
+            self.assertEqual(("active", None), store.capture_pending_recovery(key))
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self):
+                    from ub_execute.context_bundle.capture import CapturePolicyIdentity
+                    return CapturePolicyIdentity("begin-death-policy", "v1", "f" * 64)
+
+            actor = lambda: {"principal_id": "operator", "issuer": "local"}
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), actor, exclusion_policy=Policy())
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            journal = store.capture_operation(key)
+            self.assertEqual("unknown_after_restart", result.status)
+            self.assertEqual(CaptureState.RECONCILED, journal.state)
+            self.assertEqual("unknown_after_restart", journal.outcome["category"])
+            self.assertFalse(marker.exists())
+            self.assertEqual(b"before", owned.read_bytes())
+            observations = store.capture_observations(key)
+            self.assertEqual(1, len(observations))
+            self.assertEqual("unknown_after_restart", observations[-1]["category"])
+            events = store.events("workspace")
+            self.assertEqual(1, len(events))
+            self.assertEqual("workspace_capture_gap", events[0]["event_type"])
+            self.assertEqual(key, events[0]["payload"]["capture_key"])
+
+            probe = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), actor, exclusion_policy=Policy())
+            lease_id = probe.acquire_edit_lease("post-recovery-probe")
+            self.assertTrue(probe.edit_lease_valid(lease_id))
+            self.assertTrue(probe.release_edit_lease(lease_id))
 
     def test_capture_refuses_missing_or_lost_host_edit_lease(self):
         from ub_execute.context_bundle.capture import WorkspaceCaptureAdapter, capture_logical_edit
@@ -2212,7 +2405,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
         with self.assertRaises(Exception):
             capture_logical_edit(store, NoLeaseAdapter(), packet=b"packet", edit=lambda: None, idempotency_key="no-lease", expected_parent_sha256=None)
 
-        class InvalidAdmissionAdapter(WorkspaceCaptureAdapter):
+        class InvalidAdmissionAdapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -3627,7 +3820,9 @@ class ContractsCompatibilitySurvivorDraftTests(unittest.TestCase):
             "scenario_ids": ["SC-1"],
         })
         planning = validate_bundle(journey_records, target_inputs={"platform": "web"})
-        self.assertTrue(planning.valid, planning.findings)
+        self.assertFalse(planning.valid, planning.findings)
+        self.assertEqual((), planning.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in planning.authority_findings})
         self.assertEqual(("SC-1",), planning.obligations.evidence_mappings["UJ-1"])
 
         records = _records()
@@ -3775,7 +3970,9 @@ class ContractsCompatibilitySurvivorDraftTests(unittest.TestCase):
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
             planned_coverage=plan, stage="planning",
         )
-        self.assertTrue(planned.valid, planned.findings)
+        self.assertFalse(planned.valid, planned.findings)
+        self.assertEqual((), planned.coverage_findings)
+        self.assertEqual({"source_authority_unverified"}, {item.code for item in planned.authority_findings})
         execution_blocked = validate_bundle(
             records, target_inputs={"platform": "web"}, check_catalog=catalog,
             planned_coverage=plan, stage="execution",
@@ -4392,7 +4589,8 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
     def test_storage_survivor_cleanup_repeat_preserves_published_head_and_observation(self):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
 
-        class ReleaseFailureAdapter(WorkspaceCaptureAdapter):
+        class ReleaseFailureAdapter(_TestWorkspaceCaptureAdapter):
+            TEST_POLICY = _TestWorkspaceCaptureAdapter._PolicyIdentity("storage-cleanup", "v1", "a" * 64)
             def admit_packet(self, packet):
                 from ub_execute.context_bundle.capture import CapturePolicyIdentity
                 return CapturePolicyIdentity("storage-cleanup", "v1", "a" * 64)
@@ -4454,6 +4652,341 @@ class ContractsPublicConstructorBoundaryTests(unittest.TestCase):
 class P0CaptureIdentityPublicTests(unittest.TestCase):
     def _git_root(self, path):
         subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+
+    def _leave_interrupted_git_capture(self, root, database, key, marker, content):
+        source_path = Path(__file__).resolve().parents[1] / "src"
+        environment = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join((str(source_path), os.environ["UB_P0_CONTEXT_DEPS"])),
+        }
+        child = '''
+import sys
+from pathlib import Path
+from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, capture_logical_edit
+from ub_execute.context_bundle.storage import BundleStore
+class Policy:
+    def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c"*64)
+    def admit_paths(self, paths): return True
+    def admit_packet(self, packet): return True
+    def admit_file(self, path, content): return True
+root, database, marker, content = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4].encode()
+adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), lambda:{"principal_id":"operator","issuer":"local"}, exclusion_policy=Policy())
+def edit():
+    marker.write_text(marker.read_text() + "called\\n" if marker.exists() else "called\\n")
+    (root / "owned.txt").write_bytes(content)
+    raise KeyboardInterrupt()
+try:
+    capture_logical_edit(BundleStore(database), adapter, packet=b"safe packet", edit=edit,
+        idempotency_key=sys.argv[5], expected_parent_sha256=None)
+except KeyboardInterrupt:
+    raise SystemExit(77)
+'''
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", child, str(root), str(database), str(marker), content.decode(), key],
+            env=environment, capture_output=True, text=True,
+        )
+        self.assertEqual(77, result.returncode, result.stderr or result.stdout)
+        return environment
+
+    @staticmethod
+    def _artifact_contents(store):
+        db = sqlite3.connect(store.path)
+        try:
+            rows = db.execute("SELECT content FROM bundle_artifacts ORDER BY digest").fetchall()
+        finally:
+            db.close()
+        return tuple(bytes(row[0]) for row in rows)
+
+    @staticmethod
+    def _execute_sql(database, statement):
+        db = sqlite3.connect(database)
+        try:
+            db.execute(statement)
+            db.commit()
+        finally:
+            db.close()
+
+    def test_recovery_rejects_missing_mismatched_and_denied_policy_before_storage(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, CapturePolicyDenied, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+        from ub_execute.context_bundle.storage import BundleStore
+
+        class Policy(_TestGitCapturePolicy):
+            def __init__(self, policy_id="recovery-policy", *, paths_allowed=True, file_allowed=True):
+                self.policy_id = policy_id
+                self.paths_allowed = paths_allowed
+                self.file_allowed = file_allowed
+                self.path_calls = []
+                self.file_calls = []
+            def identity(self): return CapturePolicyIdentity(self.policy_id, "v1", "c" * 64)
+            def admit_paths(self, paths):
+                self.path_calls.append(paths)
+                return self.paths_allowed
+            def admit_file(self, path, content):
+                self.file_calls.append((path, content))
+                return self.file_allowed
+
+        sentinel = b"DENIED-SYNTHETIC-RECOVERY-CONTENT"
+        cases = ("missing", "mismatched", "denied_paths", "denied_file")
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for case in cases:
+                with self.subTest(case=case), tempfile.TemporaryDirectory(dir=base) as case_directory:
+                    root = Path(case_directory) / "repo"
+                    root.mkdir()
+                    self._git_root(root)
+                    (root / "owned.txt").write_bytes(b"safe before")
+                    database = root / "context.sqlite3"
+                    marker = Path(case_directory) / "callback-count.txt"
+                    key = "recovery-policy-" + case
+                    environment = self._leave_interrupted_git_capture(root, database, key, marker, sentinel)
+                    store = BundleStore(database)
+                    journal_before = store.capture_operation(key)
+                    contents_before = self._artifact_contents(store)
+                    packet_reads = []
+                    original_read = store.read_artifact
+                    def track_read(digest):
+                        if digest == journal_before.packet_artifact_sha256:
+                            packet_reads.append(digest)
+                        return original_read(digest)
+                    store.read_artifact = track_read
+                    self.assertEqual("callback_running", journal_before.state.value)
+
+                    if case == "missing":
+                        recovery_policy = None
+                    elif case == "mismatched":
+                        recovery_policy = Policy("different-policy")
+                    elif case == "denied_paths":
+                        recovery_policy = Policy(paths_allowed=False)
+                    else:
+                        recovery_policy = Policy(file_allowed=False)
+                    adapter = GitWorkingTreeCaptureAdapter(
+                        root, ("owned.txt",), self._actor, exclusion_policy=recovery_policy,
+                    )
+                    with self.assertRaises(CapturePolicyDenied):
+                        reconcile_capture(store, adapter, idempotency_key=key)
+
+                    self.assertEqual(
+                        {"policy_id": "recovery-policy", "version": "v1", "policy_sha256": "c" * 64},
+                        dict(getattr(journal_before, "capture_policy", {})),
+                    )
+                    self.assertEqual(journal_before, store.capture_operation(key))
+                    self.assertEqual(contents_before, self._artifact_contents(store))
+                    self.assertFalse(any(sentinel in content for content in self._artifact_contents(store)))
+                    self.assertEqual((), store.capture_observations(key))
+                    self.assertEqual([], store.events("workspace"))
+                    self.assertEqual("called\n", marker.read_text())
+                    if case in {"missing", "mismatched", "denied_paths"}:
+                        self.assertEqual([], getattr(recovery_policy, "file_calls", []))
+                        self.assertEqual([], packet_reads)
+                    else:
+                        self.assertEqual([("owned.txt", sentinel)], recovery_policy.file_calls)
+                        self.assertEqual([journal_before.packet_artifact_sha256], packet_reads)
+                        probe = GitWorkingTreeCaptureAdapter(
+                            root, ("owned.txt",), self._actor, exclusion_policy=Policy(),
+                        )
+                        probe_lease = probe.acquire_edit_lease("policy-denial-release-check")
+                        self.assertTrue(probe.release_edit_lease(probe_lease))
+
+    def test_recovery_prepublication_failures_release_lock_and_allow_exact_retry(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+        from ub_execute.context_bundle.storage import BundleStore
+
+        for failure_point in ("artifact_read", "snapshot", "publication"):
+            with self.subTest(failure_point=failure_point), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "repo"
+                root.mkdir()
+                self._git_root(root)
+                (root / "owned.txt").write_bytes(b"safe before")
+                database = root / "context.sqlite3"
+                marker = Path(directory) / "callback-count.txt"
+                key = "recovery-failure-" + failure_point
+                self._leave_interrupted_git_capture(root, database, key, marker, b"safe after")
+                store = BundleStore(database)
+                journal_before = store.capture_operation(key)
+                contents_before = self._artifact_contents(store)
+                original_read = store.read_artifact
+
+                class TrackingAdapter(GitWorkingTreeCaptureAdapter):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        self.last_lease = None
+                        self.fail_snapshot = failure_point == "snapshot"
+                    def acquire_edit_lease(self, operation_id):
+                        self.last_lease = super().acquire_edit_lease(operation_id)
+                        return self.last_lease
+                    def snapshot_for_policy(self, expected_identity):
+                        if self.fail_snapshot:
+                            self.fail_snapshot = False
+                            raise RuntimeError("injected snapshot failure")
+                        return super().snapshot_for_policy(expected_identity)
+                    def snapshot(self):
+                        if self.fail_snapshot:
+                            self.fail_snapshot = False
+                            raise RuntimeError("injected snapshot failure")
+                        return super().snapshot()
+
+                class Policy(_TestGitCapturePolicy):
+                    def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+                adapter = TrackingAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+                trigger = None
+                if failure_point == "artifact_read":
+                    def fail_before_read(digest):
+                        if digest == journal_before.before_artifact_sha256:
+                            raise OSError("injected saved artifact read failure")
+                        return original_read(digest)
+                    store.read_artifact = fail_before_read
+                elif failure_point == "publication":
+                    self._execute_sql(
+                        database,
+                        "CREATE TRIGGER fail_recovery_observation BEFORE INSERT ON bundle_capture_observations "
+                        "BEGIN SELECT RAISE(ABORT, 'injected recovery publication failure'); END",
+                    )
+                    trigger = True
+
+                failed = reconcile_capture(store, adapter, idempotency_key=key)
+                self.assertEqual("recovery_required", failed.status)
+                self.assertTrue(adapter.last_lease)
+                self.assertFalse(adapter.edit_lease_valid(adapter.last_lease))
+                self.assertEqual(journal_before, store.capture_operation(key))
+                if failure_point != "publication":
+                    self.assertEqual(contents_before, self._artifact_contents(store))
+                self.assertEqual((), store.capture_observations(key))
+                self.assertEqual([], store.events("workspace"))
+                self.assertEqual(("active", None), store.capture_pending_recovery(key))
+
+                store.read_artifact = original_read
+                if trigger:
+                    self._execute_sql(database, "DROP TRIGGER fail_recovery_observation")
+                retried = reconcile_capture(store, adapter, idempotency_key=key)
+                self.assertEqual("unknown_after_restart", retried.status)
+                self.assertEqual("called\n", marker.read_text())
+                self.assertEqual(1, len(store.capture_observations(key)))
+                self.assertEqual(1, len(store.events("workspace")))
+
+    def test_recovery_release_false_report_after_underlying_unlock_keeps_published_fence(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+        from ub_execute.context_bundle.storage import BundleStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"safe before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-release-failure"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"safe after")
+            store = BundleStore(database)
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            class ReleaseReportedFailed(GitWorkingTreeCaptureAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.fail_recovery_release_once = True
+                    self.recovery_leases = set()
+                def acquire_edit_lease(self, operation_id):
+                    lease_id = super().acquire_edit_lease(operation_id)
+                    if operation_id.startswith("recovery:"):
+                        self.recovery_leases.add(lease_id)
+                    return lease_id
+                def release_edit_lease(self, lease_id):
+                    released = super().release_edit_lease(lease_id)
+                    if lease_id in self.recovery_leases and self.fail_recovery_release_once:
+                        self.fail_recovery_release_once = False
+                        return False
+                    return released
+
+            adapter = ReleaseReportedFailed(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            first = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("cleanup_pending", first.status)
+            saved = store.capture_operation(key)
+            self.assertEqual("unknown_after_restart", saved.state.value)
+            self.assertEqual(("release_pending", store.capture_pending_recovery(key)[1]), store.capture_pending_recovery(key))
+            saved_events = store.events("workspace")
+            saved_observations = store.capture_observations(key)
+            self.assertEqual(1, len(saved_events))
+            self.assertEqual(1, len(saved_observations))
+
+            # Cleanup reads the exact saved observation; it does not need a new
+            # policy admission or workspace snapshot and cannot replay the edit.
+            fresh_without_policy = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor)
+            second = reconcile_capture(store, fresh_without_policy, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", second.status)
+            self.assertEqual("reconciled", store.capture_operation(key).state.value)
+            self.assertEqual(saved_events, store.events("workspace"))
+            self.assertEqual(saved_observations, store.capture_observations(key))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_real_git_lock_stays_held_after_unconfirmed_release(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+        from ub_execute.context_bundle.storage import BundleStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "held-recovery-release"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"safe after")
+            store = BundleStore(database)
+
+            class HoldingReleaseAdapter(GitWorkingTreeCaptureAdapter):
+                hold_release = True
+                recovery_leases = set()
+                def acquire_edit_lease(self, operation_id):
+                    lease_id = super().acquire_edit_lease(operation_id)
+                    if operation_id.startswith("recovery:"):
+                        self.recovery_leases.add(lease_id)
+                    return lease_id
+                def release_edit_lease(self, lease_id):
+                    if lease_id in self.recovery_leases and self.hold_release:
+                        return False
+                    return super().release_edit_lease(lease_id)
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            adapter = HoldingReleaseAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            first = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("cleanup_pending", first.status)
+            events = store.events("workspace")
+            observations = store.capture_observations(key)
+            head = store.read_head("workspace")
+            self.assertEqual(1, len(events))
+
+            blocked = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("cleanup_pending", blocked.status)
+            self.assertEqual(events, store.events("workspace"))
+            self.assertEqual(observations, store.capture_observations(key))
+            self.assertEqual(head, store.read_head("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+
+            competing = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            with self.assertRaises(ConcurrentWriteError):
+                competing.acquire_edit_lease("must-not-pass-held-lock")
+
+            adapter.hold_release = False
+            completed = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", completed.status)
+            self.assertEqual(events, store.events("workspace"))
+            self.assertEqual(observations, store.capture_observations(key))
+            self.assertEqual(head, store.read_head("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+            probe = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            lease_id = probe.acquire_edit_lease("after-held-lock-release")
+            self.assertTrue(probe.release_edit_lease(lease_id))
 
     def _actor(self):
         return {"principal_id": "host:test", "issuer": "fixture"}
@@ -4740,7 +5273,7 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
         from ub_execute.context_bundle.errors import ValidationError
         from ub_execute.context_bundle.storage import BundleStore
 
-        class Adapter(WorkspaceCaptureAdapter):
+        class Adapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -4783,7 +5316,7 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
         from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
         from ub_execute.context_bundle.storage import BundleStore
 
-        class Adapter(WorkspaceCaptureAdapter):
+        class Adapter(_TestWorkspaceCaptureAdapter):
 
             def admit_packet(self, packet):
 
@@ -4824,12 +5357,16 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             self.assertEqual(CaptureState.UNKNOWN_AFTER_RESTART, journal.state)
             self.assertEqual("unknown_after_restart", journal.outcome["category"])
             self.assertEqual([], adapter.calls)
-            self.assertEqual([], store.events("workspace"))
+            events = store.events("workspace")
+            self.assertEqual(1, len(events))
+            self.assertEqual("workspace_capture_gap", events[0]["event_type"])
+            self.assertEqual("begin-release-failure", events[0]["payload"]["capture_key"])
 
     def test_capture_begin_transaction_failure_prevents_callback_and_lease_creation(self):
         from ub_execute.context_bundle.capture import CapturePolicyIdentity, WorkspaceCaptureAdapter, capture_logical_edit
 
-        class Adapter(WorkspaceCaptureAdapter):
+        class Adapter(_TestWorkspaceCaptureAdapter):
+            TEST_POLICY = _TestWorkspaceCaptureAdapter._PolicyIdentity("failure-fixture", "v1", "a" * 64)
             def admit_packet(self, packet):
                 return CapturePolicyIdentity("failure-fixture", "v1", "a" * 64)
             def admitted_actor(self): return {"principal_id": "fixture", "issuer": "test"}
@@ -4868,7 +5405,8 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
     def test_capture_observation_and_recovery_failures_roll_back_all_pointers(self):
         from ub_execute.context_bundle.capture import CapturePolicyIdentity, WorkspaceCaptureAdapter, reconcile_capture
 
-        class Adapter(WorkspaceCaptureAdapter):
+        class Adapter(_TestWorkspaceCaptureAdapter):
+            TEST_POLICY = _TestWorkspaceCaptureAdapter._PolicyIdentity("failure-fixture", "v1", "a" * 64)
             released = []
             def admit_packet(self, packet):
                 return CapturePolicyIdentity("failure-fixture", "v1", "a" * 64)
@@ -4885,7 +5423,13 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             packet = store.put_artifact(b"packet")
             after = store.put_artifact(b"partial-after")
             store.begin_capture(
-                "observation-failure", {"request": "observation-failure"}, before, packet,
+                "observation-failure", {
+                    "request": "observation-failure",
+                    "capture_policy": {
+                        "policy_id": "failure-fixture", "version": "v1",
+                        "policy_sha256": "a" * 64,
+                    },
+                }, before, packet,
                 None, "lease:observation-failure", {"principal_id": "fixture", "issuer": "test"},
             )
             store.set_capture_state("observation-failure", "callback_running", None, {})
@@ -4931,12 +5475,13 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             finally:
                 db.close()
             adapter = Adapter()
+            store.release_capture_lease("observation-failure")
             result = reconcile_capture(store, adapter, idempotency_key="observation-failure")
             self.assertEqual("recovery_required", result.status)
             operation = store.capture_operation("observation-failure")
             self.assertEqual("incomplete", operation.state.value)
             self.assertEqual(1, len(store.capture_observations("observation-failure")))
-            self.assertEqual(("release_pending", None), store.capture_pending_recovery("observation-failure"))
+            self.assertIsNone(store.capture_pending_recovery("observation-failure"))
             self.assertEqual(["lease:recovery:observation-failure"], adapter.released)
             self.assertEqual([], store.events("workspace"))
             self.assertIsNone(store.read_head("workspace"))
@@ -5085,6 +5630,9 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
                     edit=lambda: self.fail("file denial must precede callback"),
                     idempotency_key="denied-file", expected_parent_sha256=None)
             self.assertIsNone(store.capture_operation("denied-file"))
+            probe = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), actor, exclusion_policy=_TestGitCapturePolicy())
+            probe_lease = probe.acquire_edit_lease("after-denied-file")
+            self.assertTrue(probe.release_edit_lease(probe_lease))
             class DenyPathPolicy(_TestGitCapturePolicy):
                 def admit_paths(self, requested): return False
 
@@ -5101,6 +5649,7 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             db = sqlite3.connect(store.path)
             try:
                 self.assertEqual(0, db.execute("SELECT count(*) FROM bundle_artifacts").fetchone()[0])
+                self.assertEqual(0, db.execute("SELECT count(*) FROM bundle_capture_observations").fetchone()[0])
             finally:
                 db.close()
             self.assertEqual([], store.events("workspace"))

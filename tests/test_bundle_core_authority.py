@@ -1315,6 +1315,11 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             classification_contexts={source.id: context}, artifact_store=self.store,
         )
         self.assertTrue(result.valid, result.findings)
+        self.assertTrue(result.canonicalizable)
+        self.assertTrue(result.authority_resolved)
+        self.assertEqual((), result.structural_findings)
+        self.assertEqual((), result.authority_findings)
+        self.assertEqual((), result.coverage_findings)
         proofs = index.matching_source_approval(source.reference(), raw_sha)
         self.assertEqual((source.id,), tuple(proof.record_id for proof in proofs))
         state_write = self._state_write("source-approval-write", {"bad": True})
@@ -1435,6 +1440,11 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             classification_contexts={source.id: source_context}, artifact_store=self.store,
         )
         self.assertTrue(validation.valid, validation.findings)
+        self.assertTrue(validation.canonicalizable)
+        self.assertTrue(validation.authority_resolved)
+        self.assertEqual((), validation.structural_findings)
+        self.assertEqual((), validation.authority_findings)
+        self.assertEqual((), validation.coverage_findings)
         proof = index.matching_source_approval(source.reference(), raw_sha)[0]
         proof_sha = next(key for key, value in index.proofs.items() if value == proof)
         proof_event = next(event for event in self.store.events(proof.workflow_stream)

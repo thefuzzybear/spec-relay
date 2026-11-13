@@ -29,6 +29,60 @@ _REFERENCE_FIELDS = {
     "required_context": None,
 }
 
+# Every validator finding has one closed semantic owner. This map is part of
+# the public result contract; a new finding must be classified before use.
+_FINDING_CATEGORY = {
+    "record_shape": "structural", "record_id": "structural", "record_kind": "structural",
+    "record_revision": "structural", "record_digest_mismatch": "structural",
+    "reference_shape": "structural", "dangling_reference": "structural",
+    "wrong_reference_kind": "structural", "wrong_reference_digest": "structural",
+    "stale_reference": "structural", "duplicate_declared_reference": "structural",
+    "duplicate_id": "structural", "duplicate_edge": "structural", "extra_edge": "structural",
+    "orphan_edge": "structural", "missing_edge": "structural", "wrong_target_kind": "structural",
+    "stale_target_revision": "structural", "wrong_target_digest": "structural",
+    "requirement_criterion_link": "structural", "scenario_backlink": "structural",
+    "criterion_requirement": "structural", "task_criterion_link": "structural",
+    "dangling_task_dependency": "structural", "task_cycle": "structural",
+    "obligation_value": "structural", "inherited_obligation": "structural", "missing_owner": "structural",
+    "source_authority_status": "authority", "source_authority_unverified": "authority",
+    "missing_source_authority": "authority", "informative_authority": "authority",
+    "check_catalog_shape": "coverage", "conflicting_check_evidence": "coverage",
+    "coverage_shape": "coverage", "coverage_unknown_criterion": "coverage",
+    "check_contract": "coverage", "check_ownership": "coverage", "inapplicable_check": "coverage",
+    "inapplicable_scenario_coverage": "coverage", "missing_criteria": "coverage",
+    "missing_scenario_coverage": "coverage", "planned_check_shape": "coverage",
+    "planned_check_target": "coverage", "invalid_check_evidence": "coverage",
+    "unverified_coverage": "coverage", "unknown_check": "coverage", "unobserved_check": "coverage",
+    "untrusted_check_observation": "coverage", "stale_check_pin": "coverage",
+    "unknown_applicability": "coverage", "unknown_check_applicability": "coverage",
+}
+
+
+def _include_unresolved_authority(findings, unresolved):
+    findings, unresolved = tuple(findings), tuple(unresolved)
+    if not all(isinstance(finding, Finding) for finding in unresolved):
+        raise ValidationError("Unresolved authority entries must be validation findings.")
+    return findings + tuple(finding for finding in unresolved if finding not in findings), unresolved
+
+
+def _partition_validation_findings(findings):
+    categories = {"structural": [], "authority": [], "coverage": []}
+    for finding in findings:
+        if not isinstance(finding, Finding):
+            raise ValidationError("Bundle findings must use the immutable Finding type.")
+        try:
+            category = _FINDING_CATEGORY[finding.code]
+        except (KeyError, TypeError) as exc:
+            raise ValidationError(f"Unclassified validation finding: {finding.code!r}.") from exc
+        categories[category].append(finding)
+    return {category: tuple(items) for category, items in categories.items()}
+
+
+def _validated_unresolved_authority(unresolved, authority):
+    if any(finding not in authority for finding in unresolved):
+        raise ValidationError("Unresolved authority entries must be authority findings.")
+    return tuple(unresolved)
+
 
 @dataclass(frozen=True)
 class ContextOperation:
@@ -347,10 +401,32 @@ class BundleValidation:
     obligations: ObligationManifest
     mode: str = "draft"
     stage: str = "planning"
+    unresolved_authority: tuple[Finding, ...] = ()
+    structural_findings: tuple[Finding, ...] = field(init=False, default=())
+    authority_findings: tuple[Finding, ...] = field(init=False, default=())
+    coverage_findings: tuple[Finding, ...] = field(init=False, default=())
+    canonicalizable: bool = field(init=False, default=False)
+
+    def __post_init__(self):
+        findings, unresolved = _include_unresolved_authority(self.findings, self.unresolved_authority)
+        categories = _partition_validation_findings(findings)
+        authority = categories["authority"]
+        unresolved = _validated_unresolved_authority(unresolved, authority)
+        object.__setattr__(self, "findings", findings)
+        object.__setattr__(self, "unresolved_authority", unresolved)
+        object.__setattr__(self, "structural_findings", categories["structural"])
+        object.__setattr__(self, "authority_findings", authority)
+        object.__setattr__(self, "coverage_findings", categories["coverage"])
+        object.__setattr__(self, "canonicalizable", self.mode == "canonical" and not categories["structural"])
 
     @property
     def valid(self) -> bool:
         return not self.findings
+
+    @property
+    def authority_resolved(self) -> bool:
+        """Report authority independently from structure and coverage."""
+        return not self.authority_findings
 
     @property
     def freeze_ready(self) -> bool:
@@ -394,7 +470,23 @@ def validate_bundle(
     state = _obligation_stage(by_id, targets, coverage, findings, proof_context)
     findings.extend(_policy_findings(by_id, state, coverage, proof_context))
     manifest = _bind_graph_manifest(_obligation_manifest(state), inputs.graph_digest)
-    return BundleValidation(tuple(findings), manifest, mode, stage)
+    unresolved_authority = _unresolved_source_authority(by_id, mode, findings)
+    return BundleValidation(tuple(findings), manifest, mode, stage, unresolved_authority)
+
+
+def _unresolved_source_authority(by_id, mode, findings):
+    if mode == "draft":
+        return tuple(
+            Finding(
+                "source_authority_unverified",
+                "Draft inspection cannot verify source authority from record-body labels.",
+                record_id,
+            )
+            for record_id in sorted(_source_record_ids(by_id))
+        )
+    return tuple(
+        finding for finding in findings if finding.code == "source_authority_status"
+    )
 
 
 @dataclass(frozen=True)
