@@ -2637,26 +2637,32 @@ class _AuthorityStorageDraftMethods:
             store.commit_capture(key, after, outcome)
             return key, lease_id, after
 
-        first_key, first_lease, _first_after = publish("capture-first")
+        first_key, _first_lease, _first_after = publish("capture-first")
         first_event = store.events("workspace")[0]
         store.finish_capture_cleanup(first_key)
         second_key, second_lease, second_after = publish("capture-second")
         expected_second_event = store.capture_operation(second_key).committed_event_sha256
         self.assertNotEqual(first_event["event_sha256"], expected_second_event)
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                (expected_second_event, first_key),
+            )
+            connection.commit()
+        with self.assertRaises(DigestMismatchError):
+            store.capture_operation(first_key)
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                (first_event["event_sha256"], first_key),
+            )
+            connection.commit()
         # Add later valid workspace lineage while B still awaits cleanup.
         store.append_event(
             "workspace", 2, "workspace_observation_recorded", {"source": "external"},
             idempotency_key="later-workspace-observation",
         )
         events_before_cleanup = store.events("workspace")
-
-        # B's journal now points at A's valid event. Recovery must reject the wrong owner.
-        with closing(sqlite3.connect(path)) as connection:
-            connection.execute(
-                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
-                (first_event["event_sha256"], second_key),
-            )
-            connection.commit()
 
         def snapshot(table, order_by):
             with closing(sqlite3.connect(path)) as connection:
@@ -2671,7 +2677,21 @@ class _AuthorityStorageDraftMethods:
             "bundle_heads": "stream",
             "bundle_events": "stream,revision",
         }
+
+        # B's journal now points at A's valid event. Recovery must reject the wrong owner.
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                (first_event["event_sha256"], second_key),
+            )
+            connection.commit()
         before_state = {table: snapshot(table, order) for table, order in protected_tables.items()}
+        with self.assertRaises(DigestMismatchError):
+            store.finish_capture_cleanup(second_key)
+        self.assertEqual(
+            before_state,
+            {table: snapshot(table, order) for table, order in protected_tables.items()},
+        )
         with self.assertRaises(DigestMismatchError):
             store.recover_capture(
                 second_key, expected_state="cleanup_pending", old_lease_id=second_lease,
@@ -2713,6 +2733,90 @@ class _AuthorityStorageDraftMethods:
             repeat_before,
             {table: snapshot(table, order) for table, order in protected_tables.items()},
         )
+
+    def test_a24_published_capture_event_fields_match_the_saved_operation(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.identity import canonical_json, context_identity_sha256
+
+        faults = (
+            "capture_key", "event_type", "idempotency_key", "parent",
+            "before", "packet", "after", "actor", "outcome", "digest",
+        )
+        for index, fault in enumerate(faults):
+            with self.subTest(fault=fault):
+                path = Path(self._temporary.name) / ("capture-event-field-" + str(index) + ".sqlite3")
+                store = BundleStore(path)
+                key = "capture-field-" + str(index)
+                before = store.put_artifact(("before " + key).encode())
+                packet = store.put_artifact(("packet " + key).encode())
+                after = store.put_artifact(("after " + key).encode())
+                store.begin_capture(
+                    key, {"request": key}, before, packet, None, "host-" + key,
+                    {"principal_id": "local-operator"},
+                )
+                store.set_capture_state(key, "callback_running", None, {})
+                outcome = {"category": "completed", "workspace_artifact_sha256": after}
+                store.set_capture_state(key, "outcome_observed", after, outcome)
+                store.commit_capture(key, after, outcome)
+                store.finish_capture_cleanup(key)
+                event = store.events("workspace")[0]
+                if fault == "parent":
+                    with closing(sqlite3.connect(path)) as connection:
+                        connection.execute(
+                            "UPDATE bundle_capture_operations SET expected_parent_sha256=? WHERE idempotency_key=?",
+                            ("0" * 64, key),
+                        )
+                        connection.commit()
+                elif fault == "digest":
+                    with closing(sqlite3.connect(path)) as connection:
+                        connection.execute(
+                            "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                            ("f" * 64, key),
+                        )
+                        connection.commit()
+                else:
+                    event_type = event["event_type"]
+                    idempotency_key = event["idempotency_key"]
+                    payload = json.loads(json.dumps(event["payload"]))
+                    if fault == "capture_key":
+                        payload["capture_key"] = "another-operation"
+                    elif fault == "event_type":
+                        event_type = "workspace_capture_gap"
+                    elif fault == "idempotency_key":
+                        idempotency_key = "capture:another-operation"
+                    elif fault == "before":
+                        payload["before_artifact_sha256"] = "0" * 64
+                    elif fault == "packet":
+                        payload["packet_artifact_sha256"] = "0" * 64
+                    elif fault == "after":
+                        payload["after_artifact_sha256"] = "0" * 64
+                    elif fault == "actor":
+                        payload["actor"] = {"principal_id": "different-operator"}
+                    else:
+                        payload["outcome"]["category"] = "callback_error"
+                    payload_text = canonical_json(payload).decode("utf-8")
+                    event_sha = context_identity_sha256("event", {
+                        "stream": "workspace", "revision": event["revision"],
+                        "event_type": event_type, "payload": payload,
+                        "parent_sha256": event["parent_sha256"],
+                    })
+                    with closing(sqlite3.connect(path)) as connection:
+                        connection.execute("DROP TRIGGER IF EXISTS bundle_events_no_update")
+                        connection.execute(
+                            "UPDATE bundle_events SET event_type=?,payload=?,idempotency_key=?,event_sha256=? "
+                            "WHERE stream='workspace' AND revision=?",
+                            (event_type, payload_text, idempotency_key, event_sha, event["revision"]),
+                        )
+                        connection.execute(
+                            "UPDATE bundle_heads SET digest=? WHERE stream='workspace'", (event_sha,),
+                        )
+                        connection.execute(
+                            "UPDATE bundle_capture_operations SET committed_event_sha256=? WHERE idempotency_key=?",
+                            (event_sha, key),
+                        )
+                        connection.commit()
+                with self.assertRaises(DigestMismatchError):
+                    store.capture_operation(key)
 
     def test_a13_validated_freeze_rejects_each_inconsistent_source_inventory(self):
         from dataclasses import replace as dc_replace
@@ -4031,6 +4135,7 @@ def bind_test_fragment(authority_module, core_module):
             "test_a21_capture_observation_history_rejects_damaged_lineage_fields",
             "test_a22_first_capture_gap_starts_workspace_event_lineage_at_revision_one",
             "test_a23_cleanup_recovery_requires_its_exact_published_workspace_event",
+            "test_a24_published_capture_event_fields_match_the_saved_operation",
             "test_s6_completed_transition_checks_each_event_field_and_current_read",
             "test_s9_context_write_rolls_back_for_independent_artifact_and_record_faults",
         )},

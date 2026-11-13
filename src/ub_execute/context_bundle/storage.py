@@ -462,11 +462,22 @@ class BundleStore:
             db.close()
 
     def capture_operation(self, key):
-        row = self._fetch_one(
-            "SELECT request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,actor_json,host_lease_id,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
-            (key,),
-        )
-        return _capture_from_row(key, row)
+        db = self._connect()
+        try:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT request_sha256,state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,expected_parent_sha256,outcome,actor_json,host_lease_id,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if row is not None and row[1] in {"cleanup_pending", "committed"}:
+                _verify_published_capture_event_tx(db, key)
+            db.commit()
+            return _capture_from_row(key, row)
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def capture_pending_recovery(self, key):
         return self._fetch_one(
@@ -565,6 +576,7 @@ class BundleStore:
             ).fetchone()
             if row is None or row[0] != "cleanup_pending" or not row[1]:
                 raise ConcurrentWriteError("Capture cleanup is not pending for a published event.")
+            _verify_published_capture_event_tx(db, key)
             lease = db.execute(
                 "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
             ).fetchone()
@@ -817,6 +829,8 @@ def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease
     row = _capture_operation_recovery_row(db, key)
     _validate_capture_recovery_cas(row, expected_state, old_lease_id, recovery_lease_id)
     _validate_capture_recovery_observation_history(db, key, row)
+    if expected_state == "cleanup_pending":
+        _verify_published_capture_event_tx(db, key)
     lease = db.execute(
         "SELECT idempotency_key,lease_state FROM bundle_capture_lease WHERE lease_id=1",
     ).fetchone()
@@ -832,7 +846,7 @@ def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease
         db, key, category, after_sha, patch_sha, patch_unavailable, parse_json_strict(row[10]),
     )
     if cleanup_only:
-        _recover_published_capture_cleanup(db, key, row)
+        _advance_published_capture_cleanup(db, key, row)
     else:
         _recover_capture_gap(db, key, row, expected_state, after_sha, patch_sha, patch_unavailable)
     _set_capture_recovery_lease(db, key, lease, recovery_lease_id)
@@ -967,18 +981,57 @@ def _capture_recovery_category(state, cleanup_only):
     return "observed_gap"
 
 
-def _recover_published_capture_cleanup(db, key, row):
-    event = db.execute(
-        "SELECT event_sha256 FROM bundle_events WHERE stream='workspace' AND event_sha256=?",
-        (row[9],),
+def _verify_published_capture_event_tx(db, key):
+    operation = db.execute(
+        "SELECT state,before_artifact_sha256,packet_artifact_sha256,after_artifact_sha256,"
+        "expected_parent_sha256,outcome,actor_json,committed_event_sha256 "
+        "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
     ).fetchone()
-    if event is None:
-        raise DigestMismatchError("Published capture event is unavailable during cleanup recovery.")
-    db.execute(
+    if operation is None or operation[0] not in {"cleanup_pending", "committed"}:
+        raise DigestMismatchError("The capture operation has no published workspace event.")
+    state, before_sha, packet_sha, after_sha, parent_sha, outcome_text, actor_text, event_sha = operation
+    if not _is_sha256_text(event_sha):
+        raise DigestMismatchError("The capture operation has no valid published event digest.")
+    try:
+        outcome = parse_json_strict(outcome_text)
+        actor = parse_json_strict(actor_text)
+        _validate_capture_outcome("cleanup_pending", after_sha, outcome)
+    except ValidationError as exc:
+        raise DigestMismatchError("The published capture operation has an invalid outcome.") from exc
+    expected_payload = {
+        "capture_key": key,
+        "before_artifact_sha256": before_sha,
+        "packet_artifact_sha256": packet_sha,
+        "after_artifact_sha256": after_sha,
+        "actor": actor,
+        "outcome": outcome,
+    }
+    row = db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream='workspace' AND event_sha256=?", (event_sha,),
+    ).fetchone()
+    if row is None:
+        raise DigestMismatchError("The exact published capture event is unavailable.")
+    event = _event_from_row("workspace", row)
+    if (event["event_type"] != "workspace_edit_captured"
+            or event["idempotency_key"] != "capture:" + key
+            or event["parent_sha256"] != parent_sha
+            or event["payload"] != expected_payload):
+        raise DigestMismatchError("The published workspace event does not bind its exact capture operation.")
+    chain = _verified_stream_events_tx(db, "workspace")
+    if not any(item["event_sha256"] == event_sha for item in chain):
+        raise DigestMismatchError("The published capture event is not in verified workspace lineage.")
+    return event
+
+
+def _advance_published_capture_cleanup(db, key, row):
+    cursor = db.execute(
         "UPDATE bundle_capture_operations SET updated_at=?,journal_version=journal_version+1 "
         "WHERE idempotency_key=? AND state='cleanup_pending' AND journal_version=?",
         (time.time(), key, row[1]),
     )
+    if cursor.rowcount != 1:
+        raise ConcurrentWriteError("Capture cleanup state changed during recovery.")
 
 
 def _recover_capture_gap(db, key, row, state, after_sha, patch_sha, patch_unavailable):
