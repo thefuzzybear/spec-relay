@@ -8,6 +8,7 @@ import sys
 import struct
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -103,7 +104,10 @@ class BundleIdentityTests(unittest.TestCase):
 
     def test_v3_product_numbers_roundtrip_and_shared_rfc_vectors(self):
         import rfc8785
-        from ub_execute.context_bundle.identity import IDENTITY_VERSION, PRODUCT_VALUE_DOMAIN, parse_json_strict
+        from ub_execute.context_bundle.identity import (
+            CanonicalRecord, IDENTITY_VERSION, PRODUCT_VALUE_DOMAIN, parse_json_strict,
+        )
+        from ub_execute.context_bundle.storage import BundleStore
 
         self.assertEqual(3, IDENTITY_VERSION)
         self.assertEqual("spec-relay-safe-number-v3", PRODUCT_VALUE_DOMAIN)
@@ -150,6 +154,25 @@ class BundleIdentityTests(unittest.TestCase):
                 elif "json_token" in vector:
                     with self.assertRaises(ValidationError):
                         parse_json_strict(vector["json_token"])
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "numeric-records.sqlite3")
+            accepted = (-(2**53 - 1), 2**53 - 1, 1e21, 1.0, -0.0)
+            for index, number in enumerate(accepted):
+                record = CanonicalRecord(f"NUM-{index}", 1, "requirement", 1, {"value": number})
+                envelope = {
+                    "id": record.id, "revision": record.revision, "kind": record.kind,
+                    "schema_version": record.schema_version, "body": record.body,
+                }
+                original_bytes = canonical_json(envelope)
+                digest = store.put_artifact(original_bytes, "application/json")
+                reloaded_bytes = store.read_artifact(digest)
+                reloaded = parse_json_strict(reloaded_bytes)
+                reconstructed = CanonicalRecord(
+                    reloaded["id"], reloaded["revision"], reloaded["kind"],
+                    reloaded["schema_version"], reloaded["body"],
+                )
+                self.assertEqual(original_bytes, reloaded_bytes)
+                self.assertEqual(record.content_sha256, reconstructed.content_sha256)
 
     def test_jcs_rejects_non_string_keys_at_nested_record_and_metadata_boundaries(self):
         from ub_execute.context_bundle.identity import CanonicalRecord
@@ -1029,6 +1052,30 @@ class BundleStoreTests(unittest.TestCase):
                 store.read_event_page(genesis, limit=2, max_bytes=len(page_bytes) - 1)
             with self.assertRaises(ValidationError):
                 store.read_event_page(genesis, limit=33)
+            for revision in range(32):
+                store.append_event("max-rows", revision, "changed", {"revision": revision})
+            full_page = store.read_event_page(EventCursor("max-rows", 0, None), limit=32)
+            self.assertEqual(32, len(full_page.events))
+            self.assertFalse(full_page.has_more)
+
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        for mutation in ("event_digest", "parent_link"):
+            with tempfile.TemporaryDirectory() as directory:
+                store = BundleStore(Path(directory) / (mutation + ".sqlite3"))
+                store.append_event("history", 0, "created", {"value": 1})
+                store.append_event("history", 1, "changed", {"value": 2})
+                db = sqlite3.connect(store.path)
+                try:
+                    db.execute("DROP TRIGGER bundle_events_no_update")
+                    if mutation == "event_digest":
+                        db.execute("UPDATE bundle_events SET event_sha256=? WHERE stream='history' AND revision=1", ("0" * 64,))
+                    else:
+                        db.execute("UPDATE bundle_events SET parent_sha256=? WHERE stream='history' AND revision=2", ("f" * 64,))
+                    db.commit()
+                finally:
+                    db.close()
+                with self.subTest(mutation=mutation), self.assertRaises(DigestMismatchError):
+                    BundleStore(store.path).read_event_page(EventCursor("history", 0, None))
 
     def test_artifacts_are_content_addressed_and_head_writes_use_cas(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1375,7 +1422,7 @@ class ApprovedRepairContractTests(unittest.TestCase):
                 self.assertTrue(any(f.code == code and f.record_id == "AC-1" for f in result.findings))
 
     def test_unknown_check_applicability_never_counts_as_planned_coverage(self):
-        from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, PlannedCoverage
+        from ub_execute.context_bundle.contracts import CheckCatalog, CheckDefinition, ObservedCheck, PlannedCoverage
 
         definition = CheckDefinition.create(
             id="UNKNOWN-CHECK", revision=1, check_type="unit", owner="TASK-1",
@@ -1385,8 +1432,13 @@ class ApprovedRepairContractTests(unittest.TestCase):
         result = validate_bundle(
             _records(), target_inputs={"platform": "web"}, check_catalog=CheckCatalog((definition,)),
             planned_coverage=(PlannedCoverage("AC-1", (definition.reference(),)),),
+            observed_evidence=(ObservedCheck(
+                definition.id, definition.revision, definition.content_sha256, "passed", "e" * 64,
+            ),), stage="execution",
         )
-        self.assertIn("unknown_check_applicability", {finding.code for finding in result.findings})
+        codes = {finding.code for finding in result.findings}
+        self.assertIn("unknown_check_applicability", codes)
+        self.assertIn("untrusted_check_observation", codes)
         self.assertNotIn("UNKNOWN-CHECK", result.obligations.evidence_mappings.get("AC-1", ()))
 
     def test_canonical_source_body_status_cannot_approve_source(self):
@@ -3753,7 +3805,8 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
             db = sqlite3.connect(store.path)
             try:
                 db.execute(
-                    "CREATE TRIGGER injected_recovery_failure BEFORE INSERT ON bundle_capture_observations "
+                    "CREATE TRIGGER injected_recovery_failure BEFORE UPDATE OF observation_sequence "
+                    "ON bundle_capture_operations "
                     "BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END"
                 )
             finally:
@@ -3913,8 +3966,24 @@ class P0CaptureIdentityPublicTests(unittest.TestCase):
                     edit=lambda: self.fail("file denial must precede callback"),
                     idempotency_key="denied-file", expected_parent_sha256=None)
             self.assertIsNone(store.capture_operation("denied-file"))
-            with sqlite3.connect(store.path) as db:
+            class DenyPathPolicy(_TestGitCapturePolicy):
+                def admit_paths(self, requested): return False
+
+            denied_path_adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), actor, exclusion_policy=DenyPathPolicy(),
+            )
+            with patch("ub_execute.context_bundle.capture.os.open", wraps=os.open) as open_spy:
+                with self.assertRaises(ValidationError):
+                    capture_logical_edit(store, denied_path_adapter, packet={"safe": True},
+                        edit=lambda: self.fail("path denial must precede file access"),
+                        idempotency_key="denied-path", expected_parent_sha256=None)
+                open_spy.assert_not_called()
+            self.assertIsNone(store.capture_operation("denied-path"))
+            db = sqlite3.connect(store.path)
+            try:
                 self.assertEqual(0, db.execute("SELECT count(*) FROM bundle_artifacts").fetchone()[0])
+            finally:
+                db.close()
             self.assertEqual([], store.events("workspace"))
 
     def test_packet_mapping_and_bytes_share_raw_digest_and_retry_without_new_event(self):
@@ -4004,3 +4073,87 @@ print(json.dumps({"status":result.status,"again":again.status,"state":operation.
             self.assertEqual(1, outcome["events"])
             self.assertEqual(1, outcome["observations"])
             self.assertEqual("after partial edit", outcome["after"])
+
+    def test_git_capture_active_process_lock_blocks_fresh_process_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            ready = root / "callback-ready"
+            finish = root / "allow-callback-finish"
+            probe_opened = root / "probe-opened-file"
+            source_path = Path(__file__).resolve().parents[1] / "src"
+            environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(source_path), os.environ["UB_P0_CONTEXT_DEPS"]))}
+            child = '''
+import sys, time
+from pathlib import Path
+from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, capture_logical_edit
+from ub_execute.context_bundle.storage import BundleStore
+class Policy:
+    def identity(self): return CapturePolicyIdentity("active-lock", "v1", "d"*64)
+    def admit_paths(self, paths): return True
+    def admit_packet(self, packet): return True
+    def admit_file(self, path, content): return True
+root, database, ready, finish = map(Path, sys.argv[1:])
+adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), lambda:{"principal_id":"operator","issuer":"local"}, exclusion_policy=Policy())
+store = BundleStore(database)
+def edit():
+    ready.write_text("running")
+    while not finish.exists(): time.sleep(0.01)
+    (root / "owned.txt").write_bytes(b"after")
+capture_logical_edit(store, adapter, packet=b"packet", edit=edit, idempotency_key="active-owner", expected_parent_sha256=None)
+'''
+            child_process = subprocess.Popen(
+                [sys.executable, "-B", "-c", child, str(root), str(database), str(ready), str(finish)],
+                env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and child_process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "the child did not enter its captured callback")
+                store = BundleStore(database)
+                before = store.capture_operation("active-owner")
+                self.assertEqual("callback_running", before.state.value)
+                probe = '''
+import sys
+from pathlib import Path
+from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+from ub_execute.context_bundle.errors import ConcurrentWriteError
+from ub_execute.context_bundle.storage import BundleStore
+class Policy:
+    def __init__(self, marker): self.marker = Path(marker)
+    def identity(self): return CapturePolicyIdentity("active-lock", "v1", "d"*64)
+    def admit_paths(self, paths): return True
+    def admit_packet(self, packet): return True
+    def admit_file(self, path, content): self.marker.write_text("opened"); return True
+root, database, marker = map(Path, sys.argv[1:])
+adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), lambda:{"principal_id":"operator","issuer":"local"}, exclusion_policy=Policy(marker))
+try:
+    reconcile_capture(BundleStore(database), adapter, idempotency_key="active-owner")
+except ConcurrentWriteError:
+    print("blocked")
+else:
+    raise SystemExit("recovery crossed a live host lock")
+'''
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", probe, str(root), str(database), str(probe_opened)],
+                    env=environment, check=True, capture_output=True, text=True,
+                )
+                self.assertEqual("blocked", result.stdout.strip())
+                self.assertFalse(probe_opened.exists())
+                after_probe = store.capture_operation("active-owner")
+                self.assertEqual(before, after_probe)
+                self.assertEqual((), store.capture_observations("active-owner"))
+                self.assertEqual([], store.events("workspace"))
+                finish.write_text("continue")
+                stdout, stderr = child_process.communicate(timeout=15)
+                self.assertEqual(0, child_process.returncode, stderr or stdout)
+                self.assertEqual("committed", store.capture_operation("active-owner").state.value)
+                self.assertEqual(1, len(store.events("workspace")))
+            finally:
+                if child_process.poll() is None:
+                    finish.write_text("continue")
+                    child_process.communicate(timeout=15)
