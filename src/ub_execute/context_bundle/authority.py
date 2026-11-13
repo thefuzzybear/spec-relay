@@ -8,7 +8,8 @@ from .errors import AuthorityError
 from .identity import (
     CanonicalRecord, ClassificationContext, RecordRef, canonical_json,
     canonical_record_sha256, classification_target_sha256_for,
-    context_identity_sha256, freeze_json, json_value, sha256_bytes,
+    context_identity_sha256, freeze_json, json_value, review_content_sha256,
+    sha256_bytes,
 )
 from .storage import BundleEvent, BundleHead, BundleStore
 
@@ -259,12 +260,32 @@ class RecoveredPlanningFreezeLease:
             raise AuthorityError("Provider recovery returned an invalid operation result.")
         if self.committed_event_sha256 is not None and not _is_sha256(self.committed_event_sha256):
             raise AuthorityError("Provider recovery returned an invalid committed event digest.")
+        if ((self.status == "committed" and self.committed_event_sha256 is None)
+                or (self.status != "committed" and self.committed_event_sha256 is not None)):
+            raise AuthorityError("Only a committed provider outcome may carry its exact event SHA.")
         if self.outcome_sha256 is not None and not _is_sha256(self.outcome_sha256):
             raise AuthorityError("Provider recovery returned an invalid outcome digest.")
         if self.status in {"held_same_fence", "committed", "aborted"} and not isinstance(self.lease, PlanningFreezeLease):
             raise AuthorityError("Provider recovery must retain the original admitted lease.")
         if self.status == "not_admitted_aborted" and self.lease is not None:
             raise AuthorityError("An unadmitted closed operation cannot contain a lease.")
+
+
+@dataclass(frozen=True)
+class PlanningFreezeOutcome:
+    """Exact durable result recorded when the provider releases one held fence."""
+
+    status: str
+    operation_id: str
+    request_sha256: str
+    event_sha256: str | None
+
+    def __post_init__(self):
+        if (self.status not in {"committed", "aborted"}
+                or not _nonempty_text(self.operation_id) or not _is_sha256(self.request_sha256)
+                or (self.status == "committed" and not _is_sha256(self.event_sha256))
+                or (self.status == "aborted" and self.event_sha256 is not None)):
+            raise AuthorityError("A freeze lease outcome must bind the exact operation and result.")
 
 
 @dataclass(frozen=True)
@@ -463,6 +484,7 @@ class AuthorityVerifier:
         expected, frozen_receipt, frozen_payload, receipt_id, writes, _ = _transition_intent(
             receipt, target, idempotency_key, event_type, payload, state_writes,
         )
+        _validate_freeze_content(frozen_payload, validated_freeze)
         request = _planning_freeze_request(validated_freeze, target, idempotency_key)
         recover = getattr(self._host_verifier, "recover_planning_freeze_lease", None)
         verify = getattr(self._host_verifier, "verify_recovered_planning_freeze_lease", None)
@@ -495,7 +517,7 @@ class AuthorityVerifier:
                 lease, request, idempotency_key, operation_sha, validated_freeze,
                 target, receipt_id,
             )
-        absence_safe = recovered.status in {"held_same_fence", "not_admitted_aborted"}
+        absence_safe = recovered.status in {"held_same_fence", "aborted", "not_admitted_aborted"}
         local = self._store.reconcile_authority_transition(
             idempotency_key=idempotency_key, stream=target.workflow_stream,
             receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
@@ -506,11 +528,20 @@ class AuthorityVerifier:
         )
         if recovered.status == "committed" and local["status"] != "committed":
             raise AuthorityError("Provider reports commit but the exact local transition is absent.")
+        if (recovered.status == "committed"
+                and recovered.committed_event_sha256 != local["event"]["event_sha256"]):
+            raise AuthorityError("Provider's committed event SHA differs from exact local lineage.")
         if recovered.status in {"aborted", "not_admitted_aborted"} and local["status"] != "aborted":
             raise AuthorityError("Provider reports abort but the exact local transition exists.")
         outcome = local["status"]
         if lease is not None:
-            _release_freeze_lease(self._host_verifier, lease, outcome)
+            _release_freeze_lease(
+                self._host_verifier, lease,
+                PlanningFreezeOutcome(
+                    outcome, idempotency_key, request.request_sha256,
+                    local["event"]["event_sha256"] if outcome == "committed" else None,
+                ),
+            )
         if outcome == "aborted":
             return {"status": "aborted", "event": None}
         event_value = local["event"]
@@ -593,7 +624,7 @@ class AuthorityVerifier:
                     raise AuthorityError("A new planning freeze needs a prepared exact approval.")
                 request = _planning_freeze_request(validated_freeze, target, idempotency_key)
                 _validate_prepared_freeze_approval(prepared_approval, request, idempotency_key)
-                _verify_final_freeze_payload(frozen_payload, prepared_approval)
+                _verify_final_freeze_payload(frozen_payload, prepared_approval, validated_freeze)
                 verify_approval = getattr(self._host_verifier, "verify_planning_freeze_approval", None)
                 if not callable(verify_approval) or verify_approval(prepared_approval) is not True:
                     raise AuthorityError("The host no longer verifies the prepared freeze approval.")
@@ -665,7 +696,13 @@ class AuthorityVerifier:
                 except Exception as reconciliation_error:
                     raise AuthorityError("The freeze outcome is unknown. The provider fence remains held.") from reconciliation_error
                 if local["status"] == "committed":
-                    _release_freeze_lease(self._host_verifier, freeze_lease, "committed")
+                    _release_freeze_lease(
+                        self._host_verifier, freeze_lease,
+                        PlanningFreezeOutcome(
+                            "committed", idempotency_key, freeze_lease.request_sha256,
+                            local["event"]["event_sha256"],
+                        ),
+                    )
                     event = BundleEvent(**local["event"])
                     head = self._store.read_head(stream)
                     saved_grant = self._store.authority_grant(idempotency_key)
@@ -674,10 +711,19 @@ class AuthorityVerifier:
                         idempotency_key, "write", False,
                     )
                     return AuthorityTransitionResult(event, head, grant, False)
-                _release_freeze_lease(self._host_verifier, freeze_lease, "aborted")
+                _release_freeze_lease(
+                    self._host_verifier, freeze_lease,
+                    PlanningFreezeOutcome("aborted", idempotency_key, freeze_lease.request_sha256, None),
+                )
             raise AuthorityError("The current authority or state parent rejected this transition.") from exc
         if freeze_lease is not None:
-            _release_freeze_lease(self._host_verifier, freeze_lease, "committed")
+            _release_freeze_lease(
+                self._host_verifier, freeze_lease,
+                PlanningFreezeOutcome(
+                    "committed", idempotency_key, freeze_lease.request_sha256,
+                    outcome["event"]["event_sha256"],
+                ),
+            )
         event = BundleEvent(**outcome["event"])
         head = BundleHead(stream, event.revision, event.event_sha256, event.parent_sha256)
         admission = outcome["admission"]
@@ -772,9 +818,18 @@ def _validate_prepared_freeze_approval(prepared, request, operation_id):
         raise AuthorityError("Approval content does not match its request and authenticated actor.")
 
 
-def _verify_final_freeze_payload(payload, prepared):
+def _verify_final_freeze_payload(payload, prepared, validated):
     if not isinstance(payload, Mapping) or payload.get("approval_content_sha256") != prepared.approval_content_record.content_sha256:
         raise AuthorityError("The freeze payload must bind the prepared approval content identity.")
+    _validate_freeze_content(payload, validated)
+
+
+def _validate_freeze_content(payload, validated):
+    if not isinstance(payload, Mapping):
+        raise AuthorityError("Planning-freeze content must be a closed object.")
+    content = {key: value for key, value in payload.items() if key != "approval_content_sha256"}
+    if review_content_sha256(content) != validated.review_content_sha256:
+        raise AuthorityError("Planning-freeze payload differs from its sealed review content identity.")
 
 
 def _expected_freeze_delegation_refs(validated, target, receipt_id, operation_id):
@@ -835,6 +890,10 @@ def _release_freeze_lease(provider, lease, result):
     release = getattr(provider, "release_planning_freeze_lease", None)
     if not callable(release):
         raise AuthorityError("The planning-freeze provider cannot release its held fence.")
+    if (not isinstance(result, PlanningFreezeOutcome)
+            or result.operation_id != lease.operation_id
+            or result.request_sha256 != lease.request_sha256):
+        raise AuthorityError("The released freeze outcome differs from the held operation fence.")
     release(lease, result)
 
 

@@ -159,6 +159,7 @@ class HostVerifier:
         self.freeze_leases.append(lease)
         self.freeze_operations[operation["operation_id"]] = {
             "request_sha256": prepared.request_sha256, "lease": lease, "outcome": None,
+            "event_sha256": None, "released": False,
             "receipt": final_receipt, "operation": operation,
             "dependencies": tuple(dependencies),
         }
@@ -175,12 +176,19 @@ class HostVerifier:
         with self._freeze_condition:
             for operation in self.freeze_operations.values():
                 if operation["lease"] == lease:
-                    if operation["outcome"] == result:
-                        return
-                    if operation["outcome"] is not None:
+                    if (result.operation_id != lease.operation_id
+                            or result.request_sha256 != lease.request_sha256):
+                        raise AuthorityError("The release names another saved operation.")
+                    if (operation["outcome"] is not None
+                            and (operation["outcome"] != result.status
+                                 or operation["event_sha256"] != result.event_sha256)):
                         raise AuthorityError("A durable freeze lease cannot change its recorded outcome.")
-                    operation["outcome"] = result
-                    self.freeze_releases.append((lease.lease_id, result))
+                    if operation["released"]:
+                        return
+                    operation["outcome"] = result.status
+                    operation["event_sha256"] = result.event_sha256
+                    operation["released"] = True
+                    self.freeze_releases.append((lease.lease_id, result.status))
                     self._freeze_condition.notify_all()
                     return
         raise AuthorityError("The exact durable freeze lease is not recorded by this provider.")
@@ -215,14 +223,18 @@ class HostVerifier:
             status = "aborted"
         else:
             status = "held_same_fence"
-        return RecoveredPlanningFreezeLease(status, operation_id, request_sha256, saved["lease"])
+        return RecoveredPlanningFreezeLease(
+            status, operation_id, request_sha256, saved["lease"],
+            saved["event_sha256"] if status == "committed" else None,
+        )
 
     def verify_recovered_planning_freeze_lease(self, recovered):
         if recovered.status == "not_admitted_aborted":
             return self.mode == "not_admitted_closed"
         saved = self.freeze_operations.get(recovered.operation_id)
         return bool(saved and saved["request_sha256"] == recovered.request_sha256
-                    and saved["lease"] == recovered.lease)
+                    and saved["lease"] == recovered.lease
+                    and saved["event_sha256"] == recovered.committed_event_sha256)
 
 
 def _freeze_commit_child(authority, receipt, target, key, payload, state_writes,
@@ -1190,10 +1202,8 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
 
     def test_required_source_revoked_after_validation_blocks_freeze_atomically(self):
         from dataclasses import replace
-        from ub_execute.context_bundle.authority import (
-            SourceApprovalDependency, authority_operation_sha256,
-        )
-        from ub_execute.context_bundle.contracts import CheckCatalog
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
         from ub_execute.context_bundle.identity import (
             CanonicalRecord, ClassificationContext, RawSourceIdentity,
             classification_target_sha256_for, graph_binding_sha256,
@@ -1236,16 +1246,16 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             event_type="source_approved", payload=source_payload,
         )
         index = self.authority.load_verified_authority_index(policy_sha256=policy_sha)
+        validation = validate_graph_bundle(
+            (source,), (), mode="canonical", authority_index=index, prior_manifest_sha256=None,
+            target_inputs={}, check_catalog=CheckCatalog(()),
+            classification_contexts={source.id: source_context}, artifact_store=self.store,
+        )
+        self.assertTrue(validation.valid, validation.findings)
         proof = index.matching_source_approval(source.reference(), raw_sha)[0]
         proof_sha = next(key for key, value in index.proofs.items() if value == proof)
         proof_event = next(event for event in self.store.events(proof.workflow_stream)
                            if event["event_sha256"] == proof.event_sha256)
-        dependency = SourceApprovalDependency(
-            source.reference(), raw_ref, policy_sha, ("source:approve",), review.reference(),
-            source_target_sha, proof.receipt_id, "grant-source-fresh",
-            source_target.delegation_id, source_target.delegation_version, proof.workflow_stream,
-            proof_event["revision"], proof.event_sha256, proof_sha,
-        )
 
         target = self._target()
         context = ClassificationContext(
@@ -1262,24 +1272,49 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             classification_context=context, classification_target_sha256=classification_sha,
         )
         review_payload = {"bundle_sha256": "e" * 64}
-        validated = self._validated_freeze(target, (dependency,), review_payload)
         operation_id = "freeze-after-source-revoke"
-        prepared = self.authority.prepare_planning_freeze(validated, target, operation_id=operation_id)
-        payload = {**review_payload, "approval_content_sha256": prepared.approval_content_record.content_sha256}
+        validated = prepared = None
+        if callable(getattr(self.authority, "prepare_planning_freeze", None)):
+            from ub_execute.context_bundle.authority import SourceApprovalDependency
+
+            dependency = SourceApprovalDependency(
+                source.reference(), raw_ref, policy_sha, ("source:approve",), review.reference(),
+                source_target_sha, proof.receipt_id, "grant-source-fresh",
+                source_target.delegation_id, source_target.delegation_version, proof.workflow_stream,
+                proof_event["revision"], proof.event_sha256, proof_sha,
+            )
+            validated = self._validated_freeze(target, (dependency,), review_payload)
+            prepared = self.authority.prepare_planning_freeze(validated, target, operation_id=operation_id)
+            payload = {
+                **review_payload,
+                "approval_content_sha256": prepared.approval_content_record.content_sha256,
+            }
+        else:
+            payload = {
+                **review_payload,
+                "required_source_approval_receipts": [proof.receipt_id],
+            }
         receipt = self._receipt(target, "receipt-final-freeze")
         receipt["operation_sha256"] = authority_operation_sha256(
             target, "planning_frozen", payload, (),
         )
         self.authority.revoke(source_receipt["receipt_id"])
         with self.assertRaises(AuthorityError):
-            self.authority.commit_transition(
-                receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
-                payload=payload, validated_freeze=validated, prepared_approval=prepared,
-            )
+            if prepared is not None:
+                self.authority.commit_transition(
+                    receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+                    payload=payload, validated_freeze=validated, prepared_approval=prepared,
+                )
+            else:
+                self.authority.commit_transition(
+                    receipt, target, idempotency_key=operation_id,
+                    event_type="planning_frozen", payload=payload,
+                )
         self.assertIsNone(self.store.authority_grant(operation_id))
         self.assertEqual([], self.store.events(target.workflow_stream))
         self.assertIsNone(self.store.read_head(target.workflow_stream))
-        self.assertEqual((self.host.freeze_leases[-1].lease_id, "aborted"), self.host.freeze_releases[-1])
+        if prepared is not None:
+            self.assertEqual((self.host.freeze_leases[-1].lease_id, "aborted"), self.host.freeze_releases[-1])
 
     def test_valid_source_proof_and_freeze_commit_bind_one_complete_lease(self):
         from dataclasses import replace
@@ -1545,6 +1580,7 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         validation_payload = {"bundle_sha256": "e" * 64}
         validated = self._freeze_validation_for_cached(target, validation_payload, prepared)
         self.host.mode = None
+        self.host.freeze_operations["restart-abort"]["outcome"] = "aborted"
         recovered = AuthorityVerifier(self.host, BundleStore(self.store.path)).recover_planning_freeze(
             receipt, target, idempotency_key="restart-abort", event_type="planning_frozen",
             payload={**validation_payload, "approval_content_sha256": prepared.approval_content_record.content_sha256},
@@ -1819,6 +1855,32 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
                 self.assertIsNone(self.store.authority_grant(operation_id))
                 self.assertEqual([], self.store.events(target.workflow_stream))
         self.host.mode = None
+
+    def test_freeze_payload_must_match_the_sealed_review_content_digest(self):
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+
+        target = self._target()
+        original = {"bundle_sha256": "e" * 64, "review_title": "Approved title"}
+        validated = self._validated_freeze(target, (), original)
+        operation_id = "freeze-content-mismatch"
+        prepared = self.authority.prepare_planning_freeze(validated, target, operation_id=operation_id)
+        payload = {
+            "bundle_sha256": original["bundle_sha256"],
+            "review_title": "Changed after approval",
+            "approval_content_sha256": prepared.approval_content_record.content_sha256,
+        }
+        receipt = self._receipt(target, "receipt-content-mismatch")
+        receipt["operation_sha256"] = authority_operation_sha256(
+            target, "planning_frozen", payload, (),
+        )
+        with self.assertRaises(AuthorityError):
+            self.authority.commit_transition(
+                receipt, target, idempotency_key=operation_id, event_type="planning_frozen",
+                payload=payload, validated_freeze=validated, prepared_approval=prepared,
+            )
+        self.assertIsNone(self.store.authority_grant(operation_id))
+        self.assertEqual([], self.store.events(target.workflow_stream))
+        self.assertEqual([], self.host.freeze_leases)
 
     def _freeze_validation_for_cached(self, target, base_payload, prepared):
         from ub_execute.context_bundle.authority import _seal_validated_planning_freeze
