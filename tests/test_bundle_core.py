@@ -3979,6 +3979,19 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.store.set_capture_state("capture-selected", "callback_running", "a" * 64, {})
 
+    def test_finish_reconciliation_without_a_lease_is_a_state_preserving_noop(self):
+        key = "reconciliation-without-lease"
+        self.assertIsNone(self.store.capture_operation(key))
+        self.assertIsNone(self.store.read_head("workspace"))
+        self.assertEqual([], self.store.events("workspace"))
+
+        self.store.finish_capture_reconciliation(key, expected_state="incomplete")
+
+        self.assertIsNone(self.store.capture_operation(key))
+        self.assertIsNone(self.store.capture_pending_recovery(key))
+        self.assertIsNone(self.store.read_head("workspace"))
+        self.assertEqual([], self.store.events("workspace"))
+
     def test_capture_observed_state_rejects_short_digest(self):
         self._begin_capture()
         self.store.set_capture_state("capture-selected", "callback_running", None, {})
@@ -3997,6 +4010,68 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
                 "capture-selected", "outcome_observed", after,
                 {"category": "completed", "workspace_artifact_sha256": after, "patch_sha256": "bad"},
             )
+
+    def test_reconciled_gap_recovery_handles_zero_history_mismatch_and_exact_retry(self):
+        def make_reconciled(key, *, observed):
+            before, _packet = self._begin_capture(key)
+            self.store.set_capture_state(key, "callback_running", None, {})
+            original_after = self.store.put_artifact((key + "-original-after").encode())
+            if observed:
+                self.store.observe_capture(
+                    key, expected_state="callback_running", next_state="outcome_observed",
+                    after_sha=original_after, category="completed",
+                )
+                self.store.observe_capture(
+                    key, expected_state="outcome_observed", next_state="reconciled",
+                    after_sha=original_after, category="observed_gap",
+                )
+            else:
+                completed = {"category": "completed", "workspace_artifact_sha256": original_after}
+                self.store.set_capture_state(key, "outcome_observed", original_after, completed)
+                gap = {"category": "observed_gap", "workspace_artifact_sha256": original_after}
+                self.store.set_capture_state(key, "reconciled", original_after, gap)
+            return before, original_after
+
+        no_history_key = "reconciled-gap-no-history"
+        _before, _original_after = make_reconciled(no_history_key, observed=False)
+        self.assertEqual((), self.store.capture_observations(no_history_key))
+        first_after = self.store.put_artifact(b"observed after with no prior observation")
+        result = self.store.recover_capture(
+            no_history_key, expected_state="reconciled", old_lease_id="lease-selected",
+            recovery_lease_id="recovery-no-history", after_sha=first_after,
+        )
+        self.assertEqual("observed_gap", result)
+        self.assertEqual(1, len(self.store.events("workspace")))
+        first_event = self.store.events("workspace")[0]
+        self.assertEqual(1, first_event["revision"])
+        self.assertEqual(f"capture-recovery:{no_history_key}:1", first_event["idempotency_key"])
+        self.assertEqual(1, len(self.store.capture_observations(no_history_key)))
+
+        self.store = BundleStore(Path(self.temp.name) / "reconciled-gap-observed.sqlite3")
+        observed_key = "reconciled-gap-observed-history"
+        _before, original_after = make_reconciled(observed_key, observed=True)
+        self.assertEqual(2, len(self.store.capture_observations(observed_key)))
+        changed_after = self.store.put_artifact(b"observed after changed since the saved gap")
+        before_events = len(self.store.events("workspace"))
+        self.assertEqual("observed_gap", self.store.recover_capture(
+            observed_key, expected_state="reconciled", old_lease_id="lease-selected",
+            recovery_lease_id="recovery-observed-history", after_sha=changed_after,
+        ))
+        events = self.store.events("workspace")
+        observations = self.store.capture_observations(observed_key)
+        self.assertEqual(before_events + 1, len(events))
+        self.assertEqual(3, len(observations))
+        self.assertEqual(f"capture-recovery:{observed_key}:3", events[-1]["idempotency_key"])
+        self.assertEqual(changed_after, self.store.capture_operation(observed_key).after_artifact_sha256)
+
+        repeated = self.store.recover_capture(
+            observed_key, expected_state="reconciled", old_lease_id="lease-selected",
+            recovery_lease_id="recovery-observed-history", after_sha=changed_after,
+        )
+        self.assertEqual("observed_gap", repeated)
+        self.assertEqual(events, self.store.events("workspace"))
+        self.assertEqual(observations, self.store.capture_observations(observed_key))
+        self.assertNotEqual(original_after, changed_after)
 
     def test_capture_state_rejects_empty_idempotency_key_as_invalid_input(self):
         with self.assertRaises(ValidationError):
@@ -4095,6 +4170,159 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
             self._commit_raw_write(self._record_write(raw_record_extra="unrecognized"))
         self.assertEqual([], self.store.events("workflow:raw"))
 
+
+
+    def test_storage_survivor_observation_rejects_a_missing_operation(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        key = "missing-capture-observation"
+        self._begin_capture(key)
+        after = self.store.put_artifact(b"observed bytes")
+        with self.assertRaisesRegex(
+            ConcurrentWriteError, "Capture observation state changed concurrently\\."
+        ):
+            self.store.observe_capture(
+                "missing-capture-operation", expected_state="callback_running",
+                next_state="outcome_observed", after_sha=after, category="completed",
+            )
+        self.assertIsNone(self.store.capture_operation("missing-capture-operation"))
+        self.assertEqual((), self.store.capture_observations(key))
+    def test_storage_survivor_unknown_recovery_with_empty_history_is_reconciled(self):
+        import sqlite3
+        from ub_execute.context_bundle.capture import CaptureState
+
+        key = "unknown-empty-history"
+        before, _packet = self._begin_capture(key)
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_capture_operations_no_update")
+            db.execute(
+                "UPDATE bundle_capture_operations SET state=? WHERE idempotency_key=?",
+                (CaptureState.UNKNOWN_AFTER_RESTART.value, key),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        result = self.store.recover_capture(
+            key, expected_state=CaptureState.UNKNOWN_AFTER_RESTART.value,
+            old_lease_id="lease-selected", recovery_lease_id="recovery-empty-history",
+            after_sha=before,
+        )
+        self.assertEqual("observed_gap", result)
+        self.assertEqual(1, len(self.store.capture_observations(key)))
+        self.assertEqual(CaptureState.RECONCILED.value, self.store.capture_operation(key).state.value)
+        event = self.store.events("workspace")[-1]
+        self.assertEqual(f"capture-recovery:{key}:1", event["idempotency_key"])
+    def test_storage_survivor_gap_event_key_uses_exact_next_observation_sequence(self):
+        from ub_execute.context_bundle.capture import CaptureState
+
+        key = "capture-gap-sequence"
+        self._begin_capture(key)
+        self.store.set_capture_state(key, CaptureState.CALLBACK_RUNNING.value, None, {})
+        after = self.store.put_artifact(b"partial result")
+        result = self.store.recover_capture(
+            key, expected_state=CaptureState.CALLBACK_RUNNING.value,
+            old_lease_id="lease-selected", recovery_lease_id="recovery-gap-sequence",
+            after_sha=after,
+        )
+        self.assertEqual("unknown_after_restart", result)
+        self.assertEqual(1, len(self.store.capture_observations(key)))
+        event = self.store.events("workspace")[-1]
+        self.assertEqual(f"capture-recovery:{key}:1", event["idempotency_key"])
+    def test_storage_survivor_unavailable_observation_rejects_invalid_category(self):
+        from ub_execute.context_bundle.errors import ValidationError
+
+        key = "unavailable-category"
+        self._begin_capture(key)
+        outcome = {
+            "category": "lease_lost",
+            "workspace_artifact_sha256": None,
+            "blocked_reason": "wrong_reason",
+        }
+        with self.assertRaisesRegex(
+            ValidationError, "An unavailable capture observation has a fixed reason and shape\\."
+        ):
+            self.store.set_capture_state(key, "incomplete", None, outcome)
+        self.assertEqual("begun", self.store.capture_operation(key).state.value)
+        self.assertEqual((), self.store.capture_observations(key))
+    def test_storage_survivor_event_page_zero_byte_limit_reports_argument_error(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.storage import EventCursor
+
+        store = BundleStore(Path(self.temp.name) / "event-page-zero-limit.sqlite")
+        with self.assertRaisesRegex(
+            ValidationError, "Event page byte limits must be within the fixed ceiling\\."
+        ):
+            store.read_event_page(EventCursor("empty", 0, None), limit=1, max_bytes=0)
+    def test_storage_survivor_event_page_rejects_a_rehashed_revision_gap(self):
+        import sqlite3
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+        from ub_execute.context_bundle.storage import EventCursor
+
+        store = BundleStore(Path(self.temp.name) / "event-page-revision-gap.sqlite")
+        store.append_event("history-gap", 0, "created", {"value": 1})
+        db = sqlite3.connect(store.path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_events_no_update")
+            db.execute("DROP TRIGGER IF EXISTS bundle_heads_no_update")
+            row = db.execute(
+                "SELECT event_type,payload,idempotency_key,created_at,parent_sha256 "
+                "FROM bundle_events WHERE stream=? AND revision=1", ("history-gap",),
+            ).fetchone()
+            event_type, payload_text, idempotency_key, created_at, parent = row
+            payload = json.loads(payload_text)
+            digest = context_identity_sha256("event", {
+                "revision": 2, "event_type": event_type, "stream": "history-gap",
+                "payload": payload, "parent_sha256": parent,
+            })
+            db.execute(
+                "UPDATE bundle_events SET revision=2,event_sha256=? WHERE stream=? AND revision=1",
+                (digest, "history-gap"),
+            )
+            db.execute(
+                "UPDATE bundle_heads SET revision=2,digest=? WHERE stream=?", (digest, "history-gap"),
+            )
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaisesRegex(
+            DigestMismatchError, "Event page is not contiguous with its pinned predecessor\\."
+        ):
+            store.read_event_page(EventCursor("history-gap", 0, None), limit=1)
+
+    def test_storage_survivor_cleanup_repeat_preserves_published_head_and_observation(self):
+        from ub_execute.context_bundle.capture import CaptureState, WorkspaceCaptureAdapter, capture_logical_edit, reconcile_capture
+
+        class ReleaseFailureAdapter(WorkspaceCaptureAdapter):
+            def admit_packet(self, packet):
+                from ub_execute.context_bundle.capture import CapturePolicyIdentity
+                return CapturePolicyIdentity("storage-cleanup", "v1", "a" * 64)
+            def lease_resource_matches(self, old_lease_id, recovery_lease_id):
+                return True
+            def admitted_actor(self): return {"principal_id": "host:storage", "issuer": "test-host"}
+            def snapshot(self): return self.data
+            def acquire_edit_lease(self, operation_id): return "lease:" + operation_id
+            def edit_lease_valid(self, lease_id): return True
+            def release_edit_lease(self, lease_id): return False
+
+        store = BundleStore(Path(self.temp.name) / "cleanup-repeat.sqlite")
+        adapter = ReleaseFailureAdapter()
+        adapter.data = b"before"
+        outcome = capture_logical_edit(
+            store, adapter, packet=b"packet", edit=lambda: setattr(adapter, "data", b"after"),
+            idempotency_key="cleanup-repeat", expected_parent_sha256=None,
+        )
+        self.assertEqual(CaptureState.CLEANUP_PENDING, outcome.state)
+        head = store.read_head("workspace")
+        first = reconcile_capture(store, adapter, idempotency_key="cleanup-repeat")
+        count = len(store.capture_observations("cleanup-repeat"))
+        second = reconcile_capture(store, adapter, idempotency_key="cleanup-repeat")
+        self.assertEqual("cleanup_pending", first.status)
+        self.assertEqual("cleanup_pending", second.status)
+        self.assertEqual(count, len(store.capture_observations("cleanup-repeat")))
+        self.assertEqual(head, store.read_head("workspace"))
 
 class ContractsPublicConstructorBoundaryTests(unittest.TestCase):
     def test_manifest_rejects_blank_policy_when_digest_matches_public_body(self):

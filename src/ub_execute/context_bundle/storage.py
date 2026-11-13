@@ -600,9 +600,22 @@ class BundleStore:
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
-            if not _finish_capture_reconciliation_tx(db, key, expected_state):
+            lease = db.execute(
+                "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if lease is None:
                 db.rollback()
                 return
+            if lease != ("release_pending",):
+                raise ConcurrentWriteError("Reconciliation cleanup is not pending for this capture.")
+            row = db.execute(
+                "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if row is None or row[0] != expected_state:
+                raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
+            _advance_capture_reconciliation_state(db, key, expected_state, row[1])
+            db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
             db.commit()
         except BaseException:
             db.rollback()
@@ -634,8 +647,7 @@ class BundleStore:
         finally:
             db.close()
 
-    def recover_capture(self, key, *, expected_state, old_lease_id, recovery_lease_id, after_sha,
-                        patch_sha=None, patch_unavailable=False):
+    def recover_capture(self, key, *, expected_state, old_lease_id, recovery_lease_id, after_sha, patch_sha=None, patch_unavailable=False):
         """Append restart evidence and retire only the exact stale durable lease."""
         db = self._connect()
         try:
@@ -775,9 +787,11 @@ def _build_event_page(cursor, selected, has_more):
         result.append(_bundle_event_from_row(event))
         expected_revision += 1
         parent = event["event_sha256"]
-    next_cursor = cursor if not result else EventCursor(
-        cursor.stream, result[-1].revision, result[-1].event_sha256,
-    )
+    if result:
+        last_event = result[-1]
+        next_cursor = EventCursor(cursor.stream, last_event.revision, last_event.event_sha256)
+    else:
+        next_cursor = cursor
     return VerifiedEventPage(tuple(result), next_cursor, has_more, True, cursor)
 
 
@@ -794,24 +808,6 @@ def _bundle_event_from_row(event):
         event["idempotency_key"], event["created_at"], event["event_sha256"],
         event["parent_sha256"],
     )
-
-
-def _finish_capture_reconciliation_tx(db, key, expected_state):
-    lease = db.execute(
-        "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
-    ).fetchone()
-    if lease is None:
-        return False
-    if lease != ("release_pending",):
-        raise ConcurrentWriteError("Reconciliation cleanup is not pending for this capture.")
-    row = db.execute(
-        "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
-    ).fetchone()
-    if row is None or row[0] != expected_state:
-        raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
-    _advance_capture_reconciliation_state(db, key, expected_state, row[1])
-    db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
-    return True
 
 
 def _advance_capture_reconciliation_state(db, key, expected_state, version):
@@ -943,7 +939,7 @@ def _recovery_state_has_observation(state, row):
 
 
 def _cleanup_pending_recovery_repeat(db, key, row, state, recovery_lease_id):
-    if state != "cleanup_pending" or row[2] <= 0:
+    if state != "cleanup_pending":
         return False
     if not _capture_cleanup_observed(db, key, row[2]):
         return False
@@ -952,10 +948,11 @@ def _cleanup_pending_recovery_repeat(db, key, row, state, recovery_lease_id):
 
 
 def _capture_after_sha(db, key):
-    return db.execute(
+    row = db.execute(
         "SELECT after_artifact_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
         (key,),
-    ).fetchone()[0]
+    ).fetchone()
+    return row[0]
 
 
 def _capture_cleanup_observed(db, key, sequence):
@@ -1011,11 +1008,12 @@ def _verify_published_capture_event_tx(db, key):
     if row is None:
         raise DigestMismatchError("The exact published capture event is unavailable.")
     event = _event_from_row("workspace", row)
+    capture_event_key = "capture:" + key
     actual_identity = (
         event["event_type"], event["idempotency_key"], event["parent_sha256"], event["payload"],
     )
     expected_identity = (
-        "workspace_edit_captured", "capture:" + key, parent_sha, expected_payload,
+        "workspace_edit_captured", capture_event_key, parent_sha, expected_payload,
     )
     if actual_identity != expected_identity:
         raise DigestMismatchError("The published workspace event does not bind its exact capture operation.")
@@ -1026,10 +1024,11 @@ def _verify_published_capture_event_tx(db, key):
 
 
 def _advance_published_capture_cleanup(db, key, row):
+    parameters = (time.time(), key, row[1])
     cursor = db.execute(
         "UPDATE bundle_capture_operations SET updated_at=?,journal_version=journal_version+1 "
         "WHERE idempotency_key=? AND state='cleanup_pending' AND journal_version=?",
-        (time.time(), key, row[1]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("Capture cleanup state changed during recovery.")
@@ -1037,7 +1036,10 @@ def _advance_published_capture_cleanup(db, key, row):
 
 def _recover_capture_gap(db, key, row, state, after_sha, patch_sha, patch_unavailable):
     if state in {"callback_running", "unknown_after_restart"} or after_sha != row[6]:
-        _append_capture_gap_event(db, key, row[6], row[7], after_sha, row[8], state, row[2] + 1)
+        observation_sequence = row[2] + 1
+        _append_capture_gap_event(
+            db, key, row[6], row[7], after_sha, row[8], state, observation_sequence,
+        )
     next_state = _capture_reconciled_state(state)
     category = "unknown_after_restart" if next_state == "unknown_after_restart" else "observed_gap"
     outcome = _capture_outcome_value(
@@ -1194,9 +1196,10 @@ def _validate_recovered_dependencies_tx(db, stored_intent):
     if not dependencies:
         return
     from .authority import SourceApprovalDependency
+    allow_revoked = True
     _validate_freeze_dependencies_tx(
         db, tuple(SourceApprovalDependency.from_mapping(item) for item in dependencies),
-        allow_revoked=True,
+        allow_revoked=allow_revoked,
     )
 
 
@@ -1317,21 +1320,27 @@ def _append_capture_observation_tx(db, key, category, after_sha, patch_sha, patc
     if row is None:
         raise ConcurrentWriteError("Capture journal is unavailable for observation.")
     sequence = row[0] + 1
+    previous_observation_sha = row[1]
     value = {
-        "operation_key": key, "sequence": sequence, "prior_observation_sha256": row[1],
+        "operation_key": key, "sequence": sequence,
+        "prior_observation_sha256": previous_observation_sha,
         "category": category, "after_artifact_sha256": after_sha,
         "patch_artifact_sha256": patch_sha,
         "patch_unavailable": "adapter_unavailable" if patch_unavailable else None,
         "policy_identity": policy_identity,
     }
     digest = context_identity_sha256("capture_observation", value)
+    observation_text = canonical_json(value).decode("utf-8")
+    observed_at = time.time()
+    insert_values = (key, sequence, previous_observation_sha, observation_text, digest, observed_at)
     db.execute(
         "INSERT INTO bundle_capture_observations VALUES(?,?,?,?,?,?)",
-        (key, sequence, row[1], canonical_json(value).decode("utf-8"), digest, time.time()),
+        insert_values,
     )
+    update_values = (sequence, digest, key)
     db.execute(
         "UPDATE bundle_capture_operations SET observation_sequence=?,observation_sha256=? WHERE idempotency_key=?",
-        (sequence, digest, key),
+        update_values,
     )
 
 
@@ -1390,9 +1399,16 @@ _SOURCE_DEPENDENCY_FIELDS = frozenset({
 
 
 def _split_transition_payload(value):
+    if isinstance(value, dict):
+        target_payload = {}
+        for key, item in value.items():
+            is_target_field = key != "operation_intent"
+            if is_target_field:
+                target_payload[key] = item
+    else:
+        target_payload = value
     _require_exact_mapping_keys(
-        {key: item for key, item in value.items() if key != "operation_intent"}
-        if isinstance(value, dict) else value,
+        target_payload,
         _TARGET_CLAIM_FIELDS,
         "Persisted authority target must be a closed object with exact claim fields.",
     )
@@ -1400,7 +1416,7 @@ def _split_transition_payload(value):
         return value, None
     operation_intent = value["operation_intent"]
     _validate_operation_intent_shape(operation_intent)
-    return {key: item for key, item in value.items() if key != "operation_intent"}, operation_intent
+    return target_payload, operation_intent
 
 
 def _require_exact_mapping_keys(value, fields, message):
@@ -1654,8 +1670,15 @@ def _validate_source_target_context(target, dependency):
     context = target.get("classification_context")
     if not isinstance(context, dict):
         raise ConcurrentWriteError("The source approval target has no exact raw-source context.")
-    matches = [item for item in context.get("raw_source_artifacts", [])
-               if isinstance(item, dict) and item.get("source_ref") == dependency.source_ref.to_mapping()]
+    expected_reference = dependency.source_ref.to_mapping()
+    matches = []
+    for item in context.get("raw_source_artifacts", []):
+        is_mapping = isinstance(item, dict)
+        if not is_mapping:
+            continue
+        has_exact_source_reference = item.get("source_ref") == expected_reference
+        if has_exact_source_reference:
+            matches.append(item)
     expected = {
         "source_ref": dependency.source_ref.to_mapping(),
         "raw_sha256": dependency.raw_artifact_ref.digest,
@@ -1814,13 +1837,13 @@ def _verify_completed_intent_retry(stored_target, stored_intent, event_type,
         "target": stored_target, "event_type": event_type,
         "payload": payload, "state_writes": stored_intent["state_writes"],
     })
-    actual_values = (
-        stored_intent["event_type"], event_type,
-        stored_intent["payload_sha256"], sha256_bytes(canonical_json(payload)),
-        stored_intent["operation_sha256"], operation_sha,
-        receipt_payload.get("operation_sha256"), operation_sha,
+    comparisons = (
+        (stored_intent["event_type"], event_type),
+        (stored_intent["payload_sha256"], sha256_bytes(canonical_json(payload))),
+        (stored_intent["operation_sha256"], operation_sha),
+        (receipt_payload.get("operation_sha256"), operation_sha),
     )
-    if any(left != right for left, right in zip(actual_values[::2], actual_values[1::2], strict=True)):
+    if any(left != right for left, right in comparisons):
         raise ConcurrentWriteError("The completed transition intent does not match its signed event.")
 
 

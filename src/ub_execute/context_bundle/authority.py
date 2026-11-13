@@ -697,8 +697,17 @@ class _AuthorityTransitionAttempt:
         self.freeze_lease = None
         self.dependencies = (
             validated_freeze.source_inventory
-            if target.action == "planning_freeze" and validated_freeze is not None else ()
+            if self._is_planning_freeze(target) and self._has_validated_freeze(validated_freeze)
+            else ()
         )
+
+    @staticmethod
+    def _is_planning_freeze(target):
+        return target.action == "planning_freeze"
+
+    @staticmethod
+    def _has_validated_freeze(validated_freeze):
+        return validated_freeze is not None
 
     def operation_intent(self):
         if self.target.action == "planning_freeze" and self.validated_freeze is None:
@@ -949,8 +958,12 @@ def _finish_freeze_recovery(provider, store, lease, local, operation_id, request
     event = BundleEvent(**local["event"])
     head = store.read_head(event.stream)
     grant_row = store.authority_grant(operation_id)
-    grant = AuthorityGrant(receipt_id, grant_row["principal_id"], grant_row["request_digest"],
-                           operation_id, "read", True)
+    grant_permission = "read"
+    replayed = True
+    grant = AuthorityGrant(
+        receipt_id, grant_row["principal_id"], grant_row["request_digest"],
+        operation_id, grant_permission, replayed,
+    )
     return {"status": "committed", "event": event, "head": head, "grant": grant}
 
 
@@ -994,9 +1007,12 @@ def _validate_freeze_source_inventory(value, target):
     expected = {(ref.id, ref.revision, ref.content_sha256) for ref in target.source_record_refs}
     actual = {(item.source_ref.id, item.source_ref.revision, item.source_ref.content_sha256)
               for item in value.source_inventory}
-    context_sources = {(item.source_ref.id, item.source_ref.revision, item.source_ref.content_sha256)
-                       for item in target.classification_context.raw_source_artifacts
-                       if item.source_ref.kind == "source"}
+    context_sources = set()
+    for item in target.classification_context.raw_source_artifacts:
+        is_source_record = item.source_ref.kind == "source"
+        if is_source_record:
+            context_sources.add((item.source_ref.id, item.source_ref.revision,
+                                 item.source_ref.content_sha256))
     if expected != actual or expected != context_sources:
         raise AuthorityError("Freeze source inventory does not match the exact target and source context.")
     for item in value.source_inventory:
@@ -1004,8 +1020,12 @@ def _validate_freeze_source_inventory(value, target):
 
 
 def _validate_freeze_source_dependency(item, target):
-    raw = next((source for source in target.classification_context.raw_source_artifacts
-                if source.source_ref == item.source_ref), None)
+    raw = None
+    for source in target.classification_context.raw_source_artifacts:
+        is_exact_source = source.source_ref == item.source_ref
+        if is_exact_source:
+            raw = source
+            break
     if raw is None:
         raise AuthorityError("Sealed freeze dependency differs from the exact source context.")
     raw_identity = (raw.raw_sha256, raw.media_type, raw.byte_length)
@@ -1040,12 +1060,16 @@ def _validate_prepared_freeze_approval(prepared, request, operation_id):
     _validate_prepared_approval_record(prepared.approval_content_record, operation_id)
     _validate_prepared_approval_actor(prepared.authenticated_actor_id, prepared.authenticated_issuer)
     _validate_prepared_approval_proof(prepared.signed_approval_proof)
-    expected_record = CanonicalRecord(
-        prepared.approval_content_record.id, 1, "freeze_approval_content", 1,
-        {"approval_request": request.to_mapping(),
-         "authenticated_actor_id": prepared.authenticated_actor_id,
-         "authenticated_issuer": prepared.authenticated_issuer},
-    )
+    record_id = prepared.approval_content_record.id
+    revision = 1
+    record_kind = "freeze_approval_content"
+    schema_version = 1
+    record_body = {
+        "approval_request": request.to_mapping(),
+        "authenticated_actor_id": prepared.authenticated_actor_id,
+        "authenticated_issuer": prepared.authenticated_issuer,
+    }
+    expected_record = CanonicalRecord(record_id, revision, record_kind, schema_version, record_body)
     if canonical_record_sha256(expected_record) != prepared.approval_content_record.content_sha256:
         raise AuthorityError("Approval content does not match its request and authenticated actor.")
 
@@ -1158,7 +1182,11 @@ def _validate_freeze_lease_delegations(lease, expected_refs):
 def _validate_freeze_lease_lifetime(lease):
     if lease.lease_guarantee != "through_commit":
         raise AuthorityError("The host lease does not bind the exact freeze request and dependencies.")
-    if type(lease.expires_at) not in {int, float} or lease.expires_at <= time.time():
+    expiry_is_numeric = type(lease.expires_at) in {int, float}
+    if not expiry_is_numeric:
+        raise AuthorityError("The host lease does not bind the exact freeze request and dependencies.")
+    expiry_is_expired = lease.expires_at <= time.time()
+    if expiry_is_expired:
         raise AuthorityError("The host lease does not bind the exact freeze request and dependencies.")
 
 
@@ -1331,6 +1359,11 @@ def _proof_from_event(proof_type, transition, event, policy_sha256):
     raw_identity = None
     if action == "source_approval":
         raw_identity = _target_raw_source_identity(target)
+    is_source_approval = action == "source_approval"
+    approval_scope = "source:approve" if is_source_approval else None
+    independent_review_ref = (
+        target.get("independent_intent_review_ref") if is_source_approval else None
+    )
     proof = proof_type(
         reference.get("id"), reference.get("revision"), reference.get("content_sha256"),
         target.get("classification_target_sha256"), policy_sha256, transition["receipt_id"],
@@ -1338,8 +1371,7 @@ def _proof_from_event(proof_type, transition, event, policy_sha256):
         raw_identity.get("raw_sha256") if raw_identity else None,
         raw_identity.get("media_type") if raw_identity else None,
         raw_identity.get("byte_length") if raw_identity else None,
-        "source:approve" if action == "source_approval" else None,
-        target.get("independent_intent_review_ref") if action == "source_approval" else None,
+        approval_scope, independent_review_ref,
     )
     return proof if all((proof.record_id, proof.record_revision, proof.record_sha256)) else None
 
@@ -1626,14 +1658,18 @@ def _source_approval_event_matches(event, target):
     if event.get("event_type") != "source_approved" or not isinstance(event.get("payload"), Mapping):
         return False
     payload = event["payload"]
-    checks = (
-        payload.get("source_ref") == target.get("target_record_ref"),
-        payload.get("raw_source_sha256") == _target_raw_source_sha(target),
-        payload.get("classification_target_sha256") == target.get("classification_target_sha256"),
-        payload.get("policy_sha256") == target.get("policy_sha256"),
-        payload.get("scope") == "source:approve",
-        payload.get("independent_review_ref") == target.get("independent_intent_review_ref"),
+    source_reference_matches = payload.get("source_ref") == target.get("target_record_ref")
+    raw_source_matches = payload.get("raw_source_sha256") == _target_raw_source_sha(target)
+    classification_context_matches = (
+        payload.get("classification_target_sha256") == target.get("classification_target_sha256")
     )
+    policy_matches = payload.get("policy_sha256") == target.get("policy_sha256")
+    scope_matches = payload.get("scope") == "source:approve"
+    review_reference_matches = (
+        payload.get("independent_review_ref") == target.get("independent_intent_review_ref")
+    )
+    checks = (source_reference_matches, raw_source_matches, classification_context_matches,
+              policy_matches, scope_matches, review_reference_matches)
     return all(checks)
 
 

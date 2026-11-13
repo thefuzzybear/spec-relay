@@ -4849,11 +4849,19 @@ class _AuthoritySurvivorSupplement:
 
         epoch = 5000.0
         class EqualExpiryProvider(HostVerifier):
+            def __init__(inner):
+                super().__init__()
+                inner.checked_leases = []
+
             def admit_planning_freeze(inner, prepared, final_receipt, operation, dependencies):
                 lease = super(EqualExpiryProvider, inner).admit_planning_freeze(
                     prepared, final_receipt, operation, dependencies,
                 )
                 return dc_replace(lease, expires_at=epoch)
+
+            def check_planning_freeze_lease(inner, lease):
+                inner.checked_leases.append(lease.lease_id)
+                return super(EqualExpiryProvider, inner).check_planning_freeze_lease(lease)
 
         provider = EqualExpiryProvider()
         target = self._target()
@@ -4874,6 +4882,7 @@ class _AuthoritySurvivorSupplement:
                     receipt, target, idempotency_key=key, event_type="planning_frozen",
                     payload=payload, validated_freeze=validated, prepared_approval=prepared,
                 )
+        self.assertEqual([], provider.checked_leases)
         self.assertIsNone(self.store.authority_grant(key))
         self.assertEqual([], self.store.events(target.workflow_stream))
 
@@ -4936,10 +4945,34 @@ class _AuthoritySurvivorSupplement:
             db.commit()
         finally:
             db.close()
-        index = AuthorityVerifier(self.host, BundleStore(path)).load_verified_authority_index(
+        class CountingProvider(HostVerifier):
+            def __init__(inner):
+                super().__init__()
+                inner.historical_reads = []
+
+            def admit_historical_read(inner, expected, *, operation_id, historical_result):
+                inner.historical_reads.append((operation_id, historical_result))
+                return super().admit_historical_read(
+                    expected, operation_id=operation_id, historical_result=historical_result,
+                )
+
+        class CountingStore(BundleStore):
+            def __init__(inner, db_path):
+                super().__init__(db_path)
+                inner.raw_reference_reads = []
+
+            def read_artifact_reference(inner, reference):
+                inner.raw_reference_reads.append(reference)
+                return super().read_artifact_reference(reference)
+
+        counting_provider = CountingProvider()
+        counting_store = CountingStore(path)
+        index = AuthorityVerifier(counting_provider, counting_store).load_verified_authority_index(
             policy_sha256=target.policy_sha256,
         )
         self.assertEqual((), index.matching_source_approval(source.reference(), raw_ref.digest))
+        self.assertEqual([], counting_provider.historical_reads)
+        self.assertEqual([], counting_store.raw_reference_reads)
 
         operation_path = Path(self._temporary.name) / "source-bad-operation-digest.sqlite"
         shutil.copy2(self.store.path, operation_path)
@@ -5090,3 +5123,397 @@ setattr(
     "_survivor_interrupted_freeze",
     _AuthoritySurvivorSupplement._survivor_interrupted_freeze,
 )
+
+
+class _StorageSurvivorSupplement:
+    """Public storage-boundary tests for the selected 6d6 survivor sites."""
+
+
+
+
+
+
+
+    def test_storage_survivor_authority_reader_rejects_blank_write_labels(self):
+        import sqlite3
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        for field_index in (0, 1):
+            with self.subTest(field_index=field_index):
+                target = replace(
+                    self._target("task_review"),
+                    workflow_stream=f"workflow:blank-stored-write-{field_index}",
+                )
+                key = f"blank-stored-write-{field_index}"
+                write = self._state_write(key, {"value": field_index})
+                self._commit(
+                    self._receipt(target, "receipt-" + key), target,
+                    idempotency_key=key, event_type="reviewed", payload={"value": field_index},
+                    state_writes=(write,),
+                )
+                path = Path(self._temporary.name) / f"{key}.sqlite"
+                import shutil
+                shutil.copy2(self.store.path, path)
+                db = sqlite3.connect(path)
+                try:
+                    db.execute("DROP TRIGGER IF EXISTS bundle_authority_transitions_no_update")
+                    row = db.execute(
+                        "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?", (key,),
+                    ).fetchone()
+                    stored = json.loads(row[0])
+                    stored["operation_intent"]["state_writes"][0][field_index] = " "
+                    db.execute(
+                        "UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                        (json.dumps(stored, sort_keys=True, separators=(",", ":")), key),
+                    )
+                    db.commit()
+                finally:
+                    db.close()
+                with self.assertRaisesRegex(
+                    DigestMismatchError, "Persisted state-write intent is malformed\\."
+                ):
+                    BundleStore(path).authority_transitions()
+
+    def test_storage_survivor_recovery_rejects_missing_or_bad_context_pointer(self):
+        import sqlite3
+        import shutil
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        target = self._target("task_review")
+        key = "recovered-pointer-boundary"
+        write = self._state_write("pointer-key", {"value": "exact"})
+        payload = {"saved": True}
+        receipt = self._receipt(target, "receipt-" + key)
+        self._commit(
+            receipt, target, idempotency_key=key, event_type="reviewed", payload=payload,
+            state_writes=(write,),
+        )
+        transition = next(item for item in self.store.authority_transitions()
+                          if item["idempotency_key"] == key)
+        original = self.store.path
+        namespace, state_key, _value = write.to_tuple()
+        for fault in ("missing", "digest"):
+            path = Path(self._temporary.name) / f"{fault}-context-pointer.sqlite"
+            shutil.copy2(original, path)
+            db = sqlite3.connect(path)
+            try:
+                if fault == "missing":
+                    db.execute(
+                        "DELETE FROM bundle_context_state WHERE namespace=? AND state_key=?",
+                        (namespace, state_key),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE bundle_context_state SET value_sha256=? WHERE namespace=? AND state_key=?",
+                        ("0" * 64, namespace, state_key),
+                    )
+                db.commit()
+            finally:
+                db.close()
+            reopened = BundleStore(path)
+            with self.subTest(fault=fault), self.assertRaisesRegex(
+                DigestMismatchError, "A recovered context pointer is missing or has a bad digest\\."
+            ):
+                reopened.reconcile_authority_transition(
+                    idempotency_key=key, stream=target.workflow_stream,
+                    receipt_payload=transition["receipt"], target_payload=transition["target"],
+                    event_type="reviewed", payload=payload, state_writes=(write.to_tuple(),),
+                    operation_intent=transition["operation_intent"], absence_is_safe=False,
+                )
+
+    def test_storage_survivor_completed_legacy_retry_skips_absent_intent_safely(self):
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        target = self._target("task_review")
+        key = "legacy-intent-retry"
+        payload = {"value": "legacy"}
+        receipt = self._receipt(target, "receipt-" + key)
+        receipt["operation_sha256"] = authority_operation_sha256(target, "reviewed", payload, ())
+        request_digest = context_identity_sha256("authority_transition_request", {
+            "receipt_id": receipt["receipt_id"], "principal_id": "host:user-42", "issuer": "test-host",
+            "delegation_id": target.delegation_id, "delegation_version": target.delegation_version,
+            "target": target.to_claim(), "event_type": "reviewed", "payload": payload, "state_writes": [],
+        })
+        def admission(permission, prior=None):
+            return {
+                "principal_id": "host:user-42", "issuer": "test-host", "request_digest": request_digest,
+                "delegation_id": target.delegation_id, "delegation_version": target.delegation_version,
+                "read_receipt_id": "current-read:" + key,
+            }
+        first = self.store.resolve_authority_transition(
+            idempotency_key=key, receipt_id=receipt["receipt_id"], stream=target.workflow_stream,
+            expected_revision=0, expected_head_sha256=None, event_type="reviewed", payload=payload,
+            fresh_admission=admission, receipt_payload=receipt, target_payload=target.to_claim(),
+        )
+        retry = self.store.resolve_authority_transition(
+            idempotency_key=key, receipt_id=receipt["receipt_id"], stream=target.workflow_stream,
+            expected_revision=0, expected_head_sha256=None, event_type="reviewed", payload=payload,
+            fresh_admission=admission, receipt_payload=receipt, target_payload=target.to_claim(),
+        )
+        self.assertTrue(retry["replayed"])
+        self.assertEqual(first["event"]["event_sha256"], retry["event"]["event_sha256"])
+        self.assertEqual(1, len(self.store.events(target.workflow_stream)))
+
+    def test_storage_survivor_completed_retry_recomputes_corrupt_signed_intent(self):
+        import sqlite3
+        import shutil
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        target = self._target("task_review")
+        key = "completed-intent-digest-recheck"
+        write = self._state_write("retry-key", {"value": "signed"})
+        payload = {"saved": True}
+        receipt = self._receipt(target, "receipt-" + key)
+        self._commit(
+            receipt, target, idempotency_key=key, event_type="reviewed", payload=payload,
+            state_writes=(write,),
+        )
+        path = Path(self._temporary.name) / "completed-intent-corrupt.sqlite"
+        shutil.copy2(self.store.path, path)
+        db = sqlite3.connect(path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_authority_transitions_no_update")
+            row = db.execute(
+                "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            stored = json.loads(row[0])
+            stored["operation_intent"]["operation_sha256"] = "0" * 64
+            db.execute(
+                "UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                (json.dumps(stored, sort_keys=True, separators=(",", ":")), key),
+            )
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaisesRegex(
+            ConcurrentWriteError, "The completed transition intent does not match its signed event\\."
+        ):
+            BundleStore(path).resolve_authority_transition(
+                idempotency_key=key, receipt_id=receipt["receipt_id"], stream=target.workflow_stream,
+                expected_revision=0, expected_head_sha256=None, event_type="reviewed", payload=payload,
+                fresh_admission=lambda permission, prior=None: {
+                    "principal_id": "host:user-42", "issuer": "test-host",
+                    "request_digest": self.store.authority_transitions()[0]["request_digest"],
+                    "delegation_id": target.delegation_id, "delegation_version": target.delegation_version,
+                    "read_receipt_id": "current-read:" + key,
+                },
+                receipt_payload=receipt, target_payload=target.to_claim(),
+                state_writes=(write.to_tuple(),), operation_intent=None,
+            )
+
+
+    def test_storage_survivor_freeze_dependencies_reject_duplicate_public_input(self):
+        import sqlite3
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        _source, _review, _raw, _source_target, dependency, *_rest = self._source_freeze_case(
+            "duplicate-dependency-validation",
+        )
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(
+                ConcurrentWriteError, "Freeze source dependencies must be unique and in canonical order\\."
+            ):
+                self.store.validate_freeze_dependencies(db, (dependency, dependency))
+            db.rollback()
+        finally:
+            db.close()
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            proofs = self.store.validate_freeze_dependencies(db, (dependency,))
+            self.assertEqual(1, len(proofs))
+            db.rollback()
+        finally:
+            db.close()
+
+    def test_storage_survivor_freeze_dependency_requires_both_transition_and_grant(self):
+        import sqlite3
+        import shutil
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        _source, _review, _raw, _source_target, dependency, *_rest = self._source_freeze_case(
+            "missing-transition-or-grant",
+        )
+        original = self.store.path
+        for missing in ("transition", "grant"):
+            path = Path(self._temporary.name) / f"missing-{missing}.sqlite"
+            shutil.copy2(original, path)
+            db = sqlite3.connect(path)
+            try:
+                if missing == "transition":
+                    db.execute("DROP TRIGGER IF EXISTS bundle_authority_transitions_no_delete")
+                    db.execute("DELETE FROM bundle_authority_transitions WHERE idempotency_key=?", (dependency.grant_id,))
+                else:
+                    db.execute("DROP TRIGGER IF EXISTS bundle_authority_grants_no_delete")
+                    db.execute("DELETE FROM bundle_authority_grants WHERE idempotency_key=?", (dependency.grant_id,))
+                db.commit()
+            finally:
+                db.close()
+            reopened = BundleStore(path)
+            with self.subTest(missing=missing):
+                db = sqlite3.connect(path)
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    with self.assertRaisesRegex(
+                        ConcurrentWriteError, "A required source approval transition or grant is missing\\."
+                    ):
+                        reopened.validate_freeze_dependencies(db, (dependency,))
+                    db.rollback()
+                finally:
+                    db.close()
+
+    def test_storage_survivor_source_grant_receipt_fields_are_each_bound(self):
+        import sqlite3
+        import shutil
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        _source, _review, _raw, _source_target, dependency, *_rest = self._source_freeze_case(
+            "corrupt-source-receipt-fields",
+        )
+        original = self.store.path
+        for field in ("receipt_id", "target"):
+            path = Path(self._temporary.name) / f"corrupt-receipt-{field}.sqlite"
+            shutil.copy2(original, path)
+            db = sqlite3.connect(path)
+            try:
+                db.execute("DROP TRIGGER IF EXISTS bundle_authority_transitions_no_update")
+                row = db.execute(
+                    "SELECT receipt_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                    (dependency.grant_id,),
+                ).fetchone()
+                receipt = json.loads(row[0])
+                if field == "receipt_id":
+                    receipt[field] = "other-receipt"
+                else:
+                    receipt[field] = {**receipt[field], "policy_sha256": "0" * 64}
+                db.execute(
+                    "UPDATE bundle_authority_transitions SET receipt_json=? WHERE idempotency_key=?",
+                    (json.dumps(receipt, sort_keys=True, separators=(",", ":")), dependency.grant_id),
+                )
+                db.commit()
+            finally:
+                db.close()
+            reopened = BundleStore(path)
+            db = sqlite3.connect(path)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                with self.subTest(field=field), self.assertRaisesRegex(
+                    ConcurrentWriteError, "The stored source approval receipt does not bind its exact target\\."
+                ):
+                    reopened.validate_freeze_dependencies(db, (dependency,))
+                db.rollback()
+            finally:
+                db.close()
+
+    def test_storage_survivor_source_dependency_rejects_a_rehashed_stream_gap(self):
+        import sqlite3
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        _source, _review, _raw, _source_target, dependency, *_rest = self._source_freeze_case(
+            "source-stream-gap",
+        )
+        self.store.append_event(dependency.event_stream, 1, "followup", {"ok": True})
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_events_no_update")
+            db.execute("DROP TRIGGER IF EXISTS bundle_heads_no_update")
+            row = db.execute(
+                "SELECT event_type,payload,idempotency_key,created_at,parent_sha256 "
+                "FROM bundle_events WHERE stream=? AND revision=2", (dependency.event_stream,),
+            ).fetchone()
+            event_type, payload_text, idempotency_key, created_at, parent = row
+            payload = json.loads(payload_text)
+            digest = context_identity_sha256("event", {
+                "revision": 3, "event_type": event_type, "stream": dependency.event_stream,
+                "payload": payload, "parent_sha256": parent,
+            })
+            db.execute(
+                "UPDATE bundle_events SET revision=3,event_sha256=? WHERE stream=? AND revision=2",
+                (digest, dependency.event_stream),
+            )
+            db.execute(
+                "UPDATE bundle_heads SET revision=3,digest=? WHERE stream=?",
+                (digest, dependency.event_stream),
+            )
+            db.commit()
+        finally:
+            db.close()
+        db = sqlite3.connect(self.store.path)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(
+                DigestMismatchError, "The source approval event lineage is invalid\\."
+            ):
+                self.store.validate_freeze_dependencies(db, (dependency,))
+            db.rollback()
+        finally:
+            db.close()
+
+    def test_storage_survivor_recovery_recomputes_operation_digest_independently(self):
+        import sqlite3
+        import shutil
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        target = self._target("task_review")
+        key = "recover-operation-digest"
+        write = self._state_write("recover-operation", {"saved": True})
+        payload = {"saved": True}
+        receipt = self._receipt(target, "receipt-" + key)
+        self._commit(
+            receipt, target, idempotency_key=key, event_type="reviewed", payload=payload,
+            state_writes=(write,),
+        )
+        transition = next(item for item in self.store.authority_transitions()
+                          if item["idempotency_key"] == key)
+        path = Path(self._temporary.name) / "recovery-operation-digest-corrupt.sqlite"
+        shutil.copy2(self.store.path, path)
+        db = sqlite3.connect(path)
+        try:
+            db.execute("DROP TRIGGER IF EXISTS bundle_authority_transitions_no_update")
+            row = db.execute(
+                "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            stored = json.loads(row[0])
+            stored["operation_intent"]["operation_sha256"] = "0" * 64
+            db.execute(
+                "UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                (json.dumps(stored, sort_keys=True, separators=(",", ":")), key),
+            )
+            db.commit()
+        finally:
+            db.close()
+        recovered_store = BundleStore(path)
+        transition = next(item for item in recovered_store.authority_transitions()
+                          if item["idempotency_key"] == key)
+        with self.assertRaisesRegex(
+            DigestMismatchError, "The stored signed operation digest does not recompute\\."
+        ):
+            recovered_store.reconcile_authority_transition(
+                idempotency_key=key, stream=target.workflow_stream,
+                receipt_payload=transition["receipt"], target_payload=transition["target"],
+                event_type="reviewed", payload=payload, state_writes=(write.to_tuple(),),
+                operation_intent=transition["operation_intent"], absence_is_safe=False,
+            )
+
+
+def _bind_storage_survivor_supplement(module):
+    atomic_tests = (
+        "test_storage_survivor_authority_reader_rejects_blank_write_labels",
+        "test_storage_survivor_recovery_rejects_missing_or_bad_context_pointer",
+        "test_storage_survivor_completed_legacy_retry_skips_absent_intent_safely",
+        "test_storage_survivor_completed_retry_recomputes_corrupt_signed_intent",
+        "test_storage_survivor_freeze_dependencies_reject_duplicate_public_input",
+        "test_storage_survivor_freeze_dependency_requires_both_transition_and_grant",
+        "test_storage_survivor_source_grant_receipt_fields_are_each_bound",
+        "test_storage_survivor_source_dependency_rejects_a_rehashed_stream_gap",
+        "test_storage_survivor_recovery_recomputes_operation_digest_independently",
+    )
+    for name in atomic_tests:
+        setattr(module.AtomicAuthorityTransitionTests, name, getattr(_StorageSurvivorSupplement, name))
+
+
+_bind_storage_survivor_supplement(__import__(__name__))
