@@ -6,7 +6,7 @@ from typing import Any, Mapping, Sequence
 
 from .errors import DigestMismatchError, ValidationError
 from .identity import (
-    SERIALIZATION_PROFILE, CanonicalRecord, ClassificationContext, GraphEdge, RecordRef,
+    SERIALIZATION_PROFILE, CanonicalRecord, ClassificationContext, GraphEdge, RecordRef, canonical_json,
     RawSourceIdentity, classification_target_sha256_for, context_identity_sha256,
     edge_sha256, freeze_json, graph_binding_sha256, json_value, sha256_bytes,
     target_snapshot_sha256,
@@ -219,7 +219,7 @@ class DirectApplicabilityResult:
     predicate: Any
     value: bool | None
     source_ref_ids: tuple[str, ...]
-    source_provenance: tuple[ApplicabilitySourceProvenance, ...]
+    source_provenance: tuple["DirectApplicabilitySourceProvenanceV2", ...]
     target_snapshot_sha256: str
 
     def __post_init__(self):
@@ -344,6 +344,12 @@ def _content_schema_is_text(value):
 
 def _content_schema_sequence_is_valid(value):
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _validated_sequence(value, message):
+    if not _content_schema_sequence_is_valid(value):
+        raise ValidationError(message)
+    return tuple(value)
 
 
 def _content_schema_header_is_valid(kind, required_fields):
@@ -900,6 +906,286 @@ class BundleValidation:
     def freeze_ready(self) -> bool:
         # P0 validates foundations. Only the later profile gate can certify readiness.
         return False
+
+
+DIRECT_APPLICABILITY_V2_VERSION = "direct-applicability-v2"
+PROFILE_LINKS_V1_VERSION = "spec-relay-links-v1"
+PROFILE_FOUNDATION_V1_VERSION = "profile-foundation-v1"
+PARENT_APPLICABILITY_V1_VERSION = "parent-applicability-v1"
+RESOLVED_OBLIGATION_MANIFEST_V2_VERSION = "resolved-obligation-manifest-v2"
+P0_PROJECTION_POLICY_V1_ID = "p0-native-obligation-projection-v1"
+_PROFILE_FOUNDATION_SEAL = object()
+
+
+@dataclass(frozen=True)
+class ProfileFindingV1:
+    stage: str
+    code: str
+    record_id: str | None = None
+
+    def __post_init__(self):
+        if not _is_nonblank_text(self.stage) or not _is_nonblank_text(self.code):
+            raise ValidationError("Profile findings need a stage and code.")
+        if self.record_id is not None and not _is_nonblank_text(self.record_id):
+            raise ValidationError("Profile finding record IDs must be non-empty or null.")
+
+
+@dataclass(frozen=True)
+class DirectApplicabilityResultV2:
+    record_ref: RecordRef
+    predicate: Any
+    value: bool | None
+    source_refs: tuple[RecordRef, ...]
+    source_provenance: tuple[ApplicabilitySourceProvenance, ...]
+    finding_codes: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        _validate_direct_applicability_v2_result(self)
+        object.__setattr__(self, "predicate", freeze_json(self.predicate))
+        provenance = tuple(sorted(self.source_provenance, key=lambda item: _record_ref_sort_key(item.record_ref)))
+        refs = tuple(item.record_ref for item in provenance)
+        if len(set(refs)) != len(refs):
+            raise ValidationError("Applicability source provenance cannot repeat a record.")
+        object.__setattr__(self, "source_refs", refs)
+        object.__setattr__(self, "source_provenance", provenance)
+        object.__setattr__(self, "finding_codes", tuple(sorted(set(self.finding_codes))))
+
+    def to_mapping(self):
+        return {
+            "record_ref": self.record_ref.to_mapping(), "predicate": json_value(self.predicate),
+            "value": self.value, "source_refs": [ref.to_mapping() for ref in self.source_refs],
+            "source_provenance": [item.to_mapping() for item in self.source_provenance],
+            "finding_codes": self.finding_codes,
+        }
+
+
+@dataclass(frozen=True)
+class DirectApplicabilitySourceProvenanceV2:
+    record_ref: RecordRef
+    raw_artifact_reference: "ArtifactReference | None"
+
+    def __post_init__(self):
+        if not isinstance(self.record_ref, RecordRef) or self.record_ref.kind != "source":
+            raise ValidationError("Applicability provenance must pin an exact source record.")
+        if self.raw_artifact_reference is not None and not isinstance(self.raw_artifact_reference, ArtifactReference):
+            raise ValidationError("Source provenance artifact references must use the immutable artifact type.")
+
+    def to_mapping(self):
+        return {
+            "record_ref": self.record_ref.to_mapping(),
+            "raw_artifact_reference": None if self.raw_artifact_reference is None else {
+                "digest": self.raw_artifact_reference.digest,
+                "media_type": self.raw_artifact_reference.media_type,
+                "byte_length": self.raw_artifact_reference.byte_length,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class DirectApplicabilityManifestV2:
+    schema_version: str
+    schema_sha256: str
+    target_snapshot_sha256: str
+    record_refs: tuple[RecordRef, ...]
+    results: Mapping[str, DirectApplicabilityResultV2]
+    blocking_record_ids: tuple[str, ...]
+    findings: tuple[ProfileFindingV1, ...]
+    digest: str
+
+    def __post_init__(self):
+        _validate_direct_applicability_v2_manifest(self)
+        object.__setattr__(self, "record_refs", tuple(self.record_refs))
+        object.__setattr__(self, "results", MappingProxyType(dict(sorted(self.results.items()))))
+        object.__setattr__(self, "blocking_record_ids", tuple(sorted(set(self.blocking_record_ids))))
+        object.__setattr__(self, "findings", tuple(sorted(self.findings, key=_profile_finding_key)))
+
+    @property
+    def readiness_blocked(self) -> bool:
+        return bool(self.blocking_record_ids or self.findings)
+
+
+@dataclass(frozen=True)
+class ProfileLinkFindingV1:
+    code: str
+    relation_schema_id: str
+    source_id: str | None = None
+    target_id: str | None = None
+
+    def __post_init__(self):
+        if not _is_nonblank_text(self.code) or not _is_nonblank_text(self.relation_schema_id):
+            raise ValidationError("Profile link findings need a code and relation.")
+        if any(value is not None and not _is_nonblank_text(value)
+               for value in (self.source_id, self.target_id)):
+            raise ValidationError("Profile link finding IDs must be non-empty or null.")
+
+
+@dataclass(frozen=True)
+class ProfileLinkValidationV1:
+    schema_version: str
+    registry_sha256: str
+    record_refs: tuple[RecordRef, ...]
+    edges: tuple[GraphEdge, ...]
+    findings: tuple[ProfileLinkFindingV1, ...]
+    strict_graph_sha256: str
+    digest: str
+
+    def __post_init__(self):
+        _validate_profile_link_validation(self)
+        object.__setattr__(self, "record_refs", tuple(self.record_refs))
+        object.__setattr__(self, "edges", tuple(self.edges))
+        object.__setattr__(self, "findings", tuple(sorted(self.findings, key=_profile_link_finding_key)))
+
+    @property
+    def valid(self) -> bool:
+        return not self.findings
+
+
+@dataclass(frozen=True)
+class ProfileFoundationValidationV1:
+    schema_version: str
+    generic_validation: BundleValidation
+    record_refs: tuple[RecordRef, ...]
+    target_inputs: Mapping[str, Any]
+    target_snapshot_sha256: str
+    record_set_sha256: str
+    legacy_graph_sha256: str
+    strict_graph_sha256: str
+    direct_applicability_v2: DirectApplicabilityManifestV2
+    content_completeness: ContentCompletenessResult
+    strict_links: ProfileLinkValidationV1
+    authority_snapshot_sha256: str | None
+    authority_policy_sha256: str | None
+    check_catalog_sha256: str | None
+    coverage_inputs_sha256: str
+    blockers: tuple[ProfileFindingV1, ...]
+    foundation_sha256: str
+    _seal: object = field(repr=False, compare=False)
+
+    def __init__(self, *args, **kwargs):
+        raise ValidationError("Profile foundations are created only by canonical validation.")
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.blockers)
+
+    @property
+    def freeze_ready(self) -> bool:
+        """P0 exposes evidence for the later profile gate but never grants readiness."""
+        return False
+
+
+@dataclass(frozen=True)
+class ParentApplicabilityEntryV1:
+    parent_ref: RecordRef | None
+    record_ref: RecordRef
+    value: bool | None
+
+    def __post_init__(self):
+        _validate_parent_applicability_entry(self)
+
+    def to_mapping(self):
+        return {
+            "parent_ref": None if self.parent_ref is None else self.parent_ref.to_mapping(),
+            "record_ref": self.record_ref.to_mapping(), "value": self.value,
+        }
+
+
+@dataclass(frozen=True)
+class ParentApplicabilityV1:
+    schema_version: str
+    rule_descriptor: Mapping[str, Any]
+    rule_sha256: str
+    foundation_sha256: str
+    direct_applicability_sha256: str
+    record_refs: tuple[RecordRef, ...]
+    target_snapshot_sha256: str
+    entries: tuple[ParentApplicabilityEntryV1, ...]
+    blockers: tuple[str, ...]
+    digest: str
+
+    def __post_init__(self):
+        _validate_parent_applicability_result(self)
+        object.__setattr__(self, "rule_descriptor", freeze_json(self.rule_descriptor))
+        object.__setattr__(self, "record_refs", tuple(self.record_refs))
+        object.__setattr__(self, "entries", tuple(sorted(
+            self.entries, key=lambda item: _record_ref_sort_key(item.record_ref),
+        )))
+        object.__setattr__(self, "blockers", tuple(sorted(set(self.blockers))))
+
+    @classmethod
+    def create(cls, *, rule_descriptor, rule_sha256, foundation, entries, blockers):
+        descriptor = freeze_json(rule_descriptor)
+        refs = tuple(foundation.record_refs)
+        entries = _validated_sequence(entries, "Parent applicability entries must be a sequence.")
+        if not all(isinstance(item, ParentApplicabilityEntryV1) for item in entries):
+            raise ValidationError("Parent applicability entries must use their typed contract.")
+        entries = tuple(sorted(entries, key=lambda item: _record_ref_sort_key(item.record_ref)))
+        blockers = _validated_sequence(blockers, "Parent applicability blockers must be a sequence.")
+        if not all(_is_nonblank_text(item) for item in blockers):
+            raise ValidationError("Parent applicability blockers must be non-empty codes.")
+        blockers = tuple(sorted(set(blockers)))
+        body = _parent_applicability_body(
+            descriptor, rule_sha256, foundation.foundation_sha256,
+            foundation.direct_applicability_v2.digest, refs,
+            foundation.target_snapshot_sha256, entries, blockers,
+        )
+        return cls(
+            PARENT_APPLICABILITY_V1_VERSION, descriptor, rule_sha256,
+            foundation.foundation_sha256, foundation.direct_applicability_v2.digest,
+            refs, foundation.target_snapshot_sha256, entries, blockers,
+            context_identity_sha256("parent_applicability", body),
+        )
+
+    @property
+    def values(self) -> Mapping[str, bool | None]:
+        return MappingProxyType({entry.record_ref.id: entry.value for entry in self.entries})
+
+
+@dataclass(frozen=True)
+class ResolvedObligationManifestV2:
+    schema_version: str
+    p0_policy_id: str
+    p0_policy_sha256: str
+    parent_rule_id: str
+    parent_rule_sha256: str
+    foundation_sha256: str
+    parent_applicability_sha256: str
+    record_set_sha256: str
+    strict_graph_sha256: str
+    target_snapshot_sha256: str
+    applicability_schema_sha256: str
+    applicability_result_sha256: str
+    content_schema_sha256: str
+    content_result_sha256: str
+    relation_registry_sha256: str
+    authority_snapshot_sha256: str | None
+    authority_policy_sha256: str | None
+    check_catalog_sha256: str | None
+    coverage_inputs_sha256: str
+    record_refs: tuple[RecordRef, ...]
+    required_ids: tuple[str, ...]
+    applicable_scenario_ids: tuple[str, ...]
+    owners: Mapping[str, str]
+    evidence_mappings: Mapping[str, tuple[str, ...]]
+    applicability: Mapping[str, bool | None]
+    blockers: tuple[str, ...]
+    manifest_sha256: str
+
+    def __post_init__(self):
+        _validate_resolved_obligation_manifest_v2(self)
+        object.__setattr__(self, "record_refs", tuple(self.record_refs))
+        object.__setattr__(self, "required_ids", tuple(sorted(set(self.required_ids))))
+        object.__setattr__(self, "applicable_scenario_ids", tuple(sorted(set(self.applicable_scenario_ids))))
+        object.__setattr__(self, "owners", MappingProxyType(dict(sorted(self.owners.items()))))
+        object.__setattr__(self, "evidence_mappings", MappingProxyType({
+            key: tuple(value) for key, value in sorted(self.evidence_mappings.items())
+        }))
+        object.__setattr__(self, "applicability", MappingProxyType(dict(sorted(self.applicability.items()))))
+        object.__setattr__(self, "blockers", tuple(sorted(set(self.blockers))))
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.blockers)
 
 
 def validate_bundle(
@@ -2700,3 +2986,744 @@ def _edge_identity(edge):
 def _empty_obligation_manifest(graph_digest):
     body = _manifest_body((), (), {}, {}, {}, "obligation-manifest-v1", graph_digest)
     return ObligationManifest((), (), {}, {}, {}, "obligation-manifest-v1", context_identity_sha256("obligation_manifest", body), graph_digest)
+
+
+# The strict profile seams are additive and leave all v1 identities unchanged.
+_PROFILE_PREDICATE_SCHEMA = {
+    "version": DIRECT_APPLICABILITY_V2_VERSION,
+    "forms": {"unconditional": [None, {}], "equals": "non-empty direct-key scalar map"},
+    "comparison": "canonical JCS scalar bytes", "unknown_policy": "block",
+}
+_PROFILE_RELATION_RULES = {
+    "spec-relay-link.implements.v1": ({"task", "component", "workflow"}, {"requirement", "acceptance_criterion"}),
+    "spec-relay-link.governed_by.v1": ({"decision", "component", "contract", "workflow", "requirement", "acceptance_criterion", "user_journey", "scenario", "task", "repository_anchor", "review"}, {"policy", "constraint"}),
+    "task.depends_on.v1": ({"task"}, {"task"}),
+    "spec-relay-link.uses_contract.v1": ({"component", "workflow", "task"}, {"contract"}),
+    "spec-relay-link.verified_by.v1": ({"requirement", "acceptance_criterion", "user_journey", "task"}, {"scenario"}),
+    "spec-relay-link.reads.v1": ({"component", "workflow", "task"}, {"source", "repository_anchor"}),
+    "spec-relay-link.writes.v1": ({"component", "workflow", "task"}, {"repository_anchor"}),
+    "spec-relay-link.owned_by.v1": ({"component", "workflow", "requirement", "acceptance_criterion", "scenario", "task", "repository_anchor", "review"}, {"task"}),
+}
+_P0_PROJECTION_POLICY = {
+    "policy_id": P0_PROJECTION_POLICY_V1_ID, "algorithm_version": "1",
+    "required_ids": "canonical graph obligations", "scenario_policy": "applicability true",
+    "unknown_policy": "block",
+}
+
+
+def _profile_finding_key(item):
+    return item.stage, item.code, item.record_id or ""
+
+
+def _profile_link_finding_key(item):
+    return item.code, item.relation_schema_id, item.source_id or "", item.target_id or ""
+
+
+def _profile_refs(records):
+    return tuple(sorted((item.reference() for item in records), key=_record_ref_sort_key))
+
+
+def _scalar_jcs(value):
+    if value is not None and type(value) not in {bool, int, float, str}:
+        raise ValidationError("Applicability values must be JSON scalars.")
+    return canonical_json(value)
+
+
+def _evaluate_applicability_v2(record, targets):
+    predicate = record.body.get("applicability")
+    if predicate is None or predicate == {}:
+        return True, ()
+    if not isinstance(predicate, Mapping):
+        return None, ("predicate_not_object",)
+    if set(predicate) != {"equals"}:
+        return None, ("predicate_operator_unsupported",)
+    expected = predicate.get("equals")
+    if not isinstance(expected, Mapping):
+        return None, ("predicate_equals_missing",)
+    if not expected:
+        return None, ("predicate_equals_empty",)
+    comparisons = []
+    for key, wanted in sorted(expected.items(), key=lambda pair: str(pair[0])):
+        if not _is_nonblank_text(key):
+            return None, ("predicate_key_malformed",)
+        try:
+            wanted_bytes = _scalar_jcs(wanted)
+        except (ValidationError, TypeError, ValueError):
+            return None, ("predicate_value_malformed",)
+        if key not in targets:
+            return None, ("target_input_missing",)
+        try:
+            actual_bytes = _scalar_jcs(targets[key])
+        except (ValidationError, TypeError, ValueError):
+            return None, ("target_input_malformed",)
+        comparisons.append(actual_bytes == wanted_bytes)
+    return all(comparisons), ()
+
+
+def _applicability_source_provenance_v2(record, by_id):
+    provenance = []
+    for item in record.body.get("source_refs", ()):
+        source_id = _reference_id(item)
+        source = by_id.get(source_id) if source_id else None
+        if source is None or source.kind != "source":
+            continue
+        artifact = None
+        raw = source.body.get("raw_artifact_ref")
+        try:
+            if isinstance(raw, Mapping):
+                artifact = ArtifactReference(**dict(raw))
+        except (TypeError, ValidationError):
+            pass
+        provenance.append(DirectApplicabilitySourceProvenanceV2(source.reference(), artifact))
+    return tuple(sorted(provenance, key=lambda item: _record_ref_sort_key(item.record_ref)))
+
+
+def _direct_applicability_v2_body(schema_sha, target_sha, refs, results, blockers, findings):
+    return {
+        "schema_version": DIRECT_APPLICABILITY_V2_VERSION, "schema_sha256": schema_sha,
+        "target_snapshot_sha256": target_sha,
+        "record_refs": [item.to_mapping() for item in refs],
+        "results": {key: item.to_mapping() for key, item in sorted(results.items())},
+        "blocking_record_ids": blockers,
+        "findings": [{"stage": item.stage, "code": item.code, "record_id": item.record_id} for item in findings],
+    }
+
+
+def _validate_direct_applicability_v2_result(value):
+    if not isinstance(value.record_ref, RecordRef) or (type(value.value) is not bool and value.value is not None):
+        raise ValidationError("Direct applicability V2 needs an exact record and tri-state result.")
+    source_refs = _validated_sequence(value.source_refs, "Applicability source references must be a sequence.")
+    provenance = _validated_sequence(value.source_provenance, "Applicability source provenance must be a sequence.")
+    finding_codes = _validated_sequence(value.finding_codes, "Applicability finding codes must be a sequence.")
+    if not all(isinstance(ref, RecordRef) for ref in source_refs):
+        raise ValidationError("Applicability source references must be exact record references.")
+    if not all(isinstance(item, DirectApplicabilitySourceProvenanceV2) for item in provenance):
+        raise ValidationError("Applicability source provenance must use typed references.")
+    if not all(_is_nonblank_text(code) for code in finding_codes):
+        raise ValidationError("Applicability V2 findings must use closed codes.")
+    if tuple(source_refs) != tuple(item.record_ref for item in provenance):
+        raise ValidationError("Applicability source provenance must match its exact source references.")
+    allowed_findings = {
+        "predicate_not_object", "predicate_operator_unsupported", "predicate_equals_missing",
+        "predicate_equals_empty", "predicate_key_malformed", "predicate_value_malformed",
+        "target_inputs_malformed", "target_input_missing", "target_input_malformed",
+    }
+    if set(value.finding_codes) - allowed_findings:
+        raise ValidationError("Applicability V2 finding code is unsupported.")
+
+
+def _validate_direct_applicability_v2_manifest(value):
+    if value.schema_version != DIRECT_APPLICABILITY_V2_VERSION:
+        raise ValidationError("Direct applicability V2 version is not supported.")
+    _require_digest_values((value.schema_sha256, value.target_snapshot_sha256, value.digest),
+                           "Direct applicability V2 needs exact full digests.")
+    refs = _validated_sequence(value.record_refs, "Direct applicability V2 references must be a sequence.")
+    if not isinstance(value.results, Mapping):
+        raise ValidationError("Direct applicability V2 results must be a mapping.")
+    results = dict(value.results)
+    if refs != tuple(sorted(refs, key=_record_ref_sort_key)) or len({item.id for item in refs}) != len(refs):
+        raise ValidationError("Direct applicability V2 references must be unique and ordered.")
+    if set(results) != {item.id for item in refs} or not all(isinstance(item, DirectApplicabilityResultV2) for item in results.values()):
+        raise ValidationError("Direct applicability V2 results must cover exact records.")
+    if any(results[item.id].record_ref != item for item in refs):
+        raise ValidationError("Direct applicability V2 results must bind exact records.")
+    raw_blockers = _validated_sequence(value.blocking_record_ids, "Direct applicability V2 blockers must be a sequence.")
+    raw_findings = _validated_sequence(value.findings, "Direct applicability V2 findings must be a sequence.")
+    if not all(_is_nonblank_text(item) for item in raw_blockers):
+        raise ValidationError("Direct applicability V2 blockers must be non-empty IDs.")
+    if not all(isinstance(item, ProfileFindingV1) for item in raw_findings):
+        raise ValidationError("Direct applicability V2 findings must use typed values.")
+    blockers = tuple(sorted(set(raw_blockers)))
+    findings = tuple(sorted(raw_findings, key=_profile_finding_key))
+    if set(blockers) != {key for key, item in results.items() if item.value is None}:
+        raise ValidationError("Direct applicability V2 blockers do not match unknown values.")
+    body = _direct_applicability_v2_body(value.schema_sha256, value.target_snapshot_sha256,
+                                         refs, results, blockers, findings)
+    if context_identity_sha256("direct_applicability_v2", body) != value.digest:
+        raise ValidationError("Direct applicability V2 digest does not match its content.")
+
+
+def _profile_relation_registry():
+    registry = dict(_PROFILE_RELATION_RULES)
+    for (kind, _field_name), (target_kind, relation_id) in _RELATIONS.items():
+        registry.setdefault(relation_id, ({kind}, {target_kind} if target_kind else set(_KINDS)))
+    registry["spec-relay-link.supersedes.v1"] = (set(_KINDS), set(_KINDS))
+    return registry
+
+
+def _declared_field_edge_keys(records):
+    declared = set()
+    for record in records:
+        for (kind, field_name), (_target_kind, relation_id) in _RELATIONS.items():
+            if record.kind == kind:
+                declared.update((relation_id, record.id, target_id)
+                                for target_id in _ids(record.body, field_name))
+    return declared
+
+
+def _profile_edge_finding(edge, by_id, registry, declared):
+    relation_id = edge.relation_schema_id
+    source, target = by_id.get(edge.source.id), by_id.get(edge.target.id)
+    code = None
+    if relation_id not in registry:
+        code = "unknown_relation"
+    elif source is None or target is None:
+        code = "missing_endpoint"
+    elif edge.source != source.reference() or edge.target != target.reference():
+        code = "stale_reference"
+    elif source.kind not in registry[relation_id][0] or target.kind not in registry[relation_id][1]:
+        code = "wrong_endpoint_kind"
+    elif dict(edge.properties):
+        code = "unsupported_properties"
+    elif relation_id == "spec-relay-link.supersedes.v1" and (
+        source.kind != target.kind or source.id == target.id
+        or target.body.get("lifecycle") != "superseded"
+    ):
+        code = "invalid_supersedes"
+    elif relation_id != "task.depends_on.v1" and relation_id in {
+        relation for _key, (_kind, relation) in _RELATIONS.items()
+    } and (relation_id, edge.source.id, edge.target.id) not in declared:
+        code = "undeclared_field_link"
+    if code is None:
+        return None
+    return ProfileLinkFindingV1(code, relation_id, edge.source.id, edge.target.id)
+
+
+def _body_link_edges(records):
+    edges, findings = [], []
+    for record in records:
+        raw_links = record.body.get("links", ())
+        if not _content_shape_links(raw_links):
+            findings.append(ProfileLinkFindingV1("malformed_body_links", "body.links", record.id))
+            continue
+        seen = {}
+        for item in raw_links:
+            try:
+                edge = GraphEdge(
+                    item["relation_schema_id"], record.reference(),
+                    RecordRef.from_value(item["target"]), item["properties"],
+                )
+            except (TypeError, ValidationError):
+                findings.append(ProfileLinkFindingV1("malformed_body_link", "body.links", record.id))
+                continue
+            key = (edge.relation_schema_id, edge.source, edge.target)
+            previous = seen.get(key)
+            if previous is not None:
+                code = ("duplicate_within_form" if dict(previous.properties) == dict(edge.properties)
+                        else "conflicting_within_form")
+                findings.append(ProfileLinkFindingV1(code, edge.relation_schema_id, record.id, edge.target.id))
+            else:
+                seen[key] = edge
+            edges.append(edge)
+    return tuple(edges), findings
+
+
+def _strict_link_validation(records, legacy_edges, semantic_edges):
+    by_id = {record.id: record for record in records}
+    refs = _profile_refs(records)
+    registry = _profile_relation_registry()
+    registry_payload = {
+        key: [sorted(value[0]), sorted(value[1])]
+        for key, value in sorted(registry.items())
+    }
+    registry_sha = context_identity_sha256("profile_link_validation", {
+        "schema_version": PROFILE_LINKS_V1_VERSION, "registry": registry_payload,
+    })
+    body_edges, findings = _body_link_edges(records)
+    forms = (tuple(legacy_edges), tuple(semantic_edges), body_edges)
+    declared = _declared_field_edge_keys(records)
+    all_edges = []
+    for form in forms:
+        seen = {}
+        for edge in form:
+            identity = (edge.relation_schema_id, edge.source, edge.target)
+            previous = seen.get(identity)
+            if previous is not None:
+                code = ("duplicate_within_form" if dict(previous.properties) == dict(edge.properties)
+                        else "conflicting_within_form")
+                findings.append(ProfileLinkFindingV1(
+                    code, edge.relation_schema_id, edge.source.id, edge.target.id,
+                ))
+            else:
+                seen[identity] = edge
+            all_edges.append(edge)
+            issue = _profile_edge_finding(edge, by_id, registry, declared)
+            if issue is not None:
+                findings.append(issue)
+    logical_edges, unique_edges = {}, {}
+    for edge in all_edges:
+        logical = (edge.relation_schema_id, edge.source, edge.target)
+        previous = logical_edges.get(logical)
+        if previous is not None and dict(previous.properties) != dict(edge.properties):
+            findings.append(ProfileLinkFindingV1(
+                "cross_form_conflict", edge.relation_schema_id, edge.source.id, edge.target.id,
+            ))
+        else:
+            logical_edges[logical] = edge
+            unique_edges[_edge_identity(edge)] = edge
+    edges = tuple(sorted(unique_edges.values(), key=lambda edge: (
+        edge.relation_schema_id, _record_ref_sort_key(edge.source),
+        _record_ref_sort_key(edge.target), edge.edge_sha256,
+    )))
+    findings.extend(_task_dependency_cycles(edges))
+    graph_sha = context_identity_sha256("profile_link_validation", {
+        "graph_version": PROFILE_LINKS_V1_VERSION,
+        "record_refs": [item.to_mapping() for item in refs],
+        "edges": [edge.edge_sha256 for edge in edges],
+    })
+    ordered = tuple(sorted(set(findings), key=_profile_link_finding_key))
+    body = {
+        "schema_version": PROFILE_LINKS_V1_VERSION, "registry_sha256": registry_sha,
+        "record_refs": [item.to_mapping() for item in refs],
+        "edges": [edge.edge_sha256 for edge in edges],
+        "findings": [vars(item) for item in ordered],
+        "strict_graph_sha256": graph_sha,
+    }
+    return ProfileLinkValidationV1(
+        PROFILE_LINKS_V1_VERSION, registry_sha, refs, edges, ordered, graph_sha,
+        context_identity_sha256("profile_link_validation", body),
+    )
+
+
+def _task_dependency_cycles(edges):
+    adjacency = {}
+    for edge in edges:
+        if edge.relation_schema_id == "task.depends_on.v1":
+            adjacency.setdefault(edge.source.id, set()).add(edge.target.id)
+    visiting, visited, found = set(), set(), False
+
+    def visit(node):
+        nonlocal found
+        if node in visiting:
+            found = True
+            return
+        if node in visited:
+            return
+        visiting.add(node)
+        for child in sorted(adjacency.get(node, ())):
+            visit(child)
+        visiting.remove(node)
+        visited.add(node)
+
+    for node in sorted(adjacency):
+        visit(node)
+    return [ProfileLinkFindingV1("task_cycle", "task.depends_on.v1")] if found else []
+
+
+def _validate_profile_link_validation(value):
+    if value.schema_version != PROFILE_LINKS_V1_VERSION:
+        raise ValidationError("Profile link schema version is unsupported.")
+    _require_digest_values(
+        (value.registry_sha256, value.strict_graph_sha256, value.digest),
+        "Profile link validation requires exact digests.",
+    )
+    refs = _validated_sequence(value.record_refs, "Profile link records must be a sequence.")
+    edges = _validated_sequence(value.edges, "Profile links must be a sequence.")
+    findings = _validated_sequence(value.findings, "Profile link findings must be a sequence.")
+    if not all(isinstance(item, RecordRef) for item in refs):
+        raise ValidationError("Profile link records must use exact references.")
+    if not all(isinstance(item, GraphEdge) for item in edges):
+        raise ValidationError("Profile links must use typed edges.")
+    if not all(isinstance(item, ProfileLinkFindingV1) for item in findings):
+        raise ValidationError("Profile link findings must use typed values.")
+    _validate_profile_link_order(value)
+    body = {
+        "schema_version": value.schema_version, "registry_sha256": value.registry_sha256,
+        "record_refs": [item.to_mapping() for item in refs],
+        "edges": [item.edge_sha256 for item in edges],
+        "findings": [vars(item) for item in sorted(findings, key=_profile_link_finding_key)],
+        "strict_graph_sha256": value.strict_graph_sha256,
+    }
+    if context_identity_sha256("profile_link_validation", body) != value.digest:
+        raise ValidationError("Profile link validation digest does not match its content.")
+
+
+def _validate_profile_link_order(value):
+    refs = tuple(value.record_refs)
+    if refs != tuple(sorted(refs, key=_record_ref_sort_key)) or len({item.id for item in refs}) != len(refs):
+        raise ValidationError("Profile link records must be unique and canonically ordered.")
+    edges = tuple(value.edges)
+    if edges != tuple(sorted(edges, key=_profile_graph_edge_sort_key)):
+        raise ValidationError("Profile links must be canonically ordered.")
+    if len({item.edge_sha256 for item in edges}) != len(edges):
+        raise ValidationError("Profile links cannot repeat an edge identity.")
+    findings = tuple(value.findings)
+    if findings != tuple(sorted(set(findings), key=_profile_link_finding_key)):
+        raise ValidationError("Profile link findings must be unique and canonically ordered.")
+
+
+def _profile_graph_edge_sort_key(edge):
+    return (
+        edge.relation_schema_id, _record_ref_sort_key(edge.source),
+        _record_ref_sort_key(edge.target), edge.edge_sha256,
+    )
+
+
+def _profile_coverage_inputs_sha256(catalog, planned, observed, declared):
+    planned_values = []
+    if isinstance(planned, Sequence) and not isinstance(planned, (str, bytes)):
+        for item in planned:
+            if isinstance(item, PlannedCoverage):
+                planned_values.append({
+                    "criterion_id": item.criterion_id,
+                    "checks": [{"id": ref.id, "revision": ref.revision,
+                                "content_sha256": ref.content_sha256} for ref in item.checks],
+                })
+            else:
+                planned_values.append({"invalid_value_type": type(item).__name__})
+    observed_values = []
+    if isinstance(observed, Sequence) and not isinstance(observed, (str, bytes)):
+        for item in observed:
+            observed_values.append(vars(item) if isinstance(item, ObservedCheck)
+                                   else {"invalid_value_type": type(item).__name__})
+    return context_identity_sha256("profile_foundation", {
+        "coverage_inputs_version": "claimed-observations-v1",
+        "check_catalog_sha256": catalog.content_sha256 if isinstance(catalog, CheckCatalog) else None,
+        "planned": planned_values, "observed_claims": observed_values,
+        "declared": {} if declared is None else declared,
+    })
+
+
+def _profile_foundation_blockers(generic, applicability, content, links):
+    findings = [ProfileFindingV1("generic", item.code, item.record_id) for item in generic.findings]
+    findings.extend(applicability.findings)
+    findings.extend(ProfileFindingV1("content", f"{item.code}:{item.field}", item.record_id)
+                    for item in content.findings)
+    if content.unspecified_record_ids:
+        findings.extend(ProfileFindingV1("content", "unspecified_kind", item)
+                        for item in content.unspecified_record_ids)
+    findings.extend(ProfileFindingV1("links", item.code, item.source_id) for item in links.findings)
+    return tuple(sorted(set(findings), key=_profile_finding_key))
+
+
+def _profile_foundation_identity(value):
+    return {
+        "schema_version": value.schema_version,
+        "record_refs": [item.to_mapping() for item in value.record_refs],
+        "target_inputs": json_value(value.target_inputs),
+        "target_snapshot_sha256": value.target_snapshot_sha256,
+        "record_set_sha256": value.record_set_sha256,
+        "legacy_graph_sha256": value.legacy_graph_sha256,
+        "strict_graph_sha256": value.strict_graph_sha256,
+        "generic_manifest_v1_sha256": value.generic_validation.obligations.digest,
+        "direct_applicability_v1_sha256": value.generic_validation.direct_applicability.digest,
+        "direct_applicability_v2_sha256": value.direct_applicability_v2.digest,
+        "content_registry_sha256": value.content_completeness.registry_sha256,
+        "content_completeness_sha256": value.content_completeness.digest,
+        "strict_link_validation_sha256": value.strict_links.digest,
+        "authority_snapshot_sha256": value.authority_snapshot_sha256,
+        "authority_policy_sha256": value.authority_policy_sha256,
+        "check_catalog_sha256": value.check_catalog_sha256,
+        "coverage_inputs_sha256": value.coverage_inputs_sha256,
+        "blockers": [{"stage": item.stage, "code": item.code, "record_id": item.record_id}
+                     for item in value.blockers],
+    }
+
+
+def _validate_profile_foundation(value):
+    if not isinstance(value, ProfileFoundationValidationV1) or value._seal is not _PROFILE_FOUNDATION_SEAL:
+        raise ValidationError("A profile foundation must come from canonical validation.")
+    if value.schema_version != PROFILE_FOUNDATION_V1_VERSION:
+        raise ValidationError("Profile foundation version is unsupported.")
+    _validate_direct_applicability_v2_manifest(value.direct_applicability_v2)
+    _validate_profile_link_validation(value.strict_links)
+    if not isinstance(value.generic_validation, BundleValidation) or value.generic_validation.mode != "canonical":
+        raise ValidationError("Profile foundation must retain canonical generic validation.")
+    if context_identity_sha256("profile_foundation", _profile_foundation_identity(value)) != value.foundation_sha256:
+        raise ValidationError("Profile foundation identity does not match its inputs.")
+
+
+def validate_profile_foundation_v1(
+    records, legacy_edges, *, semantic_edges=(), target_inputs=None, mode="canonical",
+    authority_index=None, prior_manifest_sha256=None, classification_contexts=None,
+    check_catalog=None, planned_coverage=(), observed_evidence=(), declared_coverage=None,
+    artifact_store=None,
+):
+    if mode != "canonical":
+        raise ValidationError("Profile foundations require canonical records only.")
+    _require_canonical_records(records)
+    _require_canonical_edges(legacy_edges)
+    _require_canonical_edges(semantic_edges)
+    records, legacy_edges, semantic_edges = tuple(records), tuple(legacy_edges), tuple(semantic_edges)
+    targets = _target_snapshot(target_inputs)
+    generic = validate_graph_bundle(
+        records, legacy_edges, mode="canonical", target_inputs=targets,
+        check_catalog=check_catalog, planned_coverage=planned_coverage,
+        observed_evidence=observed_evidence, authority_index=authority_index,
+        prior_manifest_sha256=prior_manifest_sha256,
+        classification_contexts=classification_contexts, artifact_store=artifact_store,
+    )
+    refs = _profile_refs(records)
+    target_sha = target_snapshot_sha256(targets)
+    record_set_sha = context_identity_sha256("record_set", {
+        "record_refs": [item.to_mapping() for item in refs],
+    })
+    by_id = {item.id: item for item in records}
+    schema_sha = context_identity_sha256("direct_applicability_v2", {
+        "schema": _PROFILE_PREDICATE_SCHEMA,
+    })
+    results, blockers, findings = {}, [], []
+    for record in sorted(records, key=lambda item: item.id):
+        result_value, codes = _evaluate_applicability_v2(record, targets)
+        provenance = _applicability_source_provenance_v2(record, by_id)
+        result = DirectApplicabilityResultV2(
+            record.reference(), record.body.get("applicability"), result_value,
+            tuple(item.record_ref for item in provenance), provenance, codes,
+        )
+        results[record.id] = result
+        if result_value is None:
+            blockers.append(record.id)
+            findings.extend(ProfileFindingV1("applicability", code, record.id) for code in codes)
+    blockers, findings = tuple(sorted(blockers)), tuple(sorted(findings, key=_profile_finding_key))
+    app_body = _direct_applicability_v2_body(schema_sha, target_sha, refs, results, blockers, findings)
+    applicability = DirectApplicabilityManifestV2(
+        DIRECT_APPLICABILITY_V2_VERSION, schema_sha, target_sha, refs, results,
+        blockers, findings, context_identity_sha256("direct_applicability_v2", app_body),
+    )
+    content_records = {item.id: _canonical_record_mapping(item) for item in records}
+    content_digests = {item.id: item.content_sha256 for item in records}
+    completeness = _content_completeness_result(content_records, content_digests)
+    links = _strict_link_validation(records, legacy_edges, semantic_edges)
+    all_blockers = _profile_foundation_blockers(generic, applicability, completeness, links)
+    foundation = object.__new__(ProfileFoundationValidationV1)
+    values = {
+        "schema_version": PROFILE_FOUNDATION_V1_VERSION,
+        "generic_validation": generic, "record_refs": refs,
+        "target_inputs": freeze_json(targets), "target_snapshot_sha256": target_sha,
+        "record_set_sha256": record_set_sha,
+        "legacy_graph_sha256": generic.obligations.graph_binding_sha256 or graph_binding_sha256(records, legacy_edges),
+        "strict_graph_sha256": links.strict_graph_sha256,
+        "direct_applicability_v2": applicability, "content_completeness": completeness,
+        "strict_links": links,
+        "authority_snapshot_sha256": authority_index.snapshot_sha256 if _is_sealed_authority_index(authority_index) else None,
+        "authority_policy_sha256": authority_index.policy_sha256 if _is_sealed_authority_index(authority_index) else None,
+        "check_catalog_sha256": check_catalog.content_sha256 if isinstance(check_catalog, CheckCatalog) else None,
+        "coverage_inputs_sha256": _profile_coverage_inputs_sha256(
+            check_catalog, planned_coverage, observed_evidence, declared_coverage,
+        ),
+        "blockers": all_blockers,
+    }
+    for name, value in values.items():
+        object.__setattr__(foundation, name, value)
+    object.__setattr__(foundation, "_seal", _PROFILE_FOUNDATION_SEAL)
+    object.__setattr__(foundation, "foundation_sha256", context_identity_sha256(
+        "profile_foundation", _profile_foundation_identity(foundation),
+    ))
+    _validate_profile_foundation(foundation)
+    return foundation
+
+
+def _validate_parent_applicability_entry(value):
+    if value.parent_ref is not None and not isinstance(value.parent_ref, RecordRef):
+        raise ValidationError("Parent applicability needs an exact parent reference or null.")
+    if not isinstance(value.record_ref, RecordRef) or (type(value.value) is not bool and value.value is not None):
+        raise ValidationError("Parent applicability entries need exact records and tri-state values.")
+
+
+def _parent_applicability_body(descriptor, rule_sha, foundation_sha, direct_sha, refs,
+                               target_sha, entries, blockers):
+    return {
+        "schema_version": PARENT_APPLICABILITY_V1_VERSION,
+        "rule_descriptor": json_value(descriptor), "rule_sha256": rule_sha,
+        "foundation_sha256": foundation_sha, "direct_applicability_sha256": direct_sha,
+        "record_refs": [item.to_mapping() for item in refs],
+        "target_snapshot_sha256": target_sha,
+        "entries": [item.to_mapping() for item in entries],
+        "blockers": tuple(sorted(set(blockers))),
+    }
+
+
+def _validate_parent_applicability_result(value):
+    if value.schema_version != PARENT_APPLICABILITY_V1_VERSION:
+        raise ValidationError("Parent applicability version is unsupported.")
+    _require_digest_values((
+        value.rule_sha256, value.foundation_sha256, value.direct_applicability_sha256,
+        value.target_snapshot_sha256, value.digest,
+    ), "Parent applicability needs exact identity digests.")
+    descriptor = value.rule_descriptor
+    required = {"rule_id", "algorithm_version", "selected_behavior", "unknown_policy"}
+    if not isinstance(descriptor, Mapping) or set(descriptor) != required:
+        raise ValidationError("Parent applicability rule descriptor has an unsupported shape.")
+    if not all(_is_nonblank_text(descriptor[key]) for key in required) or descriptor["unknown_policy"] != "block":
+        raise ValidationError("Parent applicability rule descriptor is not supported.")
+    if context_identity_sha256("parent_applicability_rule", descriptor) != value.rule_sha256:
+        raise ValidationError("Parent applicability rule SHA does not match its descriptor.")
+    refs = _validated_sequence(value.record_refs, "Parent applicability records must be a sequence.")
+    entries = _validated_sequence(value.entries, "Parent applicability entries must be a sequence.")
+    blockers = _validated_sequence(value.blockers, "Parent applicability blockers must be a sequence.")
+    if not all(isinstance(item, RecordRef) for item in refs):
+        raise ValidationError("Parent applicability records must use exact references.")
+    if not all(isinstance(item, ParentApplicabilityEntryV1) for item in entries):
+        raise ValidationError("Parent applicability entries must use their typed contract.")
+    if len({item.id for item in refs}) != len(refs) or {item.record_ref for item in entries} != set(refs):
+        raise ValidationError("Parent applicability must cover exact foundation records.")
+    if refs != tuple(sorted(refs, key=_record_ref_sort_key)) or entries != tuple(sorted(
+        entries, key=lambda item: _record_ref_sort_key(item.record_ref),
+    )):
+        raise ValidationError("Parent applicability records and entries must be canonically ordered.")
+    if len(entries) != len(refs) or any(
+        item.parent_ref is not None and item.parent_ref not in set(refs) for item in entries
+    ):
+        raise ValidationError("Parent applicability entries must be unique and use exact in-foundation parents.")
+    if not all(_is_nonblank_text(item) for item in blockers):
+        raise ValidationError("Parent applicability blockers must be non-empty codes.")
+    if blockers != tuple(sorted(set(blockers))):
+        raise ValidationError("Parent applicability blockers must be unique and canonically ordered.")
+    body = _parent_applicability_body(
+        value.rule_descriptor, value.rule_sha256, value.foundation_sha256,
+        value.direct_applicability_sha256, value.record_refs,
+        value.target_snapshot_sha256, value.entries, value.blockers,
+    )
+    if context_identity_sha256("parent_applicability", body) != value.digest:
+        raise ValidationError("Parent applicability digest does not match its content.")
+
+
+def _validate_resolved_obligation_manifest_v2(value):
+    if value.schema_version != RESOLVED_OBLIGATION_MANIFEST_V2_VERSION:
+        raise ValidationError("Resolved obligation manifest version is unsupported.")
+    _require_digest_values((
+        value.p0_policy_sha256, value.parent_rule_sha256, value.foundation_sha256,
+        value.parent_applicability_sha256, value.record_set_sha256, value.strict_graph_sha256,
+        value.target_snapshot_sha256, value.applicability_schema_sha256,
+        value.applicability_result_sha256, value.content_schema_sha256,
+        value.content_result_sha256, value.relation_registry_sha256,
+        value.coverage_inputs_sha256, value.manifest_sha256,
+    ), "Resolved obligation manifest needs complete input digests.")
+    for digest in (value.authority_snapshot_sha256, value.authority_policy_sha256, value.check_catalog_sha256):
+        if digest is not None and not _is_digest_text(digest):
+            raise ValidationError("Optional manifest inputs must be null or full digests.")
+    if not _is_nonblank_text(value.p0_policy_id) or not _is_nonblank_text(value.parent_rule_id):
+        raise ValidationError("Resolved obligation manifest needs both policy identities.")
+    if value.p0_policy_id != P0_PROJECTION_POLICY_V1_ID or value.p0_policy_sha256 != context_identity_sha256(
+        "obligation_derivation_policy", _P0_PROJECTION_POLICY,
+    ):
+        raise ValidationError("Resolved obligation manifest needs the declared P0 projection policy.")
+    _validate_resolved_manifest_projections(value)
+    body = _resolved_obligation_manifest_v2_body(value)
+    if context_identity_sha256("resolved_obligation_manifest_v2", body) != value.manifest_sha256:
+        raise ValidationError("Resolved obligation manifest digest does not match its inputs.")
+
+
+def _validate_resolved_manifest_projections(value):
+    refs = tuple(value.record_refs)
+    if not all(isinstance(item, RecordRef) for item in refs):
+        raise ValidationError("Resolved obligation records must use exact references.")
+    if refs != tuple(sorted(refs, key=_record_ref_sort_key)) or len({item.id for item in refs}) != len(refs):
+        raise ValidationError("Resolved obligation records must be unique and canonically ordered.")
+    record_ids = {item.id for item in refs}
+    scenarios = {item.id for item in refs if item.kind == "scenario"}
+    required_ids = _validated_sequence(value.required_ids, "Resolved required IDs must be a sequence.")
+    scenario_ids = _validated_sequence(value.applicable_scenario_ids, "Resolved scenario IDs must be a sequence.")
+    blockers = _validated_sequence(value.blockers, "Resolved blockers must be a sequence.")
+    for values, allowed, label in (
+        (required_ids, record_ids, "required"),
+        (scenario_ids, scenarios, "scenario"),
+    ):
+        if not all(_is_nonblank_text(item) for item in values):
+            raise ValidationError(f"Resolved {label} IDs must be non-empty text.")
+        if tuple(values) != tuple(sorted(set(values))) or not set(values) <= allowed:
+            raise ValidationError(f"Resolved {label} IDs must be unique, ordered, and present in the records.")
+    if not isinstance(value.owners, Mapping) or any(
+        key not in record_ids or not _is_nonblank_text(owner)
+        for key, owner in value.owners.items()
+    ):
+        raise ValidationError("Resolved owners must bind known records to non-empty text.")
+    if not isinstance(value.evidence_mappings, Mapping) or any(
+        key not in record_ids or not isinstance(checks, tuple)
+        or not all(_is_nonblank_text(check) for check in checks)
+        for key, checks in value.evidence_mappings.items()
+    ):
+        raise ValidationError("Resolved evidence mappings must use known records and typed check IDs.")
+    if not isinstance(value.applicability, Mapping) or set(value.applicability) != record_ids:
+        raise ValidationError("Resolved applicability must cover the exact records.")
+    if any(type(item) is not bool and item is not None for item in value.applicability.values()):
+        raise ValidationError("Resolved applicability values must be true, false, or unknown.")
+    if not all(_is_nonblank_text(item) for item in blockers):
+        raise ValidationError("Resolved blockers must be non-empty text.")
+    if blockers != tuple(sorted(set(blockers))):
+        raise ValidationError("Resolved blockers must be unique and canonically ordered.")
+
+
+def _resolved_obligation_manifest_v2_body(value):
+    return {
+        "schema_version": value.schema_version,
+        "p0_policy_id": value.p0_policy_id, "p0_policy_sha256": value.p0_policy_sha256,
+        "parent_rule_id": value.parent_rule_id, "parent_rule_sha256": value.parent_rule_sha256,
+        "foundation_sha256": value.foundation_sha256,
+        "parent_applicability_sha256": value.parent_applicability_sha256,
+        "record_set_sha256": value.record_set_sha256,
+        "strict_graph_sha256": value.strict_graph_sha256,
+        "target_snapshot_sha256": value.target_snapshot_sha256,
+        "applicability_schema_sha256": value.applicability_schema_sha256,
+        "applicability_result_sha256": value.applicability_result_sha256,
+        "content_schema_sha256": value.content_schema_sha256,
+        "content_result_sha256": value.content_result_sha256,
+        "relation_registry_sha256": value.relation_registry_sha256,
+        "authority_snapshot_sha256": value.authority_snapshot_sha256,
+        "authority_policy_sha256": value.authority_policy_sha256,
+        "check_catalog_sha256": value.check_catalog_sha256,
+        "coverage_inputs_sha256": value.coverage_inputs_sha256,
+        "record_refs": [item.to_mapping() for item in value.record_refs],
+        "required_ids": value.required_ids,
+        "applicable_scenario_ids": value.applicable_scenario_ids,
+        "owners": dict(value.owners), "evidence_mappings": dict(value.evidence_mappings),
+        "applicability": dict(value.applicability), "blockers": value.blockers,
+    }
+
+
+def resolve_obligation_manifest_v2(foundation, inherited_applicability):
+    _validate_profile_foundation(foundation)
+    _validate_parent_applicability_result(inherited_applicability)
+    if (
+        inherited_applicability.foundation_sha256 != foundation.foundation_sha256
+        or inherited_applicability.direct_applicability_sha256 != foundation.direct_applicability_v2.digest
+        or inherited_applicability.record_refs != foundation.record_refs
+        or inherited_applicability.target_snapshot_sha256 != foundation.target_snapshot_sha256
+    ):
+        raise ValidationError("Parent applicability does not bind the exact foundation inputs.")
+    direct = foundation.direct_applicability_v2.results
+    values = inherited_applicability.values
+    for entry in inherited_applicability.entries:
+        if entry.parent_ref is None and entry.value != direct[entry.record_ref.id].value:
+            raise ValidationError("Parent applicability result does not match the exact direct result.")
+    blockers = list(inherited_applicability.blockers)
+    blockers.extend(item.code for item in foundation.blockers)
+    policy_sha = context_identity_sha256("obligation_derivation_policy", _P0_PROJECTION_POLICY)
+    generic = foundation.generic_validation.obligations
+    scenarios = tuple(sorted(
+        record_id for record_id, value in values.items()
+        if value is True and direct[record_id].record_ref.kind == "scenario"
+    ))
+    fields = {
+        "schema_version": RESOLVED_OBLIGATION_MANIFEST_V2_VERSION,
+        "p0_policy_id": P0_PROJECTION_POLICY_V1_ID, "p0_policy_sha256": policy_sha,
+        "parent_rule_id": inherited_applicability.rule_descriptor["rule_id"],
+        "parent_rule_sha256": inherited_applicability.rule_sha256,
+        "foundation_sha256": foundation.foundation_sha256,
+        "parent_applicability_sha256": inherited_applicability.digest,
+        "record_set_sha256": foundation.record_set_sha256,
+        "strict_graph_sha256": foundation.strict_graph_sha256,
+        "target_snapshot_sha256": foundation.target_snapshot_sha256,
+        "applicability_schema_sha256": foundation.direct_applicability_v2.schema_sha256,
+        "applicability_result_sha256": foundation.direct_applicability_v2.digest,
+        "content_schema_sha256": foundation.content_completeness.registry_sha256,
+        "content_result_sha256": foundation.content_completeness.digest,
+        "relation_registry_sha256": foundation.strict_links.registry_sha256,
+        "authority_snapshot_sha256": foundation.authority_snapshot_sha256,
+        "authority_policy_sha256": foundation.authority_policy_sha256,
+        "check_catalog_sha256": foundation.check_catalog_sha256,
+        "coverage_inputs_sha256": foundation.coverage_inputs_sha256,
+        "record_refs": foundation.record_refs,
+        "required_ids": generic.required_ids, "applicable_scenario_ids": scenarios,
+        "owners": generic.owners, "evidence_mappings": generic.evidence_mappings,
+        "applicability": values, "blockers": tuple(sorted(set(blockers))),
+    }
+    result = object.__new__(ResolvedObligationManifestV2)
+    for name, value in fields.items():
+        object.__setattr__(result, name, value)
+    object.__setattr__(result, "manifest_sha256", context_identity_sha256(
+        "resolved_obligation_manifest_v2", _resolved_obligation_manifest_v2_body(result),
+    ))
+    return ResolvedObligationManifestV2(**{
+        **fields, "manifest_sha256": result.manifest_sha256,
+    })

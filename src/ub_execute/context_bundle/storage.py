@@ -93,6 +93,61 @@ class VerifiedEventPage:
     start_cursor: EventCursor | None = None
 
 
+@dataclass(frozen=True)
+class ProfileArtifactBudgetV1:
+    """A declared profile budget. It does not grant access to artifact bytes."""
+
+    budget_id: str
+    policy_sha256: str
+    byte_ceiling: int
+    profile_scope: str
+
+    def __post_init__(self):
+        if not _nonempty_profile_text(self.budget_id) or not _is_sha256_text(self.policy_sha256):
+            raise ValidationError("Profile artifact budgets need an ID and full policy SHA.")
+        if type(self.byte_ceiling) is not int or self.byte_ceiling < 0:
+            raise ValidationError("Profile artifact budgets need a non-negative byte ceiling.")
+        if not _nonempty_profile_text(self.profile_scope):
+            raise ValidationError("Profile artifact budgets need an exact profile scope.")
+
+
+@dataclass(frozen=True)
+class ProfileArtifactAccessRequestV1:
+    """Exact operation and artifact request sent to the composed host provider."""
+
+    action: str
+    artifact_reference: Any
+    budget_id: str
+    policy_sha256: str
+    byte_ceiling: int
+    profile_scope: str
+    scope: str
+    operation_id: str
+
+    def __post_init__(self):
+        from .contracts import ArtifactReference
+
+        if self.action not in {"read", "write"}:
+            raise ValidationError("Profile artifact access needs a read or write action.")
+        if not isinstance(self.artifact_reference, ArtifactReference):
+            raise ValidationError("Profile artifact access needs an immutable artifact reference.")
+        ProfileArtifactBudgetV1(
+            self.budget_id, self.policy_sha256, self.byte_ceiling, self.profile_scope,
+        )
+        if self.scope != "profile_artifact" or not _nonempty_profile_text(self.operation_id):
+            raise ValidationError("Profile artifact access needs its fixed scope and operation ID.")
+
+
+@dataclass(frozen=True)
+class ProfileArtifactAdmissionV1:
+    """Provider response held for the complete bounded artifact operation."""
+
+    request: ProfileArtifactAccessRequestV1
+    lease_id: str
+    expires_at: float
+    lease_guarantee: str
+
+
 MAX_EVENT_PAGE_ROWS = 32
 MAX_EVENT_PAGE_BYTES = 4 * 1024 * 1024
 
@@ -266,6 +321,67 @@ class BundleStore:
         _verify_artifact_row((content,), reference.digest)
         return content
 
+    def _prepare_profile_artifact_write(self, content, media_type, budget):
+        from .contracts import ArtifactReference
+
+        _validate_profile_artifact_budget(budget)
+        _require_media_type(media_type)
+        if type(content) is not bytes:
+            raise ValidationError("Profile artifact writes need immutable bytes.")
+        if len(content) > budget.byte_ceiling:
+            raise ValidationError("Profile artifact exceeds its admitted byte ceiling.")
+        reference = ArtifactReference(sha256_bytes(content), media_type, len(content))
+        return content, reference
+
+    def _write_profile_artifact(self, content, reference, budget, commit_guard):
+        _validate_profile_artifact_reference(reference, budget)
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT OR IGNORE INTO bundle_artifacts(digest,media_type,content,created_at) VALUES(?,?,?,?)",
+                (reference.digest, reference.media_type, content, time.time()),
+            )
+            row = db.execute(
+                "SELECT media_type,length(content),content=? FROM bundle_artifacts WHERE digest=?",
+                (content, reference.digest),
+            ).fetchone()
+            if row is None or (row[0], row[1], row[2]) != (
+                reference.media_type, reference.byte_length, 1,
+            ):
+                raise DigestMismatchError("Stored artifact metadata does not match the profile write.")
+            commit_guard()
+            db.commit()
+            return reference
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _read_profile_artifact(self, reference, budget):
+        _validate_profile_artifact_reference(reference, budget)
+        if reference.byte_length > budget.byte_ceiling:
+            raise ValidationError("Profile artifact exceeds its admitted byte ceiling.")
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT media_type,length(content),"
+                "CASE WHEN length(content)<=? THEN substr(content,1,length(content)) ELSE NULL END "
+                "FROM bundle_artifacts WHERE digest=?",
+                (min(budget.byte_ceiling, db.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)), reference.digest),
+            ).fetchone()
+        if row is None:
+            raise DigestMismatchError("The requested artifact is unavailable.")
+        media_type, stored_length, content = row
+        if stored_length > budget.byte_ceiling:
+            raise ValidationError("Stored profile artifact exceeds its admitted byte ceiling.")
+        if (media_type, stored_length) != (reference.media_type, reference.byte_length):
+            raise DigestMismatchError("Stored artifact metadata does not match its typed reference.")
+        if not isinstance(content, bytes) or len(content) != stored_length:
+            raise DigestMismatchError("The bounded profile read returned incomplete artifact bytes.")
+        _verify_artifact_row((content,), reference.digest)
+        return content
+
     def read_context_state(self, namespace: str, key: str) -> Any:
         with closing(self._connect()) as db:
             row = db.execute(
@@ -279,11 +395,13 @@ class BundleStore:
         return parse_json_strict(row[0])
 
     def read_head(self, stream: str) -> BundleHead | None:
-        history = self.events(stream)
-        if not history:
+        with closing(self._connect()) as db:
+            last_event = _last_verified_stream_event(db, stream)
+        if last_event is None:
             return None
-        last = history[-1]
-        return BundleHead(stream, last["revision"], last["event_sha256"], last["parent_sha256"])
+        return BundleHead(
+            stream, last_event["revision"], last_event["event_sha256"], last_event["parent_sha256"],
+        )
 
     def append_event(
         self, stream: str, expected_revision: int, event_type: str, payload: Any,
@@ -959,6 +1077,34 @@ def _load_event_page_rows(db, cursor, limit):
         "FROM bundle_events WHERE stream=? AND revision>? ORDER BY revision LIMIT ?",
         (cursor.stream, cursor.revision, limit + 1),
     ).fetchall()
+
+
+def _last_verified_stream_event(db, stream):
+    rows = db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream=? ORDER BY revision", (stream,),
+    )
+    prior_digest = None
+    last_event = None
+    page = rows.fetchmany(MAX_EVENT_PAGE_ROWS)
+    while page:
+        for row in page:
+            last_event, prior_digest = _verify_stream_event_row(stream, row, prior_digest)
+        page = rows.fetchmany(MAX_EVENT_PAGE_ROWS)
+    return last_event
+
+
+def _verify_stream_event_row(stream, row, prior_digest):
+    event = _event_from_row(stream, row)
+    if event["parent_sha256"] != prior_digest:
+        raise DigestMismatchError("Event parent SHA does not match its preceding event.")
+    actual = context_identity_sha256("event", {
+        "revision": event["revision"], "event_type": event["event_type"],
+        "stream": stream, "payload": event["payload"], "parent_sha256": prior_digest,
+    })
+    if event["event_sha256"] != actual:
+        raise DigestMismatchError("Event content does not match its recorded SHA.")
+    return event, actual
 
 
 def _build_event_page(cursor, selected, has_more):
@@ -2984,6 +3130,25 @@ def _validate_capture_update(key, state, after_sha, outcome):
 
 def _is_sha256_text(value):
     return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _nonempty_profile_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_profile_artifact_budget(budget):
+    if not isinstance(budget, ProfileArtifactBudgetV1):
+        raise ValidationError("Profile artifact operations need an explicit typed budget.")
+
+
+def _validate_profile_artifact_reference(reference, budget):
+    from .contracts import ArtifactReference
+
+    _validate_profile_artifact_budget(budget)
+    if not isinstance(reference, ArtifactReference):
+        raise ValidationError("Profile artifact operations need an immutable artifact reference.")
+    if reference.byte_length > budget.byte_ceiling:
+        raise ValidationError("Profile artifact exceeds its admitted byte ceiling.")
 
 
 def _apply_context_writes(db, writes, event_sha):

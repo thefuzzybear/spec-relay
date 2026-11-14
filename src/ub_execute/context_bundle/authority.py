@@ -1,17 +1,23 @@
 """Durable exact-target authority checks at a composed host boundary."""
 
 from dataclasses import dataclass
+from contextlib import contextmanager
+import math
+import sys
 import time
 from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 
-from .errors import AuthorityError
+from .errors import AuthorityError, ValidationError
 from .identity import (
     CanonicalRecord, ClassificationContext, RecordRef, canonical_json,
     canonical_record_sha256, classification_target_sha256_for,
     context_identity_sha256, freeze_json, json_value, review_content_sha256,
     sha256_bytes,
 )
-from .storage import BundleEvent, BundleHead, BundleStore
+from .storage import (
+    BundleEvent, BundleHead, BundleStore, ProfileArtifactAccessRequestV1,
+    ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1,
+)
 
 if TYPE_CHECKING:
     from .contracts import ArtifactReference
@@ -558,6 +564,27 @@ class AuthorityVerifier:
         if not _nonempty_text(receipt_id):
             raise AuthorityError("Provide a receipt ID to revoke.")
         self._store.revoke_authority_receipt(receipt_id)
+
+    def write_profile_artifact(self, content: bytes, media_type: str,
+                               budget: ProfileArtifactBudgetV1, *, operation_id: str):
+        raw, reference = self._store._prepare_profile_artifact_write(content, media_type, budget)
+        request = _profile_artifact_request("write", reference, budget, operation_id)
+        with _profile_artifact_lease(self._host_verifier, request) as admission:
+            _validate_profile_artifact_admission(admission, request)
+            saved = self._store._write_profile_artifact(
+                raw, reference, budget,
+                lambda: _validate_profile_artifact_admission(admission, request),
+            )
+            _validate_profile_artifact_admission(admission, request)
+            return saved
+
+    def read_profile_artifact(self, reference, budget: ProfileArtifactBudgetV1, *, operation_id: str) -> bytes:
+        request = _profile_artifact_request("read", reference, budget, operation_id)
+        with _profile_artifact_lease(self._host_verifier, request) as admission:
+            _validate_profile_artifact_admission(admission, request)
+            content = self._store._read_profile_artifact(reference, budget)
+            _validate_profile_artifact_admission(admission, request)
+            return content
 
     def prepare_planning_freeze(self, validated: ValidatedPlanningFreeze, target: AuthorityTarget,
                                 *, operation_id: str) -> PreparedPlanningFreezeApproval:
@@ -1476,6 +1503,64 @@ def _require_receipt(receipt, expected, key):
     if not _nonempty_text(receipt_id):
         raise AuthorityError("The host receipt has no stable ID.")
     return receipt_id
+
+
+def _profile_artifact_request(action, reference, budget, operation_id):
+    if not isinstance(budget, ProfileArtifactBudgetV1):
+        raise AuthorityError("Profile artifact access needs an explicit typed budget.")
+    from .contracts import ArtifactReference
+
+    if not isinstance(reference, ArtifactReference):
+        raise AuthorityError("Profile artifact access needs an immutable artifact reference.")
+    if reference.byte_length > budget.byte_ceiling:
+        raise ValidationError("Profile artifact exceeds its admitted byte ceiling.")
+    return ProfileArtifactAccessRequestV1(
+        action, reference, budget.budget_id, budget.policy_sha256,
+        budget.byte_ceiling, budget.profile_scope, "profile_artifact", operation_id,
+    )
+
+
+@contextmanager
+def _profile_artifact_lease(provider, request):
+    admit = getattr(provider, "admit_profile_artifact_access", None)
+    if not callable(admit):
+        raise AuthorityError("The host provider does not admit bounded profile artifact access.")
+    try:
+        manager = admit(request)
+    except Exception as exc:
+        raise AuthorityError("The host provider rejected bounded profile artifact access.") from exc
+    enter = getattr(manager, "__enter__", None)
+    leave = getattr(manager, "__exit__", None)
+    if not callable(enter) or not callable(leave):
+        raise AuthorityError("The host provider did not hold an artifact lease through the operation.")
+    try:
+        admission = enter()
+    except Exception as exc:
+        raise AuthorityError("The host provider could not hold the artifact lease.") from exc
+    try:
+        yield admission
+    except BaseException:
+        try:
+            leave(*sys.exc_info())
+        except Exception as exc:
+            raise AuthorityError("The host provider failed to release the artifact lease.") from exc
+        raise
+    else:
+        try:
+            leave(None, None, None)
+        except Exception as exc:
+            raise AuthorityError("The host provider failed to release the artifact lease.") from exc
+
+
+def _validate_profile_artifact_admission(admission, request):
+    if not isinstance(admission, ProfileArtifactAdmissionV1) or admission.request != request:
+        raise AuthorityError("The host admission does not bind the exact artifact request.")
+    if not _nonempty_text(admission.lease_id) or admission.lease_guarantee != "through_operation":
+        raise AuthorityError("The host admission does not hold the artifact lease through the operation.")
+    if type(admission.expires_at) not in {int, float} or not math.isfinite(admission.expires_at):
+        raise AuthorityError("The host artifact lease has an invalid expiry.")
+    if admission.expires_at <= time.time():
+        raise AuthorityError("The host artifact lease has expired.")
 
 
 def _current_admission(provider, receipt, expected, permission, operation_id):

@@ -5579,3 +5579,224 @@ def _bind_storage_survivor_supplement(module):
 
 
 _bind_storage_survivor_supplement(__import__(__name__))
+class ProfileArtifactBudgetTests(unittest.TestCase):
+    """Exercise bounded artifact admission through the composed verifier."""
+
+    def _authority(self, store, provider):
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+
+        class HostProvider:
+            def verify_receipt(self, receipt):
+                raise AssertionError("Artifact access does not use receipt verification.")
+
+            def admit_current(self, receipt, expected, *, permission, operation_id):
+                raise AssertionError("Artifact access uses its dedicated budget admission.")
+
+            def admit_historical_read(self, expected, *, operation_id, historical_result):
+                raise AssertionError("Artifact access uses its dedicated budget admission.")
+
+        for name in ("verify_receipt", "admit_current", "admit_historical_read"):
+            setattr(provider, name, getattr(HostProvider(), name))
+        return AuthorityVerifier(provider, store)
+
+    def test_bounded_write_and_read_require_matching_live_provider_lease(self):
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            def __init__(self):
+                self.requests = []
+                self.request_mutator = lambda request: request
+                self.expires_at = None
+                self.lease_guarantee = "through_operation"
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                self.requests.append(request)
+                yield ProfileArtifactAdmissionV1(
+                    request=self.request_mutator(request),
+                    lease_id="lease-1",
+                    expires_at=self.expires_at if self.expires_at is not None else time.time() + 60,
+                    lease_guarantee=self.lease_guarantee,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            budget = ProfileArtifactBudgetV1("budget-1", "a" * 64, 32, "context_profile_v1")
+
+            reference = authority.write_profile_artifact(
+                b"approved bytes", "application/octet-stream", budget, operation_id="op-write-1",
+            )
+            self.assertEqual(b"approved bytes", authority.read_profile_artifact(
+                reference, budget, operation_id="op-read-1",
+            ))
+            self.assertEqual(["write", "read"], [request.action for request in provider.requests])
+            self.assertEqual(
+                {"budget_id": "budget-1", "policy_sha256": "a" * 64,
+                 "byte_ceiling": 32, "profile_scope": "context_profile_v1"},
+                {key: getattr(provider.requests[0], key) for key in (
+                    "budget_id", "policy_sha256", "byte_ceiling", "profile_scope",
+                )},
+            )
+            self.assertEqual(reference, provider.requests[0].artifact_reference)
+            self.assertEqual(reference, provider.requests[1].artifact_reference)
+            self.assertEqual("profile_artifact", provider.requests[0].scope)
+            self.assertEqual("context_profile_v1", provider.requests[0].profile_scope)
+
+            retry = authority.write_profile_artifact(
+                b"approved bytes", "application/octet-stream", budget, operation_id="op-write-1",
+            )
+            self.assertEqual(reference, retry)
+            self.assertEqual("write", provider.requests[-1].action)
+
+    def test_carrier_alone_and_mismatched_or_stale_admission_fail_closed(self):
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.authority import AuthorityError
+        from dataclasses import replace
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class NoAdmissionProvider:
+            pass
+
+        class Provider:
+            def __init__(self):
+                self.request_mutator = lambda request: request
+                self.expires_at = None
+                self.lease_guarantee = "through_operation"
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                yield ProfileArtifactAdmissionV1(
+                    request=self.request_mutator(request), lease_id="lease-2",
+                    expires_at=self.expires_at if self.expires_at is not None else time.time() + 60,
+                    lease_guarantee=self.lease_guarantee,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            digest = store.put_artifact(b"saved bytes")
+            reference = store.artifact_reference(digest)
+            budget = ProfileArtifactBudgetV1("budget-2", "b" * 64, 32, "context_profile_v1")
+            no_admission = self._authority(store, NoAdmissionProvider())
+            with self.assertRaisesRegex(AuthorityError, "does not admit bounded"):
+                no_admission.read_profile_artifact(reference, budget, operation_id="op-read-no-provider")
+
+            provider = Provider()
+            authority = self._authority(store, provider)
+            cases = (
+                ("budget", lambda request: replace(request, budget_id="different-budget")),
+                ("policy", lambda request: replace(request, policy_sha256="d" * 64)),
+                ("ceiling", lambda request: replace(request, byte_ceiling=31)),
+                ("profile", lambda request: replace(request, profile_scope="other_profile")),
+                ("scope", lambda request: replace(request, scope="other_scope")),
+                ("action", lambda request: replace(request, action="write")),
+                ("operation", lambda request: replace(request, operation_id="other-operation")),
+                ("artifact", lambda request: replace(
+                    request, artifact_reference=replace(request.artifact_reference, digest="d" * 64),
+                )),
+                ("expired", lambda request: request),
+                ("not_held", lambda request: request),
+            )
+            for case, mutator in cases:
+                provider.request_mutator = mutator
+                provider.expires_at = 0 if case == "expired" else None
+                provider.lease_guarantee = "at_admission_only" if case == "not_held" else "through_operation"
+                with self.subTest(case=case), self.assertRaises(AuthorityError):
+                    authority.read_profile_artifact(reference, budget, operation_id="op-read-mismatch")
+
+    def test_bounded_read_rejects_oversized_stored_blob_without_returning_bytes(self):
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            def __init__(self):
+                self.calls = 0
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                self.calls += 1
+                yield ProfileArtifactAdmissionV1(
+                    request, "lease-large", time.time() + 60, "through_operation",
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            digest = store.put_artifact(b"oversized stored bytes")
+            claimed_reference = ArtifactReference(digest, "application/octet-stream", 3)
+            budget = ProfileArtifactBudgetV1("budget-large", "e" * 64, 3, "context_profile_v1")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            with self.assertRaisesRegex(ValidationError, "Stored profile artifact exceeds"):
+                authority.read_profile_artifact(
+                    claimed_reference, budget, operation_id="op-read-large-store",
+                )
+
+    def test_bounded_write_checks_ceiling_before_provider_admission(self):
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+
+        class Provider:
+            def __init__(self):
+                self.calls = 0
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                self.calls += 1
+                yield None
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            budget = ProfileArtifactBudgetV1("budget-3", "c" * 64, 3, "context_profile_v1")
+            with self.assertRaises(ValidationError):
+                authority.write_profile_artifact(
+                    b"too long", "application/octet-stream", budget, operation_id="op-write-large",
+                )
+            self.assertEqual(0, provider.calls)
+
+    def test_bounded_write_rejects_corrupt_existing_bytes_and_rolls_back(self):
+        from contextlib import contextmanager, closing
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            def __init__(self):
+                self.calls = 0
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                self.calls += 1
+                yield ProfileArtifactAdmissionV1(
+                    request, "lease-corrupt", time.time() + 60, "through_operation",
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            expected = b"original artifact"
+            digest = store.put_artifact(expected, "application/octet-stream")
+            with closing(sqlite3.connect(store.path)) as db:
+                db.execute("DROP TRIGGER bundle_artifacts_no_update")
+                db.execute("UPDATE bundle_artifacts SET content=? WHERE digest=?", (b"corrupt artifact!", digest))
+                db.commit()
+
+            provider = Provider()
+            authority = self._authority(store, provider)
+            budget = ProfileArtifactBudgetV1("budget-corrupt", "f" * 64, 64, "context_profile_v1")
+            with self.assertRaises(DigestMismatchError):
+                authority.write_profile_artifact(
+                    expected, "application/octet-stream", budget, operation_id="op-write-corrupt",
+                )
+            with closing(sqlite3.connect(store.path)) as db:
+                content = db.execute(
+                    "SELECT content FROM bundle_artifacts WHERE digest=?", (digest,),
+                ).fetchone()[0]
+            self.assertEqual(b"corrupt artifact!", content)
+            with self.assertRaises(ValidationError):
+                authority.write_profile_artifact(
+                    bytearray(b"mutable"), "application/octet-stream", budget, operation_id="op-write-mutable",
+                )
+            self.assertEqual(1, provider.calls)

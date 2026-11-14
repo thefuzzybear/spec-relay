@@ -1201,6 +1201,43 @@ class BundleStoreTests(unittest.TestCase):
                 with self.subTest(mutation=mutation), self.assertRaises(DigestMismatchError):
                     BundleStore(store.path).read_event_page(EventCursor("history", 0, None))
 
+    def test_read_head_verifies_long_history_without_materializing_events_list(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "bundle.sqlite3")
+            for revision in range(70):
+                store.append_event("long-history", revision, "changed", {"revision": revision})
+            expected = store.events("long-history")[-1]
+            with patch.object(store, "events", side_effect=AssertionError("read_head loaded the full event list")), \
+                 patch.object(store, "read_event_page", side_effect=AssertionError("read_head used page materialization")):
+                head = store.read_head("long-history")
+
+            self.assertEqual((70, expected["event_sha256"]), (head.revision, head.digest))
+
+    def test_read_head_keeps_full_chain_digest_checks(self):
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "bundle.sqlite3")
+            store.append_event("corrupt-history", 0, "changed", {"revision": 0})
+            store.append_event("corrupt-history", 1, "changed", {"revision": 1})
+            with closing(sqlite3.connect(store.path)) as db:
+                db.execute("DROP TRIGGER bundle_events_no_update")
+                db.execute("UPDATE bundle_events SET payload=? WHERE stream=? AND revision=?", ('{"revision":9}', "corrupt-history", 1))
+                db.commit()
+            with self.assertRaisesRegex(DigestMismatchError, "Event content does not match its recorded SHA"):
+                store.read_head("corrupt-history")
+
+    def test_read_head_preserves_sqlite_input_errors_from_events_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "bundle.sqlite3")
+            with self.assertRaises(sqlite3.ProgrammingError) as events_error:
+                store.events(["not", "a", "sqlite", "parameter"])
+            with self.assertRaises(type(events_error.exception)) as head_error:
+                store.read_head(["not", "a", "sqlite", "parameter"])
+            self.assertEqual(str(events_error.exception), str(head_error.exception))
+
     def test_artifacts_are_content_addressed_and_head_writes_use_cas(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "bundle.sqlite3")
@@ -4108,6 +4145,436 @@ class ContractsCompatibilitySurvivorDraftTests(unittest.TestCase):
             result = verify_legacy_barrier(path)
             self.assertEqual("views may not be indexed", result.error)
             self.assertTrue(result.profile_tables_separate)
+
+
+class LegacyBarrierPreflightTests(unittest.TestCase):
+    def test_barrier_rejects_conflicting_legacy_objects_without_modifying_database(self):
+        import sqlite3
+        from contextlib import closing
+        from ub_execute.context_bundle.compatibility import install_legacy_barrier
+
+        for object_type in ("table", "view"):
+            with self.subTest(object_type=object_type), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "legacy-conflict.sqlite3"
+                with closing(sqlite3.connect(path)) as db:
+                    if object_type == "table":
+                        db.execute("CREATE TABLE objects(kind TEXT, id TEXT, marker TEXT)")
+                        db.execute("INSERT INTO objects VALUES('legacy', 'kept', 'sentinel')")
+                    else:
+                        db.execute("CREATE VIEW objects AS SELECT 'foreign' AS kind, 'kept' AS id")
+                    db.commit()
+                    original = db.execute(
+                        "SELECT type,sql FROM sqlite_master WHERE name='objects'"
+                    ).fetchone()
+
+                with self.assertRaisesRegex(ValidationError, "reserved legacy"):
+                    install_legacy_barrier(path)
+
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(original, db.execute(
+                        "SELECT type,sql FROM sqlite_master WHERE name='objects'"
+                    ).fetchone())
+                    if object_type == "table":
+                        self.assertEqual(("legacy", "kept", "sentinel"), db.execute(
+                            "SELECT kind,id,marker FROM objects"
+                        ).fetchone())
+                    created_profile_tables = db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'context_%'"
+                    ).fetchall()
+                    self.assertEqual([], created_profile_tables)
+
+    def test_barrier_rejects_foreign_profile_table_and_index_without_changes(self):
+        import sqlite3
+        from contextlib import closing
+        from ub_execute.context_bundle.compatibility import install_legacy_barrier
+
+        cases = ("profile_table", "legacy_index")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "foreign-reserved.sqlite3"
+                with closing(sqlite3.connect(path)) as db:
+                    if case == "profile_table":
+                        db.execute("CREATE TABLE context_records(record_id TEXT, foreign_value TEXT)")
+                        db.execute("INSERT INTO context_records VALUES('kept', 'sentinel')")
+                    else:
+                        db.execute("CREATE TABLE unrelated(marker TEXT)")
+                        db.execute("INSERT INTO unrelated VALUES('sentinel')")
+                        db.execute("CREATE INDEX objects_run ON unrelated(marker)")
+                    db.commit()
+                    before = tuple(db.execute(
+                        "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+                    ))
+
+                with self.assertRaises(ValidationError):
+                    install_legacy_barrier(path)
+
+                with closing(sqlite3.connect(path)) as db:
+                    after = tuple(db.execute(
+                        "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+                    ))
+                    self.assertEqual(before, after)
+                    if case == "profile_table":
+                        self.assertEqual(("kept", "sentinel"), db.execute(
+                            "SELECT record_id,foreign_value FROM context_records"
+                        ).fetchone())
+                    else:
+                        self.assertEqual(("sentinel",), db.execute(
+                            "SELECT marker FROM unrelated"
+                        ).fetchone())
+
+
+class StrictProfileFoundationTests(unittest.TestCase):
+    def _concept(self, record_id, applicability=None, source_refs=(), links=()):
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        body = {
+            "meaning": "A stable concept.",
+            "examples": ["example"],
+            "distinctions": [],
+        }
+        if applicability is not None:
+            body["applicability"] = applicability
+        if source_refs:
+            body["source_refs"] = list(source_refs)
+        if links:
+            body["links"] = list(links)
+        return CanonicalRecord(record_id, 1, "domain_concept", 1, body)
+
+    def _task(self, record_id, dependencies=()):
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        return CanonicalRecord(record_id, 1, "task", 1, {
+            "accountable_owner": "owner-a", "criterion_ids": ["AC-1"],
+            "context_refs": [], "scope": {"files": ["src/example.py"]},
+            "depends_on": list(dependencies), "checks": [],
+            "tdd_contract": {"red": "fail", "green": "pass"},
+        })
+
+    def _criterion(self):
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        return CanonicalRecord("AC-1", 1, "acceptance_criterion", 1, {
+            "preconditions": [], "action": {"verb": "run"},
+            "expected_observations": ["result"], "negative_conditions": [],
+            "evidence_needs": [], "requirement_ids": ["REQ-1"], "scenario_ids": [],
+        })
+
+    def test_foundation_rejects_draft_mode_and_preserves_generic_entry_point(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord
+        from ub_execute.context_bundle.contracts import validate_bundle as validate_canonical_bundle
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+
+        record = self._concept("CONCEPT-1")
+        with self.assertRaisesRegex(ValidationError, "canonical records only"):
+            validate_profile_foundation_v1(
+                [record], (), target_inputs={}, mode="draft",
+            )
+        old = validate_canonical_bundle([record], mode="canonical", edges=[], target_inputs={})
+        self.assertTrue(old.valid)
+
+    def test_direct_applicability_v2_uses_jcs_scalars_and_blocks_unknown(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+
+        records = (
+            self._concept("TRUE", {"equals": {"flag": True}}),
+            self._concept("FALSE", {"equals": {"flag": False}}),
+            self._concept("UNKNOWN", {"equals": {"missing": "x"}}),
+            self._concept("UNCONDITIONAL", {}),
+        )
+        foundation = validate_profile_foundation_v1(
+            records, (), target_inputs={"flag": 1}, mode="canonical",
+        )
+        result = foundation.direct_applicability_v2
+        self.assertIs(result.results["TRUE"].value, False)
+        self.assertIs(result.results["FALSE"].value, False)
+        self.assertIsNone(result.results["UNKNOWN"].value)
+        self.assertIs(result.results["UNCONDITIONAL"].value, True)
+        self.assertIn("UNKNOWN", result.blocking_record_ids)
+
+    def test_direct_applicability_v2_blocks_unsupported_empty_and_missing_inputs(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+
+        records = (
+            self._concept("UNSUPPORTED", {
+                "equals": {"platform": "web"}, "not_equals": {"environment": "prod"},
+            }),
+            self._concept("EMPTY", {"equals": {}}),
+            self._concept("MISSING", {"equals": {"platform": "web"}}),
+        )
+        result = validate_profile_foundation_v1(
+            records, (), target_inputs={"environment": "test"}, mode="canonical",
+        ).direct_applicability_v2
+        self.assertEqual({"UNSUPPORTED", "EMPTY", "MISSING"}, set(result.blocking_record_ids))
+        self.assertEqual({"predicate_operator_unsupported"}, set(result.results["UNSUPPORTED"].finding_codes))
+        self.assertEqual({"predicate_equals_empty"}, set(result.results["EMPTY"].finding_codes))
+        self.assertEqual({"target_input_missing"}, set(result.results["MISSING"].finding_codes))
+
+    def test_direct_applicability_v2_records_exact_source_provenance(self):
+        from ub_execute.context_bundle.contracts import ArtifactReference, validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge, sha256_bytes
+        from ub_execute.context_bundle.storage import BundleStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            raw = b"source bytes"
+            artifact_sha = store.put_artifact(raw, "text/plain")
+            source = CanonicalRecord("SRC-1", 2, "source", 1, {
+                "authority": {
+                    "source_type": "document", "decision_status": "approved",
+                    "approval_refs": [], "applicability": None,
+                },
+                "locator": "docs/source.md",
+                "raw_artifact_ref": {
+                    "digest": artifact_sha, "media_type": "text/plain", "byte_length": len(raw),
+                },
+                "inclusion_reason": "supports the concept",
+            })
+            concept = self._concept("CONCEPT-SOURCE", None, ("SRC-1",))
+            edge = GraphEdge(
+                "domain_concept.source_refs.v1", concept.reference(), source.reference(), {},
+            )
+            foundation = validate_profile_foundation_v1(
+                (source, concept), (edge,), target_inputs={}, mode="canonical", artifact_store=store,
+            )
+            provenance = foundation.direct_applicability_v2.results["CONCEPT-SOURCE"].source_provenance
+            self.assertEqual((source.reference(),), tuple(item.record_ref for item in provenance))
+            self.assertEqual(artifact_sha, provenance[0].raw_artifact_reference.digest)
+            self.assertEqual(sha256_bytes(raw), artifact_sha)
+
+    def test_strict_graph_accepts_external_semantic_edge_without_changing_legacy_findings(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import GraphEdge
+
+        requirement = __import__("ub_execute.context_bundle.identity", fromlist=["CanonicalRecord"]).CanonicalRecord(
+            "REQ-1", 1, "requirement", 1,
+            {"observable_outcome": "result", "criterion_ids": ["AC-1"]},
+        )
+        criterion = self._criterion()
+        task = self._task("TASK-1")
+        legacy = (
+            GraphEdge("requirement.criterion_ids.v1", requirement.reference(), criterion.reference(), {}),
+            GraphEdge("criterion.requirement_ids.v1", criterion.reference(), requirement.reference(), {}),
+            GraphEdge("task.criterion_ids.v1", task.reference(), criterion.reference(), {}),
+        )
+        semantic = GraphEdge(
+            "spec-relay-link.implements.v1", task.reference(), requirement.reference(), {},
+        )
+        foundation = validate_profile_foundation_v1(
+            (requirement, criterion, task), legacy, semantic_edges=(semantic,),
+            target_inputs={}, mode="canonical",
+        )
+        self.assertNotIn("extra_edge", {item.code for item in foundation.generic_validation.findings})
+        self.assertIn(semantic, foundation.strict_links.edges)
+
+    def test_strict_graph_rejects_wrong_relation_properties_and_stale_refs(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import GraphEdge
+
+        requirement = __import__("ub_execute.context_bundle.identity", fromlist=["CanonicalRecord"]).CanonicalRecord(
+            "REQ-1", 1, "requirement", 1,
+            {"observable_outcome": "result", "criterion_ids": ["AC-1"]},
+        )
+        criterion = self._criterion()
+        task = self._task("TASK-1")
+        scenario = __import__("ub_execute.context_bundle.identity", fromlist=["CanonicalRecord"]).CanonicalRecord(
+            "SC-1", 1, "scenario", 1,
+            {"steps": ["run"], "assertions": ["result"], "criterion_ids": ["AC-1"]},
+        )
+        legacy = (
+            GraphEdge("requirement.criterion_ids.v1", requirement.reference(), criterion.reference(), {}),
+            GraphEdge("criterion.requirement_ids.v1", criterion.reference(), requirement.reference(), {}),
+            GraphEdge("task.criterion_ids.v1", task.reference(), criterion.reference(), {}),
+        )
+        invalid_edges = (
+            GraphEdge("unknown.v1", task.reference(), requirement.reference(), {}),
+            GraphEdge("spec-relay-link.implements.v1", requirement.reference(), task.reference(), {}),
+            GraphEdge("spec-relay-link.implements.v1", task.reference(), requirement.reference(), {"reason": "x"}),
+            GraphEdge("spec-relay-link.implements.v1", task.reference(), replace(requirement.reference(), revision=2), {}),
+            GraphEdge("spec-relay-link.implements.v1", task.reference(), scenario.reference(), {}),
+        )
+        for index, edge in enumerate(invalid_edges):
+            with self.subTest(relation=edge.relation_schema_id, source=edge.source.kind, target=edge.target.kind):
+                foundation = validate_profile_foundation_v1(
+                    (requirement, criterion, task, scenario), legacy, semantic_edges=(edge,),
+                    target_inputs={}, mode="canonical",
+                )
+                codes = {item.code for item in foundation.strict_links.findings}
+                self.assertTrue(codes)
+                if index == len(invalid_edges) - 1:
+                    self.assertIn("wrong_endpoint_kind", codes)
+
+    def test_dependency_cycle_across_legacy_and_semantic_edges_blocks_foundation(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import GraphEdge
+
+        requirement = __import__("ub_execute.context_bundle.identity", fromlist=["CanonicalRecord"]).CanonicalRecord(
+            "REQ-1", 1, "requirement", 1,
+            {"observable_outcome": "result", "criterion_ids": ["AC-1"]},
+        )
+        criterion = self._criterion()
+        first = self._task("TASK-1", ("TASK-2",))
+        second = self._task("TASK-2")
+        legacy = (
+            GraphEdge("requirement.criterion_ids.v1", requirement.reference(), criterion.reference(), {}),
+            GraphEdge("criterion.requirement_ids.v1", criterion.reference(), requirement.reference(), {}),
+            GraphEdge("task.criterion_ids.v1", first.reference(), criterion.reference(), {}),
+            GraphEdge("task.criterion_ids.v1", second.reference(), criterion.reference(), {}),
+            GraphEdge("task.depends_on.v1", first.reference(), second.reference(), {}),
+        )
+        semantic = GraphEdge("task.depends_on.v1", second.reference(), first.reference(), {})
+        foundation = validate_profile_foundation_v1(
+            (requirement, criterion, first, second), legacy,
+            semantic_edges=(semantic,), target_inputs={}, mode="canonical",
+        )
+        self.assertIn("task_cycle", {item.code for item in foundation.strict_links.findings})
+
+    def test_context_cycle_and_reordered_inputs_keep_exact_graph_identity(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        first = CanonicalRecord("COMP-A", 1, "component", 1, {
+            "responsibility": "first", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [], "context_refs": ["COMP-B"],
+        })
+        second = CanonicalRecord("COMP-B", 1, "component", 1, {
+            "responsibility": "second", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [], "context_refs": ["COMP-A"],
+        })
+        edges = (
+            GraphEdge("component.context_refs.v1", first.reference(), second.reference(), {}),
+            GraphEdge("component.context_refs.v1", second.reference(), first.reference(), {}),
+        )
+        left = validate_profile_foundation_v1(
+            (first, second), edges, target_inputs={}, mode="canonical",
+        )
+        right = validate_profile_foundation_v1(
+            (second, first), tuple(reversed(edges)), target_inputs={}, mode="canonical",
+        )
+        self.assertFalse(left.blocked)
+        self.assertFalse(left.freeze_ready)
+        self.assertEqual(left.record_set_sha256, right.record_set_sha256)
+        self.assertEqual(left.strict_graph_sha256, right.strict_graph_sha256)
+        self.assertEqual(left.foundation_sha256, right.foundation_sha256)
+        self.assertEqual(2, len(left.strict_links.edges))
+
+    def test_body_and_external_link_deduplicate_across_forms_but_repeat_fails(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        target = CanonicalRecord("CONTRACT-TARGET", 1, "contract", 1, {
+            "input_shape": {}, "output_shape": {}, "invariants": [], "errors": [],
+            "limits": [], "compatibility_rules": [],
+        })
+        body_source = CanonicalRecord("COMP-SOURCE", 1, "component", 1, {
+            "responsibility": "source", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [],
+            "links": [{
+                "relation_schema_id": "spec-relay-link.uses_contract.v1",
+                "target": target.reference().to_mapping(), "properties": {},
+            }],
+        })
+        edge = GraphEdge(
+            "spec-relay-link.uses_contract.v1", body_source.reference(), target.reference(), {},
+        )
+        deduplicated = validate_profile_foundation_v1(
+            (body_source, target), (), semantic_edges=(edge,),
+            target_inputs={}, mode="canonical",
+        )
+        self.assertFalse(deduplicated.strict_links.findings)
+        self.assertEqual(1, len(deduplicated.strict_links.edges))
+        duplicate = validate_profile_foundation_v1(
+            (body_source, target), (), semantic_edges=(edge, edge),
+            target_inputs={}, mode="canonical",
+        )
+        self.assertIn("duplicate_within_form", {
+            item.code for item in duplicate.strict_links.findings
+        })
+
+    def test_policy_bound_manifest_checks_parent_result_inputs_and_rule_sha(self):
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.identity import CanonicalRecord, context_identity_sha256
+
+        record = self._concept("CONCEPT-MANIFEST")
+        foundation = validate_profile_foundation_v1(
+            (record,), (), target_inputs={}, mode="canonical",
+        )
+        rule = {
+            "rule_id": "p1-direct-only-test-v1",
+            "algorithm_version": "1",
+            "selected_behavior": "use the direct result when no declared parent applies",
+            "unknown_policy": "block",
+        }
+        rule_sha = context_identity_sha256("parent_applicability_rule", rule)
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha,
+            foundation=foundation,
+            entries=(ParentApplicabilityEntryV1(None, record.reference(), True),),
+            blockers=(),
+        )
+        manifest = resolve_obligation_manifest_v2(foundation, parent)
+        self.assertEqual(foundation.foundation_sha256, manifest.foundation_sha256)
+        self.assertEqual(rule_sha, manifest.parent_rule_sha256)
+        self.assertEqual(record.reference(), manifest.record_refs[0])
+
+        bad_parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha,
+            foundation=foundation,
+            entries=(ParentApplicabilityEntryV1(None, record.reference(), False),),
+            blockers=(),
+        )
+        with self.assertRaisesRegex(ValidationError, "does not match the exact direct result"):
+            resolve_obligation_manifest_v2(foundation, bad_parent)
+
+    def test_parent_and_resolved_manifests_canonicalize_and_freeze_their_inputs(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        records = (self._concept("A-MANIFEST"), self._concept("B-MANIFEST"))
+        foundation = validate_profile_foundation_v1(records, (), target_inputs={}, mode="canonical")
+        rule = {
+            "rule_id": "test-direct-v1", "algorithm_version": "1",
+            "selected_behavior": "preserve the direct value when there is no parent",
+            "unknown_policy": "block",
+        }
+        rule_sha = context_identity_sha256("parent_applicability_rule", rule)
+        entries = tuple(
+            ParentApplicabilityEntryV1(None, record.reference(), True)
+            for record in records
+        )
+        first = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+            entries=entries, blockers=(),
+        )
+        reordered = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+            entries=tuple(reversed(entries)), blockers=(),
+        )
+        self.assertEqual(first.digest, reordered.digest)
+        manifest = resolve_obligation_manifest_v2(foundation, first)
+        with self.assertRaises(TypeError):
+            manifest.applicability["A-MANIFEST"] = False
+        with self.assertRaises(TypeError):
+            manifest.owners["A-MANIFEST"] = "changed"
+        self.assertFalse(foundation.freeze_ready)
+        with self.assertRaises(ValidationError):
+            replace(foundation.strict_links, edges=None)
+        with self.assertRaises(ValidationError):
+            replace(manifest, applicability=None)
+        with self.assertRaises(ValidationError):
+            ParentApplicabilityV1.create(
+                rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+                entries=(None,), blockers=(),
+            )
 
 class ContextBundleStorageMutationTests(unittest.TestCase):
     def setUp(self):

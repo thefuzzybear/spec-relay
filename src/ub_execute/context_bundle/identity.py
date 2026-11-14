@@ -37,6 +37,9 @@ _CONTEXT_IDENTITY_PURPOSES = frozenset({
     "target_snapshot",
     "planning_freeze_request", "freeze_dependencies",
     "direct_applicability_manifest", "content_schema",
+    "record_set", "direct_applicability_v2", "profile_link_validation",
+    "profile_foundation", "parent_applicability_rule", "parent_applicability",
+    "obligation_derivation_policy", "resolved_obligation_manifest_v2",
 })
 
 
