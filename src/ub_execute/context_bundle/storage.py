@@ -2706,16 +2706,28 @@ def _verify_recovery_publication_tx(db, key, attempt):
 
 
 def _published_recovery_observation_tx(db, key, attempt):
-    if attempt[10] is None or (attempt[11] is not None and not _is_sha256_text(attempt[11])):
-        raise ConcurrentWriteError("The recovery generation has no published evidence.")
+    _validate_published_recovery_pointer(attempt)
     operation = _capture_operation_recovery_row(db, key)
-    if operation is None or operation[2] < attempt[10]:
-        raise DigestMismatchError("The recovery observation is not present in the capture journal.")
+    _validate_recovery_journal_observation_pointer(operation, attempt[10])
     observations = _capture_observations_for_operation_tx(db, key)
     history = _capture_observation_history(observations, (operation[2], operation[3]))
-    if attempt[10] > len(history):
+    return _published_observation_from_history(history, attempt[10])
+
+
+def _validate_published_recovery_pointer(attempt):
+    if attempt[10] is None or (attempt[11] is not None and not _is_sha256_text(attempt[11])):
+        raise ConcurrentWriteError("The recovery generation has no published evidence.")
+
+
+def _validate_recovery_journal_observation_pointer(operation, sequence):
+    if operation is None or operation[2] < sequence:
+        raise DigestMismatchError("The recovery observation is not present in the capture journal.")
+
+
+def _published_observation_from_history(history, sequence):
+    if sequence > len(history):
         raise DigestMismatchError("The published recovery observation is missing.")
-    return history[attempt[10] - 1]
+    return history[sequence - 1]
 
 
 def _verify_published_recovery_event_digest(event, expected_sha256):

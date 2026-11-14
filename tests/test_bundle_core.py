@@ -4765,6 +4765,61 @@ except KeyboardInterrupt:
         )
         return root, database, marker, store, journal, ticket_id
 
+    def test_git_recovery_reuses_unchanged_callback_failure_without_gap_event(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter, capture_logical_edit, reconcile_capture
+
+        class CountingPolicy(_TestGitCapturePolicy):
+            def __init__(self):
+                self.file_admissions = 0
+
+            def admit_file(self, path, content):
+                self.file_admissions += 1
+                return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"unchanged workspace")
+            key = "unchanged-callback-failure-without-gap-event"
+            policy = CountingPolicy()
+            adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), lambda: {"principal_id": "operator", "issuer": "local"},
+                exclusion_policy=policy,
+            )
+            store = BundleStore(Path(directory) / "context.sqlite3")
+
+            def fail_without_edit():
+                raise RuntimeError("expected callback failure")
+
+            with self.assertRaisesRegex(RuntimeError, "expected callback failure"):
+                capture_logical_edit(
+                    store, adapter, packet=b"safe recovery packet", edit=fail_without_edit,
+                    idempotency_key=key, expected_parent_sha256=None,
+                )
+            first = store.capture_operation(key)
+            self.assertEqual("incomplete", first.state.value)
+            self.assertEqual("callback_error", store.capture_observations(key)[0]["category"])
+            self.assertEqual([], store.events("workspace"))
+
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual("observed_gap", result.status)
+            observations = store.capture_observations(key)
+            self.assertEqual(["callback_error", "observed_gap"], [item["category"] for item in observations])
+            self.assertEqual([], store.events("workspace"))
+            self.assertIsNone(store.read_head("workspace"))
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("closed_published", attempt["phase"])
+            self.assertIsNone(attempt["published_event_sha256"])
+            self.assertIsNone(store.capture_pending_recovery(key))
+
+            file_admissions = policy.file_admissions
+            retry = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("already_recorded", retry.status)
+            self.assertEqual(file_admissions, policy.file_admissions)
+            self.assertEqual(observations, store.capture_observations(key))
+
     def test_recovery_inventory_drift_is_rejected_before_current_file_reads(self):
         from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
 
