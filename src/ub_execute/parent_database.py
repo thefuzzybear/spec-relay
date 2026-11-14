@@ -65,7 +65,8 @@ def database_identity(url):
 
 
 def is_check_database_name(value):
-    return isinstance(value,str) and len(value) == 41 and value.startswith('ub_check_') and all(char in '0123456789abcdef' for char in value[9:])
+    prefix = 'spark_module_eval_check_'
+    return isinstance(value,str) and len(value) == len(prefix) + 24 and value.startswith(prefix) and all(char in '0123456789abcdef' for char in value[len(prefix):])
 
 
 def clone_database_url(url, database):
@@ -82,9 +83,12 @@ def clone_database_url(url, database):
     return urlunsplit((parsed.scheme,parsed.netloc,path,'',''))
 
 
-def clone_worker_environment(environment, database):
+def clone_worker_environment(environment, database, source_database):
     if not is_check_database_name(database):
         raise WorkflowError('The isolated check database name is invalid.')
+    if (not isinstance(source_database,str) or not source_database or len(source_database) > 63
+            or not all(char in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_' for char in source_database)):
+        raise WorkflowError('The source database name for this check is invalid.')
     result = dict(environment)
     found = False
     for key,value in environment.items():
@@ -95,6 +99,8 @@ def clone_worker_environment(environment, database):
         raise WorkflowError('The restricted worker environment has no database URL to clone.')
     if 'PGDATABASE' in result:
         result['PGDATABASE'] = database
+    result['UB_EXECUTE_CHECK_DATABASE'] = database
+    result['UB_EXECUTE_SOURCE_DATABASE'] = source_database
     return result
 
 
@@ -104,7 +110,7 @@ def create_check_database(config):
     identity = database_identity(url)
     if identity != config.get('expected_identity'):
         raise WorkflowError('The coordinator database identity changed before the check snapshot.')
-    name = 'ub_check_' + secrets.token_hex(16)
+    name = 'spark_module_eval_check_' + secrets.token_hex(12)
     from psycopg import sql
     maintenance_url = urlunsplit((urlsplit(url).scheme,urlsplit(url).netloc,'/template1','',''))
     try:
