@@ -7204,3 +7204,83 @@ else:
                 if child_process.poll() is None:
                     finish.write_text("continue")
                     child_process.communicate(timeout=15)
+
+
+class RecoveryLeaseAdapterContractTests(unittest.TestCase):
+    @staticmethod
+    def _ticket(adapter):
+        edit_lease = adapter.acquire_edit_lease("prepare recovery ticket")
+        _, device, inode = edit_lease.rsplit(":", 2)
+        if not adapter.release_edit_lease(edit_lease):
+            raise AssertionError("The setup edit lease did not release.")
+        return f"{'0' * 32}:{device}:{inode}"
+
+    def _adapter(self, root):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+
+        return GitWorkingTreeCaptureAdapter(root, (), lambda: {"principal_id": "operator", "issuer": "local"})
+
+    def test_recovery_lease_reuse_rejects_absent_and_stale_local_handle(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            holder = self._adapter(root)
+            edit_lease = holder.acquire_edit_lease("another adapter holds the lock")
+            _, device, inode = edit_lease.rsplit(":", 2)
+            ticket = f"{'0' * 32}:{device}:{inode}"
+            contender = self._adapter(root)
+
+            with self.assertRaises(ConcurrentWriteError):
+                contender.acquire_recovery_lease(ticket, 1, "owner-one")
+            self.assertFalse(contender.recovery_lease_valid(ticket, 1, "owner-one"))
+            self.assertTrue(holder.edit_lease_valid(edit_lease))
+            self.assertTrue(holder.release_edit_lease(edit_lease))
+
+            owner = self._adapter(root)
+            self.assertEqual(ticket, owner.acquire_recovery_lease(ticket, 1, "owner-one"))
+            self.assertTrue(owner.recovery_lease_valid(ticket, 1, "owner-one"))
+            lock_path = root / ".git" / "spec-relay-capture.lock"
+            saved_lock = root / ".git" / "spec-relay-capture.lock.saved"
+            lock_path.rename(saved_lock)
+            lock_path.touch()
+            try:
+                self.assertFalse(owner.edit_lease_valid(ticket))
+                with self.assertRaises(ConcurrentWriteError):
+                    owner.acquire_recovery_lease(ticket, 1, "owner-one")
+                self.assertFalse(owner.edit_lease_valid(ticket))
+            finally:
+                lock_path.unlink()
+                saved_lock.rename(lock_path)
+            self.assertTrue(owner.recovery_lease_valid(ticket, 1, "owner-one"))
+            self.assertTrue(owner.release_recovery_lease(ticket, 1, "owner-one"))
+
+    def test_recovery_cleanup_ready_reuse_and_owner_checks_preserve_the_lock(self):
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            owner = self._adapter(root)
+            ticket = self._ticket(owner)
+            self.assertEqual(ticket, owner.acquire_recovery_lease(ticket, 4, "owner-four"))
+            self.assertTrue(owner.mark_recovery_cleanup_ready(ticket, 4, "owner-four"))
+            self.assertTrue(owner.recovery_lease_cleanup_ready(ticket, 4, "owner-four"))
+
+            self.assertEqual(ticket, owner.acquire_recovery_lease(ticket, 4, "owner-four"))
+            self.assertTrue(owner.recovery_lease_cleanup_ready(ticket, 4, "owner-four"))
+            self.assertFalse(owner.mark_recovery_cleanup_ready(ticket, 4, "other-owner"))
+            self.assertFalse(owner.release_recovery_lease(ticket, 4, "other-owner"))
+            self.assertTrue(owner.recovery_lease_cleanup_ready(ticket, 4, "owner-four"))
+
+            contender = self._adapter(root)
+            with self.assertRaises(ConcurrentWriteError):
+                contender.acquire_recovery_lease(ticket, 4, "owner-four")
+            self.assertTrue(owner.release_recovery_lease(ticket, 4, "owner-four"))
+            self.assertFalse(owner.edit_lease_valid(ticket))
+            self.assertEqual(ticket, contender.acquire_recovery_lease(ticket, 4, "owner-four"))
+            self.assertTrue(contender.recovery_lease_valid(ticket, 4, "owner-four"))
+            self.assertTrue(contender.release_recovery_lease(ticket, 4, "owner-four"))
