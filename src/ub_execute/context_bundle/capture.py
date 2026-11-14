@@ -169,18 +169,28 @@ class GitWorkingTreeCaptureAdapter:
     def acquire_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> str:
         """Acquire the exact durable ticket while the store holds its writer fence."""
         device, inode = _recovery_ticket_resource(ticket_id)
-        if type(generation) is not int or generation < 0 or not isinstance(owner_nonce, str) or not owner_nonce:
-            raise ConcurrentWriteError("The recovery ticket owner is invalid.")
-        existing = self._leases.get(ticket_id)
-        if existing is not None and self.edit_lease_valid(ticket_id):
-            opened = os.fstat(existing[0].fileno())
-            if (opened.st_dev, opened.st_ino) != (device, inode):
-                raise ConcurrentWriteError("The recovery ticket no longer names its original Git lock resource.")
-            local = self._recovery_handles.get(ticket_id)
-            if local is not None and local[2] == "active" and local != (generation, owner_nonce, "active"):
-                raise ConcurrentWriteError("Another local recovery call owns this ticket.")
-            self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
+        _validate_recovery_ticket_owner(generation, owner_nonce)
+        if self._reuse_local_recovery_lease(ticket_id, generation, owner_nonce, device, inode):
             return ticket_id
+        handle = self._open_recovery_ticket_handle(device, inode)
+        self._leases[ticket_id] = (handle, device, inode)
+        self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
+        return ticket_id
+
+    def _reuse_local_recovery_lease(self, ticket_id, generation, owner_nonce, device, inode):
+        existing = self._leases.get(ticket_id)
+        if existing is None or not self.edit_lease_valid(ticket_id):
+            return False
+        opened = os.fstat(existing[0].fileno())
+        if (opened.st_dev, opened.st_ino) != (device, inode):
+            raise ConcurrentWriteError("The recovery ticket no longer names its original Git lock resource.")
+        local = self._recovery_handles.get(ticket_id)
+        if local is not None and local[2] == "active" and local != (generation, owner_nonce, "active"):
+            raise ConcurrentWriteError("Another local recovery call owns this ticket.")
+        self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
+        return True
+
+    def _open_recovery_ticket_handle(self, device, inode):
         handle = self._open_capture_lock()
         try:
             opened = os.fstat(handle.fileno())
@@ -203,9 +213,7 @@ class GitWorkingTreeCaptureAdapter:
                 handle.close()
             finally:
                 raise
-        self._leases[ticket_id] = (handle, device, inode)
-        self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
-        return ticket_id
+        return handle
 
     def recovery_lease_valid(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
         current = self._recovery_handles.get(ticket_id)
@@ -366,6 +374,11 @@ def _recovery_ticket_resource(ticket_id):
     except (AttributeError, TypeError, ValueError) as exc:
         raise ConcurrentWriteError("The recovery ticket has no valid lock resource identity.") from exc
     return device, inode
+
+
+def _validate_recovery_ticket_owner(generation, owner_nonce):
+    if type(generation) is not int or generation < 0 or not isinstance(owner_nonce, str) or not owner_nonce:
+        raise ConcurrentWriteError("The recovery ticket owner is invalid.")
 
 
 def _snapshot_selected_files(root, paths, policy, max_file_bytes):
@@ -829,15 +842,23 @@ def _reconcile_git_capture(store, adapter, journal, key):
     unresolved = _unresolved_git_recovery_attempt(store, adapter, journal, key)
     if unresolved is not None and unresolved["phase"] in {"release_pending", "retirement_proven"}:
         return _finish_git_recovery_attempt(store, adapter, journal, unresolved, key)
-    if journal.state in {CaptureState.RECONCILED, CaptureState.UNKNOWN_AFTER_RESTART} and unresolved is None:
-        pending = store.capture_pending_recovery(key)
-        if pending is None:
-            if _saved_recovery_after_sha(store, journal) is None:
-                raise DigestMismatchError("The terminal capture state has no verified saved observation.")
-            return _already_recorded_capture_result(journal)
-        if pending[0] not in {"active", "release_pending"}:
-            raise ConcurrentWriteError("The saved recovery fence is in an unsupported cleanup state.")
+    result = _terminal_git_capture_result(store, journal, key, unresolved)
+    if result is not None:
+        return result
     return _run_git_recovery_generation(store, adapter, journal, key, unresolved)
+
+
+def _terminal_git_capture_result(store, journal, key, unresolved):
+    if unresolved is not None or journal.state not in {CaptureState.RECONCILED, CaptureState.UNKNOWN_AFTER_RESTART}:
+        return None
+    pending = store.capture_pending_recovery(key)
+    if pending is None:
+        if _saved_recovery_after_sha(store, journal) is None:
+            raise DigestMismatchError("The terminal capture state has no verified saved observation.")
+        return _already_recorded_capture_result(journal)
+    if pending[0] not in {"active", "release_pending"}:
+        raise ConcurrentWriteError("The saved recovery fence is in an unsupported cleanup state.")
+    return None
 
 
 def _unresolved_git_recovery_attempt(store, adapter, journal, key):
@@ -846,9 +867,15 @@ def _unresolved_git_recovery_attempt(store, adapter, journal, key):
         (item for item in reversed(attempts) if item["phase"] not in {"closed_prepublication", "closed_published"}),
         None,
     )
-    pending = store.capture_pending_recovery(key)
-    if unresolved is not None or pending is None:
+    if unresolved is not None:
         return unresolved
+    return _import_pending_legacy_recovery_attempt(store, adapter, journal, key)
+
+
+def _import_pending_legacy_recovery_attempt(store, adapter, journal, key):
+    pending = store.capture_pending_recovery(key)
+    if pending is None:
+        return None
     if pending[0] == "active" and pending[1] is not None:
         raise ConcurrentWriteError("An active capture fence cannot publish a recovery ticket.")
     if pending[0] != "release_pending" or not pending[1]:
