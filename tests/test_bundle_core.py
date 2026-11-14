@@ -5905,7 +5905,7 @@ except KeyboardInterrupt:
             published_attempt = store.capture_recovery_attempts(key)[0]
             with self.assertRaises(ConcurrentWriteError):
                 store.mark_capture_recovery_release_pending(key, published_attempt, first)
-            self.assertEqual([published_attempt], store.capture_recovery_attempts(key))
+            self.assertEqual((published_attempt,), store.capture_recovery_attempts(key))
             self.assertEqual(original_events, store.events("workspace"))
             self.assertEqual(original_observations, store.capture_observations(key))
 
