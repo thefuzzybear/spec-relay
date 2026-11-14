@@ -9772,7 +9772,10 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
         from ub_execute.context_bundle.identity import CanonicalRecord
 
         source = CanonicalRecord("SRC-SCHEMA", 1, "source", 1, {
-            "authority": {"decision_status": "draft"},
+            "authority": {
+                "source_type": "approved_spec", "decision_status": "draft",
+                "approval_refs": [], "applicability": None,
+            },
             "locator": "spec.md#source",
             "raw_artifact_ref": {
                 "digest": "a" * 64, "media_type": "text/plain", "byte_length": 4,
@@ -9799,6 +9802,303 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
             finding.record_id == "SRC-BAD-SCHEMA" and finding.field == "raw_artifact_ref.digest"
             for finding in incomplete.findings
         ), "A source-byte reference needs its own valid digest.")
+
+    def test_source_authority_content_requires_fields_without_authenticating_labels(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        body = {
+            "authority": {"decision_status": "draft"},
+            "locator": "spec.md#source",
+            "raw_artifact_ref": {
+                "digest": "a" * 64, "media_type": "text/plain", "byte_length": 4,
+            },
+            "inclusion_reason": "Defines the requested behavior.",
+        }
+        draft = CanonicalRecord("SRC-AUTHORITY-SCHEMA", 1, "source", 1, body)
+        draft_validation = validate_graph_bundle((draft,), (), mode="canonical")
+        draft_completeness = draft_validation.content_completeness
+        self.assertFalse(draft_completeness.complete)
+        self.assertTrue({
+            "authority.source_type", "authority.approval_refs", "authority.applicability",
+        } <= {
+            finding.field for finding in draft_completeness.findings
+            if finding.record_id == draft.id
+        })
+
+        complete_draft = CanonicalRecord("SRC-AUTHORITY-DRAFT", 1, "source", 1, {
+            **body,
+            "authority": {
+                "source_type": "approved_spec",
+                "decision_status": "draft",
+                "approval_refs": [],
+                "applicability": None,
+            },
+        })
+        complete_validation = validate_graph_bundle((complete_draft,), (), mode="canonical")
+        self.assertTrue(complete_validation.content_completeness.complete)
+
+        labeled_approval = CanonicalRecord("SRC-AUTHORITY-LABEL", 1, "source", 1, {
+            **body,
+            "authority": {
+                "source_type": "approved_spec",
+                "decision_status": "approved",
+                "approval_refs": ["approval-record-1"],
+                "applicability": {"equals": {"platform": "web"}},
+            },
+        })
+        labeled_validation = validate_graph_bundle((labeled_approval,), (), mode="canonical")
+        self.assertTrue(labeled_validation.content_completeness.complete)
+        self.assertFalse(labeled_validation.authority_resolved)
+        self.assertTrue(any(
+            finding.record_id == labeled_approval.id
+            for finding in labeled_validation.authority_findings
+        ), "Content labels and references must not authenticate source approval.")
+
+    def test_content_shape_families_accept_valid_references_and_reject_bad_links(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        target_ref = CanonicalRecord("LINK-TARGET", 1, "requirement", 1, {}).reference().to_mapping()
+        complete = CanonicalRecord("DOM-SHAPE-BOUNDARY", 1, "domain_concept", 1, {
+            "meaning": "A defined concept",
+            "examples": ["one"],
+            "distinctions": [],
+            "source_refs": [],
+            "parent_digests": [target_ref],
+            "links": [{
+                "relation_schema_id": "uses-v1", "target": target_ref, "properties": {},
+            }],
+            "applicability": None,
+            "obligation": "required",
+            "lifecycle": "draft",
+            "validity": "unknown",
+            "supersedes": [],
+        })
+        complete_validation = validate_graph_bundle((complete,), (), mode="canonical")
+        self.assertTrue(complete_validation.content_completeness.complete)
+        self.assertFalse(complete_validation.freeze_ready)
+
+        malformed_links = (
+            {"relation_schema_id": "uses-v1", "target": target_ref, "properties": {}, "extra": True},
+            {"relation_schema_id": "uses-v1", "target": target_ref, "properties": []},
+            {"relation_schema_id": "uses-v1", "target": {"id": "LINK-TARGET"}, "properties": {}},
+        )
+        for link in malformed_links:
+            with self.subTest(link=link):
+                record = CanonicalRecord("DOM-BAD-LINK", 1, "domain_concept", 1, {
+                    **dict(complete.body), "links": [link],
+                })
+                validation = validate_graph_bundle((record,), (), mode="canonical")
+                self.assertTrue(validation.valid, validation.findings)
+                self.assertIn(
+                    (record.id, "links"),
+                    {(item.record_id, item.field) for item in validation.content_completeness.findings},
+                )
+
+        invalid_reference = CanonicalRecord("DOM-BAD-REF", 1, "domain_concept", 1, {
+            **dict(complete.body), "source_refs": [{"id": "SRC-ID", "revision": True}],
+        })
+        ref_validation = validate_graph_bundle((invalid_reference,), (), mode="canonical")
+        self.assertIn(
+            (invalid_reference.id, "source_refs"),
+            {(item.record_id, item.field) for item in ref_validation.content_completeness.findings},
+        )
+
+    def test_reference_schema_accepts_string_compact_and_exact_reference_forms(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        exact = CanonicalRecord("REF-EXACT", 1, "source", 1, {}).reference().to_mapping()
+        references = (
+            "SRC-LABEL",
+            {"id": "SRC-COMPACT", "revision": 2, "digest": "a" * 64, "locator": "spec.md#one"},
+            exact,
+        )
+        for index, reference in enumerate(references):
+            with self.subTest(reference=reference):
+                record = CanonicalRecord(f"DOM-REF-{index}", 1, "domain_concept", 1, {
+                    "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+                    "source_refs": [reference],
+                })
+                completeness = validate_graph_bundle((record,), (), mode="canonical").content_completeness
+                self.assertNotIn(
+                    (record.id, "source_refs"),
+                    {(item.record_id, item.field) for item in completeness.findings},
+                )
+
+        compact_parent = CanonicalRecord("DOM-COMPACT-PARENT", 1, "domain_concept", 1, {
+            "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+            "parent_digests": [{"id": "PARENT", "revision": 1}],
+        })
+        parent_result = validate_graph_bundle((compact_parent,), (), mode="canonical").content_completeness
+        self.assertIn(
+            (compact_parent.id, "parent_digests"),
+            {(item.record_id, item.field) for item in parent_result.findings},
+        )
+
+    def test_source_artifact_and_repository_anchor_shapes_have_exact_boundaries(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source_body = {
+            "authority": {
+                "source_type": "approved_spec", "decision_status": "draft",
+                "approval_refs": [], "applicability": None,
+            },
+            "locator": "spec.md#source", "inclusion_reason": "Required source material.",
+            "raw_artifact_ref": {
+                "digest": "a" * 64, "media_type": "text/plain", "byte_length": 0,
+            },
+        }
+        valid_source = CanonicalRecord("SRC-ZERO-BYTES", 1, "source", 1, source_body)
+        valid_result = validate_graph_bundle((valid_source,), (), mode="canonical").content_completeness
+        self.assertNotIn((valid_source.id, "raw_artifact_ref"), {
+            (item.record_id, item.field) for item in valid_result.findings
+        })
+
+        bad_references = (
+            {"digest": "a" * 64, "media_type": "text/plain", "byte_length": True},
+            {"digest": "a" * 64, "media_type": "text/plain", "byte_length": -1},
+            {"digest": "a" * 64, "media_type": " ", "byte_length": 4},
+            {"digest": "bad", "media_type": "text/plain", "byte_length": 4},
+            {"digest": "a" * 64, "media_type": "text/plain", "byte_length": 4, "extra": 1},
+        )
+        for index, artifact_ref in enumerate(bad_references):
+            with self.subTest(artifact_ref=artifact_ref):
+                record = CanonicalRecord(f"SRC-BAD-ARTIFACT-{index}", 1, "source", 1, {
+                    **source_body, "raw_artifact_ref": artifact_ref,
+                })
+                completeness = validate_graph_bundle((record,), (), mode="canonical").content_completeness
+                self.assertTrue(any(
+                    item.record_id == record.id and item.field.startswith("raw_artifact_ref")
+                    for item in completeness.findings
+                ))
+
+        anchor = CanonicalRecord("ANCHOR-BAD-SHAPE", 1, "repository_anchor", 1, {
+            "repository_revision": "b" * 40, "path": "src/example.py",
+            "digest": "invalid", "status": "unknown",
+        })
+        anchor_result = validate_graph_bundle((anchor,), (), mode="canonical").content_completeness
+        invalid_anchor_fields = {
+            item.field for item in anchor_result.findings if item.record_id == anchor.id
+        }
+        self.assertIn("digest", invalid_anchor_fields)
+        self.assertIn("status", invalid_anchor_fields)
+
+    def test_record_content_schema_constructor_rejects_bad_declarations(self):
+        from ub_execute.context_bundle.contracts import RecordContentSchema
+        from ub_execute.context_bundle.errors import ValidationError
+
+        valid = RecordContentSchema(
+            "example", ("left",), (("left", "text"), ("right", "text")), (("left", "right"),),
+        )
+        self.assertEqual(
+            {
+                "kind": "example", "required_fields": ("left",),
+                "field_shapes": (("left", "text"), ("right", "text")),
+                "alternatives": (("left", "right"),),
+            },
+            valid.to_mapping(),
+        )
+        cases = (
+            (("field", "field"), (("field", "text"),), (), "unique"),
+            (("field",), (("field", "unknown-shape"),), (), "declared shape"),
+            (("field",), (("field", "text"),), (("other", "fallback"),), "declared shape"),
+            (("field",), (("field", "text"), ("field", "object")), (), "declared shape"),
+        )
+        for required, shapes, alternatives, message in cases:
+            with self.subTest(required=required, shapes=shapes, alternatives=alternatives):
+                with self.assertRaisesRegex(ValidationError, message):
+                    RecordContentSchema("example", required, shapes, alternatives)
+        with self.assertRaisesRegex(ValidationError, "need a kind and required content"):
+            RecordContentSchema("example", (), (("field", "text"),))
+        with self.assertRaisesRegex(ValidationError, "alternatives must list multiple"):
+            RecordContentSchema("example", ("field",), (("field", "text"),), (("field",),))
+
+    def test_applicability_result_and_manifest_constructor_bindings(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import ApplicabilitySourceProvenance, validate_graph_bundle
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = CanonicalRecord("SRC-CONSTRUCTOR", 1, "source", 1, {"locator": "spec.md#x"})
+        requirement = CanonicalRecord("REQ-CONSTRUCTOR", 1, "requirement", 1, {
+            "source_refs": [source.id], "criterion_ids": [],
+            "applicability": {"equals": {"platform": "web"}},
+        })
+        validation = validate_graph_bundle(
+            (source, requirement), (), mode="canonical", target_inputs={"platform": "web"},
+        )
+        manifest = validation.direct_applicability
+        result = manifest.results[requirement.id]
+        with self.assertRaisesRegex(ValidationError, "value must be true, false, or unknown"):
+            replace(result, value=1)
+        with self.assertRaisesRegex(ValidationError, "positive or unknown"):
+            replace(result, record_revision=True)
+        with self.assertRaisesRegex(ValidationError, "unique declared source IDs"):
+            replace(result, source_provenance=result.source_provenance * 2)
+        foreign = ApplicabilitySourceProvenance("OTHER-SOURCE", 1, "source", "a" * 64)
+        with self.assertRaisesRegex(ValidationError, "match unique declared source IDs"):
+            replace(result, source_provenance=(foreign,))
+        with self.assertRaisesRegex(ValidationError, "Every required record"):
+            replace(manifest, required_record_ids=(*manifest.required_record_ids, "MISSING"))
+        with self.assertRaisesRegex(ValidationError, "projections do not match"):
+            replace(manifest, inapplicable_record_ids=(requirement.id,))
+        with self.assertRaisesRegex(ValidationError, "digest does not match"):
+            replace(manifest, digest="0" * 64)
+
+    def test_content_completeness_constructor_preserves_typed_identity_checks(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import ContentSchemaFinding, validate_graph_bundle
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        record = CanonicalRecord("DOM-COMPLETENESS-CONSTRUCTOR", 1, "domain_concept", 1, {
+            "meaning": "A term", "examples": ["example"], "distinctions": [],
+        })
+        result = validate_graph_bundle((record,), (), mode="canonical").content_completeness
+        with self.assertRaisesRegex(ValidationError, "version is not supported"):
+            replace(result, schema_version="future")
+        with self.assertRaisesRegex(ValidationError, "record identities need full digests"):
+            replace(result, record_digests={record.id: "bad"})
+        with self.assertRaisesRegex(ValidationError, "record sets do not match"):
+            replace(result, unspecified_record_ids=(record.id,))
+        with self.assertRaisesRegex(ValidationError, "typed schema result"):
+            replace(result, findings=("not-a-finding",))
+        finding = ContentSchemaFinding("invalid_field", "UNKNOWN-RECORD", "meaning")
+        with self.assertRaisesRegex(ValidationError, "refer to an identified record"):
+            replace(result, findings=(finding,))
+        with self.assertRaisesRegex(ValidationError, "digest does not match"):
+            replace(result, digest="0" * 64)
+
+    def test_authority_provenance_and_finding_constructor_errors_are_public(self):
+        from ub_execute.context_bundle.contracts import ApplicabilitySourceProvenance, ContentSchemaFinding
+        from ub_execute.context_bundle.errors import ValidationError
+
+        unknown = ApplicabilitySourceProvenance("SRC-UNKNOWN", None, None, "a" * 64)
+        self.assertIsNone(unknown.revision)
+        self.assertIsNone(unknown.kind)
+        self.assertIsNone(unknown.to_mapping()["revision"])
+        invalid_provenance = (
+            {"record_id": " ", "revision": 1, "kind": "source", "content_sha256": "a" * 64},
+            {"record_id": "SRC", "revision": True, "kind": "source", "content_sha256": "a" * 64},
+            {"record_id": "SRC", "revision": 1, "kind": " ", "content_sha256": "a" * 64},
+            {"record_id": "SRC", "revision": 1, "kind": "source", "content_sha256": "bad"},
+        )
+        for values in invalid_provenance:
+            with self.subTest(values=values):
+                with self.assertRaises(ValidationError):
+                    ApplicabilitySourceProvenance(**values)
+        self.assertEqual("missing_field", ContentSchemaFinding("missing_field", "R", "field").code)
+        for values in (
+            ("unknown", "R", "field"),
+            ("invalid_field", " ", "field"),
+            ("invalid_field", "R", " "),
+        ):
+            with self.subTest(values=values):
+                with self.assertRaises(ValidationError):
+                    ContentSchemaFinding(*values)
 
     def test_record_content_schema_marks_unspecified_record_kinds_uncovered(self):
         from ub_execute.context_bundle.contracts import validate_graph_bundle
@@ -9836,8 +10136,20 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
         self.assertNotEqual(manifest.digest, other_manifest.digest)
 
     def test_content_schema_digest_binds_registry_and_each_record_identity(self):
-        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.contracts import AUTHORITY_CONTENT_SCHEMA_V1, validate_graph_bundle
         from ub_execute.context_bundle.identity import CanonicalRecord
+
+        self.assertEqual(
+            ("source_type", "decision_status", "approval_refs", "applicability"),
+            AUTHORITY_CONTENT_SCHEMA_V1.required_fields,
+        )
+        self.assertEqual(
+            {
+                "source_type": "text", "decision_status": "text",
+                "approval_refs": "reference_collection", "applicability": "applicability",
+            },
+            dict(AUTHORITY_CONTENT_SCHEMA_V1.field_shapes),
+        )
 
         first_record = CanonicalRecord("DOM-SCHEMA", 1, "domain_concept", 1, {
             "meaning": "A defined concept", "examples": ["one"], "distinctions": ["other"],

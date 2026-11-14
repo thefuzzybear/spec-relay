@@ -201,14 +201,7 @@ class ApplicabilitySourceProvenance:
     content_sha256: str
 
     def __post_init__(self):
-        if not _is_nonblank_text(self.record_id):
-            raise ValidationError("Applicability source provenance needs a stable record ID.")
-        if self.revision is not None and (type(self.revision) is not int or self.revision < 1):
-            raise ValidationError("Applicability source revision must be positive or unknown.")
-        if self.kind is not None and not _is_nonblank_text(self.kind):
-            raise ValidationError("Applicability source kind must be non-empty text or unknown.")
-        if not _is_digest_text(self.content_sha256):
-            raise ValidationError("Applicability source provenance needs its content digest.")
+        _validate_applicability_source_provenance(self)
 
     def to_mapping(self):
         return {
@@ -230,22 +223,15 @@ class DirectApplicabilityResult:
     target_snapshot_sha256: str
 
     def __post_init__(self):
-        if not _is_nonblank_text(self.record_id) or self.record_kind not in _OBLIGATION_KINDS:
-            raise ValidationError("Direct applicability needs an exact obligation record identity.")
-        if self.record_revision is not None and (type(self.record_revision) is not int or self.record_revision < 1):
-            raise ValidationError("Direct applicability revision must be positive or unknown.")
-        if not _is_digest_text(self.record_sha256) or not _is_digest_text(self.target_snapshot_sha256):
-            raise ValidationError("Direct applicability needs exact record and target digests.")
-        if type(self.value) is not bool and self.value is not None:
-            raise ValidationError("Direct applicability value must be true, false, or unknown.")
+        _validate_direct_applicability_result_identity(self)
+        _validate_direct_applicability_result_digests(
+            self.record_sha256, self.target_snapshot_sha256,
+        )
+        _validate_direct_applicability_result_value(self.value)
         predicate = freeze_json(self.predicate)
         source_ref_ids = tuple(sorted(_unique_nonblank_ids(self.source_ref_ids, "Applicability source references")))
         provenance = tuple(self.source_provenance)
-        if not all(isinstance(item, ApplicabilitySourceProvenance) for item in provenance):
-            raise ValidationError("Applicability source provenance must use typed record identities.")
-        provenance_ids = tuple(item.record_id for item in provenance)
-        if provenance_ids != tuple(sorted(set(provenance_ids))) or not set(provenance_ids) <= set(source_ref_ids):
-            raise ValidationError("Applicability source provenance must match unique declared source IDs.")
+        _validate_direct_applicability_source_provenance(provenance, source_ref_ids)
         object.__setattr__(self, "predicate", predicate)
         object.__setattr__(self, "source_ref_ids", source_ref_ids)
         object.__setattr__(self, "source_provenance", provenance)
@@ -272,25 +258,15 @@ class DirectApplicabilityManifest:
     digest: str
 
     def __post_init__(self):
-        if self.schema_version != DIRECT_APPLICABILITY_VERSION:
-            raise ValidationError("Direct applicability manifest version is not supported.")
-        if not _is_digest_text(self.target_snapshot_sha256) or not _is_digest_text(self.digest):
-            raise ValidationError("Direct applicability manifest needs full target and content digests.")
+        _validate_direct_applicability_manifest_version(self.schema_version)
+        _validate_direct_applicability_manifest_digests(self.target_snapshot_sha256, self.digest)
         required = tuple(sorted(_unique_nonblank_ids(self.required_record_ids, "Direct applicability obligations")))
         results = dict(self.results)
-        if any(not isinstance(value, DirectApplicabilityResult) for value in results.values()):
-            raise ValidationError("Direct applicability entries must use the typed result contract.")
-        if any(key != value.record_id or value.target_snapshot_sha256 != self.target_snapshot_sha256
-               for key, value in results.items()):
-            raise ValidationError("Direct applicability entries must bind their exact record and target.")
-        if set(required) - set(results):
-            raise ValidationError("Every required record needs a direct applicability result.")
+        _validate_direct_applicability_manifest_results(results, self.target_snapshot_sha256)
+        _validate_direct_applicability_required_ids(required, results)
         inapplicable = _unique_nonblank_ids(self.inapplicable_record_ids, "Inapplicable records")
         blockers = _unique_nonblank_ids(self.blocking_record_ids, "Applicability blockers")
-        expected_inapplicable = tuple(sorted(key for key, value in results.items() if value.value is False))
-        expected_blockers = tuple(sorted(key for key in required if results[key].value is None))
-        if inapplicable != expected_inapplicable or blockers != expected_blockers:
-            raise ValidationError("Direct applicability projections do not match their exact results.")
+        _validate_direct_applicability_projections(required, results, inapplicable, blockers)
         body = _direct_applicability_body(
             self.schema_version, self.target_snapshot_sha256, required,
             results, inapplicable, blockers,
@@ -328,53 +304,89 @@ class RecordContentSchema:
     alternatives: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self):
-        is_text = lambda value: isinstance(value, str) and bool(value.strip())
-        if (not is_text(self.kind) or not isinstance(self.required_fields, Sequence)
-                or isinstance(self.required_fields, (str, bytes)) or not self.required_fields):
+        if not _content_schema_header_is_valid(self.kind, self.required_fields):
             raise ValidationError("Record content schemas need a kind and required content.")
-        if not isinstance(self.field_shapes, Sequence) or isinstance(self.field_shapes, (str, bytes)):
+        if not _content_schema_sequence_is_valid(self.field_shapes):
             raise ValidationError("Record content field shapes must be a sequence.")
-        if not isinstance(self.alternatives, Sequence) or isinstance(self.alternatives, (str, bytes)):
+        if not _content_schema_sequence_is_valid(self.alternatives):
             raise ValidationError("Record content schema alternatives must be a sequence.")
         required_fields = tuple(self.required_fields)
         field_shapes = tuple(tuple(item) for item in self.field_shapes)
         alternatives = tuple(tuple(group) for group in self.alternatives)
-        if not all(is_text(item) for item in required_fields):
+        if not _content_schema_names_are_valid(required_fields):
             raise ValidationError("Record content schema fields must be non-empty names.")
-        if not all(
-            len(group) > 1 and all(is_text(item) for item in group)
-            for group in alternatives
-        ):
+        if not _content_schema_alternatives_are_valid(alternatives):
             raise ValidationError("Record content schema alternatives must list multiple field names.")
-        if len(required_fields) != len(set(required_fields)):
+        if not _content_schema_fields_are_unique(required_fields):
             raise ValidationError("Record content schema fields must be unique.")
-        if not all(
-            len(item) == 2 and is_text(item[0]) and item[1] in _CONTENT_SHAPES
-            for item in field_shapes
-        ):
+        if not _content_schema_shapes_are_valid(field_shapes):
             raise ValidationError("Record content field shapes must use the declared shape names.")
         shape_fields = tuple(item[0] for item in field_shapes)
         alternative_fields = {name for group in alternatives for name in group}
-        if (len(shape_fields) != len(set(shape_fields))
-                or not (set(required_fields) | alternative_fields) <= set(shape_fields)):
+        if not _content_schema_fields_are_declared(required_fields, alternative_fields, shape_fields):
             raise ValidationError("Every required or alternative content field needs one declared shape.")
         object.__setattr__(self, "required_fields", required_fields)
         object.__setattr__(self, "field_shapes", field_shapes)
         object.__setattr__(self, "alternatives", alternatives)
 
     def to_mapping(self):
-        return {
-            "kind": self.kind,
-            "required_fields": self.required_fields,
-            "field_shapes": self.field_shapes,
-            "alternatives": self.alternatives,
-        }
+        return dict(
+            kind=self.kind,
+            required_fields=self.required_fields,
+            field_shapes=self.field_shapes,
+            alternatives=self.alternatives,
+        )
+
+
+def _content_schema_is_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _content_schema_sequence_is_valid(value):
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _content_schema_header_is_valid(kind, required_fields):
+    return (
+        _content_schema_is_text(kind)
+        and _content_schema_sequence_is_valid(required_fields)
+        and bool(required_fields)
+    )
+
+
+def _content_schema_names_are_valid(names):
+    return all(_content_schema_is_text(item) for item in names)
+
+
+def _content_schema_alternatives_are_valid(alternatives):
+    return all(
+        len(group) > 1 and _content_schema_names_are_valid(group)
+        for group in alternatives
+    )
+
+
+def _content_schema_fields_are_unique(fields):
+    return len(fields) == len(set(fields))
+
+
+def _content_schema_shapes_are_valid(field_shapes):
+    return all(
+        len(item) == 2 and _content_schema_is_text(item[0]) and item[1] in _CONTENT_SHAPES
+        for item in field_shapes
+    )
+
+
+def _content_schema_fields_are_declared(required, alternatives, shapes):
+    return (
+        _content_schema_fields_are_unique(shapes)
+        and (set(required) | set(alternatives)) <= set(shapes)
+    )
 
 
 _CONTENT_SHAPES = frozenset({
     "text", "object", "content", "sequence", "nonempty_sequence",
     "references", "nonempty_references", "reference_collection", "parent_references",
-    "links", "applicability", "obligation", "lifecycle", "validity", "positive_integer",
+    "links", "authority", "applicability", "obligation", "lifecycle", "validity", "positive_integer",
     "artifact_reference", "sha256", "repository_status",
 })
 
@@ -382,7 +394,7 @@ COMMON_CONTENT_FIELD_SHAPES = MappingProxyType({
     "revision": "positive_integer",
     "parent_digests": "parent_references",
     "lifecycle": "lifecycle",
-    "authority": "object",
+    "authority": "authority",
     "validity": "validity",
     "source_refs": "reference_collection",
     "links": "links",
@@ -394,7 +406,7 @@ COMMON_CONTENT_FIELD_SHAPES = MappingProxyType({
 
 RECORD_CONTENT_SCHEMAS_V1 = MappingProxyType({
     "source": RecordContentSchema("source", ("authority", "locator", "raw_artifact_ref", "inclusion_reason"), (
-        ("authority", "object"), ("locator", "text"), ("raw_artifact_ref", "artifact_reference"),
+        ("authority", "authority"), ("locator", "text"), ("raw_artifact_ref", "artifact_reference"),
         ("inclusion_reason", "text"),
     )),
     "domain_concept": RecordContentSchema("domain_concept", ("meaning", "examples", "distinctions"), (
@@ -417,7 +429,7 @@ RECORD_CONTENT_SCHEMAS_V1 = MappingProxyType({
         ("failure_paths", "sequence"), ("recovery", "content"),
     )),
     "constraint": RecordContentSchema("constraint", ("applicable_limits", "prohibited_actions", "authority"), (
-        ("applicable_limits", "sequence"), ("prohibited_actions", "sequence"), ("authority", "object"),
+        ("applicable_limits", "sequence"), ("prohibited_actions", "sequence"), ("authority", "authority"),
     )),
     "requirement": RecordContentSchema("requirement", ("observable_outcome", "criterion_ids"), (
         ("observable_outcome", "content"), ("criterion_ids", "nonempty_references"),
@@ -448,6 +460,17 @@ RECORD_CONTENT_SCHEMAS_V1 = MappingProxyType({
     )),
 })
 
+AUTHORITY_CONTENT_SCHEMA_V1 = RecordContentSchema(
+    "authority",
+    ("source_type", "decision_status", "approval_refs", "applicability"),
+    (
+        ("source_type", "text"),
+        ("decision_status", "text"),
+        ("approval_refs", "reference_collection"),
+        ("applicability", "applicability"),
+    ),
+)
+
 
 def content_schema_registry_sha256() -> str:
     """Return the identity of the closed v1 content-schema registry."""
@@ -458,6 +481,7 @@ def content_schema_registry_sha256() -> str:
     return context_identity_sha256("content_schema", {
         "registry_version": CONTENT_SCHEMA_VERSION,
         "common_fields": dict(sorted(COMMON_CONTENT_FIELD_SHAPES.items())),
+        "nested_schemas": {"authority": AUTHORITY_CONTENT_SCHEMA_V1.to_mapping()},
         "schemas": schemas,
     })
 
@@ -473,23 +497,15 @@ class ContentCompletenessResult:
     digest: str
 
     def __post_init__(self):
-        if self.schema_version != CONTENT_SCHEMA_VERSION:
-            raise ValidationError("Record content schema version is not supported.")
-        if not _is_digest_text(self.registry_sha256) or not _is_digest_text(self.digest):
-            raise ValidationError("Content completeness needs full registry and result digests.")
+        _validate_content_completeness_version(self.schema_version)
+        _validate_content_completeness_digests(self.registry_sha256, self.digest)
         record_digests = dict(self.record_digests)
-        if any(not _is_nonblank_text(key) or not _is_digest_text(value) for key, value in record_digests.items()):
-            raise ValidationError("Content completeness record identities need full digests.")
-        checked = tuple(sorted(_unique_nonblank_ids(self.checked_record_ids, "Schema-checked record IDs")))
-        unspecified = tuple(sorted(_unique_nonblank_ids(self.unspecified_record_ids, "Unspecified record IDs")))
-        findings = tuple(self.findings)
-        if not all(isinstance(item, ContentSchemaFinding) for item in findings):
-            raise ValidationError("Content completeness findings must use the typed schema result.")
-        findings = tuple(sorted(findings, key=_content_finding_sort_key))
-        if set(checked) & set(unspecified) or set((*checked, *unspecified)) != set(record_digests):
-            raise ValidationError("Content completeness record sets do not match their identities.")
-        if any(item.record_id not in record_digests for item in findings):
-            raise ValidationError("Content findings must refer to an identified record.")
+        _validate_content_completeness_record_digests(record_digests)
+        checked, unspecified = _content_completeness_record_sets(
+            self.checked_record_ids, self.unspecified_record_ids,
+        )
+        findings = _content_completeness_findings(self.findings)
+        _validate_content_completeness_records(checked, unspecified, record_digests, findings)
         body = _content_completeness_body(
             self.schema_version, self.registry_sha256, record_digests,
             checked, unspecified, findings,
@@ -504,6 +520,109 @@ class ContentCompletenessResult:
     @property
     def complete(self) -> bool:
         return not self.findings and not self.unspecified_record_ids
+
+
+def _validate_applicability_source_provenance(value):
+    if not _is_nonblank_text(value.record_id):
+        raise ValidationError("Applicability source provenance needs a stable record ID.")
+    if value.revision is not None and (type(value.revision) is not int or value.revision < 1):
+        raise ValidationError("Applicability source revision must be positive or unknown.")
+    if value.kind is not None and not _is_nonblank_text(value.kind):
+        raise ValidationError("Applicability source kind must be non-empty text or unknown.")
+    if not _is_digest_text(value.content_sha256):
+        raise ValidationError("Applicability source provenance needs its content digest.")
+
+
+def _validate_direct_applicability_result_identity(value):
+    if not _is_nonblank_text(value.record_id) or value.record_kind not in _OBLIGATION_KINDS:
+        raise ValidationError("Direct applicability needs an exact obligation record identity.")
+    if value.record_revision is not None and (type(value.record_revision) is not int or value.record_revision < 1):
+        raise ValidationError("Direct applicability revision must be positive or unknown.")
+
+
+def _validate_direct_applicability_result_digests(record_digest, target_digest):
+    if not _is_digest_text(record_digest) or not _is_digest_text(target_digest):
+        raise ValidationError("Direct applicability needs exact record and target digests.")
+
+
+def _validate_direct_applicability_result_value(value):
+    if type(value) is not bool and value is not None:
+        raise ValidationError("Direct applicability value must be true, false, or unknown.")
+
+
+def _validate_direct_applicability_source_provenance(provenance, source_ref_ids):
+    if not all(isinstance(item, ApplicabilitySourceProvenance) for item in provenance):
+        raise ValidationError("Applicability source provenance must use typed record identities.")
+    provenance_ids = tuple(item.record_id for item in provenance)
+    if provenance_ids != tuple(sorted(set(provenance_ids))) or not set(provenance_ids) <= set(source_ref_ids):
+        raise ValidationError("Applicability source provenance must match unique declared source IDs.")
+
+
+def _validate_direct_applicability_manifest_version(version):
+    if version != DIRECT_APPLICABILITY_VERSION:
+        raise ValidationError("Direct applicability manifest version is not supported.")
+
+
+def _validate_direct_applicability_manifest_digests(target_digest, content_digest):
+    if not _is_digest_text(target_digest) or not _is_digest_text(content_digest):
+        raise ValidationError("Direct applicability manifest needs full target and content digests.")
+
+
+def _validate_direct_applicability_manifest_results(results, target_digest):
+    if any(not isinstance(value, DirectApplicabilityResult) for value in results.values()):
+        raise ValidationError("Direct applicability entries must use the typed result contract.")
+    if any(
+        key != value.record_id or value.target_snapshot_sha256 != target_digest
+        for key, value in results.items()
+    ):
+        raise ValidationError("Direct applicability entries must bind their exact record and target.")
+
+
+def _validate_direct_applicability_required_ids(required, results):
+    if set(required) - set(results):
+        raise ValidationError("Every required record needs a direct applicability result.")
+
+
+def _validate_direct_applicability_projections(required, results, inapplicable, blockers):
+    expected_inapplicable = tuple(sorted(key for key, value in results.items() if value.value is False))
+    expected_blockers = tuple(sorted(key for key in required if results[key].value is None))
+    if inapplicable != expected_inapplicable or blockers != expected_blockers:
+        raise ValidationError("Direct applicability projections do not match their exact results.")
+
+
+def _validate_content_completeness_version(version):
+    if version != CONTENT_SCHEMA_VERSION:
+        raise ValidationError("Record content schema version is not supported.")
+
+
+def _validate_content_completeness_digests(registry_digest, result_digest):
+    if not _is_digest_text(registry_digest) or not _is_digest_text(result_digest):
+        raise ValidationError("Content completeness needs full registry and result digests.")
+
+
+def _validate_content_completeness_record_digests(record_digests):
+    if any(not _is_nonblank_text(key) or not _is_digest_text(value) for key, value in record_digests.items()):
+        raise ValidationError("Content completeness record identities need full digests.")
+
+
+def _content_completeness_record_sets(checked_ids, unspecified_ids):
+    checked = tuple(sorted(_unique_nonblank_ids(checked_ids, "Schema-checked record IDs")))
+    unspecified = tuple(sorted(_unique_nonblank_ids(unspecified_ids, "Unspecified record IDs")))
+    return checked, unspecified
+
+
+def _content_completeness_findings(findings):
+    findings = tuple(findings)
+    if not all(isinstance(item, ContentSchemaFinding) for item in findings):
+        raise ValidationError("Content completeness findings must use the typed schema result.")
+    return tuple(sorted(findings, key=_content_finding_sort_key))
+
+
+def _validate_content_completeness_records(checked, unspecified, record_digests, findings):
+    if set(checked) & set(unspecified) or set((*checked, *unspecified)) != set(record_digests):
+        raise ValidationError("Content completeness record sets do not match their identities.")
+    if any(item.record_id not in record_digests for item in findings):
+        raise ValidationError("Content findings must refer to an identified record.")
 
 
 def _direct_applicability_body(version, target_sha, required_ids, results, inapplicable_ids, blocking_ids):
@@ -838,41 +957,69 @@ def _direct_applicability_manifest(by_id, required_ids, targets, record_digests,
     target_sha = target_snapshot_sha256(targets)
     results = {}
     for record_id, record in sorted(by_id.items()):
-        kind = record.get("kind")
-        if not isinstance(kind, str) or kind not in _OBLIGATION_KINDS:
-            continue
-        revision = record.get("revision")
-        if references is not None:
-            revision = references[record_id].revision
-        else:
-            revision = revision if type(revision) is int and revision > 0 else None
-        digest = record_digests[record_id]
-        source_ref_ids = tuple(sorted(set(_ids(record, "source_refs"))))
-        source_provenance = []
-        for source_id in source_ref_ids:
-            source = by_id.get(source_id)
-            if source is None or source_id not in record_digests:
-                continue
-            source_revision = source.get("revision")
-            if references is not None:
-                source_revision = references[source_id].revision
-            elif type(source_revision) is not int or source_revision < 1:
-                source_revision = None
-            source_kind = source.get("kind")
-            source_provenance.append(ApplicabilitySourceProvenance(
-                source_id, source_revision,
-                source_kind if _is_nonblank_text(source_kind) else None,
-                record_digests[source_id],
-            ))
-        predicate = record.get("applicability")
-        results[record_id] = DirectApplicabilityResult(
-            record_id, kind, revision, digest, predicate,
-            _applicable(predicate, targets), source_ref_ids,
-            tuple(sorted(source_provenance, key=lambda item: item.record_id)), target_sha,
+        result = _direct_applicability_result(
+            record_id, record, by_id, targets, record_digests, references, target_sha,
         )
+        if result is not None:
+            results[record_id] = result
     required = tuple(sorted(required_ids))
+    inapplicable, blockers = _direct_applicability_projections(required, results)
+    return _build_direct_applicability_manifest(
+        target_sha, required, results, inapplicable, blockers,
+    )
+
+
+def _direct_applicability_result(record_id, record, by_id, targets, record_digests, references, target_sha):
+    kind = record.get("kind")
+    if not isinstance(kind, str) or kind not in _OBLIGATION_KINDS:
+        return None
+    revision = _applicability_record_revision(record_id, record, references)
+    source_ref_ids = tuple(sorted(set(_ids(record, "source_refs"))))
+    provenance = _applicability_source_provenance(
+        source_ref_ids, by_id, record_digests, references,
+    )
+    predicate = record.get("applicability")
+    return DirectApplicabilityResult(
+        record_id, kind, revision, record_digests[record_id], predicate,
+        _applicable(predicate, targets), source_ref_ids, provenance, target_sha,
+    )
+
+
+def _applicability_record_revision(record_id, record, references):
+    if references is not None:
+        return references[record_id].revision
+    revision = record.get("revision")
+    return revision if type(revision) is int and revision > 0 else None
+
+
+def _applicability_source_provenance(source_ref_ids, by_id, record_digests, references):
+    provenance = []
+    for source_id in source_ref_ids:
+        source = by_id.get(source_id)
+        if source is None or source_id not in record_digests:
+            continue
+        revision = _applicability_source_revision(source_id, source, references)
+        kind = source.get("kind")
+        provenance.append(ApplicabilitySourceProvenance(
+            source_id, revision, kind if _is_nonblank_text(kind) else None, record_digests[source_id],
+        ))
+    return tuple(sorted(provenance, key=lambda item: item.record_id))
+
+
+def _applicability_source_revision(source_id, source, references):
+    if references is not None:
+        return references[source_id].revision
+    revision = source.get("revision")
+    return revision if type(revision) is int and revision >= 1 else None
+
+
+def _direct_applicability_projections(required, results):
     inapplicable = tuple(sorted(key for key, result in results.items() if result.value is False))
     blockers = tuple(sorted(key for key in required if results[key].value is None))
+    return inapplicable, blockers
+
+
+def _build_direct_applicability_manifest(target_sha, required, results, inapplicable, blockers):
     body = _direct_applicability_body(
         DIRECT_APPLICABILITY_VERSION, target_sha, required, results, inapplicable, blockers,
     )
@@ -895,28 +1042,7 @@ def _content_completeness_result(by_id, record_digests):
             _validate_common_content_fields(record_id, record, findings)
             continue
         checked_ids.append(record_id)
-        _validate_common_content_fields(record_id, record, findings)
-        field_shapes = dict(schema.field_shapes)
-        for field_name in schema.required_fields:
-            if field_name not in record:
-                findings.append(ContentSchemaFinding("missing_field", record_id, field_name))
-                continue
-            if kind == "source" and field_name == "raw_artifact_ref":
-                continue
-            if kind == "repository_anchor" and field_name in {"digest", "status"}:
-                continue
-            if not _content_value_matches_shape(record[field_name], field_shapes[field_name]):
-                findings.append(ContentSchemaFinding("invalid_field", record_id, field_name))
-        for alternatives in schema.alternatives:
-            if not any(
-                field_name in record and _content_value_matches_shape(record[field_name], field_shapes[field_name])
-                for field_name in alternatives
-            ):
-                findings.append(ContentSchemaFinding("missing_alternative", record_id, "|".join(alternatives)))
-        if kind == "source":
-            _validate_source_content(record_id, record, findings)
-        elif kind == "repository_anchor":
-            _validate_repository_anchor_content(record_id, record, findings)
+        findings.extend(_content_record_findings(record_id, record, schema))
     findings = tuple(sorted(set(findings), key=_content_finding_sort_key))
     checked = tuple(checked_ids)
     unspecified = tuple(unspecified_ids)
@@ -932,54 +1058,132 @@ def _content_completeness_result(by_id, record_digests):
     )
 
 
+def _content_record_findings(record_id, record, schema):
+    findings = []
+    _validate_common_content_fields(record_id, record, findings)
+    _append_required_content_findings(record_id, record, schema, findings)
+    _append_alternative_content_findings(record_id, record, schema, findings)
+    _append_kind_content_findings(record_id, record, schema.kind, findings)
+    return findings
+
+
+def _append_required_content_findings(record_id, record, schema, findings):
+    field_shapes = dict(schema.field_shapes)
+    for field_name in schema.required_fields:
+        if field_name not in record:
+            findings.append(ContentSchemaFinding("missing_field", record_id, field_name))
+            continue
+        if _schema_field_is_validated_separately(schema.kind, field_name):
+            continue
+        if not _content_value_matches_shape(record[field_name], field_shapes[field_name]):
+            findings.append(ContentSchemaFinding("invalid_field", record_id, field_name))
+
+
+def _schema_field_is_validated_separately(kind, field_name):
+    return (
+        kind == "source" and field_name == "raw_artifact_ref"
+        or kind == "repository_anchor" and field_name in {"digest", "status"}
+    )
+
+
+def _append_alternative_content_findings(record_id, record, schema, findings):
+    field_shapes = dict(schema.field_shapes)
+    for alternatives in schema.alternatives:
+        if not _has_valid_content_alternative(record, alternatives, field_shapes):
+            findings.append(ContentSchemaFinding("missing_alternative", record_id, "|".join(alternatives)))
+
+
+def _has_valid_content_alternative(record, alternatives, field_shapes):
+    return any(
+        field_name in record and _content_value_matches_shape(record[field_name], field_shapes[field_name])
+        for field_name in alternatives
+    )
+
+
+def _append_kind_content_findings(record_id, record, kind, findings):
+    if kind == "source":
+        _validate_source_content(record_id, record, findings)
+    elif kind == "repository_anchor":
+        _validate_repository_anchor_content(record_id, record, findings)
+
+
 def _content_value_matches_shape(value, shape):
-    if shape == "text":
+    validator = _CONTENT_SHAPE_VALIDATORS.get(shape) if isinstance(shape, str) else None
+    return validator(value) if validator is not None else False
+
+
+def _content_shape_object(value):
+    return isinstance(value, Mapping) and bool(value)
+
+
+def _content_shape_value(value):
+    return _is_nonblank_text(value) or (
+        isinstance(value, (Mapping, list, tuple)) and bool(value)
+    )
+
+
+def _content_shape_sequence(value):
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _content_shape_nonempty_sequence(value):
+    return _content_shape_sequence(value) and bool(value)
+
+
+def _content_shape_references(value):
+    if isinstance(value, str):
         return _is_nonblank_text(value)
-    if shape == "object":
-        return isinstance(value, Mapping) and bool(value)
-    if shape == "content":
-        return _is_nonblank_text(value) or isinstance(value, (Mapping, list, tuple)) and bool(value)
-    if shape in {"sequence", "nonempty_sequence"}:
-        return (
-            isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-            and (shape == "sequence" or bool(value))
-        )
-    if shape in {"references", "nonempty_references", "reference_collection"}:
-        if isinstance(value, str):
-            return _is_nonblank_text(value)
-        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-            return False
-        return (
-            (shape != "nonempty_references" or bool(value))
-            and all(_content_reference_item(item) for item in value)
-        )
-    if shape == "parent_references":
-        return (
-            isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-            and all(_exact_record_reference(item) for item in value)
-        )
-    if shape == "links":
-        return (
-            isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-            and all(_content_link_item(item) for item in value)
-        )
-    if shape == "applicability":
-        return value is None or isinstance(value, Mapping)
-    if shape == "obligation":
-        return isinstance(value, str) and value in _INFORMATIVE_KINDS
-    if shape == "lifecycle":
-        return isinstance(value, str) and value in {"draft", "active", "superseded"}
-    if shape == "validity":
-        return isinstance(value, str) and value in {"current", "stale", "unknown"}
-    if shape == "positive_integer":
-        return type(value) is int and value > 0
-    if shape == "artifact_reference":
-        return _content_artifact_reference(value)
-    if shape == "sha256":
-        return _is_digest_text(value)
-    if shape == "repository_status":
-        return isinstance(value, str) and value in {"existing", "planned"}
-    return False
+    return _content_shape_sequence(value) and all(_content_reference_item(item) for item in value)
+
+
+def _content_shape_nonempty_references(value):
+    if isinstance(value, str):
+        return _is_nonblank_text(value)
+    return _content_shape_sequence(value) and bool(value) and all(
+        _content_reference_item(item) for item in value
+    )
+
+
+def _content_shape_parent_references(value):
+    return _content_shape_sequence(value) and all(_exact_record_reference(item) for item in value)
+
+
+def _content_shape_links(value):
+    return _content_shape_sequence(value) and all(_content_link_item(item) for item in value)
+
+
+def _content_shape_authority(value):
+    if not isinstance(value, Mapping):
+        return False
+    shapes = dict(AUTHORITY_CONTENT_SCHEMA_V1.field_shapes)
+    return all(
+        field_name in value and _content_value_matches_shape(value[field_name], shape)
+        for field_name, shape in shapes.items()
+    )
+
+
+def _content_shape_applicability(value):
+    return value is None or isinstance(value, Mapping)
+
+
+def _content_shape_obligation(value):
+    return isinstance(value, str) and value in _INFORMATIVE_KINDS
+
+
+def _content_shape_lifecycle(value):
+    return isinstance(value, str) and value in {"draft", "active", "superseded"}
+
+
+def _content_shape_validity(value):
+    return isinstance(value, str) and value in {"current", "stale", "unknown"}
+
+
+def _content_shape_positive_integer(value):
+    return type(value) is int and value > 0
+
+
+def _content_shape_repository_status(value):
+    return isinstance(value, str) and value in {"existing", "planned"}
 
 
 def _content_reference_item(value):
@@ -990,6 +1194,10 @@ def _content_reference_item(value):
     exact_fields = {"id", "revision", "kind", "schema_version", "content_sha256"}
     if set(value) == exact_fields:
         return _exact_record_reference(value)
+    return _content_compact_reference_item(value)
+
+
+def _content_compact_reference_item(value):
     allowed = {"id", "revision", "digest", "locator"}
     if not set(value) <= allowed:
         return False
@@ -1021,14 +1229,51 @@ def _content_link_item(value):
 
 
 def _content_artifact_reference(value):
+    return _content_artifact_envelope(value) and _content_artifact_fields(value)
+
+
+def _content_artifact_envelope(value):
+    return isinstance(value, Mapping) and set(value) == {"digest", "media_type", "byte_length"}
+
+
+def _content_artifact_fields(value):
     return (
-        isinstance(value, Mapping)
-        and set(value) == {"digest", "media_type", "byte_length"}
-        and _is_digest_text(value["digest"])
+        _is_digest_text(value["digest"])
         and _is_nonblank_text(value["media_type"])
         and type(value["byte_length"]) is int
         and value["byte_length"] >= 0
     )
+
+
+def _content_shape_text(value):
+    return _is_nonblank_text(value)
+
+
+def _content_shape_sha256(value):
+    return _is_digest_text(value)
+
+
+_CONTENT_SHAPE_VALIDATORS = {
+    "text": _content_shape_text,
+    "object": _content_shape_object,
+    "content": _content_shape_value,
+    "sequence": _content_shape_sequence,
+    "nonempty_sequence": _content_shape_nonempty_sequence,
+    "references": _content_shape_references,
+    "nonempty_references": _content_shape_nonempty_references,
+    "reference_collection": _content_shape_references,
+    "parent_references": _content_shape_parent_references,
+    "links": _content_shape_links,
+    "authority": _content_shape_authority,
+    "applicability": _content_shape_applicability,
+    "obligation": _content_shape_obligation,
+    "lifecycle": _content_shape_lifecycle,
+    "validity": _content_shape_validity,
+    "positive_integer": _content_shape_positive_integer,
+    "artifact_reference": _content_artifact_reference,
+    "sha256": _content_shape_sha256,
+    "repository_status": _content_shape_repository_status,
+}
 
 
 def _validate_common_content_fields(record_id, record, findings):
@@ -1037,8 +1282,23 @@ def _validate_common_content_fields(record_id, record, findings):
             if field_name == "revision":
                 findings.append(ContentSchemaFinding("missing_field", record_id, field_name))
             continue
+        if field_name == "authority":
+            _append_authority_content_findings(record_id, record[field_name], findings)
+            continue
         if not _content_value_matches_shape(record[field_name], shape):
             findings.append(ContentSchemaFinding("invalid_field", record_id, field_name))
+
+
+def _append_authority_content_findings(record_id, authority, findings):
+    if not isinstance(authority, Mapping):
+        findings.append(ContentSchemaFinding("invalid_field", record_id, "authority"))
+        return
+    for field_name, shape in AUTHORITY_CONTENT_SCHEMA_V1.field_shapes:
+        full_name = f"authority.{field_name}"
+        if field_name not in authority:
+            findings.append(ContentSchemaFinding("missing_field", record_id, full_name))
+        elif not _content_value_matches_shape(authority[field_name], shape):
+            findings.append(ContentSchemaFinding("invalid_field", record_id, full_name))
 
 
 def _validate_source_content(record_id, record, findings):
@@ -1048,6 +1308,10 @@ def _validate_source_content(record_id, record, findings):
     if not isinstance(raw_ref, Mapping):
         findings.append(ContentSchemaFinding("invalid_field", record_id, "raw_artifact_ref"))
         return
+    _append_source_artifact_reference_findings(record_id, raw_ref, findings)
+
+
+def _append_source_artifact_reference_findings(record_id, raw_ref, findings):
     for field_name in ("digest", "media_type", "byte_length"):
         if field_name not in raw_ref:
             findings.append(ContentSchemaFinding("missing_field", record_id, f"raw_artifact_ref.{field_name}"))

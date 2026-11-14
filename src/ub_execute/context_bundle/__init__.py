@@ -14,6 +14,7 @@ from .capture import (
 from .contracts import (
     CONTEXT_BUNDLE_CONTRACT,
     ArtifactReference,
+    AUTHORITY_CONTENT_SCHEMA_V1,
     ApplicabilitySourceProvenance,
     BundleValidation,
     ClassificationProof,
@@ -79,6 +80,7 @@ __all__ = [
     "VerifiedEventPage",
     "BundleValidation",
     "ApplicabilitySourceProvenance",
+    "AUTHORITY_CONTENT_SCHEMA_V1",
     "DirectApplicabilityManifest",
     "DirectApplicabilityResult",
     "ContentCompletenessResult",
