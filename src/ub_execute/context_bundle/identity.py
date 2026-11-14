@@ -36,6 +36,7 @@ _CONTEXT_IDENTITY_PURPOSES = frozenset({
     "capture_request", "capture_observation", "actor_provenance",
     "target_snapshot",
     "planning_freeze_request", "freeze_dependencies",
+    "direct_applicability_manifest", "content_schema",
 })
 
 

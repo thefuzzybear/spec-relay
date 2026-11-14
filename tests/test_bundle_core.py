@@ -9710,3 +9710,203 @@ class RecoveryLeaseAdapterContractTests(unittest.TestCase):
             self.assertTrue(adapter.release_recovery_lease(
                 published["ticket_id"], published["generation"], published["owner_nonce"],
             ))
+
+
+class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
+    def test_direct_applicability_v1_records_each_obligation_without_parent_inheritance(self):
+        records = _records()
+        records[1]["source_refs"] = ["SRC-1"]
+        records[1]["applicability"] = {"equals": {"platform": "ios"}}
+        records[2]["applicability"] = {"equals": {"platform": "web"}}
+        records[3]["applicability"] = {"equals": {"platform": "web"}}
+        records.append({
+            "id": "UJ-1", "kind": "user_journey", "revision": 1,
+            "scenario_ids": ["SC-1"], "applicability": {"equals": {"tenant": "public"}},
+        })
+
+        validation = validate_bundle(records, target_inputs={"platform": "web"})
+        manifest = getattr(validation, "direct_applicability", None)
+        self.assertIsNotNone(manifest, "P0 must expose direct applicability for its profile consumer.")
+        self.assertEqual("direct-applicability-v1", manifest.schema_version)
+        self.assertEqual(64, len(manifest.target_snapshot_sha256))
+        self.assertEqual(64, len(manifest.digest))
+        self.assertEqual(
+            ("AC-1", "REQ-1", "SC-1", "UJ-1"),
+            manifest.required_record_ids,
+        )
+        results = manifest.results
+        self.assertFalse(results["REQ-1"].value)
+        self.assertTrue(results["AC-1"].value)
+        self.assertTrue(results["SC-1"].value)
+        self.assertIsNone(results["UJ-1"].value)
+        self.assertEqual({"equals": {"platform": "ios"}}, dict(results["REQ-1"].predicate))
+        self.assertEqual("SRC-1", results["REQ-1"].source_provenance[0].record_id)
+        self.assertEqual(("UJ-1",), manifest.blocking_record_ids)
+
+        # The v1 obligation manifest retains its own version and required set.
+        self.assertEqual("obligation-manifest-v1", validation.obligations.policy_version)
+        self.assertEqual(("AC-1", "REQ-1", "SC-1", "UJ-1"), validation.obligations.required_ids)
+        self.assertEqual({"SC-1": True}, dict(validation.obligations.applicability))
+        self.assertFalse(validation.freeze_ready)
+
+    def test_record_content_schema_is_separate_from_generic_graph_validity(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        generic = CanonicalRecord("DOM-EMPTY", 1, "domain_concept", 1, {})
+        validation = validate_graph_bundle((generic,), (), mode="canonical")
+        completeness = getattr(validation, "content_completeness", None)
+        self.assertIsNotNone(completeness, "P0 must expose content completeness separately.")
+        self.assertEqual("spec-relay-content-v1", completeness.schema_version)
+        self.assertFalse(completeness.complete)
+        self.assertTrue(any(
+            finding.record_id == "DOM-EMPTY" and finding.field == "meaning"
+            for finding in completeness.findings
+        ))
+        self.assertTrue(validation.valid, "Content completeness must not alter graph validity.")
+        self.assertTrue(validation.canonicalizable)
+        self.assertFalse(validation.freeze_ready)
+
+    def test_record_content_schema_uses_underlying_source_and_anchor_digests(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = CanonicalRecord("SRC-SCHEMA", 1, "source", 1, {
+            "authority": {"decision_status": "draft"},
+            "locator": "spec.md#source",
+            "raw_artifact_ref": {
+                "digest": "a" * 64, "media_type": "text/plain", "byte_length": 4,
+            },
+            "inclusion_reason": "Defines the requested behavior.",
+        })
+        anchor = CanonicalRecord("ANCHOR-SCHEMA", 1, "repository_anchor", 1, {
+            "repository_revision": "b" * 40, "path": "src/example.py",
+            "symbol": "run", "digest": "c" * 64, "status": "existing",
+        })
+        valid = validate_graph_bundle((source, anchor), (), mode="canonical")
+        complete = getattr(valid, "content_completeness", None)
+        self.assertIsNotNone(complete)
+        self.assertTrue(complete.complete)
+
+        bad_source = CanonicalRecord("SRC-BAD-SCHEMA", 1, "source", 1, {
+            **dict(source.body),
+            "raw_artifact_ref": {
+                "digest": "not-a-sha256", "media_type": "text/plain", "byte_length": 4,
+            },
+        })
+        incomplete = validate_graph_bundle((bad_source,), (), mode="canonical").content_completeness
+        self.assertTrue(any(
+            finding.record_id == "SRC-BAD-SCHEMA" and finding.field == "raw_artifact_ref.digest"
+            for finding in incomplete.findings
+        ), "A source-byte reference needs its own valid digest.")
+
+    def test_record_content_schema_marks_unspecified_record_kinds_uncovered(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        journey = CanonicalRecord("UJ-SCHEMA", 1, "user_journey", 1, {"scenario_ids": ["SC-1"]})
+        validation = validate_graph_bundle((journey,), (), mode="canonical")
+        completeness = getattr(validation, "content_completeness", None)
+        self.assertIsNotNone(completeness)
+        self.assertIn("UJ-SCHEMA", completeness.unspecified_record_ids)
+        self.assertFalse(completeness.complete)
+        self.assertFalse(any(finding.record_id == "UJ-SCHEMA" for finding in completeness.findings))
+
+    def test_canonical_applicability_binds_exact_record_source_and_target_identities(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = CanonicalRecord("SRC-APP", 2, "source", 1, {"locator": "spec.md#one"})
+        requirement = CanonicalRecord("REQ-APP", 3, "requirement", 1, {
+            "criterion_ids": [], "source_refs": ["SRC-APP"],
+            "applicability": {"equals": {"platform": "web"}},
+        })
+        first = validate_graph_bundle((source, requirement), (), mode="canonical", target_inputs={"platform": "web"})
+        manifest = getattr(first, "direct_applicability", None)
+        self.assertIsNotNone(manifest, "Canonical validation must expose direct applicability.")
+        result = manifest.results["REQ-APP"]
+        self.assertTrue(result.value)
+        self.assertEqual(requirement.content_sha256, result.record_sha256)
+        self.assertEqual(source.content_sha256, result.source_provenance[0].content_sha256)
+
+        other_target = validate_graph_bundle((source, requirement), (), mode="canonical", target_inputs={"platform": "ios"})
+        other_manifest = getattr(other_target, "direct_applicability", None)
+        self.assertIsNotNone(other_manifest)
+        self.assertFalse(other_manifest.results["REQ-APP"].value)
+        self.assertNotEqual(manifest.digest, other_manifest.digest)
+
+    def test_content_schema_digest_binds_registry_and_each_record_identity(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        first_record = CanonicalRecord("DOM-SCHEMA", 1, "domain_concept", 1, {
+            "meaning": "A defined concept", "examples": ["one"], "distinctions": ["other"],
+        })
+        second_record = CanonicalRecord("DOM-SCHEMA", 2, "domain_concept", 1, {
+            "meaning": "A revised defined concept", "examples": ["one"], "distinctions": ["other"],
+        })
+        first_validation = validate_graph_bundle((first_record,), (), mode="canonical")
+        first = getattr(first_validation, "content_completeness", None)
+        self.assertIsNotNone(first, "Canonical validation must expose content completeness.")
+        second_validation = validate_graph_bundle((second_record,), (), mode="canonical")
+        second = getattr(second_validation, "content_completeness", None)
+        self.assertIsNotNone(second)
+        self.assertEqual(first.registry_sha256, second.registry_sha256)
+        self.assertNotEqual(first.digest, second.digest)
+        self.assertNotEqual(first.record_digests["DOM-SCHEMA"], second.record_digests["DOM-SCHEMA"])
+
+    def test_content_schema_rejects_wrong_semantic_shapes_without_changing_graph_validity(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        record = CanonicalRecord("DOM-SHAPE", 1, "domain_concept", 1, {
+            "meaning": False, "examples": 42, "distinctions": True,
+            "links": "not-a-link-list", "obligation": [],
+        })
+        validation = validate_graph_bundle((record,), (), mode="canonical")
+        self.assertTrue(validation.valid, validation.findings)
+        completeness = validation.content_completeness
+        self.assertFalse(completeness.complete)
+        invalid_fields = {
+            finding.field for finding in completeness.findings
+            if finding.code == "invalid_field" and finding.record_id == record.id
+        }
+        self.assertTrue({"meaning", "examples", "distinctions", "links", "obligation"} <= invalid_fields)
+
+    def test_unspecified_kind_reports_common_field_shape_without_graph_failure(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        record = CanonicalRecord("POLICY-COMMON", 1, "policy", 1, {"lifecycle": 7})
+        validation = validate_graph_bundle((record,), (), mode="canonical")
+        self.assertTrue(validation.valid, validation.findings)
+        completeness = validation.content_completeness
+        self.assertIn(record.id, completeness.unspecified_record_ids)
+        self.assertIn(
+            (record.id, "lifecycle"),
+            {(finding.record_id, finding.field) for finding in completeness.findings},
+        )
+
+    def test_plan_declared_open_question_and_repository_anchor_are_graph_kinds(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        question = CanonicalRecord("QUESTION-1", 1, "open_question", 1, {
+            "unresolved_input": "Which tenant owns the route?",
+            "affected_record_ids": ["ANCHOR-1"], "owner": "planning",
+            "blocked_work": "Route implementation",
+        })
+        anchor = CanonicalRecord("ANCHOR-1", 1, "repository_anchor", 1, {
+            "repository_revision": "b" * 40, "path": "src/example.py",
+            "symbol": "run", "digest": "c" * 64, "status": "planned",
+        })
+        validation = validate_graph_bundle((question, anchor), (), mode="canonical")
+        self.assertTrue(validation.valid, validation.findings)
+        self.assertTrue(validation.canonicalizable)
+        self.assertTrue(validation.content_completeness.complete)
+
+    def test_unrelated_record_kind_remains_invalid_and_has_no_guessed_schema(self):
+        validation = validate_bundle([{"id": "UNKNOWN", "kind": "mystery", "revision": 1}])
+        self.assertIn("record_kind", {finding.code for finding in validation.findings})
+        self.assertIn("UNKNOWN", validation.content_completeness.unspecified_record_ids)
+        self.assertFalse(validation.content_completeness.complete)
