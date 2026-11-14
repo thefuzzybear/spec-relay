@@ -4697,6 +4697,10 @@ class StrictProfileFoundationTests(unittest.TestCase):
         }, dict(manifest.p0_policy))
         with self.assertRaisesRegex(ValidationError, "declared P0 projection policy"):
             replace(manifest, p0_policy={**manifest.p0_policy, "unknown_policy": "allow"})
+        with self.assertRaisesRegex(ValidationError, "declared P0 projection policy"):
+            replace(manifest, p0_policy_id="unrecognized-projection-policy-v1")
+        with self.assertRaisesRegex(ValidationError, "declared P0 projection policy"):
+            replace(manifest, p0_policy_sha256="0" * 64)
 
     def test_parent_and_resolved_manifests_canonicalize_and_freeze_their_inputs(self):
         from dataclasses import replace

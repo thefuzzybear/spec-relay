@@ -3697,6 +3697,10 @@ def _validate_resolved_manifest_identity(value):
             raise ValidationError("Optional manifest inputs must be null or full digests.")
     if not _is_nonblank_text(value.p0_policy_id) or not _is_nonblank_text(value.parent_rule_id):
         raise ValidationError("Resolved obligation manifest needs both policy identities.")
+    _validate_resolved_manifest_p0_policy(value)
+
+
+def _validate_resolved_manifest_p0_policy(value):
     if not isinstance(value.p0_policy, Mapping) or dict(value.p0_policy) != _P0_PROJECTION_POLICY:
         raise ValidationError("Resolved obligation manifest needs the declared P0 projection policy descriptor.")
     if value.p0_policy_id != P0_PROJECTION_POLICY_V1_ID or value.p0_policy_sha256 != context_identity_sha256(
