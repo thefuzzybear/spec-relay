@@ -193,16 +193,9 @@ class GitWorkingTreeCaptureAdapter:
     def _open_recovery_ticket_handle(self, device, inode):
         handle = self._open_capture_lock()
         try:
-            opened = os.fstat(handle.fileno())
-            named = os.lstat(self._lock_path)
-            _require_regular_git_lock(opened, named)
-            if (opened.st_dev, opened.st_ino) != (device, inode) or (named.st_dev, named.st_ino) != (device, inode):
-                raise ConcurrentWriteError("The recovery ticket lock resource changed.")
+            _verify_recovery_lock_before_acquire(handle, self._lock_path, device, inode)
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            named = os.lstat(self._lock_path)
-            _require_unchanged_git_lock(opened, named)
-            if (opened.st_dev, opened.st_ino) != (device, inode):
-                raise ConcurrentWriteError("The recovery ticket lock resource changed during acquisition.")
+            _verify_recovery_lock_after_acquire(handle, self._lock_path, device, inode)
         except OSError as exc:
             try:
                 handle.close()
@@ -470,6 +463,22 @@ def _require_regular_git_lock(opened, named):
 def _require_unchanged_git_lock(opened, named):
     if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
         raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
+
+
+def _verify_recovery_lock_before_acquire(handle, lock_path, device, inode):
+    opened = os.fstat(handle.fileno())
+    named = os.lstat(lock_path)
+    _require_regular_git_lock(opened, named)
+    if (opened.st_dev, opened.st_ino) != (device, inode) or (named.st_dev, named.st_ino) != (device, inode):
+        raise ConcurrentWriteError("The recovery ticket lock resource changed.")
+
+
+def _verify_recovery_lock_after_acquire(handle, lock_path, device, inode):
+    opened = os.fstat(handle.fileno())
+    named = os.lstat(lock_path)
+    _require_unchanged_git_lock(opened, named)
+    if (opened.st_dev, opened.st_ino) != (device, inode):
+        raise ConcurrentWriteError("The recovery ticket lock resource changed during acquisition.")
 
 
 def _missing_snapshot_entry(relative):

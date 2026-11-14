@@ -1061,15 +1061,20 @@ def _capture_recovery_publication_event_sha_tx(db, key, operation):
         raise ConcurrentWriteError("Recovery publication did not create a durable observation.")
     if _is_sha256_text(operation[2]):
         return operation[2]
+    return _find_recovery_gap_event_sha_tx(db, key, operation[1])
+
+
+def _find_recovery_gap_event_sha_tx(db, key, sequence):
     events = _verified_stream_events_tx(db, "workspace")
-    matching = [
-        event for event in events
-        if event["event_type"] == "workspace_capture_gap"
-        and event["idempotency_key"] == f"capture-recovery:{key}:{operation[1]}"
-    ]
+    event_key = f"capture-recovery:{key}:{sequence}"
+    matching = [event for event in events if _is_matching_recovery_gap_event(event, event_key)]
     if len(matching) > 1:
         raise DigestMismatchError("The exact recovery event is unavailable for its generation.")
     return matching[0]["event_sha256"] if matching else None
+
+
+def _is_matching_recovery_gap_event(event, event_key):
+    return event["event_type"] == "workspace_capture_gap" and event["idempotency_key"] == event_key
 
 
 def _record_capture_attempt_publication_tx(db, key, row, operation, event_sha):
@@ -2426,13 +2431,14 @@ def _capture_attempt_tuple(attempt):
 
 
 def _validate_prepublication_cleanup_owner(attempt, adapter):
-    local_lock = getattr(adapter, "recovery_lease_valid", None)
-    owns_reserved_lock = (
-        attempt[8] == "reserved" and callable(local_lock)
-        and local_lock(attempt[2], attempt[1], attempt[7]) is True
-    )
-    if (attempt[8] not in {"acquired", "release_pending"} and not owns_reserved_lock) or attempt[10] is not None:
+    if attempt[10] is not None:
         raise ConcurrentWriteError("Only an unpublished recovery attempt can enter pre-publication cleanup.")
+    if attempt[8] in {"acquired", "release_pending"}:
+        return
+    local_lock = getattr(adapter, "recovery_lease_valid", None)
+    if attempt[8] == "reserved" and callable(local_lock) and local_lock(attempt[2], attempt[1], attempt[7]) is True:
+        return
+    raise ConcurrentWriteError("Only an unpublished recovery attempt can enter pre-publication cleanup.")
 
 
 def _validate_recovery_journal_version(db, key, attempt):
@@ -2444,9 +2450,7 @@ def _validate_recovery_journal_version(db, key, attempt):
 
 
 def _capture_attempt_for_acquisition_tx(db, key, expected):
-    current = _select_capture_attempt(db, key, expected.get("generation"))
-    _require_same_capture_attempt(current, expected)
-    _verify_capture_attempt_identity_tx(db, key, current)
+    current = _load_exact_capture_attempt_tx(db, key, expected)
     operation = db.execute(
         "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?",
         (key,),
@@ -2577,9 +2581,7 @@ def _require_capture_recovery_fence_tx(db, key, operation_state):
 
 
 def _validate_capture_recovery_release_tx(db, key, attempt, published):
-    current = _select_capture_attempt(db, key, attempt.get("generation"))
-    _require_same_capture_attempt(current, attempt)
-    _verify_capture_attempt_identity_tx(db, key, current)
+    current = _load_exact_capture_attempt_tx(db, key, attempt)
     if current[8] not in {"release_pending", "retirement_proven"}:
         raise ConcurrentWriteError("The recovery attempt is not pending exact cleanup.")
     if (current[10] is not None) != published:
@@ -2589,6 +2591,13 @@ def _validate_capture_recovery_release_tx(db, key, attempt, published):
     ).fetchone()
     if operation is None or operation[0] != current[6]:
         raise ConcurrentWriteError("The recovery attempt journal version changed before cleanup.")
+    return current
+
+
+def _load_exact_capture_attempt_tx(db, key, expected):
+    current = _select_capture_attempt(db, key, expected.get("generation"))
+    _require_same_capture_attempt(current, expected)
+    _verify_capture_attempt_identity_tx(db, key, current)
     return current
 
 
@@ -2690,6 +2699,13 @@ def _event_for_recovery_observation_tx(db, key, attempt_row, observation):
 
 
 def _verify_recovery_publication_tx(db, key, attempt):
+    observation = _published_recovery_observation_tx(db, key, attempt)
+    event = _verify_capture_recovery_event_tx(db, key, attempt, observation)
+    _verify_published_recovery_event_digest(event, attempt[11])
+    return event
+
+
+def _published_recovery_observation_tx(db, key, attempt):
     if attempt[10] is None or (attempt[11] is not None and not _is_sha256_text(attempt[11])):
         raise ConcurrentWriteError("The recovery generation has no published evidence.")
     operation = _capture_operation_recovery_row(db, key)
@@ -2699,12 +2715,13 @@ def _verify_recovery_publication_tx(db, key, attempt):
     history = _capture_observation_history(observations, (operation[2], operation[3]))
     if attempt[10] > len(history):
         raise DigestMismatchError("The published recovery observation is missing.")
-    event = _verify_capture_recovery_event_tx(db, key, attempt, history[attempt[10] - 1])
-    if (event is None and attempt[11] is not None) or (
-        event is not None and event["event_sha256"] != attempt[11]
-    ):
+    return history[attempt[10] - 1]
+
+
+def _verify_published_recovery_event_digest(event, expected_sha256):
+    actual_sha256 = event["event_sha256"] if event is not None else None
+    if actual_sha256 != expected_sha256:
         raise DigestMismatchError("The published recovery event does not match its attempt.")
-    return event
 
 
 def _capture_observations_for_operation_tx(db, key):
@@ -2716,21 +2733,31 @@ def _capture_observations_for_operation_tx(db, key):
 
 def _verify_capture_gap_event_tx(db, key, attempt_row, observation):
     identity = _capture_gap_event_row_tx(db, key, attempt_row[10])
-    if identity is None and attempt_row[11] is None:
-        if _capture_gap_without_event_is_valid_tx(db, key, observation):
-            return None
     if identity is None:
-        raise DigestMismatchError("The exact recovery gap event is unavailable.")
+        return _verify_missing_capture_gap_event_tx(db, key, attempt_row, observation)
+    return _verify_exact_capture_gap_event_tx(db, key, identity, observation)
+
+
+def _verify_missing_capture_gap_event_tx(db, key, attempt_row, observation):
+    if attempt_row[11] is None and _capture_gap_without_event_is_valid_tx(db, key, observation):
+        return None
+    raise DigestMismatchError("The exact recovery gap event is unavailable.")
+
+
+def _verify_exact_capture_gap_event_tx(db, key, identity, observation):
     event = _event_from_row("workspace", identity)
     operation = _capture_operation_recovery_row(db, key)
     expected_payload = _expected_capture_gap_payload(key, operation, observation, event)
-    if (event["event_type"] != "workspace_capture_gap"
-            or event["payload"] != expected_payload
-            or expected_payload["prior_state"] not in {
-                "begun", "callback_running", "unknown_after_restart", "incomplete", "outcome_observed",
-            }):
-        raise DigestMismatchError("The recovery gap event does not bind its exact observation.")
+    _validate_capture_gap_event_identity(event, expected_payload)
     return event
+
+
+def _validate_capture_gap_event_identity(event, expected_payload):
+    if event["event_type"] != "workspace_capture_gap" or event["payload"] != expected_payload:
+        raise DigestMismatchError("The recovery gap event does not bind its exact observation.")
+    allowed_prior_states = {"begun", "callback_running", "unknown_after_restart", "incomplete", "outcome_observed"}
+    if expected_payload["prior_state"] not in allowed_prior_states:
+        raise DigestMismatchError("The recovery gap event does not bind its exact observation.")
 
 
 def _capture_gap_event_row_tx(db, key, sequence):
