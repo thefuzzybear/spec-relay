@@ -47,7 +47,6 @@ class WorkspaceCaptureAdapter(Protocol):
     def release_edit_lease(self, lease_id: str) -> None: ...
     def acquire_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> str: ...
     def recovery_lease_valid(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
-    def recovery_lease_is_active(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def recovery_lease_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def mark_recovery_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def recovery_lease_restore_owner(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
@@ -220,10 +219,6 @@ class GitWorkingTreeCaptureAdapter:
             (generation, owner_nonce, "active"),
             (generation, owner_nonce, "cleanup_ready"),
         } and self.edit_lease_valid(ticket_id)
-
-    def recovery_lease_is_active(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
-        return (self._recovery_handles.get(ticket_id) == (generation, owner_nonce, "active")
-                and self.edit_lease_valid(ticket_id))
 
     def recovery_lease_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
         return (self._recovery_handles.get(ticket_id) == (generation, owner_nonce, "cleanup_ready")
@@ -881,8 +876,6 @@ def _reconcile_git_capture(store, adapter, journal, key):
     if unresolved is not None and unresolved["phase"] == "acquired":
         if _recovery_cleanup_ready(adapter, unresolved):
             return _finish_ready_prepublication_cleanup(store, adapter, journal, key, unresolved)
-        if _recovery_call_is_active(adapter, unresolved):
-            raise ConcurrentWriteError("A local recovery call still owns this ticket.")
     if unresolved is not None and unresolved["phase"] in {"release_pending", "retirement_proven"}:
         return _finish_git_recovery_attempt(store, adapter, journal, unresolved, key)
     result = _terminal_git_capture_result(store, journal, key, unresolved)
@@ -893,11 +886,6 @@ def _reconcile_git_capture(store, adapter, journal, key):
 
 def _recovery_cleanup_ready(adapter, attempt):
     check = getattr(adapter, "recovery_lease_cleanup_ready", None)
-    return callable(check) and check(attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"]) is True
-
-
-def _recovery_call_is_active(adapter, attempt):
-    check = getattr(adapter, "recovery_lease_is_active", None)
     return callable(check) and check(attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"]) is True
 
 

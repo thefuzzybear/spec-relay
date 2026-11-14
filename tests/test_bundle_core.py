@@ -4985,7 +4985,7 @@ except KeyboardInterrupt:
 
     def test_active_same_adapter_recovery_cannot_be_reclassified_as_cleanup_ready(self):
         from ub_execute.context_bundle.capture import (
-            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+            CapturePolicyDenied, CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
         )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -5003,8 +5003,11 @@ except KeyboardInterrupt:
 
             class Policy(_TestGitCapturePolicy):
                 def __init__(self): self.packet_calls = self.file_calls = 0
+                deny_packet = False
                 def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
-                def admit_packet(self, packet): self.packet_calls += 1; return True
+                def admit_packet(self, packet):
+                    self.packet_calls += 1
+                    return not self.deny_packet
                 def admit_file(self, path, content): self.file_calls += 1; return True
 
             class PausedSnapshot(GitWorkingTreeCaptureAdapter):
@@ -5040,6 +5043,21 @@ except KeyboardInterrupt:
                 policy.file_calls, adapter.snapshot_calls,
             )
 
+            policy.deny_packet = True
+            with self.assertRaises(CapturePolicyDenied):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual("acquired", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
+            self.assertEqual(counts_before, (
+                store.capture_observations(key), store.events("workspace"),
+                store.read_head("workspace"), self._artifact_contents(store),
+                policy.file_calls, adapter.snapshot_calls,
+            ))
+
+            policy.deny_packet = False
             with self.assertRaises(ConcurrentWriteError):
                 reconcile_capture(store, adapter, idempotency_key=key)
 
