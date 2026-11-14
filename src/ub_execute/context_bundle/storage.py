@@ -2669,16 +2669,18 @@ def _mark_capture_recovery_retirement_tx(db, current):
 
 
 def _close_prepublication_capture_attempt_tx(db, current):
+    operation_key = current[0]
     _transition_capture_attempt_tx(
-        db, current[0], current, "closed_prepublication",
+        db, operation_key, current, "closed_prepublication",
         "The recovery attempt changed while closing its exact ticket.",
     )
 
 
 def _transition_capture_attempt_tx(db, operation_key, attempt, next_phase, failure_message, *, reload=False):
     updated_at = time.time()
+    generation = attempt[1]
     parameters = (
-        next_phase, updated_at, operation_key, attempt[1], attempt[2], attempt[7], attempt[8], attempt[9],
+        next_phase, updated_at, operation_key, generation, attempt[2], attempt[7], attempt[8], attempt[9],
     )
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase=?,"
@@ -2689,7 +2691,7 @@ def _transition_capture_attempt_tx(db, operation_key, attempt, next_phase, failu
     if cursor.rowcount != 1:
         raise ConcurrentWriteError(failure_message)
     if reload:
-        return _capture_attempt_mapping(_select_capture_attempt(db, operation_key, attempt[1]))
+        return _capture_attempt_mapping(_select_capture_attempt(db, operation_key, generation))
 
 
 def _require_same_capture_attempt(row, expected):
