@@ -4918,6 +4918,13 @@ except KeyboardInterrupt:
             self.assertTrue(adapter.recovery_lease_valid(
                 attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
             ))
+            with self.assertRaises(ConcurrentWriteError):
+                adapter.acquire_recovery_lease(
+                    attempt["ticket_id"], attempt["generation"], "different-owner-nonce",
+                )
+            self.assertTrue(adapter.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
             after_failure_counts = (
                 store.capture_operation(key), store.capture_observations(key),
                 store.events("workspace"), store.read_head("workspace"),
@@ -5895,6 +5902,12 @@ except KeyboardInterrupt:
             original_observations = store.capture_observations(key)
             self.assertEqual(1, len(original_events))
             self.assertEqual(1, len(original_observations))
+            published_attempt = store.capture_recovery_attempts(key)[0]
+            with self.assertRaises(ConcurrentWriteError):
+                store.mark_capture_recovery_release_pending(key, published_attempt, first)
+            self.assertEqual([published_attempt], store.capture_recovery_attempts(key))
+            self.assertEqual(original_events, store.events("workspace"))
+            self.assertEqual(original_observations, store.capture_observations(key))
 
             first_at_finalize = threading.Event()
             allow_first_finalize = threading.Event()
