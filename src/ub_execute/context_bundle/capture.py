@@ -950,7 +950,7 @@ def _run_git_recovery_generation(store, adapter, journal, key, unresolved):
         if _reserved_ticket_is_held(adapter, recovery.attempt):
             return _close_stranded_reserved_ticket(store, adapter, journal, key, recovery.attempt)
         acquired = store.acquire_capture_recovery_attempt(key, recovery.attempt, adapter)
-        current = _current_recovery_operation(store, journal, acquired)
+        current = _current_recovery_operation(store, journal, acquired, recovery.inventory)
         observing = True
         after_sha, patch_sha, patch_unavailable = _observe_git_recovery(
             store, adapter, current, recovery,
@@ -1017,11 +1017,13 @@ def _close_stranded_reserved_ticket(store, adapter, journal, key, attempt):
     return Reconciliation(status, _capture_state_digest(journal))
 
 
-def _current_recovery_operation(store, journal, attempt):
+def _current_recovery_operation(store, journal, attempt, inventory):
     current = store.capture_operation(journal.idempotency_key)
     if current is None or not _same_capture_origin(journal, current):
         raise ConcurrentWriteError("Capture recovery no longer matches the saved operation.")
-    _validate_recovery_attempt_origin(attempt, current, attempt["origin_sha256"], attempt["inventory_sha256"])
+    inventory_sha = _capture_inventory_sha256(current.idempotency_key, inventory)
+    origin_sha = _capture_origin_sha256(current, inventory_sha)
+    _validate_recovery_attempt_origin(attempt, current, origin_sha, inventory_sha)
     return current
 
 

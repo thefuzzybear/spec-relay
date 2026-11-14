@@ -1106,7 +1106,19 @@ def _validate_capture_recovery_observation_history(db, key, row):
         "SELECT sequence,prior_sha256,observation_json,observation_sha256 "
         "FROM bundle_capture_observations WHERE operation_key=? ORDER BY sequence", (key,),
     ).fetchall()
-    _capture_observation_history(observations, (row[2], row[3]))
+    history = _capture_observation_history(observations, (row[2], row[3]))
+    if history and row[0] in {
+        "incomplete", "cleanup_pending", "unknown_after_restart", "reconciled", "committed",
+    }:
+        _validate_capture_after_observation_tx(db, key, history)
+
+
+def _validate_capture_after_observation_tx(db, key, history):
+    operation_after = db.execute(
+        "SELECT after_artifact_sha256 FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+    ).fetchone()
+    if operation_after is None or operation_after[0] != history[-1].get("after_artifact_sha256"):
+        raise DigestMismatchError("The capture after artifact does not match its latest observation.")
 
 
 def _capture_observation_history(rows, pointer):
@@ -2397,6 +2409,7 @@ def _legacy_published_observation_tx(db, key, operation):
     history = _capture_observation_history(rows, (operation[2], operation[3]))
     if not history:
         raise DigestMismatchError("The legacy recovery fence has no published observation.")
+    _validate_capture_after_observation_tx(db, key, history)
     return history[-1]
 
 
