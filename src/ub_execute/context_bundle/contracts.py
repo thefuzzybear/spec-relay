@@ -3265,22 +3265,8 @@ def _body_link_edges(records):
     return tuple(edges), findings
 
 
-def _strict_link_validation(records, legacy_edges, semantic_edges):
-    by_id = {record.id: record for record in records}
-    refs = _profile_refs(records)
-    registry = _profile_relation_registry()
-    registry_payload = {}
-    for relation_id, allowed_kinds in sorted(registry.items()):
-        source_kinds = sorted(allowed_kinds[0])
-        target_kinds = sorted(allowed_kinds[1])
-        registry_payload[relation_id] = [source_kinds, target_kinds]
-    registry_sha = context_identity_sha256("profile_link_validation", {
-        "schema_version": PROFILE_LINKS_V1_VERSION, "registry": registry_payload,
-    })
-    body_edges, findings = _body_link_edges(records)
-    forms = (tuple(legacy_edges), tuple(semantic_edges), body_edges)
-    declared = _declared_field_edge_keys(records)
-    all_edges = []
+def _collect_profile_link_form_edges(forms, by_id, registry, declared):
+    all_edges, findings = [], []
     for form in forms:
         seen = {}
         for edge in form:
@@ -3298,6 +3284,26 @@ def _strict_link_validation(records, legacy_edges, semantic_edges):
             issue = _profile_edge_finding(edge, by_id, registry, declared)
             if issue is not None:
                 findings.append(issue)
+    return all_edges, findings
+
+
+def _strict_link_validation(records, legacy_edges, semantic_edges):
+    by_id = {record.id: record for record in records}
+    refs = _profile_refs(records)
+    registry = _profile_relation_registry()
+    registry_payload = {}
+    for relation_id, allowed_kinds in sorted(registry.items()):
+        source_kinds = sorted(allowed_kinds[0])
+        target_kinds = sorted(allowed_kinds[1])
+        registry_payload[relation_id] = [source_kinds, target_kinds]
+    registry_sha = context_identity_sha256("profile_link_validation", {
+        "schema_version": PROFILE_LINKS_V1_VERSION, "registry": registry_payload,
+    })
+    body_edges, findings = _body_link_edges(records)
+    forms = (tuple(legacy_edges), tuple(semantic_edges), body_edges)
+    declared = _declared_field_edge_keys(records)
+    all_edges, form_findings = _collect_profile_link_form_edges(forms, by_id, registry, declared)
+    findings.extend(form_findings)
     logical_edges, unique_edges = {}, {}
     for edge in all_edges:
         logical = (edge.relation_schema_id, edge.source, edge.target)
