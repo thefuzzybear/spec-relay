@@ -1539,11 +1539,12 @@ def _profile_artifact_lease(provider, request):
         raise AuthorityError("The host provider could not hold the artifact lease.") from exc
     try:
         yield admission
-    except BaseException:
+    except BaseException as operation_error:
         try:
             leave(*sys.exc_info())
-        except Exception as exc:
-            raise AuthorityError("The host provider failed to release the artifact lease.") from exc
+        except Exception as cleanup_error:
+            operation_error.add_note("The host provider also failed to release the artifact lease.")
+            raise operation_error from cleanup_error
         raise
     else:
         try:

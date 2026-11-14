@@ -103,12 +103,24 @@ class ProfileArtifactBudgetV1:
     profile_scope: str
 
     def __post_init__(self):
-        if not _nonempty_profile_text(self.budget_id) or not _is_sha256_text(self.policy_sha256):
-            raise ValidationError("Profile artifact budgets need an ID and full policy SHA.")
-        if type(self.byte_ceiling) is not int or self.byte_ceiling < 0:
-            raise ValidationError("Profile artifact budgets need a non-negative byte ceiling.")
-        if not _nonempty_profile_text(self.profile_scope):
-            raise ValidationError("Profile artifact budgets need an exact profile scope.")
+        _validate_profile_artifact_budget_identity(self.budget_id, self.policy_sha256)
+        _validate_profile_artifact_budget_ceiling(self.byte_ceiling)
+        _validate_profile_artifact_budget_scope(self.profile_scope)
+
+
+def _validate_profile_artifact_budget_identity(budget_id, policy_sha256):
+    if not _nonempty_profile_text(budget_id) or not _is_sha256_text(policy_sha256):
+        raise ValidationError("Profile artifact budgets need an ID and full policy SHA.")
+
+
+def _validate_profile_artifact_budget_ceiling(byte_ceiling):
+    if type(byte_ceiling) is not int or byte_ceiling < 0:
+        raise ValidationError("Profile artifact budgets need a non-negative byte ceiling.")
+
+
+def _validate_profile_artifact_budget_scope(profile_scope):
+    if not _nonempty_profile_text(profile_scope):
+        raise ValidationError("Profile artifact budgets need an exact profile scope.")
 
 
 @dataclass(frozen=True)

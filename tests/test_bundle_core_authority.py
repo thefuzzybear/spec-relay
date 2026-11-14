@@ -5599,6 +5599,20 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
             setattr(provider, name, getattr(HostProvider(), name))
         return AuthorityVerifier(provider, store)
 
+    def test_profile_artifact_budget_rejects_each_invalid_public_field(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+
+        budget = ProfileArtifactBudgetV1("budget-shape", "1" * 64, 0, "context_profile_v1")
+        invalid = (
+            {"budget_id": " "}, {"policy_sha256": "bad"},
+            {"byte_ceiling": True}, {"byte_ceiling": -1},
+            {"profile_scope": " "},
+        )
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                replace(budget, **changes)
+
     def test_bounded_write_and_read_require_matching_live_provider_lease(self):
         from contextlib import contextmanager
         from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
@@ -5734,6 +5748,80 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
                     claimed_reference, budget, operation_id="op-read-large-store",
                 )
 
+    def test_profile_artifact_lease_fails_closed_at_provider_lifecycle_boundaries(self):
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.authority import AuthorityError
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            mode = "admission_error"
+
+            def admit_profile_artifact_access(self, request):
+                if self.mode == "admission_error":
+                    raise RuntimeError("provider unavailable")
+                if self.mode == "missing_context_manager":
+                    return object()
+                provider = self
+
+                class Lease:
+                    def __enter__(self):
+                        if provider.mode == "enter_error":
+                            raise RuntimeError("lease unavailable")
+                        return ProfileArtifactAdmissionV1(
+                            request, "lease-lifecycle", time.time() + 60, "through_operation",
+                        )
+
+                    def __exit__(self, *_exc_info):
+                        if provider.mode == "exit_error":
+                            raise RuntimeError("lease release failed")
+                        return False
+
+                return Lease()
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            digest = store.put_artifact(b"bounded")
+            reference = store.artifact_reference(digest)
+            budget = ProfileArtifactBudgetV1("budget-lifecycle", "3" * 64, 32, "context_profile_v1")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            for mode in ("admission_error", "missing_context_manager", "enter_error", "exit_error"):
+                provider.mode = mode
+                with self.subTest(mode=mode), self.assertRaises(AuthorityError):
+                    authority.read_profile_artifact(reference, budget, operation_id=f"op-{mode}")
+
+    def test_bounded_read_rejects_missing_mismatched_and_corrupt_artifact_rows(self):
+        from contextlib import closing, contextmanager
+        from dataclasses import replace
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                yield ProfileArtifactAdmissionV1(request, "lease-read-errors", time.time() + 60, "through_operation")
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            content = b"valid bytes"
+            digest = store.put_artifact(content, "application/octet-stream")
+            reference = store.artifact_reference(digest)
+            budget = ProfileArtifactBudgetV1("budget-read-errors", "2" * 64, 64, "context_profile_v1")
+            authority = self._authority(store, Provider())
+            cases = (
+                (replace(reference, digest="f" * 64), "missing"),
+                (replace(reference, media_type="application/json"), "metadata"),
+            )
+            for invalid, label in cases:
+                with self.subTest(case=label), self.assertRaises(DigestMismatchError):
+                    authority.read_profile_artifact(invalid, budget, operation_id=f"op-{label}")
+            with closing(sqlite3.connect(store.path)) as db:
+                db.execute("DROP TRIGGER bundle_artifacts_no_update")
+                db.execute("UPDATE bundle_artifacts SET content=? WHERE digest=?", (b"evil bytes!", digest))
+                db.commit()
+            with self.assertRaises(DigestMismatchError):
+                authority.read_profile_artifact(reference, budget, operation_id="op-corrupt")
+
     def test_bounded_write_checks_ceiling_before_provider_admission(self):
         from contextlib import contextmanager
         from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
@@ -5800,3 +5888,28 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
                     bytearray(b"mutable"), "application/octet-stream", budget, operation_id="op-write-mutable",
                 )
             self.assertEqual(1, provider.calls)
+
+    def test_provider_cleanup_failure_keeps_the_original_cancellation(self):
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.storage import ProfileArtifactAccessRequestV1
+        from ub_execute.context_bundle.authority import _profile_artifact_lease
+
+        class Provider:
+            def admit_profile_artifact_access(self, request):
+                return self
+
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_exc_info):
+                raise RuntimeError("bounded cleanup failure")
+
+        request = ProfileArtifactAccessRequestV1(
+            "read", ArtifactReference("a" * 64, "application/octet-stream", 0),
+            "budget-cancel", "b" * 64, 0, "context_profile_v1", "profile_artifact", "op-cancel",
+        )
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            with _profile_artifact_lease(Provider(), request):
+                raise KeyboardInterrupt("cancelled operation")
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        self.assertIn("failed to release", raised.exception.__notes__[0])

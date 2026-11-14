@@ -4273,6 +4273,18 @@ class StrictProfileFoundationTests(unittest.TestCase):
         old = validate_canonical_bundle([record], mode="canonical", edges=[], target_inputs={})
         self.assertTrue(old.valid)
 
+        from ub_execute.context_bundle.contracts import (
+            ProfileFoundationValidationV1, resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        unsealed = object.__new__(ProfileFoundationValidationV1)
+        object.__setattr__(unsealed, "_seal", None)
+        with self.assertRaisesRegex(ValidationError, "canonical validation"):
+            resolve_obligation_manifest_v2(unsealed, object())
+        stale_version = validate_profile_foundation_v1([record], (), target_inputs={}, mode="canonical")
+        object.__setattr__(stale_version, "schema_version", "profile-foundation-v2")
+        with self.assertRaisesRegex(ValidationError, "version is unsupported"):
+            resolve_obligation_manifest_v2(stale_version, object())
+
     def test_direct_applicability_v2_uses_jcs_scalars_and_blocks_unknown(self):
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
 
@@ -4309,6 +4321,50 @@ class StrictProfileFoundationTests(unittest.TestCase):
         self.assertEqual({"predicate_operator_unsupported"}, set(result.results["UNSUPPORTED"].finding_codes))
         self.assertEqual({"predicate_equals_empty"}, set(result.results["EMPTY"].finding_codes))
         self.assertEqual({"target_input_missing"}, set(result.results["MISSING"].finding_codes))
+
+        additional = (
+            self._concept("NOT-OBJECT", ["equals"]),
+            self._concept("BAD-EQUALS", {"equals": "web"}),
+            self._concept("BAD-KEY", {"equals": {" ": "web"}}),
+            self._concept("BAD-WANTED", {"equals": {"platform": []}}),
+            self._concept("BAD-TARGET", {"equals": {"platform": "web"}}),
+        )
+        more = validate_profile_foundation_v1(
+            additional, (), target_inputs={"platform": ["web"]}, mode="canonical",
+        ).direct_applicability_v2
+        expected_codes = {
+            "NOT-OBJECT": "predicate_not_object",
+            "BAD-EQUALS": "predicate_equals_missing",
+            "BAD-KEY": "predicate_key_malformed",
+            "BAD-WANTED": "predicate_value_malformed",
+            "BAD-TARGET": "target_input_malformed",
+        }
+        for record_id, code in expected_codes.items():
+            with self.subTest(record_id=record_id):
+                self.assertEqual((code,), more.results[record_id].finding_codes)
+
+    def test_profile_foundation_identity_binds_all_coverage_claim_inputs(self):
+        from ub_execute.context_bundle.contracts import (
+            CheckCatalog, CheckDefinition, CheckRef, ObservedCheck, PlannedCoverage,
+            validate_profile_foundation_v1,
+        )
+
+        record = self._concept("COVERAGE-IDENTITY")
+        check = CheckDefinition.create(
+            id="CHECK-1", revision=1, check_type="unit", owner="owner-a",
+            requirement_ids=(), criterion_ids=(), profile="context_profile_v1", applicability={},
+        )
+        catalog = CheckCatalog((check,))
+        planned = PlannedCoverage("CRITERION-1", (CheckRef(check.id, check.revision, check.content_sha256),))
+        observed = ObservedCheck("CHECK-1", 1, check.content_sha256, "passed", "c" * 64)
+        empty = validate_profile_foundation_v1((record,), (), mode="canonical", target_inputs={})
+        claimed = validate_profile_foundation_v1(
+            (record,), (), mode="canonical", target_inputs={}, check_catalog=catalog,
+            planned_coverage=(planned,), observed_evidence=(observed,),
+            declared_coverage={"CRITERION-1": ["CHECK-1"]},
+        )
+        self.assertNotEqual(empty.coverage_inputs_sha256, claimed.coverage_inputs_sha256)
+        self.assertNotEqual(empty.foundation_sha256, claimed.foundation_sha256)
 
     def test_direct_applicability_v2_records_exact_source_provenance(self):
         from ub_execute.context_bundle.contracts import ArtifactReference, validate_profile_foundation_v1
@@ -4370,6 +4426,7 @@ class StrictProfileFoundationTests(unittest.TestCase):
     def test_strict_graph_rejects_wrong_relation_properties_and_stale_refs(self):
         from dataclasses import replace
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.errors import ValidationError
         from ub_execute.context_bundle.identity import GraphEdge
 
         requirement = __import__("ub_execute.context_bundle.identity", fromlist=["CanonicalRecord"]).CanonicalRecord(
@@ -4404,6 +4461,11 @@ class StrictProfileFoundationTests(unittest.TestCase):
                 self.assertTrue(codes)
                 if index == len(invalid_edges) - 1:
                     self.assertIn("wrong_endpoint_kind", codes)
+                    with self.assertRaisesRegex(ValidationError, "findings must be unique"):
+                        replace(
+                            foundation.strict_links,
+                            findings=(foundation.strict_links.findings[0], foundation.strict_links.findings[0]),
+                        )
 
     def test_dependency_cycle_across_legacy_and_semantic_edges_blocks_foundation(self):
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
@@ -4431,7 +4493,9 @@ class StrictProfileFoundationTests(unittest.TestCase):
         self.assertIn("task_cycle", {item.code for item in foundation.strict_links.findings})
 
     def test_context_cycle_and_reordered_inputs_keep_exact_graph_identity(self):
+        from dataclasses import replace
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.errors import ValidationError
         from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
 
         first = CanonicalRecord("COMP-A", 1, "component", 1, {
@@ -4458,6 +4522,12 @@ class StrictProfileFoundationTests(unittest.TestCase):
         self.assertEqual(left.strict_graph_sha256, right.strict_graph_sha256)
         self.assertEqual(left.foundation_sha256, right.foundation_sha256)
         self.assertEqual(2, len(left.strict_links.edges))
+        with self.assertRaisesRegex(ValidationError, "records must be unique and canonically ordered"):
+            replace(left.strict_links, record_refs=tuple(reversed(left.strict_links.record_refs)))
+        with self.assertRaisesRegex(ValidationError, "links must be canonically ordered"):
+            replace(left.strict_links, edges=tuple(reversed(left.strict_links.edges)))
+        with self.assertRaisesRegex(ValidationError, "cannot repeat an edge identity"):
+            replace(left.strict_links, edges=left.strict_links.edges + (left.strict_links.edges[-1],))
 
     def test_body_and_external_link_deduplicate_across_forms_but_repeat_fails(self):
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
@@ -4571,9 +4641,54 @@ class StrictProfileFoundationTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             replace(manifest, applicability=None)
         with self.assertRaises(ValidationError):
+            replace(manifest, record_refs=None)
+        with self.assertRaises(ValidationError):
             ParentApplicabilityV1.create(
                 rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
                 entries=(None,), blockers=(),
+            )
+
+    def test_versioned_applicability_and_parent_values_reject_bad_public_shapes(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        record = self._concept("SHAPE-MANIFEST")
+        foundation = validate_profile_foundation_v1((record,), (), target_inputs={}, mode="canonical")
+        direct = foundation.direct_applicability_v2
+        result = direct.results[record.id]
+        invalid_results = (
+            {"source_refs": None},
+            {"source_provenance": None},
+            {"finding_codes": None},
+            {"value": 1},
+        )
+        for changes in invalid_results:
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                replace(result, **changes)
+        for changes in ({"record_refs": None}, {"findings": None}, {"results": None}):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                replace(direct, **changes)
+        with self.assertRaises(ValidationError):
+            ParentApplicabilityEntryV1(None, record.reference(), 1)
+        with self.assertRaises(ValidationError):
+            ParentApplicabilityEntryV1("not-a-reference", record.reference(), True)
+        with self.assertRaises(ValidationError):
+            ParentApplicabilityEntryV1(None, None, True)
+        rule = {
+            "rule_id": "test-direct-v1", "algorithm_version": "1",
+            "selected_behavior": "preserve the direct value when there is no parent",
+            "unknown_policy": "block",
+        }
+        with self.assertRaises(ValidationError):
+            ParentApplicabilityV1.create(
+                rule_descriptor=rule,
+                rule_sha256=context_identity_sha256("parent_applicability_rule", rule),
+                foundation=foundation, entries=(), blockers=None,
             )
 
 class ContextBundleStorageMutationTests(unittest.TestCase):
