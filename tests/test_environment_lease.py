@@ -87,8 +87,10 @@ class EnvironmentLeaseTest(unittest.TestCase):
             rows = db.execute('SELECT id FROM leases WHERE id LIKE ?',(self.job['environment_lease_id'] + ':%',)).fetchall()
         self.assertTrue(rows,'A failed check must not release a different lease owner.')
 
-    def test_lost_data_writer_invalidates_data_without_releasing_new_owner(self):
+    def test_lost_data_check_preserves_source_data_and_new_lease_owner(self):
         import test_parent_database
+        from unittest.mock import patch
+        from ub_execute import parent
         fixture = test_parent_database.ParentDatabaseTest()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -97,19 +99,20 @@ class EnvironmentLeaseTest(unittest.TestCase):
         manager = fixture.manager
         job = {'id':'lost-data-job','run_id':run['id'],'attempt_id':attempt['id'],
                'check':{'argv':[],'environment_dependencies':['data']}}
-        with fixture.runtime.store.transaction() as db:
-            manager.acquire_check(db,run,job,attempt)
-        resource = manager._database_resource(workspace)
-        before = manager.leases.data_generation(resource)
-        manager.leases.release(job['environment_lease_id'])
-        other = manager.leases.acquire([(resource,'exclusive')],{'operation':'new-writer'})
-        self.addCleanup(manager.leases.release,other)
-        job.update(status='passed',started_at=1,command_pid=12345)
-        try:
+        with patch.object(parent,'create_check_database',return_value='ub_check_' + 'f' * 32), patch.object(parent,'drop_check_database'):
             with fixture.runtime.store.transaction() as db:
-                manager.release_check(db,job)
-        except WorkflowError as error:
-            self.fail('Lost writer recovery must record invalidation without failing finalization: ' + str(error))
-        self.assertEqual(job['status'],'invalidated')
-        self.assertGreater(manager.leases.data_generation(resource),before)
-        self.assertEqual(len(manager.leases.active([resource])),1)
+                manager.acquire_check(db,run,job,attempt)
+            resource = manager._database_resource(workspace)
+            before = manager.leases.data_generation(resource)
+            manager.leases.release(job['environment_lease_id'])
+            other = manager.leases.acquire([(resource,'exclusive')],{'operation':'new-writer'})
+            self.addCleanup(manager.leases.release,other)
+            job.update(status='passed',started_at=1,command_pid=12345)
+            try:
+                with fixture.runtime.store.transaction() as db:
+                    manager.release_check(db,job)
+            except WorkflowError as error:
+                self.fail('Lost lease recovery must record invalidation without failing finalization: ' + str(error))
+            self.assertEqual(job['status'],'invalidated')
+            self.assertEqual(manager.leases.data_generation(resource),before)
+            self.assertEqual(len(manager.leases.active([resource])),1)

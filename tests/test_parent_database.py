@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 from test_parent import ParentTest, git
 from ub_execute.store import WorkflowError
@@ -130,25 +131,27 @@ class ParentDatabaseTest(ParentTest):
             self.manager.schema_apply(proposal['id'],capability,'Apply with another reader.')
 
 
-    def test_data_writer_invalidates_prior_data_evidence_even_after_failure(self):
+    def test_data_check_keeps_prior_data_evidence_current_even_after_failure(self):
+        from ub_execute import parent
         workspace = self.attach(**self.config())
         run, attempt, child = self.child(workspace)
-        with self.runtime.store.transaction() as db:
-            old = self.manager.environment_evidence(db,run,attempt,['data'])
-            job = {'id':'data-writer','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']},'status':'failed'}
-            self.manager.acquire_check(db,run,job,attempt)
-            concurrent = {'id':'another-writer','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']}}
-            with self.assertRaisesRegex(WorkflowError,'lease|active'):
-                self.manager.acquire_check(db,run,concurrent,attempt)
-            self.manager.release_check(db,job)
-            self.assertFalse(self.manager.validate_evidence(db,run,old))
-            self.assertTrue(self.manager.validate_evidence(db,run,job['environment']))
-            generation = job['environment']['data_generation']
-            self.manager.release_check(db,job)
-            self.assertEqual(job['environment']['data_generation'],generation)
+        with patch.object(parent,'create_check_database',return_value='ub_check_' + 'd' * 32), patch.object(parent,'drop_check_database'):
+            with self.runtime.store.transaction() as db:
+                old = self.manager.environment_evidence(db,run,attempt,['data'])
+                job = {'id':'data-writer','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']},'status':'failed'}
+                self.manager.acquire_check(db,run,job,attempt)
+                concurrent = {'id':'another-writer','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']}}
+                with self.assertRaisesRegex(WorkflowError,'lease|active'):
+                    self.manager.acquire_check(db,run,concurrent,attempt)
+                self.manager.release_check(db,job)
+                self.assertTrue(self.manager.validate_evidence(db,run,old))
+                self.assertTrue(self.manager.validate_evidence(db,run,job['environment']))
+                generation = job['environment']['data_generation']
+                self.manager.release_check(db,job)
+                self.assertEqual(job['environment']['data_generation'],generation)
 
 
-    def test_data_writer_invalidates_evidence_in_another_store_and_parent(self):
+    def test_data_check_keeps_evidence_current_across_parent_stores(self):
         from ub_execute.parent import ParentManager
         from ub_execute.runtime import Runtime
         config = self.config()
@@ -163,18 +166,80 @@ class ParentDatabaseTest(ParentTest):
         other_manager = ParentManager(other_runtime)
         other_workspace = other_manager.attach(str(other_parent),config,'Attach the second parent to the shared database.')
         other_run = {'id':'other-run','workspace_id':other_workspace['id'],'worktree':str(other_parent)}
-        with other_runtime.store.transaction() as db:
-            other_runtime.store.put(db,'run',other_run)
-            writer = {'id':'other-writer','run_id':'other-run','attempt_id':None,'check':{'environment_dependencies':['data']},'status':'failed'}
-            other_manager.acquire_check(db,other_run,writer)
-            self.addCleanup(other_manager.leases.release,writer['environment_lease_id'])
-            other_manager.release_check(db,writer)
-            self.assertTrue(other_manager.validate_evidence(db,other_run,writer['environment']))
+        from ub_execute import parent
+        with patch.object(parent,'create_check_database',return_value='ub_check_' + 'e' * 32), patch.object(parent,'drop_check_database'):
+            with other_runtime.store.transaction() as db:
+                other_runtime.store.put(db,'run',other_run)
+                writer = {'id':'other-writer','run_id':'other-run','attempt_id':None,'check':{'environment_dependencies':['data']},'status':'failed'}
+                other_manager.acquire_check(db,other_run,writer)
+                self.addCleanup(other_manager.leases.release,writer['environment_lease_id'])
+                other_manager.release_check(db,writer)
+                self.assertTrue(other_manager.validate_evidence(db,other_run,writer['environment']))
         with self.runtime.store.transaction() as db:
-            self.assertFalse(self.manager.validate_evidence(db,run,old))
+            self.assertTrue(self.manager.validate_evidence(db,run,old))
             current = self.manager.environment_evidence(db,run,attempt,['data'])
             self.assertEqual(current['data_generation'],writer['environment']['data_generation'])
         self.assertEqual(self.manager.context(workspace['id'])['data_generation'],writer['environment']['data_generation'])
+
+    def test_data_checks_use_ephemeral_database_and_keep_parent_evidence_current(self):
+        from urllib.parse import urlsplit
+        from ub_execute import parent
+        workspace = self.attach(**self.config())
+        run, attempt, child = self.child(workspace)
+        names = iter(['ub_check_' + 'a' * 32, 'ub_check_' + 'b' * 32])
+        created = []
+        dropped = []
+        def create(database):
+            name = next(names)
+            created.append(name)
+            return name
+        with patch.object(parent, 'create_check_database', side_effect=create), patch.object(parent, 'drop_check_database', side_effect=lambda database, name: dropped.append(name)):
+            first = {'id':'check-one','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']}}
+            second = {'id':'check-two','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']}}
+            with self.runtime.store.transaction() as db:
+                self.manager.acquire_check(db,run,first,attempt)
+                first_evidence = first['environment']
+            first_url = self.manager.worker_environment(first)['DATABASE_URL']
+            with self.runtime.store.transaction() as db:
+                self.manager.release_check(db,first)
+                self.assertTrue(self.manager.validate_evidence(db,run,first_evidence))
+                self.manager.acquire_check(db,run,second,attempt)
+            second_url = self.manager.worker_environment(second)['DATABASE_URL']
+            with self.runtime.store.transaction() as db:
+                self.manager.release_check(db,second)
+                self.assertTrue(self.manager.validate_evidence(db,run,first_evidence))
+            self.assertEqual(urlsplit(first_url).path, '/' + created[0])
+            self.assertEqual(urlsplit(second_url).path, '/' + created[1])
+            self.assertNotEqual(urlsplit(first_url).path,urlsplit(second_url).path)
+            self.assertEqual(dropped,created)
+        self.assertEqual(self.manager.context(workspace['id'])['data_generation'],0)
+
+    def test_ephemeral_database_name_and_url_are_validated(self):
+        from ub_execute.parent_database import clone_database_url, is_check_database_name
+        self.assertTrue(is_check_database_name('ub_check_' + 'a' * 32))
+        self.assertFalse(is_check_database_name('production'))
+        url = 'postgresql://worker:private@127.0.0.1:55432/source?sslmode=disable'
+        with self.assertRaisesRegex(WorkflowError,'connection overrides'):
+            clone_database_url(url,'ub_check_' + 'a' * 32)
+        cloned = clone_database_url('postgresql://worker:private@127.0.0.1:55432/source','ub_check_' + 'a' * 32)
+        self.assertEqual(cloned,'postgresql://worker:private@127.0.0.1:55432/ub_check_' + 'a' * 32)
+
+    def test_snapshot_uses_local_template_database_and_rejects_unsafe_drop_name(self):
+        from unittest.mock import MagicMock, patch
+        from ub_execute import parent_database
+        config = self.config()['database']
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        with patch.object(parent_database,'connect',return_value=connection) as connect:
+            name = parent_database.create_check_database(config)
+            self.assertTrue(parent_database.is_check_database_name(name))
+            self.assertTrue(connect.call_args.args[0].endswith('/template1'))
+            self.assertEqual(connection.execute.call_count,1)
+            parent_database.drop_check_database(config,name)
+            self.assertEqual(connection.execute.call_count,2)
+            with self.assertRaisesRegex(WorkflowError,'name is invalid'):
+                parent_database.drop_check_database(config,'production')
+            self.assertEqual(connection.execute.call_count,2)
 
 
 import os
