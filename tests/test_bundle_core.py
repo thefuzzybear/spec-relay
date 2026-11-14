@@ -5058,20 +5058,22 @@ except KeyboardInterrupt:
             ))
 
             policy.deny_packet = False
-            with self.assertRaises(ConcurrentWriteError):
-                reconcile_capture(store, adapter, idempotency_key=key)
-
-            self.assertEqual("acquired", store.capture_recovery_attempts(key)[0]["phase"])
-            self.assertTrue(adapter.recovery_lease_valid(
-                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
-            ))
-            self.assertEqual(counts_before, (
-                store.capture_observations(key), store.events("workspace"),
-                store.read_head("workspace"), self._artifact_contents(store),
-                policy.file_calls, adapter.snapshot_calls,
-            ))
-            resume.set()
-            first_call.join(5)
+            attempt_before = store.capture_recovery_attempts(key)
+            try:
+                with self.assertRaises(ConcurrentWriteError):
+                    store.mark_capture_recovery_release_pending(key, attempt, adapter)
+                self.assertEqual(attempt_before, store.capture_recovery_attempts(key))
+                self.assertTrue(adapter.recovery_lease_valid(
+                    attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+                ))
+                self.assertEqual(counts_before, (
+                    store.capture_observations(key), store.events("workspace"),
+                    store.read_head("workspace"), self._artifact_contents(store),
+                    policy.file_calls, adapter.snapshot_calls,
+                ))
+            finally:
+                resume.set()
+                first_call.join(5)
             self.assertFalse(first_call.is_alive())
             self.assertEqual(1, len(outcomes))
             self.assertFalse(isinstance(outcomes[0], BaseException), repr(outcomes[0]))
