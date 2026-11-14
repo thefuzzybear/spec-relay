@@ -1078,13 +1078,25 @@ def _is_matching_recovery_gap_event(event, event_key):
 
 
 def _record_capture_attempt_publication_tx(db, key, row, operation, event_sha):
+    operation_version = operation[0]
+    observation_sequence = operation[1]
+    updated_at = time.time()
+    operation_key = key
+    generation = row[1]
+    ticket_id = row[2]
+    owner_nonce = row[7]
+    attempt_version = row[9]
+    parameters = (
+        operation_version, observation_sequence, event_sha, updated_at,
+        operation_key, generation, ticket_id, owner_nonce, attempt_version,
+    )
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase='release_pending',"
         "operation_journal_version=?,attempt_row_version=attempt_row_version+1,"
         "published_observation_sequence=?,published_event_sha256=?,updated_at=? "
         "WHERE operation_key=? AND generation=? AND ticket_id=? AND owner_nonce=? "
         "AND phase='acquired' AND attempt_row_version=? AND published_observation_sequence IS NULL",
-        (operation[0], operation[1], event_sha, time.time(), key, row[1], row[2], row[7], row[9]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("The recovery attempt changed during publication.")
@@ -2334,18 +2346,29 @@ def _stored_capture_identity_tx(db, key):
     ).fetchone()
     if row is None:
         raise ConcurrentWriteError("The capture operation is unavailable for identity validation.")
+    before_artifact_sha256 = row[1]
+    artifact_parameters = (before_artifact_sha256,)
     artifact = db.execute(
-        "SELECT content FROM bundle_artifacts WHERE digest=?", (row[1],),
+        "SELECT content FROM bundle_artifacts WHERE digest=?", artifact_parameters,
     ).fetchone()
-    _verify_artifact_row(artifact, row[1], missing_message="The original before artifact is unavailable.")
+    _verify_artifact_row(artifact, before_artifact_sha256, missing_message="The original before artifact is unavailable.")
     manifest = _parse_snapshot(artifact[0], None)
     paths = tuple(manifest["selected_paths"])
     inventory_sha = _capture_inventory_sha256(key, paths)
+    idempotency_key = key
+    request_sha256 = row[0]
+    before_artifact_sha256 = row[1]
+    packet_artifact_sha256 = row[2]
+    expected_parent_sha256 = row[3]
+    actor = parse_json_strict(row[4])
+    host_lease_id = row[5]
+    capture_policy = parse_json_strict(row[6])
     journal = SimpleNamespace(
-        idempotency_key=key, request_sha256=row[0], before_artifact_sha256=row[1],
-        packet_artifact_sha256=row[2], expected_parent_sha256=row[3],
-        actor=parse_json_strict(row[4]), host_lease_id=row[5],
-        capture_policy=parse_json_strict(row[6]),
+        idempotency_key=idempotency_key, request_sha256=request_sha256,
+        before_artifact_sha256=before_artifact_sha256,
+        packet_artifact_sha256=packet_artifact_sha256,
+        expected_parent_sha256=expected_parent_sha256, actor=actor,
+        host_lease_id=host_lease_id, capture_policy=capture_policy,
     )
     return _capture_origin_sha256(journal, inventory_sha), inventory_sha, row[7]
 
@@ -2491,11 +2514,22 @@ def _acquire_preassigned_capture_ticket(adapter, attempt):
 
 
 def _record_capture_attempt_acquired_tx(db, key, current, nonce):
+    updated_at = time.time()
+    operation_key = key
+    generation = current[1]
+    ticket_id = current[2]
+    expected_nonce = current[7]
+    expected_phase = current[8]
+    attempt_version = current[9]
+    parameters = (
+        nonce, updated_at, operation_key, generation, ticket_id,
+        expected_nonce, expected_phase, attempt_version,
+    )
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase='acquired',owner_nonce=?,"
         "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
         "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
-        (nonce, time.time(), key, current[1], current[2], current[7], current[8], current[9]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("The recovery attempt changed during lock acquisition.")
@@ -2503,11 +2537,19 @@ def _record_capture_attempt_acquired_tx(db, key, current, nonce):
 
 
 def _mark_recovery_release_pending_tx(db, key, attempt):
+    updated_at = time.time()
+    operation_key = key
+    generation = attempt[1]
+    ticket_id = attempt[2]
+    owner_nonce = attempt[7]
+    phase = attempt[8]
+    attempt_version = attempt[9]
+    parameters = (updated_at, operation_key, generation, ticket_id, owner_nonce, phase, attempt_version)
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase='release_pending',"
         "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
         "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
-        (time.time(), key, attempt[1], attempt[2], attempt[7], attempt[8], attempt[9]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("The recovery attempt changed during cleanup preparation.")
@@ -2567,12 +2609,18 @@ def _insert_capture_recovery_reservation_tx(db, key, operation, origin_sha256, i
     ticket_id = f"{uuid.uuid4().hex}:{device}:{inode}"
     owner_nonce = uuid.uuid4().hex
     now = time.time()
+    original_journal_version = operation[1]
+    operation_journal_version = operation[1]
+    insert_values = (
+        key, generation, ticket_id, origin_sha256, inventory_sha256,
+        original_journal_version, operation_journal_version, owner_nonce, now,
+    )
     db.execute(
         "INSERT INTO bundle_capture_recovery_attempt(operation_key,generation,ticket_id,origin_sha256,"
         "inventory_sha256,original_journal_version,operation_journal_version,owner_nonce,phase,"
         "attempt_row_version,published_observation_sequence,published_event_sha256,updated_at) "
         "VALUES(?,?,?,?,?,?,?,?, 'reserved',0,NULL,NULL,?)",
-        (key, generation, ticket_id, origin_sha256, inventory_sha256, operation[1], operation[1], owner_nonce, now),
+        insert_values,
     )
     return {
         "operation_key": key, "generation": generation, "ticket_id": ticket_id,
@@ -2626,11 +2674,19 @@ def _capture_recovery_lease_method(adapter, name):
 
 
 def _mark_capture_recovery_retirement_tx(db, current):
+    updated_at = time.time()
+    operation_key = current[0]
+    generation = current[1]
+    ticket_id = current[2]
+    owner_nonce = current[7]
+    phase = current[8]
+    attempt_version = current[9]
+    parameters = (updated_at, operation_key, generation, ticket_id, owner_nonce, phase, attempt_version)
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase='retirement_proven',"
         "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
         "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
-        (time.time(), current[0], current[1], current[2], current[7], current[8], current[9]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("The recovery attempt changed while proving lock retirement.")
@@ -2638,11 +2694,19 @@ def _mark_capture_recovery_retirement_tx(db, current):
 
 
 def _close_prepublication_capture_attempt_tx(db, current):
+    updated_at = time.time()
+    operation_key = current[0]
+    generation = current[1]
+    ticket_id = current[2]
+    owner_nonce = current[7]
+    phase = current[8]
+    attempt_version = current[9]
+    parameters = (updated_at, operation_key, generation, ticket_id, owner_nonce, phase, attempt_version)
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase='closed_prepublication',"
         "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
         "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
-        (time.time(), current[0], current[1], current[2], current[7], current[8], current[9]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("The recovery attempt changed while closing its exact ticket.")
@@ -2692,12 +2756,25 @@ def _verify_published_attempt_lineage_tx(db, key, row):
 
 
 def _record_closed_published_attempt_tx(db, key, row, operation_version):
+    updated_at = time.time()
+    operation_key = key
+    generation = row[1]
+    ticket_id = row[2]
+    owner_nonce = row[7]
+    phase = row[8]
+    attempt_version = row[9]
+    observation_sequence = row[10]
+    event_sha256 = row[11]
+    parameters = (
+        operation_version, updated_at, operation_key, generation, ticket_id,
+        owner_nonce, phase, attempt_version, observation_sequence, event_sha256,
+    )
     cursor = db.execute(
         "UPDATE bundle_capture_recovery_attempt SET phase='closed_published',operation_journal_version=?,"
         "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
         "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=? "
         "AND published_observation_sequence=? AND published_event_sha256 IS ?",
-        (operation_version, time.time(), key, row[1], row[2], row[7], row[8], row[9], row[10], row[11]),
+        parameters,
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError("The published recovery generation changed before fence release.")

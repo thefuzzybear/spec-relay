@@ -493,7 +493,7 @@ def _verify_recovery_lock_before_acquire(handle, lock_path, device, inode):
     opened = os.fstat(handle.fileno())
     named = os.lstat(lock_path)
     _require_regular_git_lock(opened, named)
-    if (opened.st_dev, opened.st_ino) != (device, inode) or (named.st_dev, named.st_ino) != (device, inode):
+    if (opened.st_dev, opened.st_ino) != (device, inode):
         raise ConcurrentWriteError("The recovery ticket lock resource changed.")
 
 
@@ -1065,14 +1065,6 @@ def _cleanup_failed_git_recovery(store, adapter, key, acquired):
         pass
 
 
-def _published_capture_fence_is_pending(store, journal, key):
-    if journal.state not in {
-        CaptureState.CLEANUP_PENDING, CaptureState.UNKNOWN_AFTER_RESTART, CaptureState.RECONCILED,
-    }:
-        return False
-    return store.capture_pending_recovery(key) is not None
-
-
 def _finish_git_recovery_attempt(store, adapter, journal, attempt, key, *, status=None):
     _, inventory = _read_original_inventory(store, journal)
     inventory_sha = _capture_inventory_sha256(key, inventory)
@@ -1120,9 +1112,17 @@ def _require_adapter_inventory(adapter, expected_paths):
 
 def _capture_inventory_sha256(key, paths):
     key_sha = sha256_bytes(key.encode("utf-8"))
+    record_id = f"capture-inventory:{key_sha}"
+    record_revision = 1
+    record_kind = "runtime_change"
+    schema_version = 1
+    inventory_version = 1
+    record_body = {
+        "role": "capture_inventory", "version": inventory_version,
+        "operation_key": key, "paths": list(paths),
+    }
     record = CanonicalRecord(
-        f"capture-inventory:{key_sha}", 1, "runtime_change", 1,
-        {"role": "capture_inventory", "version": 1, "operation_key": key, "paths": list(paths)},
+        record_id, record_revision, record_kind, schema_version, record_body,
     )
     return canonical_record_sha256(record)
 
@@ -1132,20 +1132,25 @@ def _capture_origin_sha256(journal, inventory_sha):
     _validate_capture_actor(journal.actor)
     actor = dict(journal.actor)
     key_sha = sha256_bytes(journal.idempotency_key.encode("utf-8"))
+    record_id = f"capture-origin:{key_sha}"
+    record_revision = 1
+    record_kind = "runtime_change"
+    schema_version = 1
+    origin_version = 1
+    record_body = {
+        "role": "capture_recovery_origin", "version": origin_version,
+        "operation_key": journal.idempotency_key,
+        "request_sha256": journal.request_sha256,
+        "before_artifact_sha256": journal.before_artifact_sha256,
+        "packet_artifact_sha256": journal.packet_artifact_sha256,
+        "expected_parent_sha256": journal.expected_parent_sha256,
+        "actor_json": actor,
+        "original_host_lease_id": journal.host_lease_id,
+        "capture_policy_identity": policy,
+        "inventory_sha256": inventory_sha,
+    }
     record = CanonicalRecord(
-        f"capture-origin:{key_sha}", 1, "runtime_change", 1,
-        {
-            "role": "capture_recovery_origin", "version": 1,
-            "operation_key": journal.idempotency_key,
-            "request_sha256": journal.request_sha256,
-            "before_artifact_sha256": journal.before_artifact_sha256,
-            "packet_artifact_sha256": journal.packet_artifact_sha256,
-            "expected_parent_sha256": journal.expected_parent_sha256,
-            "actor_json": actor,
-            "original_host_lease_id": journal.host_lease_id,
-            "capture_policy_identity": policy,
-            "inventory_sha256": inventory_sha,
-        },
+        record_id, record_revision, record_kind, schema_version, record_body,
     )
     return canonical_record_sha256(record)
 
