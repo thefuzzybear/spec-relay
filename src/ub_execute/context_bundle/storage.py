@@ -457,9 +457,13 @@ class BundleStore:
         db = self._connect()
         try:
             db.execute("BEGIN")
-            verified = list(_verified_stream_events(db, stream))
-            _verify_stream_head_row(db, stream, verified[-1] if verified else None)
-            result = [event for event in verified if event["revision"] > after_revision]
+            last_event = None
+            result = []
+            for event in _verified_stream_events(db, stream):
+                last_event = event
+                if event["revision"] > after_revision:
+                    result.append(event)
+            _verify_stream_head_row(db, stream, last_event)
             db.commit()
             return result
         except BaseException:

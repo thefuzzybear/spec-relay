@@ -1316,6 +1316,41 @@ class BundleStoreTests(unittest.TestCase):
                     ):
                         read()
 
+    def test_events_streams_unselected_history_while_verifying_full_chain(self):
+        import gc
+        import weakref
+        from ub_execute.context_bundle import storage as storage_module
+
+        class TrackedEvent(dict):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "streaming-events.sqlite3")
+            for revision in range(8):
+                store.append_event("streaming", revision, "added", {"revision": revision + 1})
+
+            original = storage_module._verified_stream_events
+            references = []
+            first_event_retained_after_second_yield = []
+
+            def track_stream(db, stream):
+                for index, event in enumerate(original(db, stream)):
+                    tracked = TrackedEvent(event)
+                    references.append(weakref.ref(tracked))
+                    yield tracked
+                    if index == 1:
+                        gc.collect()
+                        first_event_retained_after_second_yield.append(references[0]() is not None)
+
+            storage_module._verified_stream_events = track_stream
+            try:
+                selected = store.events("streaming", after_revision=6)
+            finally:
+                storage_module._verified_stream_events = original
+
+            self.assertEqual([7, 8], [event["revision"] for event in selected])
+            self.assertEqual([False], first_event_retained_after_second_yield)
+
     def test_read_head_preserves_sqlite_input_errors_from_events_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "bundle.sqlite3")
