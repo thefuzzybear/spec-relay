@@ -2662,10 +2662,13 @@ def _capture_recovery_lease_method(adapter, name):
 
 
 def _mark_capture_recovery_retirement_tx(db, current):
-    return _transition_capture_attempt_tx(
-        db, current[0], current, "retirement_proven",
-        "The recovery attempt changed while proving lock retirement.", reload=True,
+    operation_key = current[0]
+    generation = current[1]
+    _transition_capture_attempt_tx(
+        db, operation_key, current, "retirement_proven",
+        "The recovery attempt changed while proving lock retirement.",
     )
+    return _capture_attempt_mapping(_select_capture_attempt(db, operation_key, generation))
 
 
 def _close_prepublication_capture_attempt_tx(db, current):
@@ -2676,7 +2679,7 @@ def _close_prepublication_capture_attempt_tx(db, current):
     )
 
 
-def _transition_capture_attempt_tx(db, operation_key, attempt, next_phase, failure_message, *, reload=False):
+def _transition_capture_attempt_tx(db, operation_key, attempt, next_phase, failure_message):
     updated_at = time.time()
     generation = attempt[1]
     parameters = (
@@ -2690,8 +2693,6 @@ def _transition_capture_attempt_tx(db, operation_key, attempt, next_phase, failu
     )
     if cursor.rowcount != 1:
         raise ConcurrentWriteError(failure_message)
-    if reload:
-        return _capture_attempt_mapping(_select_capture_attempt(db, operation_key, generation))
 
 
 def _require_same_capture_attempt(row, expected):
