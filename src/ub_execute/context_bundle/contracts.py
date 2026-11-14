@@ -3269,10 +3269,11 @@ def _strict_link_validation(records, legacy_edges, semantic_edges):
     by_id = {record.id: record for record in records}
     refs = _profile_refs(records)
     registry = _profile_relation_registry()
-    registry_payload = {
-        key: [sorted(value[0]), sorted(value[1])]
-        for key, value in sorted(registry.items())
-    }
+    registry_payload = {}
+    for relation_id, allowed_kinds in sorted(registry.items()):
+        source_kinds = sorted(allowed_kinds[0])
+        target_kinds = sorted(allowed_kinds[1])
+        registry_payload[relation_id] = [source_kinds, target_kinds]
     registry_sha = context_identity_sha256("profile_link_validation", {
         "schema_version": PROFILE_LINKS_V1_VERSION, "registry": registry_payload,
     })
@@ -3556,7 +3557,7 @@ def validate_profile_foundation_v1(
         "generic_validation": generic, "record_refs": refs,
         "target_inputs": freeze_json(targets), "target_snapshot_sha256": target_sha,
         "record_set_sha256": record_set_sha,
-        "legacy_graph_sha256": generic.obligations.graph_binding_sha256 or graph_binding_sha256(records, legacy_edges),
+        "legacy_graph_sha256": generic.obligations.graph_binding_sha256,
         "strict_graph_sha256": links.strict_graph_sha256,
         "direct_applicability_v2": applicability, "content_completeness": completeness,
         "strict_links": links,
@@ -3826,10 +3827,13 @@ def _resolved_obligation_manifest_fields(foundation, inherited_applicability, va
     policy_sha = context_identity_sha256("obligation_derivation_policy", _P0_PROJECTION_POLICY)
     generic = foundation.generic_validation.obligations
     direct = foundation.direct_applicability_v2.results
-    scenarios = tuple(sorted(
-        record_id for record_id, value in values.items()
-        if value is True and direct[record_id].record_ref.kind == "scenario"
-    ))
+    scenario_ids = []
+    for record_id, value in values.items():
+        if value is True:
+            record_kind = direct[record_id].record_ref.kind
+            if record_kind == "scenario":
+                scenario_ids.append(record_id)
+    scenarios = tuple(sorted(scenario_ids))
     return {
         "schema_version": RESOLVED_OBLIGATION_MANIFEST_V2_VERSION,
         "p0_policy_id": P0_PROJECTION_POLICY_V1_ID, "p0_policy_sha256": policy_sha,

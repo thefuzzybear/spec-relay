@@ -11328,3 +11328,125 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
         self.assertIn("record_kind", {finding.code for finding in validation.findings})
         self.assertIn("UNKNOWN", validation.content_completeness.unspecified_record_ids)
         self.assertFalse(validation.content_completeness.complete)
+
+    def test_content_shape_helpers_enforce_nested_authority_and_artifact_boundaries(self):
+        from ub_execute.context_bundle.contracts import (
+            _content_artifact_envelope, _content_artifact_fields,
+            _content_artifact_reference, _content_shape_authority,
+            _content_shape_repository_status,
+        )
+
+        authority = {
+            "source_type": "approved_spec",
+            "decision_status": "draft",
+            "approval_refs": [],
+            "applicability": None,
+        }
+        self.assertTrue(_content_shape_authority(authority))
+        self.assertFalse(_content_shape_authority(None))
+        self.assertFalse(_content_shape_authority({"source_type": "approved_spec"}))
+
+        self.assertTrue(_content_shape_repository_status("existing"))
+        self.assertTrue(_content_shape_repository_status("planned"))
+        self.assertFalse(_content_shape_repository_status("unknown"))
+
+        artifact = {"digest": "a" * 64, "media_type": "application/octet-stream", "byte_length": 0}
+        self.assertTrue(_content_artifact_envelope(artifact))
+        self.assertTrue(_content_artifact_fields(artifact))
+        self.assertTrue(_content_artifact_reference(artifact))
+        self.assertFalse(_content_artifact_envelope({**artifact, "extra": "field"}))
+        self.assertFalse(_content_artifact_reference({**artifact, "extra": "field"}))
+
+        bad_fields = (
+            {**artifact, "digest": "bad"},
+            {**artifact, "media_type": " "},
+            {**artifact, "byte_length": True},
+            {**artifact, "byte_length": 0.5},
+            {**artifact, "byte_length": -1},
+        )
+        for value in bad_fields:
+            with self.subTest(value=value):
+                self.assertFalse(_content_artifact_fields(value))
+                self.assertFalse(_content_artifact_reference(value))
+
+    def test_profile_link_registry_identity_pins_endpoint_kind_sets(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+
+        result = validate_profile_foundation_v1((), (), mode="canonical", target_inputs={})
+        self.assertEqual(
+            "d6504b81ed8f05451573502fb66b5519578abc4a3f16ad092bd3de1774674bfd",
+            result.strict_links.registry_sha256,
+        )
+
+    def test_resolved_manifest_includes_only_true_scenarios(self):
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.identity import CanonicalRecord, context_identity_sha256
+
+        records = (
+            CanonicalRecord("SC-TRUE-PROJECTION", 1, "scenario", 1, {
+                "applicability": {"equals": {"platform": "web"}},
+            }),
+            CanonicalRecord("SC-FALSE-PROJECTION", 1, "scenario", 1, {
+                "applicability": {"equals": {"platform": "ios"}},
+            }),
+            CanonicalRecord("CONCEPT-TRUE-PROJECTION", 1, "domain_concept", 1, {
+                "meaning": "A stable concept", "examples": ["example"], "distinctions": [],
+            }),
+        )
+        foundation = validate_profile_foundation_v1(
+            records, (), mode="canonical", target_inputs={"platform": "web"},
+        )
+        rule = {
+            "rule_id": "test-direct-scenario-projection-v1",
+            "algorithm_version": "1",
+            "selected_behavior": "Preserve direct applicability when no parent applies.",
+            "unknown_policy": "block",
+        }
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule,
+            rule_sha256=context_identity_sha256("parent_applicability_rule", rule),
+            foundation=foundation,
+            entries=tuple(
+                ParentApplicabilityEntryV1(
+                    None, record.reference(),
+                    foundation.direct_applicability_v2.results[record.id].value,
+                )
+                for record in records
+            ),
+            blockers=(),
+        )
+
+        manifest = resolve_obligation_manifest_v2(foundation, parent)
+        self.assertEqual(("SC-TRUE-PROJECTION",), manifest.applicable_scenario_ids)
+
+    def test_profile_foundation_preserves_canonical_graph_binding(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        requirement = CanonicalRecord("REQ-GRAPH-BINDING", 1, "requirement", 1, {
+            "observable_outcome": "A supported behavior.",
+            "criterion_ids": [],
+            "source_refs": ["SRC-GRAPH-BINDING"],
+        })
+        source = CanonicalRecord("SRC-GRAPH-BINDING", 1, "source", 1, {
+            "locator": "spec.md#behavior",
+        })
+        edge = GraphEdge(
+            "requirement.source_refs.v1", requirement.reference(), source.reference(), {},
+        )
+
+        empty = validate_profile_foundation_v1((), (), mode="canonical", target_inputs={})
+        nonempty = validate_profile_foundation_v1(
+            (requirement, source), (edge,), mode="canonical", target_inputs={},
+        )
+        self.assertEqual(
+            empty.generic_validation.obligations.graph_binding_sha256,
+            empty.legacy_graph_sha256,
+        )
+        self.assertEqual(
+            nonempty.generic_validation.obligations.graph_binding_sha256,
+            nonempty.legacy_graph_sha256,
+        )

@@ -96,10 +96,14 @@ def _validate_reserved_objects(db):
 def _validate_profile_table(db, name, object_type):
     if object_type != "table":
         raise ValidationError("A reserved profile table name has a conflicting SQLite object.")
-    actual = tuple(
-        (row[1], row[2].upper(), row[3], row[5])
-        for row in db.execute(f'PRAGMA table_info("{name}")')
-    )
+    actual_rows = []
+    for row in db.execute(f'PRAGMA table_info("{name}")'):
+        column_name = row[1]
+        column_type = row[2].upper()
+        not_null = row[3]
+        primary_key = row[5]
+        actual_rows.append((column_name, column_type, not_null, primary_key))
+    actual = tuple(actual_rows)
     if actual != _PROFILE_TABLE_COLUMNS[name]:
         raise ValidationError("A reserved profile table has an incompatible definition.")
 
