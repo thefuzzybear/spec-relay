@@ -9937,6 +9937,57 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
             {(item.record_id, item.field) for item in parent_result.findings},
         )
 
+    def test_compact_reference_optional_fields_have_independent_boundaries(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        references = (
+            ({"id": "SRC-ID-ONLY"}, True),
+            ({"id": "SRC-REVISION", "revision": 2}, True),
+            ({"id": "SRC-REVISION-BOOL", "revision": True}, False),
+            ({"id": "SRC-DIGEST", "digest": "a" * 64}, True),
+            ({"id": "SRC-DIGEST-BAD", "digest": "bad"}, False),
+            ({"id": "SRC-LOCATOR", "locator": "spec.md#section"}, True),
+            ({"id": "SRC-LOCATOR-BLANK", "locator": " "}, False),
+            ({"id": "SRC-EXTRA", "extra": "not declared"}, False),
+        )
+        for index, (reference, expected_valid) in enumerate(references):
+            with self.subTest(reference=reference):
+                record = CanonicalRecord(f"DOM-COMPACT-REF-{index}", 1, "domain_concept", 1, {
+                    "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+                    "source_refs": [reference],
+                })
+                completeness = validate_graph_bundle((record,), (), mode="canonical").content_completeness
+                has_source_ref_finding = any(
+                    item.record_id == record.id and item.field == "source_refs"
+                    for item in completeness.findings
+                )
+                self.assertEqual(not expected_valid, has_source_ref_finding)
+
+    def test_public_bundle_validation_rejects_each_invalid_control_field(self):
+        from ub_execute.context_bundle.contracts import validate_bundle
+        from ub_execute.context_bundle.errors import ValidationError
+
+        with self.assertRaisesRegex(ValidationError, "explicit draft or canonical"):
+            validate_bundle((), mode="implicit")
+        with self.assertRaisesRegex(ValidationError, "stage must be planning or execution"):
+            validate_bundle((), mode="draft", stage="freeze")
+        with self.assertRaisesRegex(ValidationError, "prior manifest identity"):
+            validate_bundle((), mode="draft", prior_manifest_sha256="not-a-digest")
+
+    def test_bundle_validation_public_constructor_checks_optional_result_types(self):
+        from ub_execute.context_bundle.contracts import BundleValidation, validate_bundle
+        from ub_execute.context_bundle.errors import ValidationError
+
+        obligations = validate_bundle((), mode="draft").obligations
+        with self.assertRaisesRegex(ValidationError, "Direct applicability must use"):
+            BundleValidation((), obligations, direct_applicability=object())
+        with self.assertRaisesRegex(ValidationError, "Content completeness must use"):
+            BundleValidation((), obligations, content_completeness=object())
+        empty_validation = BundleValidation((), obligations)
+        self.assertFalse(empty_validation.freeze_ready)
+        self.assertTrue(empty_validation.canonicalizable is False)
+
     def test_source_artifact_and_repository_anchor_shapes_have_exact_boundaries(self):
         from ub_execute.context_bundle.contracts import validate_graph_bundle
         from ub_execute.context_bundle.identity import CanonicalRecord
@@ -9963,6 +10014,7 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
             {"digest": "a" * 64, "media_type": " ", "byte_length": 4},
             {"digest": "bad", "media_type": "text/plain", "byte_length": 4},
             {"digest": "a" * 64, "media_type": "text/plain", "byte_length": 4, "extra": 1},
+            {"digest": "a" * 64},
         )
         for index, artifact_ref in enumerate(bad_references):
             with self.subTest(artifact_ref=artifact_ref):

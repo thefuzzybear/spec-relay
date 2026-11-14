@@ -875,10 +875,7 @@ class BundleValidation:
     canonicalizable: bool = field(init=False, default=False)
 
     def __post_init__(self):
-        if self.direct_applicability is not None and not isinstance(self.direct_applicability, DirectApplicabilityManifest):
-            raise ValidationError("Direct applicability must use its versioned manifest type.")
-        if self.content_completeness is not None and not isinstance(self.content_completeness, ContentCompletenessResult):
-            raise ValidationError("Content completeness must use its versioned result type.")
+        _validate_bundle_validation_results(self.direct_applicability, self.content_completeness)
         findings, unresolved = _include_unresolved_authority(self.findings, self.unresolved_authority)
         categories = _partition_validation_findings(findings)
         authority = categories["authority"]
@@ -919,12 +916,9 @@ def validate_bundle(
     stage: str = "planning",
 ) -> BundleValidation:
     """Coordinate validation stages over an explicit draft or canonical boundary."""
-    if mode not in {"draft", "canonical"}:
-        raise ValidationError("Bundle validation mode must be explicit draft or canonical.")
-    if stage not in {"planning", "execution"}:
-        raise ValidationError("Bundle validation stage must be planning or execution.")
-    if prior_manifest_sha256 is not None and not _is_digest_text(prior_manifest_sha256):
-        raise ValidationError("A prior manifest identity must be null or a full SHA-256 digest.")
+    _validate_bundle_mode(mode)
+    _validate_bundle_stage(stage)
+    _validate_prior_manifest_identity(prior_manifest_sha256)
     inputs = _prepare_validation_records(mode, records, edges)
     targets = _target_snapshot(target_inputs)
     by_id, findings = _index_records(inputs.records)
@@ -951,6 +945,28 @@ def validate_bundle(
         tuple(findings), manifest, mode, stage, unresolved_authority,
         direct_applicability, content_completeness,
     )
+
+
+def _validate_bundle_validation_results(direct_applicability, content_completeness):
+    if direct_applicability is not None and not isinstance(direct_applicability, DirectApplicabilityManifest):
+        raise ValidationError("Direct applicability must use its versioned manifest type.")
+    if content_completeness is not None and not isinstance(content_completeness, ContentCompletenessResult):
+        raise ValidationError("Content completeness must use its versioned result type.")
+
+
+def _validate_bundle_mode(mode):
+    if mode not in {"draft", "canonical"}:
+        raise ValidationError("Bundle validation mode must be explicit draft or canonical.")
+
+
+def _validate_bundle_stage(stage):
+    if stage not in {"planning", "execution"}:
+        raise ValidationError("Bundle validation stage must be planning or execution.")
+
+
+def _validate_prior_manifest_identity(prior_manifest_sha256):
+    if prior_manifest_sha256 is not None and not _is_digest_text(prior_manifest_sha256):
+        raise ValidationError("A prior manifest identity must be null or a full SHA-256 digest.")
 
 
 def _direct_applicability_manifest(by_id, required_ids, targets, record_digests, references):
@@ -1312,15 +1328,35 @@ def _validate_source_content(record_id, record, findings):
 
 
 def _append_source_artifact_reference_findings(record_id, raw_ref, findings):
+    _append_missing_source_artifact_fields(record_id, raw_ref, findings)
+    _append_source_artifact_digest_finding(record_id, raw_ref, findings)
+    _append_source_artifact_media_type_finding(record_id, raw_ref, findings)
+    _append_source_artifact_length_finding(record_id, raw_ref, findings)
+    _append_source_artifact_envelope_finding(record_id, raw_ref, findings)
+
+
+def _append_missing_source_artifact_fields(record_id, raw_ref, findings):
     for field_name in ("digest", "media_type", "byte_length"):
         if field_name not in raw_ref:
             findings.append(ContentSchemaFinding("missing_field", record_id, f"raw_artifact_ref.{field_name}"))
+
+
+def _append_source_artifact_digest_finding(record_id, raw_ref, findings):
     if "digest" in raw_ref and not _is_digest_text(raw_ref["digest"]):
         findings.append(ContentSchemaFinding("invalid_field", record_id, "raw_artifact_ref.digest"))
+
+
+def _append_source_artifact_media_type_finding(record_id, raw_ref, findings):
     if "media_type" in raw_ref and not _is_nonblank_text(raw_ref["media_type"]):
         findings.append(ContentSchemaFinding("invalid_field", record_id, "raw_artifact_ref.media_type"))
+
+
+def _append_source_artifact_length_finding(record_id, raw_ref, findings):
     if "byte_length" in raw_ref and (type(raw_ref["byte_length"]) is not int or raw_ref["byte_length"] < 0):
         findings.append(ContentSchemaFinding("invalid_field", record_id, "raw_artifact_ref.byte_length"))
+
+
+def _append_source_artifact_envelope_finding(record_id, raw_ref, findings):
     if set(raw_ref) != {"digest", "media_type", "byte_length"}:
         findings.append(ContentSchemaFinding("invalid_field", record_id, "raw_artifact_ref"))
 def _validate_repository_anchor_content(record_id, record, findings):
