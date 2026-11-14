@@ -5,6 +5,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -154,6 +155,18 @@ class BundleStore:
                     idempotency_key TEXT NOT NULL UNIQUE, acquired_at REAL NOT NULL,
                     lease_state TEXT NOT NULL DEFAULT 'active', recovery_lease_id TEXT
                 );
+                CREATE TABLE IF NOT EXISTS bundle_capture_recovery_attempt (
+                    operation_key TEXT NOT NULL, generation INTEGER NOT NULL,
+                    ticket_id TEXT NOT NULL UNIQUE, origin_sha256 TEXT NOT NULL,
+                    inventory_sha256 TEXT NOT NULL, original_journal_version INTEGER,
+                    operation_journal_version INTEGER NOT NULL, owner_nonce TEXT NOT NULL,
+                    phase TEXT NOT NULL, attempt_row_version INTEGER NOT NULL,
+                    published_observation_sequence INTEGER, published_event_sha256 TEXT,
+                    updated_at REAL NOT NULL, PRIMARY KEY(operation_key,generation)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS bundle_capture_one_unresolved_attempt
+                    ON bundle_capture_recovery_attempt(operation_key)
+                    WHERE phase NOT IN ('closed_prepublication','closed_published');
                 CREATE TABLE IF NOT EXISTS bundle_authority_transitions (
                     idempotency_key TEXT PRIMARY KEY, stream TEXT NOT NULL, request_digest TEXT NOT NULL,
                     receipt_id TEXT NOT NULL, principal_id TEXT NOT NULL, issuer TEXT NOT NULL,
@@ -485,6 +498,259 @@ class BundleStore:
             (key,),
         )
 
+    def capture_recovery_attempts(self, key):
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT operation_key,generation,ticket_id,origin_sha256,inventory_sha256,"
+                "original_journal_version,operation_journal_version,owner_nonce,phase,"
+                "attempt_row_version,published_observation_sequence,published_event_sha256,updated_at "
+                "FROM bundle_capture_recovery_attempt WHERE operation_key=? ORDER BY generation",
+                (key,),
+            ).fetchall()
+        return tuple(_capture_attempt_mapping(row) for row in rows)
+
+    def verify_capture_recovery_publication(self, key, attempt):
+        """Verify the exact saved observation and event under one read snapshot."""
+        db = self._connect()
+        try:
+            db.execute("BEGIN")
+            current = _select_capture_attempt(db, key, attempt.get("generation"))
+            _require_same_capture_attempt(current, attempt)
+            _verify_capture_attempt_identity_tx(db, key, current)
+            if current[10] is None or (current[11] is not None and not _is_sha256_text(current[11])):
+                raise ConcurrentWriteError("The recovery generation has no published evidence.")
+            operation = _capture_operation_recovery_row(db, key)
+            if operation is None or operation[2] < current[10]:
+                raise DigestMismatchError("The recovery observation is not present in the capture journal.")
+            observations = db.execute(
+                "SELECT sequence,prior_sha256,observation_json,observation_sha256 "
+                "FROM bundle_capture_observations WHERE operation_key=? ORDER BY sequence", (key,),
+            ).fetchall()
+            history = _capture_observation_history(observations, (operation[2], operation[3]))
+            if current[10] > len(history):
+                raise DigestMismatchError("The published recovery observation is missing.")
+            event = _verify_capture_recovery_event_tx(db, key, current, history[current[10] - 1])
+            if (event is None and current[11] is not None) or (
+                event is not None and event["event_sha256"] != current[11]
+            ):
+                raise DigestMismatchError("The published recovery event does not match its attempt.")
+            db.commit()
+            return event
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def import_legacy_capture_recovery_attempt(self, key, *, origin_sha256, inventory_sha256):
+        """Import a verified old published recovery fence as cleanup-only generation zero."""
+        _require_capture_digest(origin_sha256)
+        _require_capture_digest(inventory_sha256)
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            lease = db.execute(
+                "SELECT lease_state,recovery_lease_id FROM bundle_capture_lease "
+                "WHERE lease_id=1 AND idempotency_key=?", (key,),
+            ).fetchone()
+            operation = _capture_operation_recovery_row(db, key)
+            stored_origin, stored_inventory, _ = _stored_capture_identity_tx(db, key)
+            if stored_origin != origin_sha256 or stored_inventory != inventory_sha256:
+                raise DigestMismatchError("The legacy recovery fence does not match the saved capture origin.")
+            if (lease is None or lease[0] != "release_pending" or not lease[1]
+                    or operation is None or operation[0] not in {"cleanup_pending", "unknown_after_restart", "reconciled"}):
+                raise ConcurrentWriteError("The legacy recovery fence is not a completed publication.")
+            ticket_id = lease[1]
+            expected_resource = _capture_lease_resource(operation[4])
+            if _capture_lease_resource(ticket_id) != expected_resource:
+                raise DigestMismatchError("The legacy recovery fence names another Git lock resource.")
+            rows = db.execute(
+                "SELECT sequence,prior_sha256,observation_json,observation_sha256 "
+                "FROM bundle_capture_observations WHERE operation_key=? ORDER BY sequence", (key,),
+            ).fetchall()
+            history = _capture_observation_history(rows, (operation[2], operation[3]))
+            if not history:
+                raise DigestMismatchError("The legacy recovery fence has no published observation.")
+            observation = history[-1]
+            if operation[0] == "cleanup_pending":
+                event_sha = operation[9]
+            else:
+                event_row = db.execute(
+                    "SELECT event_sha256 FROM bundle_events WHERE stream='workspace' AND idempotency_key=?",
+                    (f"capture-recovery:{key}:{operation[2]}",),
+                ).fetchone()
+                event_sha = event_row[0] if event_row is not None else None
+            attempt = {
+                "operation_key": key, "generation": 0, "ticket_id": ticket_id,
+                "origin_sha256": origin_sha256, "inventory_sha256": inventory_sha256,
+                "original_journal_version": None, "operation_journal_version": operation[1],
+                "owner_nonce": uuid.uuid4().hex, "phase": "release_pending",
+                "attempt_row_version": 0, "published_observation_sequence": operation[2],
+                "published_event_sha256": event_sha, "updated_at": time.time(),
+            }
+            _verify_capture_recovery_event_tx(
+                db, key, tuple(attempt[field] for field in (
+                    "operation_key", "generation", "ticket_id", "origin_sha256", "inventory_sha256",
+                    "original_journal_version", "operation_journal_version", "owner_nonce", "phase",
+                    "attempt_row_version", "published_observation_sequence", "published_event_sha256",
+                    "updated_at",
+                )), observation,
+            )
+            db.execute(
+                "INSERT INTO bundle_capture_recovery_attempt(operation_key,generation,ticket_id,origin_sha256,"
+                "inventory_sha256,original_journal_version,operation_journal_version,owner_nonce,phase,"
+                "attempt_row_version,published_observation_sequence,published_event_sha256,updated_at) "
+                "VALUES(?,0,?,?,?,NULL,?,?,?,0,?,?,?)",
+                (key, ticket_id, origin_sha256, inventory_sha256, operation[1], attempt["owner_nonce"],
+                 "release_pending", operation[2], event_sha, attempt["updated_at"]),
+            )
+            db.commit()
+            return attempt
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def reserve_capture_recovery_attempt(self, key, *, origin_sha256, inventory_sha256):
+        """Persist a generation ticket before its host adapter can acquire the lock."""
+        _require_capture_digest(origin_sha256)
+        _require_capture_digest(inventory_sha256)
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            operation = _validate_capture_recovery_reservation_tx(
+                db, key, origin_sha256, inventory_sha256,
+            )
+            active = _existing_capture_recovery_attempt_tx(db, key, origin_sha256, inventory_sha256)
+            if active is not None:
+                db.commit()
+                return active
+            result = _insert_capture_recovery_reservation_tx(
+                db, key, operation, origin_sha256, inventory_sha256,
+            )
+            db.commit()
+            return result
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def acquire_capture_recovery_attempt(self, key, attempt, adapter):
+        """Acquire one exact ticket under the SQLite writer fence."""
+        db = self._connect()
+        acquired_lease = False
+        committed = False
+        current = None
+        new_nonce = None
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            current = _select_capture_attempt(db, key, attempt.get("generation"))
+            _require_same_capture_attempt(current, attempt)
+            _verify_capture_attempt_identity_tx(db, key, current)
+            operation = db.execute(
+                "SELECT state,journal_version FROM bundle_capture_operations WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if operation is None or operation[1] != current[6]:
+                raise ConcurrentWriteError("The recovery attempt no longer matches the capture journal.")
+            if current[8] not in {"reserved", "acquired", "retirement_proven"}:
+                raise ConcurrentWriteError("The recovery attempt is not available for acquisition.")
+            new_nonce = uuid.uuid4().hex
+            acquire = getattr(adapter, "acquire_recovery_lease", None)
+            if not callable(acquire):
+                raise ValidationError("The recovery adapter cannot acquire a preassigned recovery ticket.")
+            lease_id = acquire(current[2], current[1], new_nonce)
+            if lease_id != current[2]:
+                raise ConcurrentWriteError("The recovery adapter changed the preassigned ticket identity.")
+            acquired_lease = True
+            cursor = db.execute(
+                "UPDATE bundle_capture_recovery_attempt SET phase='acquired',owner_nonce=?,"
+                "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
+                "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
+                (new_nonce, time.time(), key, current[1], current[2], current[7], current[8], current[9]),
+            )
+            if cursor.rowcount != 1:
+                raise ConcurrentWriteError("The recovery attempt changed during lock acquisition.")
+            result = _select_capture_attempt(db, key, current[1])
+            db.commit()
+            committed = True
+            return _capture_attempt_mapping(result)
+        except BaseException:
+            db.rollback()
+            restore = getattr(adapter, "recovery_lease_restore_owner", None)
+            if acquired_lease and not committed and callable(restore):
+                restore(current[2], current[1], current[7])
+            raise
+        finally:
+            db.close()
+
+    def mark_capture_recovery_release_pending(self, key, attempt, adapter=None):
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            current = _select_capture_attempt(db, key, attempt.get("generation"))
+            _require_same_capture_attempt(current, attempt)
+            _verify_capture_attempt_identity_tx(db, key, current)
+            local_lock = getattr(adapter, "recovery_lease_valid", None)
+            owns_reserved_lock = (
+                current[8] == "reserved" and callable(local_lock)
+                and local_lock(current[2], current[1], current[7]) is True
+            )
+            if (current[8] not in {"acquired", "release_pending"} and not owns_reserved_lock) or current[10] is not None:
+                raise ConcurrentWriteError("Only an unpublished recovery attempt can enter pre-publication cleanup.")
+            operation = db.execute(
+                "SELECT journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if operation is None or operation[0] != current[6]:
+                raise ConcurrentWriteError("The recovery attempt no longer matches the capture journal.")
+            cursor = db.execute(
+                "UPDATE bundle_capture_recovery_attempt SET phase='release_pending',"
+                "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
+                "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
+                (time.time(), key, current[1], current[2], current[7], current[8], current[9]),
+            )
+            if cursor.rowcount != 1:
+                raise ConcurrentWriteError("The recovery attempt changed during cleanup preparation.")
+            db.commit()
+            return _capture_attempt_mapping(_select_capture_attempt(db, key, current[1]))
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def release_capture_recovery_attempt(self, key, attempt, adapter, *, published):
+        """Release this ticket or prove it free, then close its exact generation."""
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            current = _validate_capture_recovery_release_tx(db, key, attempt, published)
+            release = _capture_recovery_lease_method(adapter, "release_recovery_lease")
+            valid = _capture_recovery_lease_method(adapter, "recovery_lease_valid")
+            acquire = _capture_recovery_lease_method(adapter, "acquire_recovery_lease")
+            if valid(current[2], current[1], current[7]) is not True:
+                acquire(current[2], current[1], current[7])
+                proved = _mark_capture_recovery_retirement_tx(db, current)
+                db.commit()
+                return self.release_capture_recovery_attempt(key, proved, adapter, published=published)
+            if release(current[2], current[1], current[7]) is not True:
+                db.commit()
+                return False
+            if published:
+                result = _mark_capture_recovery_retirement_tx(db, current)
+                db.commit()
+                return result
+            _close_prepublication_capture_attempt_tx(db, current)
+            db.commit()
+            return True
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     def _fetch_one(self, query, parameters):
         with closing(self._connect()) as db:
             return db.execute(query, parameters).fetchone()
@@ -565,7 +831,7 @@ class BundleStore:
             db.close()
 
 
-    def finish_capture_cleanup(self, key):
+    def finish_capture_cleanup(self, key, *, recovery_attempt=None):
         """Mark publication complete only after the host lease is released."""
         db = self._connect()
         try:
@@ -588,6 +854,8 @@ class BundleStore:
             )
             if cursor.rowcount != 1:
                 raise ConcurrentWriteError("Capture cleanup state changed concurrently.")
+            if recovery_attempt is not None:
+                _close_published_capture_attempt_tx(db, key, recovery_attempt)
             db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
             db.commit()
         except BaseException:
@@ -596,7 +864,7 @@ class BundleStore:
         finally:
             db.close()
 
-    def finish_capture_reconciliation(self, key, *, expected_state):
+    def finish_capture_reconciliation(self, key, *, expected_state, recovery_attempt=None):
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -604,6 +872,8 @@ class BundleStore:
                 "SELECT lease_state FROM bundle_capture_lease WHERE idempotency_key=?", (key,),
             ).fetchone()
             if lease is None:
+                if recovery_attempt is not None:
+                    raise ConcurrentWriteError("The exact recovery fence was finalized by another owner.")
                 db.rollback()
                 return
             if lease != ("release_pending",):
@@ -615,6 +885,8 @@ class BundleStore:
             if row is None or row[0] != expected_state:
                 raise ConcurrentWriteError("Capture reconciliation changed before lease cleanup.")
             _advance_capture_reconciliation_state(db, key, expected_state, row[1])
+            if recovery_attempt is not None:
+                _close_published_capture_attempt_tx(db, key, recovery_attempt)
             db.execute("DELETE FROM bundle_capture_lease WHERE idempotency_key=?", (key,))
             db.commit()
         except BaseException:
@@ -647,7 +919,7 @@ class BundleStore:
         finally:
             db.close()
 
-    def recover_capture(self, key, *, expected_state, old_lease_id, recovery_lease_id, after_sha, patch_sha=None, patch_unavailable=False):
+    def recover_capture(self, key, *, expected_state, old_lease_id, recovery_lease_id, after_sha, patch_sha=None, patch_unavailable=False, recovery_attempt=None):
         """Append restart evidence and retire only the exact stale durable lease."""
         db = self._connect()
         try:
@@ -656,6 +928,7 @@ class BundleStore:
                 db, key, expected_state=expected_state, old_lease_id=old_lease_id,
                 recovery_lease_id=recovery_lease_id, after_sha=after_sha,
                 patch_sha=patch_sha, patch_unavailable=patch_unavailable,
+                recovery_attempt=recovery_attempt,
             )
             db.commit()
             return result
@@ -821,7 +1094,7 @@ def _advance_capture_reconciliation_state(db, key, expected_state, version):
 
 
 def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease_id,
-                        after_sha, patch_sha, patch_unavailable):
+                        after_sha, patch_sha, patch_unavailable, recovery_attempt=None):
     row = _capture_operation_recovery_row(db, key)
     _validate_capture_recovery_cas(row, expected_state, old_lease_id, recovery_lease_id)
     _validate_capture_recovery_observation_history(db, key, row)
@@ -835,6 +1108,9 @@ def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease
         db, key, row, expected_state, recovery_lease_id, after_sha,
     )
     if repeated is not None:
+        if recovery_attempt is not None:
+            _set_capture_recovery_lease(db, key, lease, recovery_lease_id, recovery_attempt)
+            _publish_capture_attempt_tx(db, key, recovery_attempt, recovery_lease_id)
         return repeated
     cleanup_only = expected_state == "cleanup_pending"
     category = _capture_recovery_category(expected_state, cleanup_only)
@@ -845,10 +1121,61 @@ def _recover_capture_tx(db, key, *, expected_state, old_lease_id, recovery_lease
         _advance_published_capture_cleanup(db, key, row)
     else:
         _recover_capture_gap(db, key, row, expected_state, after_sha, patch_sha, patch_unavailable)
-    _set_capture_recovery_lease(db, key, lease, recovery_lease_id)
+    _set_capture_recovery_lease(db, key, lease, recovery_lease_id, recovery_attempt)
+    if recovery_attempt is not None:
+        _publish_capture_attempt_tx(db, key, recovery_attempt, recovery_lease_id)
     if cleanup_only:
         return "cleanup_pending"
     return "unknown_after_restart" if category == "unknown_after_restart" else "observed_gap"
+
+
+def _publish_capture_attempt_tx(db, key, expected, recovery_lease_id):
+    row = _select_capture_attempt(db, key, expected.get("generation"))
+    _require_same_capture_attempt(row, expected)
+    _verify_capture_attempt_identity_tx(db, key, row)
+    if row[2] != recovery_lease_id or row[8] != "acquired" or row[10] is not None:
+        raise ConcurrentWriteError("The recovery attempt is not the acquired ticket for publication.")
+    operation = db.execute(
+        "SELECT journal_version,observation_sequence,committed_event_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+        (key,),
+    ).fetchone()
+    if operation is None or operation[1] <= 0:
+        raise ConcurrentWriteError("Recovery publication did not create a durable observation.")
+    if not _is_sha256_text(operation[2]):
+        events = _verified_stream_events_tx(db, "workspace")
+        matching = [
+            event for event in events
+            if event["event_type"] == "workspace_capture_gap"
+            and event["idempotency_key"] == f"capture-recovery:{key}:{operation[1]}"
+        ]
+        if len(matching) > 1:
+            raise DigestMismatchError("The exact recovery event is unavailable for its generation.")
+        event_sha = matching[0]["event_sha256"] if matching else None
+    else:
+        event_sha = operation[2]
+    cursor = db.execute(
+        "UPDATE bundle_capture_recovery_attempt SET phase='release_pending',"
+        "operation_journal_version=?,attempt_row_version=attempt_row_version+1,"
+        "published_observation_sequence=?,published_event_sha256=?,updated_at=? "
+        "WHERE operation_key=? AND generation=? AND ticket_id=? AND owner_nonce=? "
+        "AND phase='acquired' AND attempt_row_version=? AND published_observation_sequence IS NULL",
+        (operation[0], operation[1], event_sha, time.time(), key, row[1], row[2], row[7], row[9]),
+    )
+    if cursor.rowcount != 1:
+        raise ConcurrentWriteError("The recovery attempt changed during publication.")
+    published = _select_capture_attempt(db, key, row[1])
+    observations = db.execute(
+        "SELECT sequence,prior_sha256,observation_json,observation_sha256 "
+        "FROM bundle_capture_observations WHERE operation_key=? ORDER BY sequence", (key,),
+    ).fetchall()
+    history = _capture_observation_history(
+        observations,
+        db.execute(
+            "SELECT observation_sequence,observation_sha256 FROM bundle_capture_operations WHERE idempotency_key=?",
+            (key,),
+        ).fetchone(),
+    )
+    _verify_capture_recovery_event_tx(db, key, published, history[operation[1] - 1])
 
 
 def _validate_capture_recovery_observation_history(db, key, row):
@@ -1064,7 +1391,22 @@ def _capture_reconciled_state(state):
     return "reconciled"
 
 
-def _set_capture_recovery_lease(db, key, lease, recovery_lease_id):
+def _set_capture_recovery_lease(db, key, lease, recovery_lease_id, recovery_attempt=None):
+    if recovery_attempt is not None:
+        if lease is not None:
+            cursor = db.execute(
+                "UPDATE bundle_capture_lease SET lease_state='release_pending',recovery_lease_id=NULL "
+                "WHERE lease_id=1 AND idempotency_key=? AND lease_state IN ('active','release_pending')",
+                (key,),
+            )
+            if cursor.rowcount != 1:
+                raise ConcurrentWriteError("The original capture fence changed during publication.")
+            return
+        db.execute(
+            "INSERT INTO bundle_capture_lease(lease_id,idempotency_key,acquired_at,lease_state,recovery_lease_id) "
+            "VALUES(1,?,?,'release_pending',NULL)", (key, time.time()),
+        )
+        return
     if lease is not None:
         _retain_capture_recovery_fence(db, key, recovery_lease_id)
         db.execute(
@@ -2029,6 +2371,279 @@ def _grant_from_row(row):
         "principal_id": principal_id,
         "request_digest": request_digest,
     }
+
+
+def _capture_lease_resource(lease_id):
+    try:
+        label, device, inode = lease_id.rsplit(":", 2)
+        if not label or not device or not inode:
+            raise ValueError
+        return int(device), int(inode)
+    except (AttributeError, ValueError) as exc:
+        raise ConcurrentWriteError("The original capture lease has no exact lock resource identity.") from exc
+
+
+def _require_capture_digest(value):
+    if not _is_sha256_text(value):
+        raise ValidationError("Recovery origin and inventory identities must be lowercase SHA-256 values.")
+
+
+def _stored_capture_identity_tx(db, key):
+    from types import SimpleNamespace
+    from .capture import _capture_inventory_sha256, _capture_origin_sha256, _parse_snapshot
+
+    row = db.execute(
+        "SELECT request_sha256,before_artifact_sha256,packet_artifact_sha256,expected_parent_sha256,"
+        "actor_json,host_lease_id,capture_policy_json,journal_version "
+        "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+    ).fetchone()
+    if row is None:
+        raise ConcurrentWriteError("The capture operation is unavailable for identity validation.")
+    artifact = db.execute(
+        "SELECT content FROM bundle_artifacts WHERE digest=?", (row[1],),
+    ).fetchone()
+    _verify_artifact_row(artifact, row[1], missing_message="The original before artifact is unavailable.")
+    manifest = _parse_snapshot(artifact[0], None)
+    paths = tuple(manifest["selected_paths"])
+    inventory_sha = _capture_inventory_sha256(key, paths)
+    journal = SimpleNamespace(
+        idempotency_key=key, request_sha256=row[0], before_artifact_sha256=row[1],
+        packet_artifact_sha256=row[2], expected_parent_sha256=row[3],
+        actor=parse_json_strict(row[4]), host_lease_id=row[5],
+        capture_policy=parse_json_strict(row[6]),
+    )
+    return _capture_origin_sha256(journal, inventory_sha), inventory_sha, row[7]
+
+
+def _verify_capture_attempt_identity_tx(db, key, row):
+    if row is None:
+        raise ConcurrentWriteError("The exact capture recovery generation is unavailable.")
+    origin_sha, inventory_sha, _ = _stored_capture_identity_tx(db, key)
+    if row[3] != origin_sha or row[4] != inventory_sha:
+        raise DigestMismatchError("The recovery generation does not match the immutable capture origin.")
+
+
+def _select_capture_attempt(db, key, generation):
+    return db.execute(
+        "SELECT operation_key,generation,ticket_id,origin_sha256,inventory_sha256,"
+        "original_journal_version,operation_journal_version,owner_nonce,phase,"
+        "attempt_row_version,published_observation_sequence,published_event_sha256,updated_at "
+        "FROM bundle_capture_recovery_attempt WHERE operation_key=? AND generation=?",
+        (key, generation),
+    ).fetchone()
+
+
+def _capture_attempt_mapping(row):
+    names = (
+        "operation_key", "generation", "ticket_id", "origin_sha256", "inventory_sha256",
+        "original_journal_version", "operation_journal_version", "owner_nonce", "phase",
+        "attempt_row_version", "published_observation_sequence", "published_event_sha256", "updated_at",
+    )
+    return dict(zip(names, row, strict=True))
+
+
+def _validate_capture_recovery_reservation_tx(db, key, origin_sha256, inventory_sha256):
+    operation = db.execute(
+        "SELECT state,journal_version,host_lease_id FROM bundle_capture_operations WHERE idempotency_key=?",
+        (key,),
+    ).fetchone()
+    if operation is None:
+        raise ConcurrentWriteError("The capture operation is unavailable for recovery.")
+    stored_origin, stored_inventory, stored_version = _stored_capture_identity_tx(db, key)
+    if stored_origin != origin_sha256 or stored_inventory != inventory_sha256 or stored_version != operation[1]:
+        raise ConcurrentWriteError("The capture identity changed before recovery reservation.")
+    return operation
+
+
+def _existing_capture_recovery_attempt_tx(db, key, origin_sha256, inventory_sha256):
+    row = db.execute(
+        "SELECT operation_key,generation,ticket_id,origin_sha256,inventory_sha256,"
+        "original_journal_version,operation_journal_version,owner_nonce,phase,"
+        "attempt_row_version,published_observation_sequence,published_event_sha256,updated_at "
+        "FROM bundle_capture_recovery_attempt WHERE operation_key=? "
+        "AND phase NOT IN ('closed_prepublication','closed_published')",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return None
+    result = _capture_attempt_mapping(row)
+    if result["origin_sha256"] != origin_sha256 or result["inventory_sha256"] != inventory_sha256:
+        raise ConcurrentWriteError("An unresolved recovery attempt has another capture origin.")
+    return result
+
+
+def _insert_capture_recovery_reservation_tx(db, key, operation, origin_sha256, inventory_sha256):
+    device, inode = _capture_lease_resource(operation[2])
+    _require_capture_recovery_fence_tx(db, key, operation[0])
+    generation_row = db.execute(
+        "SELECT COALESCE(MAX(generation),0) FROM bundle_capture_recovery_attempt WHERE operation_key=?",
+        (key,),
+    ).fetchone()
+    generation = generation_row[0] + 1
+    ticket_id = f"{uuid.uuid4().hex}:{device}:{inode}"
+    owner_nonce = uuid.uuid4().hex
+    now = time.time()
+    db.execute(
+        "INSERT INTO bundle_capture_recovery_attempt(operation_key,generation,ticket_id,origin_sha256,"
+        "inventory_sha256,original_journal_version,operation_journal_version,owner_nonce,phase,"
+        "attempt_row_version,published_observation_sequence,published_event_sha256,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?, 'reserved',0,NULL,NULL,?)",
+        (key, generation, ticket_id, origin_sha256, inventory_sha256, operation[1], operation[1], owner_nonce, now),
+    )
+    return {
+        "operation_key": key, "generation": generation, "ticket_id": ticket_id,
+        "origin_sha256": origin_sha256, "inventory_sha256": inventory_sha256,
+        "original_journal_version": operation[1], "operation_journal_version": operation[1],
+        "owner_nonce": owner_nonce, "phase": "reserved", "attempt_row_version": 0,
+        "published_observation_sequence": None, "published_event_sha256": None, "updated_at": now,
+    }
+
+
+def _require_capture_recovery_fence_tx(db, key, operation_state):
+    lease = db.execute(
+        "SELECT idempotency_key FROM bundle_capture_lease WHERE lease_id=1",
+    ).fetchone()
+    if lease is None and operation_state == "incomplete":
+        db.execute(
+            "INSERT INTO bundle_capture_lease(lease_id,idempotency_key,acquired_at,lease_state,recovery_lease_id) "
+            "VALUES(1,?,?,'active',NULL)", (key, time.time()),
+        )
+        lease = (key,)
+    if lease is None or lease[0] != key:
+        raise ConcurrentWriteError("The durable logical-edit lease is unavailable for recovery.")
+
+
+def _validate_capture_recovery_release_tx(db, key, attempt, published):
+    current = _select_capture_attempt(db, key, attempt.get("generation"))
+    _require_same_capture_attempt(current, attempt)
+    _verify_capture_attempt_identity_tx(db, key, current)
+    if current[8] not in {"release_pending", "retirement_proven"}:
+        raise ConcurrentWriteError("The recovery attempt is not pending exact cleanup.")
+    if (current[10] is not None) != published:
+        raise ConcurrentWriteError("The recovery attempt cleanup path does not match its publication state.")
+    operation = db.execute(
+        "SELECT journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+    ).fetchone()
+    if operation is None or operation[0] != current[6]:
+        raise ConcurrentWriteError("The recovery attempt journal version changed before cleanup.")
+    return current
+
+
+def _capture_recovery_lease_method(adapter, name):
+    method = getattr(adapter, name, None)
+    if not callable(method):
+        raise ValidationError("The recovery adapter cannot prove and release its exact ticket.")
+    return method
+
+
+def _mark_capture_recovery_retirement_tx(db, current):
+    cursor = db.execute(
+        "UPDATE bundle_capture_recovery_attempt SET phase='retirement_proven',"
+        "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
+        "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
+        (time.time(), current[0], current[1], current[2], current[7], current[8], current[9]),
+    )
+    if cursor.rowcount != 1:
+        raise ConcurrentWriteError("The recovery attempt changed while proving lock retirement.")
+    return _capture_attempt_mapping(_select_capture_attempt(db, current[0], current[1]))
+
+
+def _close_prepublication_capture_attempt_tx(db, current):
+    cursor = db.execute(
+        "UPDATE bundle_capture_recovery_attempt SET phase='closed_prepublication',"
+        "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
+        "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
+        (time.time(), current[0], current[1], current[2], current[7], current[8], current[9]),
+    )
+    if cursor.rowcount != 1:
+        raise ConcurrentWriteError("The recovery attempt changed while closing its exact ticket.")
+
+
+def _require_same_capture_attempt(row, expected):
+    if row is None or not isinstance(expected, dict):
+        raise ConcurrentWriteError("The exact capture recovery generation is unavailable.")
+    actual = _capture_attempt_mapping(row)
+    for key in (
+        "operation_key", "generation", "ticket_id", "origin_sha256", "inventory_sha256",
+        "original_journal_version", "operation_journal_version", "owner_nonce", "phase", "attempt_row_version",
+        "published_observation_sequence", "published_event_sha256",
+    ):
+        if actual[key] != expected.get(key):
+            raise ConcurrentWriteError("The exact capture recovery generation changed concurrently.")
+
+
+def _close_published_capture_attempt_tx(db, key, expected):
+    row = _select_capture_attempt(db, key, expected.get("generation"))
+    _require_same_capture_attempt(row, expected)
+    _verify_capture_attempt_identity_tx(db, key, row)
+    if row[8] not in {"release_pending", "retirement_proven"} or row[10] is None:
+        raise ConcurrentWriteError("Only a published recovery generation can close with the capture fence.")
+    operation_row = _capture_operation_recovery_row(db, key)
+    observation_rows = db.execute(
+        "SELECT sequence,prior_sha256,observation_json,observation_sha256 "
+        "FROM bundle_capture_observations WHERE operation_key=? ORDER BY sequence", (key,),
+    ).fetchall()
+    history = _capture_observation_history(
+        observation_rows, (operation_row[2], operation_row[3]),
+    )
+    if row[10] > len(history):
+        raise DigestMismatchError("The published recovery observation is missing.")
+    _verify_capture_recovery_event_tx(db, key, row, history[row[10] - 1])
+    operation_version = db.execute(
+        "SELECT journal_version FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+    ).fetchone()
+    if operation_version is None:
+        raise ConcurrentWriteError("The published recovery operation is unavailable.")
+    cursor = db.execute(
+        "UPDATE bundle_capture_recovery_attempt SET phase='closed_published',operation_journal_version=?,"
+        "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
+        "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=? "
+        "AND published_observation_sequence=? AND published_event_sha256 IS ?",
+        (operation_version[0], time.time(), key, row[1], row[2], row[7], row[8], row[9], row[10], row[11]),
+    )
+    if cursor.rowcount != 1:
+        raise ConcurrentWriteError("The published recovery generation changed before fence release.")
+
+
+def _verify_capture_recovery_event_tx(db, key, attempt_row, observation):
+    sequence = attempt_row[10]
+    if observation.get("category") == "cleanup_recovered":
+        event = _verify_published_capture_event_tx(db, key)
+    else:
+        identity = db.execute(
+            "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+            "FROM bundle_events WHERE stream='workspace' AND idempotency_key=?",
+            (f"capture-recovery:{key}:{sequence}",),
+        ).fetchone()
+        if identity is None and attempt_row[11] is None:
+            operation = db.execute(
+                "SELECT before_artifact_sha256,after_artifact_sha256,committed_event_sha256 "
+                "FROM bundle_capture_operations WHERE idempotency_key=?", (key,),
+            ).fetchone()
+            if (operation is not None and operation[0] == operation[1]
+                    and operation[2] is None and observation.get("category") == "observed_gap"):
+                return None
+        if identity is None:
+            raise DigestMismatchError("The exact recovery gap event is unavailable.")
+        event = _event_from_row("workspace", identity)
+        operation = _capture_operation_recovery_row(db, key)
+        expected_payload = {
+            "capture_key": key,
+            "category": "observed_gap",
+            "prior_state": event["payload"].get("prior_state"),
+            "before_artifact_sha256": operation[6],
+            "packet_artifact_sha256": operation[7],
+            "observed_after_artifact_sha256": observation.get("after_artifact_sha256"),
+            "actor": parse_json_strict(operation[8]),
+        }
+        if (event["event_type"] != "workspace_capture_gap"
+                or event["payload"] != expected_payload
+                or expected_payload["prior_state"] not in {
+                    "begun", "callback_running", "unknown_after_restart", "incomplete", "outcome_observed",
+                }):
+            raise DigestMismatchError("The recovery gap event does not bind its exact observation.")
+    _verified_stream_events_tx(db, "workspace")
+    return event
 
 
 def _capture_from_row(key, row):

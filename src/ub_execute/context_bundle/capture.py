@@ -12,11 +12,11 @@ import tempfile
 from typing import Any, Callable, Mapping, Protocol
 import uuid
 
-from .errors import ConcurrentWriteError, ValidationError
+from .errors import ConcurrentWriteError, DigestMismatchError, ValidationError
 from .identity import (
     MAX_CAPTURE_JSON_BYTES, SERIALIZATION_PROFILE, _canonical_json_with_limit,
     _parse_json_strict_with_limit, canonical_json, context_identity_sha256,
-    freeze_json, json_value, sha256_bytes,
+    CanonicalRecord, canonical_record_sha256, freeze_json, json_value, sha256_bytes,
 )
 
 
@@ -45,6 +45,10 @@ class WorkspaceCaptureAdapter(Protocol):
     def acquire_edit_lease(self, operation_id: str) -> str: ...
     def edit_lease_valid(self, lease_id: str) -> bool: ...
     def release_edit_lease(self, lease_id: str) -> None: ...
+    def acquire_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> str: ...
+    def recovery_lease_valid(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
+    def recovery_lease_restore_owner(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
+    def release_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def patch_bytes(self, before: bytes, after: bytes) -> bytes | None: ...
 
 
@@ -93,6 +97,7 @@ class GitWorkingTreeCaptureAdapter:
         self._lock_path = (self.root / git_dir).resolve() if not Path(git_dir).is_absolute() else Path(git_dir).resolve()
         self._lock_path = self._lock_path / "spec-relay-capture.lock"
         self._leases = {}
+        self._recovery_handles = {}
 
     def snapshot(self) -> bytes:
         policy = self._capture_policy(required=False)
@@ -161,6 +166,69 @@ class GitWorkingTreeCaptureAdapter:
         self._leases[lease_id] = (handle, opened.st_dev, opened.st_ino)
         return lease_id
 
+    def acquire_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> str:
+        """Acquire the exact durable ticket while the store holds its writer fence."""
+        device, inode = _recovery_ticket_resource(ticket_id)
+        if type(generation) is not int or generation < 0 or not isinstance(owner_nonce, str) or not owner_nonce:
+            raise ConcurrentWriteError("The recovery ticket owner is invalid.")
+        existing = self._leases.get(ticket_id)
+        if existing is not None and self.edit_lease_valid(ticket_id):
+            opened = os.fstat(existing[0].fileno())
+            if (opened.st_dev, opened.st_ino) != (device, inode):
+                raise ConcurrentWriteError("The recovery ticket no longer names its original Git lock resource.")
+            local = self._recovery_handles.get(ticket_id)
+            if local is not None and local[2] == "active" and local != (generation, owner_nonce, "active"):
+                raise ConcurrentWriteError("Another local recovery call owns this ticket.")
+            self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
+            return ticket_id
+        handle = self._open_capture_lock()
+        try:
+            opened = os.fstat(handle.fileno())
+            named = os.lstat(self._lock_path)
+            _require_regular_git_lock(opened, named)
+            if (opened.st_dev, opened.st_ino) != (device, inode) or (named.st_dev, named.st_ino) != (device, inode):
+                raise ConcurrentWriteError("The recovery ticket lock resource changed.")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            named = os.lstat(self._lock_path)
+            _require_unchanged_git_lock(opened, named)
+            if (opened.st_dev, opened.st_ino) != (device, inode):
+                raise ConcurrentWriteError("The recovery ticket lock resource changed during acquisition.")
+        except OSError as exc:
+            try:
+                handle.close()
+            finally:
+                raise ConcurrentWriteError("Another local capture owns the Git working tree.") from exc
+        except BaseException:
+            try:
+                handle.close()
+            finally:
+                raise
+        self._leases[ticket_id] = (handle, device, inode)
+        self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
+        return ticket_id
+
+    def recovery_lease_valid(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
+        current = self._recovery_handles.get(ticket_id)
+        return current == (generation, owner_nonce, "active") and self.edit_lease_valid(ticket_id)
+
+    def recovery_lease_restore_owner(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
+        current = self._recovery_handles.get(ticket_id)
+        if current is None or current[0] != generation or current[2] != "active":
+            return False
+        if not self.edit_lease_valid(ticket_id):
+            return False
+        self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
+        return True
+
+    def release_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
+        if self._recovery_handles.get(ticket_id) != (generation, owner_nonce, "active"):
+            return False
+        self._recovery_handles[ticket_id] = (generation, owner_nonce, "cleanup")
+        released = self.release_edit_lease(ticket_id)
+        if released:
+            self._recovery_handles.pop(ticket_id, None)
+        return released
+
     def _open_capture_lock(self):
         flags = os.O_CREAT | os.O_RDWR | _required_open_flag("O_NOFOLLOW")
         try:
@@ -202,12 +270,19 @@ class GitWorkingTreeCaptureAdapter:
         return (opened.st_dev, opened.st_ino) == (device, inode) == (named.st_dev, named.st_ino)
 
     def release_edit_lease(self, lease_id: str) -> bool:
-        current = self._leases.pop(lease_id, None)
+        current = self._leases.get(lease_id)
         if current is None:
             return False
+        recovery = self._recovery_handles.get(lease_id)
+        if recovery is not None and recovery[2] != "cleanup":
+            return False
         handle, _, _ = current
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+        except OSError:
+            return False
+        self._leases.pop(lease_id, None)
         return True
 
     def lease_resource_matches(self, old_lease_id: str, recovery_lease_id: str) -> bool:
@@ -279,6 +354,18 @@ def _selected_git_path(value):
     if normalized != value or "\\" in value or len(value.encode("utf-8")) > 512:
         raise ValidationError("Git capture paths must use normalized relative separators.")
     return normalized
+
+
+def _recovery_ticket_resource(ticket_id):
+    try:
+        label, device_text, inode_text = ticket_id.rsplit(":", 2)
+        uuid.UUID(hex=label)
+        device, inode = int(device_text), int(inode_text)
+        if device < 0 or inode <= 0:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ConcurrentWriteError("The recovery ticket has no valid lock resource identity.") from exc
+    return device, inode
 
 
 def _snapshot_selected_files(root, paths, policy, max_file_bytes):
@@ -410,9 +497,19 @@ def _parse_snapshot(raw, expected_paths):
     if _canonical_json_with_limit(value, GitWorkingTreeCaptureAdapter.MAX_SNAPSHOT_BYTES) != raw:
         raise ValidationError("Git capture snapshot must use canonical JCS bytes.")
     _validate_snapshot_envelope(value)
+    if expected_paths is None:
+        expected_paths = _snapshot_paths(value)
     _validate_snapshot_inventory(value, expected_paths)
     _validate_snapshot_files(value, expected_paths)
     return value
+
+
+def _snapshot_paths(value):
+    paths = value.get("selected_paths")
+    normalized = _selected_git_paths(paths)
+    if list(normalized) != paths:
+        raise ValidationError("Git capture snapshot path inventory is not canonical.")
+    return normalized
 
 
 def _validate_snapshot_envelope(value):
@@ -711,13 +808,266 @@ def reconcile_capture(store, adapter: WorkspaceCaptureAdapter, *, idempotency_ke
     saved = _already_recorded_capture(journal)
     if saved is not None:
         return saved
+    if isinstance(adapter, GitWorkingTreeCaptureAdapter) and callable(
+        getattr(store, "reserve_capture_recovery_attempt", None)
+    ):
+        return _reconcile_git_capture(store, adapter, journal, idempotency_key)
+    return _reconcile_legacy_capture(store, adapter, journal, idempotency_key)
+
+
+def _reconcile_legacy_capture(store, adapter, journal, idempotency_key):
     pending = store.capture_pending_recovery(idempotency_key)
     result = _finish_pending_capture_recovery(store, adapter, journal, pending, idempotency_key)
     if result is not None:
         return result
     if journal.state == CaptureState.RECONCILED and pending is None:
         return _already_recorded_capture_result(journal)
-    return _recover_capture_snapshot(store, adapter, journal, idempotency_key)
+    return _recover_capture_snapshot_legacy(store, adapter, journal, idempotency_key)
+
+
+def _reconcile_git_capture(store, adapter, journal, key):
+    unresolved = _unresolved_git_recovery_attempt(store, adapter, journal, key)
+    if unresolved is not None and unresolved["phase"] in {"release_pending", "retirement_proven"}:
+        return _finish_git_recovery_attempt(store, adapter, journal, unresolved, key)
+    if journal.state in {CaptureState.RECONCILED, CaptureState.UNKNOWN_AFTER_RESTART} and unresolved is None:
+        pending = store.capture_pending_recovery(key)
+        if pending is None:
+            if _saved_recovery_after_sha(store, journal) is None:
+                raise DigestMismatchError("The terminal capture state has no verified saved observation.")
+            return _already_recorded_capture_result(journal)
+        if pending[0] not in {"active", "release_pending"}:
+            raise ConcurrentWriteError("The saved recovery fence is in an unsupported cleanup state.")
+    return _run_git_recovery_generation(store, adapter, journal, key, unresolved)
+
+
+def _unresolved_git_recovery_attempt(store, adapter, journal, key):
+    attempts = store.capture_recovery_attempts(key)
+    unresolved = next(
+        (item for item in reversed(attempts) if item["phase"] not in {"closed_prepublication", "closed_published"}),
+        None,
+    )
+    pending = store.capture_pending_recovery(key)
+    if unresolved is not None or pending is None:
+        return unresolved
+    if pending[0] == "active" and pending[1] is not None:
+        raise ConcurrentWriteError("An active capture fence cannot publish a recovery ticket.")
+    if pending[0] != "release_pending" or not pending[1]:
+        return None
+    _, inventory = _read_original_inventory(store, journal)
+    _require_adapter_inventory(adapter, inventory)
+    inventory_sha = _capture_inventory_sha256(key, inventory)
+    origin_sha = _capture_origin_sha256(journal, inventory_sha)
+    return store.import_legacy_capture_recovery_attempt(
+        key, origin_sha256=origin_sha, inventory_sha256=inventory_sha,
+    )
+
+
+def _run_git_recovery_generation(store, adapter, journal, key, unresolved):
+    acquired = None
+    observing = False
+    try:
+        recovery = _prepare_git_recovery_generation(store, adapter, journal, key, unresolved)
+        if _reserved_ticket_is_held(adapter, recovery.attempt):
+            return _close_stranded_reserved_ticket(store, adapter, journal, key, recovery.attempt)
+        acquired = store.acquire_capture_recovery_attempt(key, recovery.attempt, adapter)
+        current = _current_recovery_operation(store, journal, acquired)
+        observing = True
+        after_sha, patch_sha, patch_unavailable = _observe_git_recovery(
+            store, adapter, current, recovery,
+        )
+        status = store.recover_capture(
+            key, expected_state=current.state.value,
+            old_lease_id=current.host_lease_id, recovery_lease_id=acquired["ticket_id"],
+            after_sha=after_sha, patch_sha=patch_sha,
+            patch_unavailable=patch_unavailable, recovery_attempt=acquired,
+        )
+        published = _published_recovery_attempt(store, key, acquired["generation"])
+        return _finish_git_recovery_attempt(store, adapter, store.capture_operation(key), published, key, status=status)
+    except BaseException as exc:
+        _cleanup_failed_git_recovery(store, adapter, key, acquired)
+        if isinstance(exc, (CapturePolicyDenied, ConcurrentWriteError, DigestMismatchError)):
+            raise
+        if isinstance(exc, ValidationError) and not observing:
+            raise
+        if isinstance(exc, Exception):
+            return Reconciliation("recovery_required", _capture_state_digest(journal))
+        raise
+
+
+@dataclass(frozen=True)
+class _GitRecoveryGeneration:
+    before: bytes
+    inventory: tuple[str, ...]
+    saved_after_sha256: str | None
+    packet_bytes: bytes | None
+    attempt: Mapping[str, Any]
+
+
+def _prepare_git_recovery_generation(store, adapter, journal, key, unresolved):
+    before, inventory = _read_original_inventory(store, journal)
+    _require_adapter_inventory(adapter, inventory)
+    saved_after = _saved_recovery_after_sha(store, journal)
+    if (journal.state in {CaptureState.UNKNOWN_AFTER_RESTART, CaptureState.RECONCILED}
+            and saved_after is None):
+        raise DigestMismatchError("The terminal capture state has no verified saved observation.")
+    packet_bytes = None
+    if saved_after is None:
+        _, packet_bytes = _admit_recovery_policy(store, adapter, journal)
+    inventory_sha = _capture_inventory_sha256(key, inventory)
+    origin_sha = _capture_origin_sha256(journal, inventory_sha)
+    attempt = unresolved or store.reserve_capture_recovery_attempt(
+        key, origin_sha256=origin_sha, inventory_sha256=inventory_sha,
+    )
+    _validate_recovery_attempt_origin(attempt, journal, origin_sha, inventory_sha)
+    if attempt["phase"] not in {"reserved", "acquired", "retirement_proven"}:
+        raise ConcurrentWriteError("The capture recovery generation is not available.")
+    return _GitRecoveryGeneration(before, inventory, saved_after, packet_bytes, attempt)
+
+
+def _reserved_ticket_is_held(adapter, attempt):
+    return attempt["phase"] == "reserved" and adapter.recovery_lease_valid(
+        attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+    )
+
+
+def _close_stranded_reserved_ticket(store, adapter, journal, key, attempt):
+    pending = store.mark_capture_recovery_release_pending(key, attempt, adapter)
+    released = store.release_capture_recovery_attempt(key, pending, adapter, published=False)
+    status = "recovery_required" if released else "cleanup_pending"
+    return Reconciliation(status, _capture_state_digest(journal))
+
+
+def _current_recovery_operation(store, journal, attempt):
+    current = store.capture_operation(journal.idempotency_key)
+    if current is None or not _same_capture_origin(journal, current):
+        raise ConcurrentWriteError("Capture recovery no longer matches the saved operation.")
+    _validate_recovery_attempt_origin(attempt, current, attempt["origin_sha256"], attempt["inventory_sha256"])
+    return current
+
+
+def _observe_git_recovery(store, adapter, current, recovery):
+    _require_adapter_inventory(adapter, recovery.inventory)
+    if recovery.saved_after_sha256 is not None:
+        after_sha = recovery.saved_after_sha256
+        patch_sha, unavailable = _saved_recovery_patch(store, current)
+        return after_sha, patch_sha, unavailable
+    policy, _ = _admit_recovery_policy(store, adapter, current, recovery.packet_bytes)
+    after = _snapshot(adapter, policy)
+    after_manifest = _parse_snapshot(after, recovery.inventory)
+    if tuple(after_manifest["selected_paths"]) != recovery.inventory:
+        raise ConcurrentWriteError("The recovery snapshot changed the original path inventory.")
+    patch_sha, _ = _store_observed_patch(store, adapter, recovery.before, after)
+    after_sha = store.put_artifact(after, "application/octet-stream")
+    return after_sha, patch_sha, _patch_unavailable(adapter)
+
+
+def _published_recovery_attempt(store, key, generation):
+    return next(
+        item for item in store.capture_recovery_attempts(key)
+        if item["generation"] == generation
+    )
+
+
+def _cleanup_failed_git_recovery(store, adapter, key, acquired):
+    if acquired is None or acquired["phase"] != "acquired":
+        return
+    try:
+        pending = store.mark_capture_recovery_release_pending(key, acquired)
+        store.release_capture_recovery_attempt(key, pending, adapter, published=False)
+    except Exception:
+        pass
+
+
+def _published_capture_fence_is_pending(store, journal, key):
+    if journal.state not in {
+        CaptureState.CLEANUP_PENDING, CaptureState.UNKNOWN_AFTER_RESTART, CaptureState.RECONCILED,
+    }:
+        return False
+    return store.capture_pending_recovery(key) is not None
+
+
+def _finish_git_recovery_attempt(store, adapter, journal, attempt, key, *, status=None):
+    _, inventory = _read_original_inventory(store, journal)
+    inventory_sha = _capture_inventory_sha256(key, inventory)
+    origin_sha = _capture_origin_sha256(journal, inventory_sha)
+    _validate_recovery_attempt_origin(attempt, journal, origin_sha, inventory_sha)
+    published = attempt["published_observation_sequence"] is not None
+    if not published:
+        released = store.release_capture_recovery_attempt(key, attempt, adapter, published=False)
+        return Reconciliation("recovery_required" if released else "cleanup_pending", _capture_state_digest(journal))
+    store.verify_capture_recovery_publication(key, attempt)
+    try:
+        released = store.release_capture_recovery_attempt(key, attempt, adapter, published=True)
+    except ConcurrentWriteError:
+        return Reconciliation("cleanup_pending", _capture_state_digest(journal))
+    if released is False:
+        return Reconciliation("cleanup_pending", _capture_state_digest(journal))
+    try:
+        if journal.state == CaptureState.CLEANUP_PENDING:
+            store.finish_capture_cleanup(key, recovery_attempt=released)
+            return Reconciliation("committed", _capture_state_digest(journal))
+        expected_state = journal.state.value
+        store.finish_capture_reconciliation(key, expected_state=expected_state, recovery_attempt=released)
+    except ConcurrentWriteError:
+        return Reconciliation("cleanup_pending", _capture_state_digest(journal))
+    if status is None:
+        status = "unknown_after_restart" if expected_state == CaptureState.UNKNOWN_AFTER_RESTART else "already_recorded"
+    return Reconciliation(status, _capture_state_digest(journal))
+
+
+def _read_original_inventory(store, journal):
+    before = store.read_artifact(journal.before_artifact_sha256)
+    manifest = _parse_snapshot(before, None)
+    return before, tuple(manifest["selected_paths"])
+
+
+def _require_adapter_inventory(adapter, expected_paths):
+    paths = getattr(adapter, "paths", None)
+    try:
+        actual = _selected_git_paths(paths)
+    except ValidationError as exc:
+        raise ConcurrentWriteError("The recovery adapter cannot prove the original path inventory.") from exc
+    if actual != tuple(expected_paths):
+        raise ConcurrentWriteError("The recovery adapter selected a different path inventory.")
+
+
+def _capture_inventory_sha256(key, paths):
+    key_sha = sha256_bytes(key.encode("utf-8"))
+    record = CanonicalRecord(
+        f"capture-inventory:{key_sha}", 1, "runtime_change", 1,
+        {"role": "capture_inventory", "version": 1, "operation_key": key, "paths": list(paths)},
+    )
+    return canonical_record_sha256(record)
+
+
+def _capture_origin_sha256(journal, inventory_sha):
+    policy = _saved_recovery_policy_identity(journal).__dict__
+    _validate_capture_actor(journal.actor)
+    actor = dict(journal.actor)
+    key_sha = sha256_bytes(journal.idempotency_key.encode("utf-8"))
+    record = CanonicalRecord(
+        f"capture-origin:{key_sha}", 1, "runtime_change", 1,
+        {
+            "role": "capture_recovery_origin", "version": 1,
+            "operation_key": journal.idempotency_key,
+            "request_sha256": journal.request_sha256,
+            "before_artifact_sha256": journal.before_artifact_sha256,
+            "packet_artifact_sha256": journal.packet_artifact_sha256,
+            "expected_parent_sha256": journal.expected_parent_sha256,
+            "actor_json": actor,
+            "original_host_lease_id": journal.host_lease_id,
+            "capture_policy_identity": policy,
+            "inventory_sha256": inventory_sha,
+        },
+    )
+    return canonical_record_sha256(record)
+
+
+def _validate_recovery_attempt_origin(attempt, journal, origin_sha, inventory_sha):
+    if (attempt["operation_key"] != journal.idempotency_key
+            or attempt["origin_sha256"] != origin_sha
+            or attempt["inventory_sha256"] != inventory_sha):
+        raise ConcurrentWriteError("The recovery generation does not match the saved capture origin.")
 
 
 def _already_recorded_capture(journal):
@@ -761,7 +1111,7 @@ def _capture_state_digest(journal):
     return journal.after_artifact_sha256 or journal.before_artifact_sha256
 
 
-def _recover_capture_snapshot(store, adapter, journal, key):
+def _recover_capture_snapshot_legacy(store, adapter, journal, key):
     _require_recovery_adapter(adapter)
     recovery_lease = adapter.acquire_edit_lease("recovery:" + key)
     try:
@@ -804,7 +1154,7 @@ def _capture_recovery_snapshot_data(store, adapter, current):
         # Reuse the verified observation without changing its historical policy context.
         patch_sha, patch_unavailable = _saved_recovery_patch(store, current)
         return saved_after, patch_sha, patch_unavailable
-    policy_identity = _admit_recovery_policy(store, adapter, current)
+    policy_identity, _ = _admit_recovery_policy(store, adapter, current)
     before = store.read_artifact(current.before_artifact_sha256)
     after = _snapshot(adapter, policy_identity)
     after_sha = store.put_artifact(after, "application/octet-stream")
@@ -864,11 +1214,12 @@ def _saved_recovery_patch(store, journal):
     return patch_sha, journal.outcome.get("patch_unavailable") is True
 
 
-def _admit_recovery_policy(store, adapter, journal):
+def _admit_recovery_policy(store, adapter, journal, packet_bytes=None):
     expected = _saved_recovery_policy_identity(journal)
     _verify_current_recovery_policy_identity(adapter, expected)
-    _verify_recovery_packet_admission(store, adapter, journal, expected)
-    return expected
+    packet = store.read_artifact(journal.packet_artifact_sha256) if packet_bytes is None else packet_bytes
+    _verify_recovery_packet_admission(adapter, packet, expected)
+    return expected, packet
 
 
 def _saved_recovery_policy_identity(journal):
@@ -893,8 +1244,7 @@ def _verify_current_recovery_policy_identity(adapter, expected):
         raise CapturePolicyDenied("The host capture policy does not match the saved operation.")
 
 
-def _verify_recovery_packet_admission(store, adapter, journal, expected):
-    packet = store.read_artifact(journal.packet_artifact_sha256)
+def _verify_recovery_packet_admission(adapter, packet, expected):
     try:
         actual = _admit_packet(adapter, packet)
     except ValidationError as exc:

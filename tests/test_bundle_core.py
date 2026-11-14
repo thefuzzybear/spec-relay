@@ -8,6 +8,7 @@ import sys
 import struct
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -2317,6 +2318,9 @@ class ApprovedRepairContractTests(unittest.TestCase):
         store.set_capture_state = original
         store.release_capture_lease("capture-begun")
         with self.assertRaises(ConcurrentWriteError):
+            original("capture-begun", CaptureState.CALLBACK_RUNNING.value, None, {})
+        self.assertEqual(CaptureState.BEGUN, store.capture_operation("capture-begun").state)
+        with self.assertRaises(ConcurrentWriteError):
             reconcile_capture(BundleStore(store.path), adapter, idempotency_key="capture-begun")
         self.assertEqual(CaptureState.BEGUN, store.capture_operation("capture-begun").state)
         self.assertEqual([], calls)
@@ -3088,11 +3092,14 @@ class CorePublicMutationBoundaryTests(unittest.TestCase):
         resume = threading.Event()
 
         class PausingLeaseMap(dict):
+            pause_next_get = True
             def get(self, key, default=None):
                 value = super().get(key, default)
-                fetched.set()
-                if not resume.wait(5):
-                    raise AssertionError("lease validity did not resume after release")
+                if self.pause_next_get:
+                    self.pause_next_get = False
+                    fetched.set()
+                    if not resume.wait(5):
+                        raise AssertionError("lease validity did not resume after release")
                 return value
 
         with tempfile.TemporaryDirectory() as directory:
@@ -4724,6 +4731,567 @@ except KeyboardInterrupt:
         finally:
             db.close()
 
+    def test_recovery_inventory_drift_is_rejected_before_current_file_reads(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            (root / "extra.txt").write_bytes(b"unselected")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-inventory-drift"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            journal = store.capture_operation(key)
+            artifacts_before = self._artifact_contents(store)
+            observations_before = store.capture_observations(key)
+            events_before = store.events("workspace")
+            head_before = store.read_head("workspace")
+
+            class TrackingPolicy(_TestGitCapturePolicy):
+                def __init__(self): self.file_reads = []
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_file(self, path, content):
+                    self.file_reads.append(path)
+                    return True
+
+            policy = TrackingPolicy()
+            adapter = GitWorkingTreeCaptureAdapter(
+                root, ("extra.txt", "owned.txt"), self._actor, exclusion_policy=policy,
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual([], policy.file_reads)
+            self.assertEqual(journal, store.capture_operation(key))
+            self.assertEqual(artifacts_before, self._artifact_contents(store))
+            self.assertEqual(observations_before, store.capture_observations(key))
+            self.assertEqual(events_before, store.events("workspace"))
+            self.assertEqual(head_before, store.read_head("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_prepublication_release_failure_keeps_exact_ticket_and_allows_next_generation(self):
+        from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-prepublication-ticket"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            journal_before = store.capture_operation(key)
+            artifacts_before = self._artifact_contents(store)
+
+            class Policy(_TestGitCapturePolicy):
+                packet_calls = 0
+                deny_on_second = True
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_packet(self, packet):
+                    self.packet_calls += 1
+                    return not (self.deny_on_second and self.packet_calls == 2)
+
+            class HoldingReleaseAdapter(GitWorkingTreeCaptureAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.hold_release = True
+                def release_edit_lease(self, lease_id):
+                    if self.hold_release and lease_id in self._leases:
+                        return False
+                    return super().release_edit_lease(lease_id)
+
+            policy = Policy()
+            adapter = HoldingReleaseAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            with self.assertRaises(CapturePolicyDenied):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            attempts = store.capture_recovery_attempts(key)
+            self.assertEqual(1, len(attempts))
+            first = attempts[0]
+            self.assertEqual(1, first["generation"])
+            self.assertEqual("release_pending", first["phase"])
+            self.assertTrue(adapter.edit_lease_valid(first["ticket_id"]))
+            self.assertEqual(journal_before, store.capture_operation(key))
+            self.assertEqual(artifacts_before, self._artifact_contents(store))
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+
+            competing = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, competing, idempotency_key=key)
+            self.assertEqual(first, store.capture_recovery_attempts(key)[0])
+            self.assertTrue(adapter.edit_lease_valid(first["ticket_id"]))
+
+            adapter.hold_release = False
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("recovery_required", result.status)
+            closed = store.capture_recovery_attempts(key)
+            self.assertEqual("closed_prepublication", closed[0]["phase"])
+            self.assertEqual(journal_before, store.capture_operation(key))
+            self.assertEqual(artifacts_before, self._artifact_contents(store))
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+            probe = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            probe_lease = probe.acquire_edit_lease("prepublication-release-probe")
+            self.assertTrue(probe.release_edit_lease(probe_lease))
+
+            policy.packet_calls = 0
+            policy.deny_on_second = False
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", result.status)
+            generations = store.capture_recovery_attempts(key)
+            self.assertEqual([1, 2], [item["generation"] for item in generations])
+            self.assertNotEqual(generations[0]["ticket_id"], generations[1]["ticket_id"])
+            self.assertEqual(1, len(store.capture_observations(key)))
+            self.assertEqual(1, len(store.events("workspace")))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_published_legacy_recovery_without_ticket_uses_exact_original_resource(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "legacy-recovery-missing-ticket"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            journal = store.capture_operation(key)
+            store.recover_capture(
+                key, expected_state="callback_running", old_lease_id=journal.host_lease_id,
+                recovery_lease_id=journal.host_lease_id, after_sha=journal.before_artifact_sha256,
+                patch_unavailable=True,
+            )
+            self._execute_sql(
+                database,
+                "UPDATE bundle_capture_lease SET recovery_lease_id=NULL WHERE idempotency_key='legacy-recovery-missing-ticket'",
+            )
+            before_events = store.events("workspace")
+            before_observations = store.capture_observations(key)
+            policy_reads = []
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_file(self, path, content):
+                    policy_reads.append((path, content))
+                    return True
+
+            recovering = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), self._actor, exclusion_policy=Policy(),
+            )
+            live_lease = recovering.acquire_edit_lease("legacy-owner-still-holds-original-resource")
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, recovering, idempotency_key=key)
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual(1, attempt["generation"])
+            self.assertNotEqual(journal.host_lease_id, attempt["ticket_id"])
+            self.assertEqual("reserved", attempt["phase"])
+            self.assertFalse(recovering.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
+            self.assertEqual(("release_pending", None), store.capture_pending_recovery(key))
+            self.assertTrue(recovering.edit_lease_valid(live_lease))
+            self.assertEqual([], policy_reads)
+            self.assertEqual(before_events, store.events("workspace"))
+            self.assertEqual(before_observations, store.capture_observations(key))
+            self.assertEqual("called\n", marker.read_text())
+
+            self.assertTrue(recovering.edit_lease_valid(live_lease))
+            self.assertTrue(recovering.release_edit_lease(live_lease))
+            completed = reconcile_capture(store, recovering, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", completed.status)
+            self.assertEqual("reconciled", store.capture_operation(key).state.value)
+            self.assertEqual("closed_published", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertEqual(before_events, store.events("workspace"))
+            self.assertEqual(before_observations, store.capture_observations(key))
+            self.assertEqual([], policy_reads)
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_terminal_capture_without_saved_observation_fails_before_workspace_reads(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "terminal-capture-missing-observation"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            artifact_bytes = self._artifact_contents(store)
+            self._execute_sql(
+                database,
+                "DELETE FROM bundle_capture_observations WHERE operation_key='terminal-capture-missing-observation'",
+            )
+            self._execute_sql(
+                database,
+                "UPDATE bundle_capture_operations SET state='unknown_after_restart',after_artifact_sha256=NULL,observation_sequence=0,observation_sha256=NULL WHERE idempotency_key='terminal-capture-missing-observation'",
+            )
+            journal = store.capture_operation(key)
+            self.assertEqual((), store.capture_observations(key))
+            policy_calls = []
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self):
+                    policy_calls.append("identity")
+                    return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_file(self, path, content):
+                    policy_calls.append("file")
+                    return True
+
+            adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), self._actor, exclusion_policy=Policy(),
+            )
+            with self.assertRaises(DigestMismatchError):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual(journal, store.capture_operation(key))
+            self.assertEqual(("active", None), store.capture_pending_recovery(key))
+            self.assertEqual(artifact_bytes, self._artifact_contents(store))
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+            self.assertEqual([], policy_calls)
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_failed_acquired_phase_commit_keeps_ticket_for_same_adapter_cleanup(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-acquire-commit-failure"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            self._execute_sql(
+                database,
+                "CREATE TRIGGER fail_recovery_acquired BEFORE UPDATE OF phase ON bundle_capture_recovery_attempt "
+                "WHEN NEW.phase='acquired' BEGIN SELECT RAISE(ABORT, 'injected acquired commit failure'); END",
+            )
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("recovery_required", result.status)
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("reserved", attempt["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"]))
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+
+            self._execute_sql(database, "DROP TRIGGER fail_recovery_acquired")
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("recovery_required", result.status)
+            attempts = store.capture_recovery_attempts(key)
+            self.assertEqual("closed_prepublication", attempts[0]["phase"])
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", result.status)
+            self.assertEqual([1, 2], [item["generation"] for item in store.capture_recovery_attempts(key)])
+            self.assertEqual(1, len(store.capture_observations(key)))
+            self.assertEqual(1, len(store.events("workspace")))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_child_death_inside_acquired_transaction_reuses_reserved_ticket(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            ticket_path = Path(directory) / "ticket.txt"
+            callback_marker = Path(directory) / "callback-count.txt"
+            key = "recovery-process-death-under-writer-gate"
+            self._leave_interrupted_git_capture(root, database, key, callback_marker, b"partial after")
+            source_path = Path(__file__).resolve().parents[1] / "src"
+            environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(source_path), os.environ["UB_P0_CONTEXT_DEPS"]))}
+            child = (
+                "import os,sys; from pathlib import Path; "
+                "from ub_execute.context_bundle.capture import CapturePolicyIdentity,GitWorkingTreeCaptureAdapter,reconcile_capture; "
+                "from ub_execute.context_bundle.storage import BundleStore; "
+                "P=type('P',(),{'identity':lambda s:CapturePolicyIdentity('recovery-policy','v1','c'*64),'admit_paths':lambda s,p:True,'admit_packet':lambda s,p:True,'admit_file':lambda s,p,c:True}); "
+                "exec(\"def exit_after(self,t,g,n):\\n super(ExitAfterAcquire,self).acquire_recovery_lease(t,g,n)\\n Path(sys.argv[3]).write_text(t)\\n os._exit(79)\\nExitAfterAcquire=type('ExitAfterAcquire',(GitWorkingTreeCaptureAdapter,),{'acquire_recovery_lease':exit_after})\"); "
+                "a=ExitAfterAcquire(Path(sys.argv[1]),('owned.txt',),lambda:{'principal_id':'operator','issuer':'local'},exclusion_policy=P()); "
+                "reconcile_capture(BundleStore(sys.argv[2]),a,idempotency_key=sys.argv[4])"
+            )
+            child_result = subprocess.run(
+                [sys.executable, "-B", "-c", child, str(root), str(database), str(ticket_path), key],
+                env=environment, capture_output=True, text=True,
+            )
+            self.assertEqual(79, child_result.returncode, child_result.stderr or child_result.stdout)
+            store = BundleStore(database)
+            attempts = store.capture_recovery_attempts(key)
+            self.assertEqual(1, len(attempts))
+            self.assertEqual("reserved", attempts[0]["phase"])
+            self.assertEqual(attempts[0]["ticket_id"], ticket_path.read_text())
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            recovered = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", recovered.status)
+            final_attempts = store.capture_recovery_attempts(key)
+            self.assertEqual(1, len(final_attempts))
+            self.assertEqual(attempts[0]["ticket_id"], final_attempts[0]["ticket_id"])
+            self.assertEqual("closed_published", final_attempts[0]["phase"])
+            self.assertEqual(1, len(store.capture_observations(key)))
+            self.assertEqual(1, len(store.events("workspace")))
+            self.assertEqual("called\n", callback_marker.read_text())
+
+    def test_recovery_finalize_commit_failure_reuses_published_attempt(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-finalize-commit-failure"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            self._execute_sql(
+                database,
+                "CREATE TRIGGER fail_recovery_finalize BEFORE UPDATE OF phase ON bundle_capture_recovery_attempt "
+                "WHEN NEW.phase='closed_published' BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END",
+            )
+            failed = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("recovery_required", failed.status)
+            first = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("retirement_proven", first["phase"])
+            self.assertIsNotNone(first["published_observation_sequence"])
+            self.assertEqual(1, len(store.capture_observations(key)))
+            self.assertEqual(1, len(store.events("workspace")))
+            event_before = store.events("workspace")
+            observations_before = store.capture_observations(key)
+            self.assertEqual("called\n", marker.read_text())
+
+            self._execute_sql(database, "DROP TRIGGER fail_recovery_finalize")
+            fresh = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor)
+            recovered = reconcile_capture(store, fresh, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", recovered.status)
+            self.assertEqual("closed_published", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertEqual(observations_before, store.capture_observations(key))
+            self.assertEqual(event_before, store.events("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_live_original_git_lock_blocks_recovery_before_file_reads(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-live-original-owner"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+
+            class Policy(_TestGitCapturePolicy):
+                file_reads = []
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_file(self, path, content):
+                    self.file_reads.append(path)
+                    return True
+
+            policy = Policy()
+            original_owner = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            live_lease = original_owner.acquire_edit_lease("still-running-original-edit")
+            recovering = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, recovering, idempotency_key=key)
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("reserved", attempt["phase"])
+            self.assertEqual([], policy.file_reads)
+            self.assertEqual((), store.capture_observations(key))
+            self.assertEqual([], store.events("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+
+            self.assertTrue(original_owner.release_edit_lease(live_lease))
+            result = reconcile_capture(store, recovering, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", result.status)
+            self.assertEqual(1, len(store.capture_observations(key)))
+            self.assertEqual(1, len(store.events("workspace")))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_stale_reserved_recovery_caller_cannot_publish_after_takeover(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-stale-reserved-caller"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            reserved = threading.Event()
+            resume = threading.Event()
+            original_reserve = store.reserve_capture_recovery_attempt
+            def paused_reserve(*args, **kwargs):
+                attempt = original_reserve(*args, **kwargs)
+                reserved.set()
+                if not resume.wait(5):
+                    raise TimeoutError("The stale caller fixture did not resume.")
+                return attempt
+            store.reserve_capture_recovery_attempt = paused_reserve
+            stale_errors = []
+
+            def stale_call():
+                adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+                try:
+                    reconcile_capture(store, adapter, idempotency_key=key)
+                except Exception as exc:
+                    stale_errors.append(exc)
+
+            stale_thread = threading.Thread(target=stale_call)
+            stale_thread.start()
+            self.assertTrue(reserved.wait(5))
+            winner = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            result = reconcile_capture(BundleStore(database), winner, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", result.status)
+            resume.set()
+            stale_thread.join(5)
+            self.assertFalse(stale_thread.is_alive())
+            self.assertEqual(1, len(stale_errors))
+            self.assertIsInstance(stale_errors[0], ConcurrentWriteError)
+            self.assertEqual(1, len(store.capture_observations(key)))
+            self.assertEqual(1, len(store.events("workspace")))
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_published_cleanup_proof_cannot_finalize_another_adapters_held_lock(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-published-release-race"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+
+            class Policy(_TestGitCapturePolicy):
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+
+            class FalseOnceRelease(GitWorkingTreeCaptureAdapter):
+                false_once = True
+                def release_recovery_lease(self, ticket_id, generation, owner_nonce):
+                    released = super().release_recovery_lease(ticket_id, generation, owner_nonce)
+                    if released and self.false_once:
+                        self.false_once = False
+                        return False
+                    return released
+
+            first = FalseOnceRelease(root, ("owned.txt",), self._actor, exclusion_policy=Policy())
+            published = reconcile_capture(store, first, idempotency_key=key)
+            self.assertEqual("cleanup_pending", published.status)
+            original_events = store.events("workspace")
+            original_observations = store.capture_observations(key)
+            self.assertEqual(1, len(original_events))
+            self.assertEqual(1, len(original_observations))
+
+            first_at_finalize = threading.Event()
+            allow_first_finalize = threading.Event()
+            second_holds_proof = threading.Event()
+            allow_second_proof = threading.Event()
+            first_status = []
+            second_status = []
+            first_store = BundleStore(database)
+            original_finish = first_store.finish_capture_reconciliation
+
+            def pause_first_finalize(*args, **kwargs):
+                first_at_finalize.set()
+                if not allow_first_finalize.wait(5):
+                    raise TimeoutError("The first recovery did not resume.")
+                return original_finish(*args, **kwargs)
+
+            first_store.finish_capture_reconciliation = pause_first_finalize
+
+            def finish_first():
+                adapter = GitWorkingTreeCaptureAdapter(root, ("owned.txt",), self._actor)
+                first_status.append(reconcile_capture(first_store, adapter, idempotency_key=key).status)
+
+            class PausedProofAdapter(GitWorkingTreeCaptureAdapter):
+                def acquire_recovery_lease(self, ticket_id, generation, owner_nonce):
+                    result = super().acquire_recovery_lease(ticket_id, generation, owner_nonce)
+                    second_holds_proof.set()
+                    if not allow_second_proof.wait(5):
+                        raise TimeoutError("The second proof owner did not resume.")
+                    return result
+
+            def finish_second():
+                adapter = PausedProofAdapter(root, ("owned.txt",), self._actor)
+                second_status.append(reconcile_capture(BundleStore(database), adapter, idempotency_key=key).status)
+
+            first_thread = threading.Thread(target=finish_first)
+            first_thread.start()
+            self.assertTrue(first_at_finalize.wait(5))
+            second_thread = threading.Thread(target=finish_second)
+            second_thread.start()
+            self.assertTrue(second_holds_proof.wait(5))
+            allow_first_finalize.set()
+            time.sleep(0.05)
+            self.assertTrue(first_thread.is_alive())
+            allow_second_proof.set()
+            first_thread.join(5)
+            second_thread.join(5)
+            self.assertFalse(first_thread.is_alive())
+            self.assertFalse(second_thread.is_alive())
+            self.assertEqual(["cleanup_pending"], first_status)
+            self.assertEqual(["unknown_after_restart"], second_status)
+            self.assertEqual("closed_published", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertEqual(original_observations, store.capture_observations(key))
+            self.assertEqual(original_events, store.events("workspace"))
+            self.assertEqual("called\n", marker.read_text())
+
     def test_recovery_rejects_missing_mismatched_and_denied_policy_before_storage(self):
         from ub_execute.context_bundle.capture import (
             CapturePolicyIdentity, CapturePolicyDenied, GitWorkingTreeCaptureAdapter, reconcile_capture,
@@ -4944,6 +5512,9 @@ except KeyboardInterrupt:
                     def acquire_edit_lease(self, operation_id):
                         self.last_lease = super().acquire_edit_lease(operation_id)
                         return self.last_lease
+                    def acquire_recovery_lease(self, ticket_id, generation, owner_nonce):
+                        self.last_lease = super().acquire_recovery_lease(ticket_id, generation, owner_nonce)
+                        return self.last_lease
                     def snapshot_for_policy(self, expected_identity):
                         if self.fail_snapshot:
                             self.fail_snapshot = False
@@ -4976,8 +5547,11 @@ except KeyboardInterrupt:
 
                 failed = reconcile_capture(store, adapter, idempotency_key=key)
                 self.assertEqual("recovery_required", failed.status)
-                self.assertTrue(adapter.last_lease)
-                self.assertFalse(adapter.edit_lease_valid(adapter.last_lease))
+                if failure_point == "artifact_read":
+                    self.assertIsNone(adapter.last_lease)
+                else:
+                    self.assertTrue(adapter.last_lease)
+                    self.assertFalse(adapter.edit_lease_valid(adapter.last_lease))
                 self.assertEqual(journal_before, store.capture_operation(key))
                 if failure_point != "publication":
                     self.assertEqual(contents_before, self._artifact_contents(store))
@@ -5023,6 +5597,10 @@ except KeyboardInterrupt:
                     lease_id = super().acquire_edit_lease(operation_id)
                     if operation_id.startswith("recovery:"):
                         self.recovery_leases.add(lease_id)
+                    return lease_id
+                def acquire_recovery_lease(self, ticket_id, generation, owner_nonce):
+                    lease_id = super().acquire_recovery_lease(ticket_id, generation, owner_nonce)
+                    self.recovery_leases.add(lease_id)
                     return lease_id
                 def release_edit_lease(self, lease_id):
                     released = super().release_edit_lease(lease_id)
@@ -5075,6 +5653,10 @@ except KeyboardInterrupt:
                     lease_id = super().acquire_edit_lease(operation_id)
                     if operation_id.startswith("recovery:"):
                         self.recovery_leases.add(lease_id)
+                    return lease_id
+                def acquire_recovery_lease(self, ticket_id, generation, owner_nonce):
+                    lease_id = super().acquire_recovery_lease(ticket_id, generation, owner_nonce)
+                    self.recovery_leases.add(lease_id)
                     return lease_id
                 def release_edit_lease(self, lease_id):
                     if lease_id in self.recovery_leases and self.hold_release:
