@@ -3010,6 +3010,10 @@ _P0_PROJECTION_POLICY = {
     "policy_id": P0_PROJECTION_POLICY_V1_ID, "algorithm_version": "1",
     "required_ids": "canonical graph obligations", "scenario_policy": "applicability true",
     "unknown_policy": "block",
+    "owner_projection": "criterion.accountable_task_to_task.v1",
+    "owner_projection_algorithm_version": "1",
+    "evidence_mapping_projection": "scenario_ids_then_verified_check_ids.v1",
+    "evidence_mapping_projection_algorithm_version": "1",
 }
 
 

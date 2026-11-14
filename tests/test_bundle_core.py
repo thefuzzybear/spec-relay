@@ -1270,6 +1270,52 @@ class BundleStoreTests(unittest.TestCase):
                 ):
                     read()
 
+    def test_full_history_readers_reject_head_rows_outside_verified_chain(self):
+        from contextlib import closing
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        mutations = ("missing", "stale", "future", "wrong_digest", "head_without_chain")
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                store = BundleStore(Path(directory) / "head-parity.sqlite3")
+                if mutation != "head_without_chain":
+                    store.append_event("head-parity", 0, "created", {"value": 1})
+                with closing(sqlite3.connect(store.path)) as db:
+                    db.execute("DROP TRIGGER IF EXISTS bundle_heads_no_update")
+                    db.execute("DROP TRIGGER IF EXISTS bundle_heads_no_delete")
+                    if mutation == "missing":
+                        db.execute("DELETE FROM bundle_heads WHERE stream=?", ("head-parity",))
+                    elif mutation == "stale":
+                        db.execute(
+                            "UPDATE bundle_heads SET revision=0,digest=? WHERE stream=?",
+                            ("0" * 64, "head-parity"),
+                        )
+                    elif mutation == "future":
+                        db.execute(
+                            "UPDATE bundle_heads SET revision=2 WHERE stream=?", ("head-parity",),
+                        )
+                    elif mutation == "wrong_digest":
+                        db.execute(
+                            "UPDATE bundle_heads SET digest=? WHERE stream=?",
+                            ("f" * 64, "head-parity"),
+                        )
+                    else:
+                        db.execute(
+                            "INSERT INTO bundle_heads(stream,revision,digest) VALUES(?,?,?)",
+                            ("head-parity", 1, "0" * 64),
+                        )
+                    db.commit()
+
+                for read in (
+                    lambda: store.read_head("head-parity"),
+                    lambda: store.events("head-parity"),
+                    lambda: store.events("head-parity", after_revision=1),
+                ):
+                    with self.subTest(read=read), self.assertRaisesRegex(
+                        DigestMismatchError, "Stored stream head does not match its verified event lineage\."
+                    ):
+                        read()
+
     def test_read_head_preserves_sqlite_input_errors_from_events_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "bundle.sqlite3")
@@ -4694,6 +4740,10 @@ class StrictProfileFoundationTests(unittest.TestCase):
             "required_ids": "canonical graph obligations",
             "scenario_policy": "applicability true",
             "unknown_policy": "block",
+            "owner_projection": "criterion.accountable_task_to_task.v1",
+            "owner_projection_algorithm_version": "1",
+            "evidence_mapping_projection": "scenario_ids_then_verified_check_ids.v1",
+            "evidence_mapping_projection_algorithm_version": "1",
         }, dict(manifest.p0_policy))
         with self.assertRaisesRegex(ValidationError, "declared P0 projection policy"):
             replace(manifest, p0_policy={**manifest.p0_policy, "unknown_policy": "allow"})
@@ -4932,6 +4982,17 @@ class StrictProfileFoundationTests(unittest.TestCase):
             (current, old), (), semantic_edges=(edge,), target_inputs={}, mode="canonical",
         )
         self.assertTrue(valid.strict_links.valid)
+
+        missing_endpoint = GraphEdge(
+            "spec-relay-link.supersedes.v1", current.reference(), old.reference(), {},
+        )
+        missing_endpoint_result = validate_profile_foundation_v1(
+            (current,), (), semantic_edges=(missing_endpoint,), target_inputs={}, mode="canonical",
+        )
+        self.assertEqual(
+            {"missing_endpoint"},
+            {item.code for item in missing_endpoint_result.strict_links.findings},
+        )
         with self.assertRaisesRegex(ValidationError, "unsupported"):
             replace(valid.strict_links, schema_version="spec-relay-links-v2")
         with self.assertRaisesRegex(ValidationError, "typed edges"):
@@ -8202,6 +8263,37 @@ except KeyboardInterrupt:
                     target.write_bytes(b"after!")
                     future = time.time_ns() + 5_000_000_000
                     os.utime(target, ns=(future, future))
+                return data
+
+            with patch("ub_execute.context_bundle.capture.os.read", side_effect=change_after_read):
+                with self.assertRaises(ValidationError):
+                    adapter.snapshot()
+            self.assertTrue(changed)
+
+    def test_snapshot_file_signature_rejects_same_inode_change_with_restored_mtime(self):
+        from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._git_root(root)
+            target = root / "file.txt"
+            target.write_bytes(b"before")
+            initial = target.stat()
+            adapter = GitWorkingTreeCaptureAdapter(root, ("file.txt",), self._actor)
+            original_read = os.read
+            changed = False
+
+            def change_after_read(descriptor, requested):
+                nonlocal changed
+                data = original_read(descriptor, requested)
+                if not changed and data:
+                    changed = True
+                    target.write_bytes(b"after!")
+                    os.utime(target, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+                    current = target.stat()
+                    self.assertEqual((initial.st_dev, initial.st_ino, initial.st_size),
+                                     (current.st_dev, current.st_ino, current.st_size))
+                    self.assertEqual(initial.st_mtime_ns, current.st_mtime_ns)
                 return data
 
             with patch("ub_execute.context_bundle.capture.os.read", side_effect=change_after_read):

@@ -5759,6 +5759,30 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
                 authority.read_profile_artifact(
                     claimed_reference, budget, operation_id="op-read-large-store",
                 )
+            self.assertEqual(1, provider.calls)
+
+    def test_storage_contract_rejects_overbudget_write_before_commit_guard(self):
+        """The storage backstop remains effective if the public early guard is bypassed."""
+        import hashlib
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+
+        content = b"five!"
+        reference = ArtifactReference(
+            hashlib.sha256(content).hexdigest(), "application/octet-stream", len(content),
+        )
+        budget = ProfileArtifactBudgetV1("budget-storage", "f" * 64, 4, "context_profile_v1")
+        commit_calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile.sqlite3")
+            with self.assertRaisesRegex(ValidationError, "exceeds its admitted byte ceiling"):
+                store._write_profile_artifact(
+                    content, reference, budget, lambda: commit_calls.append("committed"),
+                )
+            self.assertEqual([], commit_calls)
+            with self.assertRaisesRegex(DigestMismatchError, "unavailable"):
+                store.read_artifact(reference.digest)
 
     def test_profile_artifact_lease_fails_closed_at_provider_lifecycle_boundaries(self):
         from contextlib import contextmanager

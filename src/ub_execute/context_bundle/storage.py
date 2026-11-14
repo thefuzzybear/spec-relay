@@ -405,13 +405,22 @@ class BundleStore:
         return parse_json_strict(row[0])
 
     def read_head(self, stream: str) -> BundleHead | None:
-        with closing(self._connect()) as db:
+        db = self._connect()
+        try:
+            db.execute("BEGIN")
             last_event = _last_verified_stream_event(db, stream)
-        if last_event is None:
-            return None
-        return BundleHead(
-            stream, last_event["revision"], last_event["event_sha256"], last_event["parent_sha256"],
-        )
+            _verify_stream_head_row(db, stream, last_event)
+            db.commit()
+            if last_event is None:
+                return None
+            return BundleHead(
+                stream, last_event["revision"], last_event["event_sha256"], last_event["parent_sha256"],
+            )
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def append_event(
         self, stream: str, expected_revision: int, event_type: str, payload: Any,
@@ -445,11 +454,19 @@ class BundleStore:
             db.close()
 
     def events(self, stream: str, after_revision: int = 0) -> list[dict[str, Any]]:
-        with closing(self._connect()) as db:
-            return [
-                event for event in _verified_stream_events(db, stream)
-                if event["revision"] > after_revision
-            ]
+        db = self._connect()
+        try:
+            db.execute("BEGIN")
+            verified = list(_verified_stream_events(db, stream))
+            _verify_stream_head_row(db, stream, verified[-1] if verified else None)
+            result = [event for event in verified if event["revision"] > after_revision]
+            db.commit()
+            return result
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def read_event_page(self, cursor: EventCursor, *, limit: int = MAX_EVENT_PAGE_ROWS,
                         max_bytes: int = MAX_EVENT_PAGE_BYTES) -> VerifiedEventPage:
@@ -1081,6 +1098,15 @@ def _last_verified_stream_event(db, stream):
     for event in _verified_stream_events(db, stream):
         last_event = event
     return last_event
+
+
+def _verify_stream_head_row(db, stream, last_event):
+    row = db.execute(
+        "SELECT revision,digest FROM bundle_heads WHERE stream=?", (stream,),
+    ).fetchone()
+    expected = None if last_event is None else (last_event["revision"], last_event["event_sha256"])
+    if row != expected:
+        raise DigestMismatchError("Stored stream head does not match its verified event lineage.")
 
 
 def _verified_stream_events(db, stream):

@@ -529,7 +529,8 @@ def _read_limited(descriptor, limit):
 
 
 def _file_signature(metadata):
-    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_mode & 0o111
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
+            metadata.st_ctime_ns, metadata.st_mode & 0o111)
 
 
 def _selected_file_signature(root, relative):
