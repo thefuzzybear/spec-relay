@@ -74,6 +74,8 @@ Worker roles must not own database objects, create permanent schema objects, inh
 
 Default workers to read access. Grant the data-write access needed by specific integration tests through the test policy. Data writes and schema changes require different permissions.
 
+For each check that declares `data`, the coordinator creates a temporary database from the attached local database. The worker connects only to this snapshot. The coordinator removes the snapshot when the check ends, including cancellation and recovery. The check keeps the source data generation as evidence. A coordinator-recorded source data change still invalidates that evidence. The runtime holds an exclusive source lease while it creates and uses the snapshot.
+
 This design needs an explicit enforcement boundary. Current native agents can share filesystem access and MCP credentials. Instructions and an agent ID field cannot establish a private coordinator capability.
 
 The supported runtime must reject worker schema requests outside the coordinator pipeline. A hard prohibition also requires privileged credentials and execution capabilities that workers cannot access. A worker sandbox or separate credential broker must provide that isolation. Do not claim this guarantee when workers can read the parent's owner credentials or access an administrative Docker socket.
@@ -124,9 +126,9 @@ The runtime must inspect the actual schema during attachment and recovery. A gen
 
 ## Shared test data and app servers
 
-Git worktrees isolate code. They do not isolate data in a shared database.
+Git worktrees isolate code. Temporary database snapshots isolate data checks.
 
-Allow compatible read checks in parallel. Give tests that change shared records an exclusive data-test lease. Require fixture cleanup and a known data baseline before the next writer.
+The runtime serializes checks that use data while it creates each snapshot. A check can change its snapshot without changing the attached parent database. The runtime removes the snapshot when it releases the check.
 
 Transaction rollback is sufficient only when every tested write uses the same controlled transaction. Browser and background-job tests often require stronger fixture isolation. If isolation cannot be established, serialize those tests or request a coordinator-created test clone.
 

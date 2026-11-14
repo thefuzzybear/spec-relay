@@ -11,7 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 from .store import WorkflowError, identifier
 from .workspace import git, require_clean, relative_path, selected, fingerprint
 from .parent_database import (DATABASE_KEYS, database_identity, inspect_database, private_write,
-                              provision, read_environment, refresh_grants, sanitized_environment, schema_command)
+                              provision, read_environment, refresh_grants, sanitized_environment, schema_command,
+                              clone_worker_environment, create_check_database, drop_check_database)
 from .parent_leases import ParentLeases
 from .node_runtime import inspect_node, VERSION_FILES
 
@@ -394,6 +395,16 @@ class ParentManager:
         job['environment_lease_id'] = lease_id
         job['environment_lease_claim'] = {'id':lease_id,'resources':[list(item) for item in resources],'owner':owner}
         job['environment_lease_verified'] = False
+        if 'data' in job['environment']['dependencies']:
+            try:
+                database = self._config(workspace).get('database')
+                require(database is not None,'A data check requires an attached database.')
+                job['isolated_database'] = create_check_database(database)
+            except Exception:
+                self.leases.release(lease_id)
+                job['environment_lease_id'] = None
+                job['environment_lease_claim'] = None
+                raise
 
     def _check_resources(self,workspace,names):
         resources = []
@@ -444,26 +455,32 @@ class ParentManager:
 
     def release_check(self, db, job):
         lease_id = job.get('environment_lease_id')
-        if not lease_id:
-            return
         evidence = job.get('environment') or {}
-        if not self._owns_claim(job):
-            self._lost_check_lease(job,evidence)
+        if not lease_id and not job.get('isolated_database'):
             return
-        if 'data' in evidence.get('dependencies',[]):
-            workspace = self._workspace(db,evidence['workspace_id'])
-            workspace['data_generation'] = self.leases.finish_data_writer(lease_id,self._database_resource(workspace))
-            self.store.put(db,'parent_workspace',workspace)
-            evidence['data_generation'] = workspace['data_generation']
-        self.leases.release(lease_id)
-        job['environment_lease_id'] = None
+        owns_lease = bool(lease_id and self._owns_claim(job))
+        if lease_id and not owns_lease:
+            self._lost_check_lease(job,evidence)
+        if job.get('isolated_database'):
+            try:
+                workspace = self._workspace(db,evidence['workspace_id'])
+                database = self._config(workspace).get('database')
+                require(database is not None,'The isolated check database configuration is missing.')
+                drop_check_database(database,job['isolated_database'])
+                job['isolated_database'] = None
+                job.pop('isolated_database_cleanup_required',None)
+            except Exception:
+                job.update(status='error',error='The isolated check database could not be removed.',isolated_database_cleanup_required=True)
+        if owns_lease:
+            self.leases.release(lease_id)
+            job['environment_lease_id'] = None
 
     def _lost_check_lease(self,job,evidence):
         job['environment_lease_verified'] = False
         job['error'] = 'The recorded environment lease is missing or has another owner.'
         if job.get('status') not in {'cancelled','interrupted'}:
             job['status'] = 'invalidated'
-        if 'data' in evidence.get('dependencies',[]) and job.get('started_at'):
+        if 'data' in evidence.get('dependencies',[]) and job.get('started_at') and not job.get('isolated_database'):
             self._invalidate_lost_data(job,evidence)
         job['environment_lease_id'] = None
 
@@ -488,6 +505,8 @@ class ParentManager:
             config = self._config(workspace)
             values = read_environment(config['database']['worker_env_file']) if config.get('database') else {}
             values = {key:value for key,value in values.items() if key in DATABASE_KEYS}
+        if job.get('isolated_database'):
+            values = clone_worker_environment(values,job['isolated_database'])
         return sanitized_environment(values,inherited)
 
     def schema_request(self, attempt_id, proposal, reason):

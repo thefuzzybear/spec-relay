@@ -64,6 +64,77 @@ def database_identity(url):
     return identity
 
 
+def is_check_database_name(value):
+    return isinstance(value,str) and len(value) == 41 and value.startswith('ub_check_') and all(char in '0123456789abcdef' for char in value[9:])
+
+
+def clone_database_url(url, database):
+    if not is_check_database_name(database):
+        raise WorkflowError('The isolated check database name is invalid.')
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise WorkflowError('Use a local database URL without connection overrides for an isolated check.') from None
+    if parsed.query or parsed.fragment:
+        raise WorkflowError('Database URLs with connection overrides cannot use an isolated check database.')
+    database_identity(url)
+    path = '/' + quote(database, safe='')
+    return urlunsplit((parsed.scheme,parsed.netloc,path,'',''))
+
+
+def clone_worker_environment(environment, database):
+    if not is_check_database_name(database):
+        raise WorkflowError('The isolated check database name is invalid.')
+    result = dict(environment)
+    found = False
+    for key,value in environment.items():
+        if key in {'DATABASE_URL','DIRECT_URL','POSTGRES_URL','POSTGRES_URL_NON_POOLING','DB_URL'} or key.endswith('_DATABASE_URL'):
+            result[key] = clone_database_url(value,database)
+            found = True
+    if not found:
+        raise WorkflowError('The restricted worker environment has no database URL to clone.')
+    if 'PGDATABASE' in result:
+        result['PGDATABASE'] = database
+    return result
+
+
+def create_check_database(config):
+    admin = read_environment(config['admin_env_file'])
+    url = admin.get('DATABASE_URL')
+    identity = database_identity(url)
+    if identity != config.get('expected_identity'):
+        raise WorkflowError('The coordinator database identity changed before the check snapshot.')
+    name = 'ub_check_' + secrets.token_hex(16)
+    from psycopg import sql
+    maintenance_url = urlunsplit((urlsplit(url).scheme,urlsplit(url).netloc,'/template1','',''))
+    try:
+        with connect(maintenance_url) as connection:
+            connection.execute(sql.SQL('CREATE DATABASE {} WITH TEMPLATE {}').format(
+                sql.Identifier(name),sql.Identifier(identity['database'])))
+    except WorkflowError:
+        raise
+    except Exception:
+        raise WorkflowError('The coordinator could not create the isolated check database.') from None
+    return name
+
+
+def drop_check_database(config, name):
+    if not is_check_database_name(name):
+        raise WorkflowError('The isolated check database name is invalid.')
+    admin = read_environment(config['admin_env_file'])
+    url = admin.get('DATABASE_URL')
+    database_identity(url)
+    from psycopg import sql
+    maintenance_url = urlunsplit((urlsplit(url).scheme,urlsplit(url).netloc,'/template1','',''))
+    try:
+        with connect(maintenance_url) as connection:
+            connection.execute(sql.SQL('DROP DATABASE {}').format(sql.Identifier(name)))
+    except WorkflowError:
+        raise
+    except Exception:
+        raise WorkflowError('The coordinator could not remove the isolated check database.') from None
+
+
 def connect(url):
     try:
         import psycopg

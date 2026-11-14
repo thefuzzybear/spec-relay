@@ -58,7 +58,7 @@ Unsupported ACLs, file flags, special files, nested repositories, submodules, an
 Supported extended attributes, executable modes, timestamps, empty directories, binary data, and symlink targets survive restoration.
 
 Cleanup never follows a child's borrowed dependency link.
-It never removes the prepared parent, database, database snapshots, global dependency cache, or shared state store.
+It never removes the prepared parent, its source database, snapshots that the check runtime does not own, the global dependency cache, or the shared state store. The check runtime removes each temporary check snapshot when it releases that check.
 The parent PR workflow owns parent retention and release.
 
 ## Restore and recover
