@@ -1803,6 +1803,112 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertEqual(1, len(self.host.freeze_leases))
         self.assertEqual(1, len(self.host.freeze_approvals))
 
+    def test_recovery_rejects_later_pointer_without_exact_successor_write_proof(self):
+        import json
+        import sqlite3
+        from dataclasses import replace
+        from ub_execute.context_bundle.errors import ConcurrentWriteError, DigestMismatchError
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+
+        cases = (
+            ("unrelated_event", DigestMismatchError),
+            ("wrong_namespace", DigestMismatchError),
+            ("wrong_key", DigestMismatchError),
+            ("wrong_value", DigestMismatchError),
+            ("missing_intent", ConcurrentWriteError),
+            ("corrupted_intent", DigestMismatchError),
+        )
+        for case, expected_error in cases:
+            with self.subTest(case=case):
+                stream = "workflow:pointer-successor-" + case
+                target = replace(self._target(), workflow_stream=stream)
+                operation_id = "pointer-successor-freeze-" + case
+                state_key = "pointer-successor-value-" + case
+                first_write = self._state_write(state_key, {"version": 1})
+                receipt = self._receipt(target, "receipt-" + case)
+                self.host.mode = "fail_release"
+                with self.assertRaises(AuthorityError):
+                    self._commit(
+                        receipt, target, idempotency_key=operation_id,
+                        event_type="planning_frozen", payload={"bundle_sha256": "e" * 64},
+                        state_writes=(first_write,),
+                    )
+
+                prepared = self._prepared_freezes[operation_id]
+                freeze_payload = {
+                    "bundle_sha256": "e" * 64,
+                    "approval_content_sha256": prepared.approval_content_record.content_sha256,
+                }
+                prior_head = self.store.read_head(stream)
+                later_target = replace(
+                    target, action="task_review", expected_parent_revision=prior_head.revision,
+                    expected_state_head_sha256=prior_head.digest,
+                )
+                if case == "unrelated_event":
+                    later_write = self._state_write(state_key + "-other", {"version": 2})
+                elif case == "wrong_namespace":
+                    later_write = replace(
+                        self._state_write(state_key, {"version": 2}), namespace="other-context",
+                    )
+                elif case == "wrong_key":
+                    later_write = replace(
+                        self._state_write(state_key, {"version": 2}), key=state_key + "-other",
+                    )
+                else:
+                    later_write = self._state_write(state_key, {"version": 2})
+                later_operation_id = "pointer-successor-later-" + case
+                self.host.mode = None
+                later = self._commit(
+                    self._receipt(later_target, "later-receipt-" + case), later_target,
+                    idempotency_key=later_operation_id, event_type="reviewed",
+                    payload={"review": "complete"}, state_writes=(later_write,),
+                )
+
+                db = sqlite3.connect(self.store.path)
+                try:
+                    if case in {"unrelated_event", "wrong_namespace", "wrong_key"}:
+                        cursor = db.execute(
+                            "UPDATE bundle_context_state SET updated_event_sha256=? "
+                            "WHERE namespace='context-v1' AND state_key=?",
+                            (later.event.event_sha256, state_key),
+                        )
+                        self.assertEqual(1, cursor.rowcount)
+                    elif case == "wrong_value":
+                        prior_value = canonical_json(first_write.to_tuple()[2]).decode("utf-8")
+                        cursor = db.execute(
+                            "UPDATE bundle_context_state SET value_json=?,value_sha256=? "
+                            "WHERE namespace='context-v1' AND state_key=?",
+                            (prior_value, sha256_bytes(prior_value.encode("utf-8")), state_key),
+                        )
+                        self.assertEqual(1, cursor.rowcount)
+                    elif case in {"missing_intent", "corrupted_intent"}:
+                        row = db.execute(
+                            "SELECT target_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                            (later_operation_id,),
+                        ).fetchone()
+                        stored = json.loads(row[0])
+                        if case == "missing_intent":
+                            stored.pop("operation_intent")
+                        else:
+                            stored["operation_intent"]["state_writes"] = []
+                        db.execute(
+                            "UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
+                            (canonical_json(stored).decode("utf-8"), later_operation_id),
+                        )
+                    db.commit()
+                finally:
+                    db.close()
+
+                recovered = AuthorityVerifier(self.host, BundleStore(self.store.path))
+                with self.assertRaises(expected_error):
+                    recovered.recover_planning_freeze(
+                        receipt, target, idempotency_key=operation_id,
+                        event_type="planning_frozen", payload=freeze_payload,
+                        validated_freeze=self._freeze_validation_for_cached(
+                            target, {"bundle_sha256": "e" * 64}, prepared,
+                        ), state_writes=(first_write,),
+                    )
+
     def test_public_freeze_recovery_reads_long_lineage_in_bounded_pages(self):
         import gc
         import weakref

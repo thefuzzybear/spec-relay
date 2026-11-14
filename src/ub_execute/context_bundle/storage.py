@@ -2255,7 +2255,8 @@ def _verify_recovered_state_write(db, stream, event, events_by_sha, write):
     current = _load_recovered_context_pointer(db, namespace, key)
     parsed_current = _parse_recovered_context_pointer(db, current)
     _verify_recovered_pointer_lineage(
-        db, stream, event, events_by_sha, current, parsed_current, expected_value,
+        db, stream, event, events_by_sha, namespace, key, current, parsed_current,
+        expected_value,
     )
 
 
@@ -2282,8 +2283,8 @@ def _parse_recovered_context_pointer(db, current):
     return parsed
 
 
-def _verify_recovered_pointer_lineage(db, stream, event, events_by_sha, current,
-                                     parsed_current, expected_value):
+def _verify_recovered_pointer_lineage(db, stream, event, events_by_sha, namespace, key,
+                                     current, parsed_current, expected_value):
     updater = events_by_sha.get(current[2])
     if updater is None:
         raise DigestMismatchError("The current context pointer updater is not in the verified workflow lineage.")
@@ -2292,7 +2293,9 @@ def _verify_recovered_pointer_lineage(db, stream, event, events_by_sha, current,
     if updater["revision"] == event["revision"]:
         _verify_original_recovered_pointer(updater, event, parsed_current, expected_value)
         return
-    _require_authorized_pointer_successor(db, stream, updater)
+    _require_authorized_pointer_successor(
+        db, stream, updater, namespace, key, parsed_current,
+    )
 
 
 def _verify_original_recovered_pointer(updater, event, parsed_current, expected_value):
@@ -2300,14 +2303,75 @@ def _verify_original_recovered_pointer(updater, event, parsed_current, expected_
         raise DigestMismatchError("The original operation pointer differs from its exact state write.")
 
 
-def _require_authorized_pointer_successor(db, stream, updater):
+def _require_authorized_pointer_successor(db, stream, updater, namespace, key, current_value):
     row = db.execute(
-        "SELECT idempotency_key FROM bundle_authority_transitions "
+        "SELECT idempotency_key,request_digest,receipt_id,principal_id,issuer,event_revision,"
+        "event_sha256,receipt_json,target_json FROM bundle_authority_transitions "
         "WHERE stream=? AND event_revision=? AND event_sha256=?",
         (stream, updater["revision"], updater["event_sha256"]),
     ).fetchone()
     if row is None:
         raise DigestMismatchError("A superseding context pointer has no authority transition lineage.")
+    _verify_pointer_successor_operation_tx(
+        db, row, stream, updater, namespace, key, current_value,
+    )
+
+
+def _verify_pointer_successor_operation_tx(db, row, stream, updater, namespace, key, current_value):
+    idempotency_key, request_sha, receipt_id, principal, issuer, revision, event_sha, receipt_text, target_text = row
+    stored_target, stored_intent = _split_transition_payload(parse_json_strict(target_text))
+    if stored_intent is None:
+        raise ConcurrentWriteError("A superseding context pointer has no exact operation intent.")
+    receipt = parse_json_strict(receipt_text)
+    _require_pointer_successor_receipt(receipt, receipt_id, stored_target, stream)
+    _validate_recovered_grant_tx(db, idempotency_key, receipt_id, principal, request_sha, issuer)
+    event_row = db.execute(
+        "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
+        "FROM bundle_events WHERE stream=? AND revision=?", (stream, revision),
+    ).fetchone()
+    successor_event = _require_pointer_successor_event(
+        stream, event_row, idempotency_key, updater, event_sha,
+    )
+    state_writes = stored_intent["state_writes"]
+    event_type = successor_event["event_type"]
+    payload = successor_event["payload"]
+    _validate_recovered_intent_event(stored_intent, event_type, payload, state_writes)
+    _validate_recovered_intent_operation(
+        stored_target, stored_intent, receipt_text, event_type, payload, state_writes,
+    )
+    _validate_recovered_intent_request(
+        stored_target, request_sha, receipt_id, principal, issuer,
+        event_type, payload, state_writes,
+    )
+    _validate_recovered_dependencies_tx(db, stored_intent)
+    _require_pointer_successor_write(state_writes, namespace, key, current_value)
+
+
+def _require_pointer_successor_receipt(receipt, receipt_id, target, stream):
+    if (not isinstance(receipt, dict) or receipt.get("receipt_id") != receipt_id
+            or receipt.get("target") != target or target.get("workflow_stream") != stream):
+        raise ConcurrentWriteError("A superseding transition receipt does not bind its exact target.")
+
+
+def _require_pointer_successor_event(stream, event_row, idempotency_key, updater, event_sha):
+    if event_row is None:
+        raise ConcurrentWriteError("A superseding authority transition event is missing.")
+    event = _event_from_row(stream, event_row)
+    if (event["event_sha256"] != event_sha
+            or event["event_sha256"] != updater["event_sha256"]
+            or event["revision"] != updater["revision"]
+            or event["idempotency_key"] != idempotency_key):
+        raise ConcurrentWriteError("A superseding authority transition event does not match its pointer.")
+    return event
+
+
+def _require_pointer_successor_write(state_writes, namespace, key, current_value):
+    current_value_bytes = canonical_json(current_value)
+    for write in state_writes:
+        if (write[0] == namespace and write[1] == key
+                and canonical_json(write[2]) == current_value_bytes):
+            return
+    raise DigestMismatchError("A superseding transition does not prove the exact context state write.")
 
 def _resolve_completed_transition(db, prior, admission, stream, *, request_digest, receipt_id,
                                   event_type, payload_text, receipt_payload, target_payload,
