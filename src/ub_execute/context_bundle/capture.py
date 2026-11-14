@@ -489,17 +489,21 @@ def _require_unchanged_git_lock(opened, named):
         raise ConcurrentWriteError("The Git capture lock path changed during acquisition.")
 
 
-def _verify_recovery_lock_before_acquire(handle, lock_path, device, inode):
+def _git_lock_stats(handle, lock_path):
     opened = os.fstat(handle.fileno())
     named = os.lstat(lock_path)
+    return opened, named
+
+
+def _verify_recovery_lock_before_acquire(handle, lock_path, device, inode):
+    opened, named = _git_lock_stats(handle, lock_path)
     _require_regular_git_lock(opened, named)
     if (opened.st_dev, opened.st_ino) != (device, inode):
         raise ConcurrentWriteError("The recovery ticket lock resource changed.")
 
 
 def _verify_recovery_lock_after_acquire(handle, lock_path, device, inode):
-    opened = os.fstat(handle.fileno())
-    named = os.lstat(lock_path)
+    opened, named = _git_lock_stats(handle, lock_path)
     _require_unchanged_git_lock(opened, named)
     if (opened.st_dev, opened.st_ino) != (device, inode):
         raise ConcurrentWriteError("The recovery ticket lock resource changed during acquisition.")

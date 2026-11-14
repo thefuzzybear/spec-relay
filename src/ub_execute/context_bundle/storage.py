@@ -2537,22 +2537,10 @@ def _record_capture_attempt_acquired_tx(db, key, current, nonce):
 
 
 def _mark_recovery_release_pending_tx(db, key, attempt):
-    updated_at = time.time()
-    operation_key = key
-    generation = attempt[1]
-    ticket_id = attempt[2]
-    owner_nonce = attempt[7]
-    phase = attempt[8]
-    attempt_version = attempt[9]
-    parameters = (updated_at, operation_key, generation, ticket_id, owner_nonce, phase, attempt_version)
-    cursor = db.execute(
-        "UPDATE bundle_capture_recovery_attempt SET phase='release_pending',"
-        "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
-        "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
-        parameters,
+    _transition_capture_attempt_tx(
+        db, key, attempt, "release_pending",
+        "The recovery attempt changed during cleanup preparation.",
     )
-    if cursor.rowcount != 1:
-        raise ConcurrentWriteError("The recovery attempt changed during cleanup preparation.")
 
 
 def _insert_legacy_capture_recovery_attempt_tx(db, attempt):
@@ -2674,42 +2662,34 @@ def _capture_recovery_lease_method(adapter, name):
 
 
 def _mark_capture_recovery_retirement_tx(db, current):
-    updated_at = time.time()
-    operation_key = current[0]
-    generation = current[1]
-    ticket_id = current[2]
-    owner_nonce = current[7]
-    phase = current[8]
-    attempt_version = current[9]
-    parameters = (updated_at, operation_key, generation, ticket_id, owner_nonce, phase, attempt_version)
-    cursor = db.execute(
-        "UPDATE bundle_capture_recovery_attempt SET phase='retirement_proven',"
-        "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
-        "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
-        parameters,
+    return _transition_capture_attempt_tx(
+        db, current[0], current, "retirement_proven",
+        "The recovery attempt changed while proving lock retirement.", reload=True,
     )
-    if cursor.rowcount != 1:
-        raise ConcurrentWriteError("The recovery attempt changed while proving lock retirement.")
-    return _capture_attempt_mapping(_select_capture_attempt(db, current[0], current[1]))
 
 
 def _close_prepublication_capture_attempt_tx(db, current):
+    _transition_capture_attempt_tx(
+        db, current[0], current, "closed_prepublication",
+        "The recovery attempt changed while closing its exact ticket.",
+    )
+
+
+def _transition_capture_attempt_tx(db, operation_key, attempt, next_phase, failure_message, *, reload=False):
     updated_at = time.time()
-    operation_key = current[0]
-    generation = current[1]
-    ticket_id = current[2]
-    owner_nonce = current[7]
-    phase = current[8]
-    attempt_version = current[9]
-    parameters = (updated_at, operation_key, generation, ticket_id, owner_nonce, phase, attempt_version)
+    parameters = (
+        next_phase, updated_at, operation_key, attempt[1], attempt[2], attempt[7], attempt[8], attempt[9],
+    )
     cursor = db.execute(
-        "UPDATE bundle_capture_recovery_attempt SET phase='closed_prepublication',"
+        "UPDATE bundle_capture_recovery_attempt SET phase=?,"
         "attempt_row_version=attempt_row_version+1,updated_at=? WHERE operation_key=? AND generation=? "
         "AND ticket_id=? AND owner_nonce=? AND phase=? AND attempt_row_version=?",
         parameters,
     )
     if cursor.rowcount != 1:
-        raise ConcurrentWriteError("The recovery attempt changed while closing its exact ticket.")
+        raise ConcurrentWriteError(failure_message)
+    if reload:
+        return _capture_attempt_mapping(_select_capture_attempt(db, operation_key, attempt[1]))
 
 
 def _require_same_capture_attempt(row, expected):
