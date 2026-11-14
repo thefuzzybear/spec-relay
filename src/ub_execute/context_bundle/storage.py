@@ -56,6 +56,13 @@ class BundleEvent:
 
 
 @dataclass(frozen=True)
+class _VerifiedStreamLineage:
+    retained_events: dict[str, dict[str, Any]]
+    recovery_gap_event_sha256: str | None
+    recovery_gap_match_count: int
+
+
+@dataclass(frozen=True)
 class EventCursor:
     stream: str
     revision: int
@@ -1244,12 +1251,13 @@ def _capture_recovery_publication_event_sha_tx(db, key, operation):
 
 
 def _find_recovery_gap_event_sha_tx(db, key, sequence):
-    events = _verified_stream_events_tx(db, "workspace")
     event_key = f"capture-recovery:{key}:{sequence}"
-    matching = [event for event in events if _is_matching_recovery_gap_event(event, event_key)]
-    if len(matching) > 1:
+    lineage = _verified_stream_events_tx(
+        db, "workspace", recovery_gap_event_key=event_key,
+    )
+    if lineage.recovery_gap_match_count > 1:
         raise DigestMismatchError("The exact recovery event is unavailable for its generation.")
-    return matching[0]["event_sha256"] if matching else None
+    return lineage.recovery_gap_event_sha256
 
 
 def _is_matching_recovery_gap_event(event, event_key):
@@ -1470,7 +1478,11 @@ def _verify_published_capture_event_tx(db, key):
     )
     if actual_identity != expected_identity:
         raise DigestMismatchError("The published workspace event does not bind its exact capture operation.")
-    _verified_stream_events_tx(db, "workspace")
+    lineage = _verified_stream_events_tx(
+        db, "workspace", retain_event_sha256s=(event_sha,),
+    )
+    if event_sha not in lineage.retained_events:
+        raise DigestMismatchError("The exact published capture event is unavailable.")
     # The event row was loaded from this stream inside the same transaction.
     # The full scan above proves the exact loaded row and the current head.
     return event
@@ -1580,10 +1592,13 @@ def _verify_saved_transition_tx(db, row, *, idempotency_key, stream, receipt_pay
     event = _load_recovered_event_tx(
         db, stream, revision, event_sha, event_type, payload, idempotency_key, provider_event_sha256,
     )
-    chain = _verified_stream_events_tx(db, stream)
-    if event_sha not in {item["event_sha256"] for item in chain}:
+    pointer_event_shas = _recovered_state_pointer_event_shas(db, expected_writes)
+    lineage = _verified_stream_events_tx(
+        db, stream, retain_event_sha256s=pointer_event_shas | {event_sha},
+    )
+    if event_sha not in lineage.retained_events:
         raise ConcurrentWriteError("The committed event is not in the verified stream lineage.")
-    _verify_recovered_state_writes(db, stream, event, expected_writes, chain)
+    _verify_recovered_state_writes(db, stream, event, expected_writes, lineage.retained_events)
     return event
 
 
@@ -2009,7 +2024,7 @@ def _validate_source_event_tx(db, dependency, key, stream, revision, event_sha):
     row = _load_exact_event_tx(db, stream, revision)
     event = _source_event_from_row(stream, row)
     _validate_source_event_identity(event, key, event_sha)
-    _verify_event_lineage_tx(db, stream)
+    _verify_event_lineage_tx(db, stream, event_sha)
     _validate_source_event_payload(event, dependency)
     return event
 
@@ -2157,27 +2172,50 @@ def _validate_source_target_context(target, dependency):
         raise ConcurrentWriteError("The source approval does not bind one exact raw artifact reference.")
 
 
-def _verify_event_lineage_tx(db, stream):
-    _verified_stream_events_tx(db, stream)
+def _verify_event_lineage_tx(db, stream, event_sha256=None):
+    retain_event_sha256s = (event_sha256,) if event_sha256 is not None else ()
+    lineage = _verified_stream_events_tx(
+        db, stream, retain_event_sha256s=retain_event_sha256s,
+    )
+    if event_sha256 is not None and event_sha256 not in lineage.retained_events:
+        raise DigestMismatchError("The source approval event lineage is invalid.")
 
 
-def _verified_stream_events_tx(db, stream):
+def _verified_stream_events_tx(db, stream, *, retain_event_sha256s=(), recovery_gap_event_key=None):
+    requested_event_shas = set(retain_event_sha256s)
     rows = db.execute(
         "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
         "FROM bundle_events WHERE stream=? ORDER BY revision", (stream,),
-    ).fetchall()
+    )
     parent = None
-    result = []
+    retained_events = {}
+    recovery_gap_event_sha256 = None
+    recovery_gap_match_count = 0
     expected_revision = 1
-    for row in rows:
-        event = _event_from_row(stream, row)
-        _validate_event_lineage_item(event, expected_revision, parent)
-        parent = event["event_sha256"]
-        result.append(event)
-        expected_revision += 1
+    page = rows.fetchmany(MAX_EVENT_PAGE_ROWS)
+    while page:
+        for row in page:
+            event = _event_from_row(stream, row)
+            _validate_event_lineage_item(event, expected_revision, parent)
+            event_sha256 = event["event_sha256"]
+            if event_sha256 in requested_event_shas:
+                retained_events[event_sha256] = {
+                    "revision": event["revision"], "event_sha256": event_sha256,
+                }
+            if (recovery_gap_event_key is not None
+                    and _is_matching_recovery_gap_event(event, recovery_gap_event_key)):
+                recovery_gap_match_count += 1
+                if recovery_gap_match_count == 1:
+                    recovery_gap_event_sha256 = event_sha256
+            parent = event_sha256
+            expected_revision += 1
+        page = rows.fetchmany(MAX_EVENT_PAGE_ROWS)
     head = db.execute("SELECT revision,digest FROM bundle_heads WHERE stream=?", (stream,)).fetchone()
-    _validate_verified_stream_head(result, head)
-    return result
+    last_revision = expected_revision - 1
+    _validate_verified_stream_head_tail(last_revision, parent, head)
+    return _VerifiedStreamLineage(
+        retained_events, recovery_gap_event_sha256, recovery_gap_match_count,
+    )
 
 
 def _validate_event_lineage_item(event, expected_revision, parent):
@@ -2187,15 +2225,26 @@ def _validate_event_lineage_item(event, expected_revision, parent):
         raise DigestMismatchError("The source approval event lineage is invalid.")
 
 
-def _validate_verified_stream_head(events, head):
-    if events and head != (events[-1]["revision"], events[-1]["event_sha256"]):
+def _validate_verified_stream_head_tail(last_revision, last_event_sha256, head):
+    if last_revision and head != (last_revision, last_event_sha256):
         raise DigestMismatchError("The current stream head does not match its verified event lineage.")
-    if not events and head is not None:
+    if not last_revision and head is not None:
         raise DigestMismatchError("The current stream head does not match its verified event lineage.")
 
 
-def _verify_recovered_state_writes(db, stream, event, state_writes, chain):
-    events_by_sha = {item["event_sha256"]: item for item in chain}
+def _recovered_state_pointer_event_shas(db, state_writes):
+    event_shas = set()
+    for namespace, key, _expected_value in state_writes:
+        row = db.execute(
+            "SELECT updated_event_sha256 FROM bundle_context_state WHERE namespace=? AND state_key=?",
+            (namespace, key),
+        ).fetchone()
+        if row is not None:
+            event_shas.add(row[0])
+    return event_shas
+
+
+def _verify_recovered_state_writes(db, stream, event, state_writes, events_by_sha):
     for write in state_writes:
         _verify_recovered_state_write(db, stream, event, events_by_sha, write)
 
@@ -2943,15 +2992,20 @@ def _record_closed_published_attempt_tx(db, key, row, operation_version):
 
 
 def _verify_capture_recovery_event_tx(db, key, attempt_row, observation):
-    event = _event_for_recovery_observation_tx(db, key, attempt_row, observation)
-    _verified_stream_events_tx(db, "workspace")
-    return event
+    return _event_for_recovery_observation_tx(db, key, attempt_row, observation)
 
 
 def _event_for_recovery_observation_tx(db, key, attempt_row, observation):
     if observation.get("category") == "cleanup_recovered":
         return _verify_published_capture_event_tx(db, key)
-    return _verify_capture_gap_event_tx(db, key, attempt_row, observation)
+    event = _verify_capture_gap_event_tx(db, key, attempt_row, observation)
+    retain_event_sha256s = (event["event_sha256"],) if event is not None else ()
+    lineage = _verified_stream_events_tx(
+        db, "workspace", retain_event_sha256s=retain_event_sha256s,
+    )
+    if event is not None and event["event_sha256"] not in lineage.retained_events:
+        raise DigestMismatchError("The exact recovery gap event is unavailable.")
+    return event
 
 
 def _verify_recovery_publication_tx(db, key, attempt):

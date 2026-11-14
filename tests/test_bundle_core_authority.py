@@ -1789,7 +1789,6 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertEqual((saved_lease.lease_id, "committed"), self.host.freeze_releases[-1])
         self.assertEqual(1, len(self.host.freeze_leases))
         self.assertEqual(1, len(self.host.freeze_approvals))
-
         events_before_retry = BundleStore(self.store.path).events(target.workflow_stream)
         head_before_retry = BundleStore(self.store.path).read_head(target.workflow_stream)
         retry = recovered_authority.recover_planning_freeze(
@@ -1803,6 +1802,181 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
         self.assertEqual(1, len(self.host.freeze_releases))
         self.assertEqual(1, len(self.host.freeze_leases))
         self.assertEqual(1, len(self.host.freeze_approvals))
+
+    def test_public_freeze_recovery_reads_long_lineage_in_bounded_pages(self):
+        import gc
+        import weakref
+        from unittest.mock import patch
+        from ub_execute.context_bundle import storage as storage_module
+        from ub_execute.context_bundle.storage import MAX_EVENT_PAGE_ROWS
+
+        target = self._target()
+        receipt = self._receipt(target, "bounded-lineage-receipt")
+        write = self._state_write("bounded-lineage-state", {"version": 1})
+        self.host.mode = "fail_release"
+        with self.assertRaises(AuthorityError):
+            self._commit(
+                receipt, target, idempotency_key="bounded-lineage-operation",
+                event_type="planning_frozen", payload={"bundle_sha256": "e" * 64},
+                state_writes=(write,),
+            )
+
+        prepared = self._prepared_freezes["bounded-lineage-operation"]
+        payload = {
+            "bundle_sha256": "e" * 64,
+            "approval_content_sha256": prepared.approval_content_record.content_sha256,
+        }
+        validated = self._freeze_validation_for_cached(
+            target, {"bundle_sha256": "e" * 64}, prepared,
+        )
+        for index in range(80):
+            head = self.store.read_head(target.workflow_stream)
+            self.store.append_event(
+                target.workflow_stream, head.revision, "history_note", {"index": index},
+            )
+
+        real_connect = sqlite3.connect
+        bounded_reads = {"fetchall": 0, "rows": 0, "pages": 0, "scans": 0}
+        event_references = []
+        max_live_events = [0]
+
+        class TrackedEvent(dict):
+            pass
+
+        original_event_from_row = storage_module._event_from_row
+
+        def track_event_from_row(stream, row):
+            gc.collect()
+            live_count = sum(reference() is not None for reference in event_references)
+            max_live_events[0] = max(max_live_events[0], live_count)
+            tracked = TrackedEvent(original_event_from_row(stream, row))
+            event_references.append(weakref.ref(tracked))
+            return tracked
+
+        class EventHistoryCursor:
+            def __init__(self, cursor):
+                self._cursor = cursor
+
+            def fetchall(self):
+                bounded_reads["fetchall"] += 1
+                return self._cursor.fetchall()
+
+            def fetchmany(self, size=None):
+                rows = self._cursor.fetchmany(size)
+                bounded_reads["pages"] += 1
+                bounded_reads["rows"] += len(rows)
+                self.assert_page_bound(size, len(rows))
+                return rows
+
+            @staticmethod
+            def assert_page_bound(size, count):
+                if (size is None or size > MAX_EVENT_PAGE_ROWS
+                        or count > MAX_EVENT_PAGE_ROWS):
+                    raise AssertionError("The event lineage read exceeded its page bound.")
+
+            def __getattr__(self, name):
+                return getattr(self._cursor, name)
+
+        class ConnectionProxy:
+            def __init__(self, connection):
+                self._connection = connection
+
+            def execute(self, sql, parameters=()):
+                cursor = self._connection.execute(sql, parameters)
+                normalized = " ".join(sql.upper().split())
+                if ("FROM BUNDLE_EVENTS WHERE STREAM=? ORDER BY REVISION" in normalized
+                        and "SELECT REVISION,EVENT_TYPE,PAYLOAD,IDEMPOTENCY_KEY,CREATED_AT,EVENT_SHA256,PARENT_SHA256" in normalized):
+                    bounded_reads["scans"] += 1
+                    return EventHistoryCursor(cursor)
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(self._connection, name)
+
+        def bounded_connect(*args, **kwargs):
+            return ConnectionProxy(real_connect(*args, **kwargs))
+
+        self.host.mode = None
+        reopened = AuthorityVerifier(self.host, BundleStore(self.store.path))
+        with patch("sqlite3.connect", side_effect=bounded_connect), patch.object(
+            storage_module, "_event_from_row", side_effect=track_event_from_row,
+        ):
+            recovered = reopened.recover_planning_freeze(
+                receipt, target, idempotency_key="bounded-lineage-operation",
+                event_type="planning_frozen", payload=payload,
+                validated_freeze=validated, state_writes=(write,),
+            )
+
+        self.assertEqual("committed", recovered["status"])
+        self.assertEqual(1, recovered["event"].revision)
+        self.assertEqual(0, bounded_reads["fetchall"])
+        self.assertGreaterEqual(bounded_reads["scans"], 1)
+        self.assertGreaterEqual(bounded_reads["pages"], 3)
+        self.assertGreaterEqual(bounded_reads["rows"], 81)
+        self.assertEqual(0, bounded_reads["rows"] % 81)
+        self.assertLessEqual(max_live_events[0], 8)
+
+    def test_public_freeze_recovery_checks_first_middle_and_last_events(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        for damaged_revision in (1, 3, 5):
+            with self.subTest(damaged_revision=damaged_revision):
+                store_path = Path(self._temporary.name) / f"lineage-corruption-{damaged_revision}.sqlite3"
+                self.store = BundleStore(store_path)
+                self.host = HostVerifier()
+                self.authority = AuthorityVerifier(self.host, self.store)
+                target = self._target()
+                for index in range(3):
+                    self.store.append_event(
+                        target.workflow_stream, index, "history_note", {"index": index},
+                    )
+                head = self.store.read_head(target.workflow_stream)
+                target = replace(
+                    target, expected_parent_revision=head.revision,
+                    expected_state_head_sha256=head.digest,
+                )
+                key = f"lineage-corruption-{damaged_revision}"
+                receipt = self._receipt(target, "receipt-" + key)
+                self.host.mode = "fail_release"
+                with self.assertRaises(AuthorityError):
+                    self._commit(
+                        receipt, target, idempotency_key=key,
+                        event_type="planning_frozen", payload={"bundle_sha256": "e" * 64},
+                    )
+                prepared = self._prepared_freezes[key]
+                base_payload = {"bundle_sha256": "e" * 64}
+                payload = {
+                    **base_payload,
+                    "approval_content_sha256": prepared.approval_content_record.content_sha256,
+                }
+                validated = self._freeze_validation_for_cached(target, base_payload, prepared)
+                head = self.store.read_head(target.workflow_stream)
+                self.store.append_event(
+                    target.workflow_stream, head.revision, "history_note", {"after": True},
+                )
+
+                db = sqlite3.connect(store_path)
+                try:
+                    db.execute("DROP TRIGGER bundle_events_no_update")
+                    db.execute(
+                        "UPDATE bundle_events SET payload=? WHERE stream=? AND revision=?",
+                        (json.dumps({"damaged_revision": damaged_revision}),
+                         target.workflow_stream, damaged_revision),
+                    )
+                    db.commit()
+                finally:
+                    db.close()
+
+                self.host.mode = None
+                recovered_authority = AuthorityVerifier(self.host, BundleStore(store_path))
+                with self.assertRaisesRegex(
+                    DigestMismatchError, "The source approval event lineage is invalid\\.",
+                ):
+                    recovered_authority.recover_planning_freeze(
+                        receipt, target, idempotency_key=key, event_type="planning_frozen",
+                        payload=payload, validated_freeze=validated,
+                    )
 
     def test_restart_recovery_closes_absent_transition_only_under_same_lease(self):
         from ub_execute.context_bundle.authority import StateWrite
