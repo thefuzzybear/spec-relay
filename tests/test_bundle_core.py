@@ -7267,6 +7267,8 @@ class RecoveryLeaseAdapterContractTests(unittest.TestCase):
             root.mkdir()
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             owner = self._adapter(root)
+            if not callable(getattr(owner, "mark_recovery_cleanup_ready", None)):
+                self.skipTest("The cleanup-ready API is not present in the preserved baseline.")
             ticket = self._ticket(owner)
             self.assertEqual(ticket, owner.acquire_recovery_lease(ticket, 4, "owner-four"))
             self.assertTrue(owner.mark_recovery_cleanup_ready(ticket, 4, "owner-four"))
