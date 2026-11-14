@@ -99,7 +99,7 @@ class EnvironmentLeaseTest(unittest.TestCase):
         manager = fixture.manager
         job = {'id':'lost-data-job','run_id':run['id'],'attempt_id':attempt['id'],
                'check':{'argv':[],'environment_dependencies':['data']}}
-        with patch.object(parent,'create_check_database',return_value='ub_check_' + 'f' * 32), patch.object(parent,'drop_check_database'):
+        with patch.object(parent,'create_check_database',return_value='spark_module_eval_check_' + 'f' * 24), patch.object(parent,'drop_check_database'):
             with fixture.runtime.store.transaction() as db:
                 manager.acquire_check(db,run,job,attempt)
             resource = manager._database_resource(workspace)

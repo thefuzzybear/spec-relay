@@ -135,7 +135,7 @@ class ParentDatabaseTest(ParentTest):
         from ub_execute import parent
         workspace = self.attach(**self.config())
         run, attempt, child = self.child(workspace)
-        with patch.object(parent,'create_check_database',return_value='ub_check_' + 'd' * 32), patch.object(parent,'drop_check_database'):
+        with patch.object(parent,'create_check_database',return_value='spark_module_eval_check_' + 'd' * 24), patch.object(parent,'drop_check_database'):
             with self.runtime.store.transaction() as db:
                 old = self.manager.environment_evidence(db,run,attempt,['data'])
                 job = {'id':'data-writer','run_id':run['id'],'attempt_id':attempt['id'],'check':{'environment_dependencies':['data']},'status':'failed'}
@@ -167,7 +167,7 @@ class ParentDatabaseTest(ParentTest):
         other_workspace = other_manager.attach(str(other_parent),config,'Attach the second parent to the shared database.')
         other_run = {'id':'other-run','workspace_id':other_workspace['id'],'worktree':str(other_parent)}
         from ub_execute import parent
-        with patch.object(parent,'create_check_database',return_value='ub_check_' + 'e' * 32), patch.object(parent,'drop_check_database'):
+        with patch.object(parent,'create_check_database',return_value='spark_module_eval_check_' + 'e' * 24), patch.object(parent,'drop_check_database'):
             with other_runtime.store.transaction() as db:
                 other_runtime.store.put(db,'run',other_run)
                 writer = {'id':'other-writer','run_id':'other-run','attempt_id':None,'check':{'environment_dependencies':['data']},'status':'failed'}
@@ -186,7 +186,7 @@ class ParentDatabaseTest(ParentTest):
         from ub_execute import parent
         workspace = self.attach(**self.config())
         run, attempt, child = self.child(workspace)
-        names = iter(['ub_check_' + 'a' * 32, 'ub_check_' + 'b' * 32])
+        names = iter(['spark_module_eval_check_' + 'a' * 24, 'spark_module_eval_check_' + 'b' * 24])
         created = []
         dropped = []
         def create(database):
@@ -199,7 +199,10 @@ class ParentDatabaseTest(ParentTest):
             with self.runtime.store.transaction() as db:
                 self.manager.acquire_check(db,run,first,attempt)
                 first_evidence = first['environment']
-            first_url = self.manager.worker_environment(first)['DATABASE_URL']
+            first_environment = self.manager.worker_environment(first)
+            first_url = first_environment['DATABASE_URL']
+            self.assertEqual(first_environment['UB_EXECUTE_CHECK_DATABASE'],created[0])
+            self.assertEqual(first_environment['UB_EXECUTE_SOURCE_DATABASE'],workspace['database_identity']['database'])
             with self.runtime.store.transaction() as db:
                 self.manager.release_check(db,first)
                 self.assertTrue(self.manager.validate_evidence(db,run,first_evidence))
@@ -216,13 +219,13 @@ class ParentDatabaseTest(ParentTest):
 
     def test_ephemeral_database_name_and_url_are_validated(self):
         from ub_execute.parent_database import clone_database_url, is_check_database_name
-        self.assertTrue(is_check_database_name('ub_check_' + 'a' * 32))
+        self.assertTrue(is_check_database_name('spark_module_eval_check_' + 'a' * 24))
         self.assertFalse(is_check_database_name('production'))
         url = 'postgresql://worker:private@127.0.0.1:55432/source?sslmode=disable'
         with self.assertRaisesRegex(WorkflowError,'connection overrides'):
-            clone_database_url(url,'ub_check_' + 'a' * 32)
-        cloned = clone_database_url('postgresql://worker:private@127.0.0.1:55432/source','ub_check_' + 'a' * 32)
-        self.assertEqual(cloned,'postgresql://worker:private@127.0.0.1:55432/ub_check_' + 'a' * 32)
+            clone_database_url(url,'spark_module_eval_check_' + 'a' * 24)
+        cloned = clone_database_url('postgresql://worker:private@127.0.0.1:55432/source','spark_module_eval_check_' + 'a' * 24)
+        self.assertEqual(cloned,'postgresql://worker:private@127.0.0.1:55432/spark_module_eval_check_' + 'a' * 24)
 
     def test_snapshot_uses_local_template_database_and_rejects_unsafe_drop_name(self):
         from unittest.mock import MagicMock, patch

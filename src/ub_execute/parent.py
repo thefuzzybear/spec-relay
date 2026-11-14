@@ -496,17 +496,17 @@ class ParentManager:
             if not run.get('workspace_id'):
                 return dict(os.environ if inherited is None else inherited)
             attempt = self.store.get(db,'attempt',job['attempt_id']) if job.get('attempt_id') else None
+            workspace = self._workspace(db,run['workspace_id'])
         if attempt:
             source = Path(attempt['worktree'])/'.ub-parent'/'worker.env.json'
             values = read_environment(source)
         else:
-            with self.store.transaction() as db:
-                workspace = self._workspace(db,run['workspace_id'])
             config = self._config(workspace)
             values = read_environment(config['database']['worker_env_file']) if config.get('database') else {}
             values = {key:value for key,value in values.items() if key in DATABASE_KEYS}
         if job.get('isolated_database'):
-            values = clone_worker_environment(values,job['isolated_database'])
+            source_database = (workspace.get('database_identity') or {}).get('database')
+            values = clone_worker_environment(values,job['isolated_database'],source_database)
         return sanitized_environment(values,inherited)
 
     def schema_request(self, attempt_id, proposal, reason):
