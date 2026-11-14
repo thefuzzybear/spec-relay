@@ -3638,13 +3638,27 @@ def _validate_parent_applicability_rows(refs, entries):
         raise ValidationError("Parent applicability records must use exact references.")
     if not all(isinstance(item, ParentApplicabilityEntryV1) for item in entries):
         raise ValidationError("Parent applicability entries must use their typed contract.")
+    _validate_parent_applicability_members(refs, entries)
+    _validate_parent_applicability_order(refs, entries)
+    _validate_parent_applicability_parents(refs, entries)
+
+
+def _validate_parent_applicability_members(refs, entries):
     if len({item.id for item in refs}) != len(refs) or {item.record_ref for item in entries} != set(refs):
         raise ValidationError("Parent applicability must cover exact foundation records.")
+
+
+def _validate_parent_applicability_order(refs, entries):
     if refs != tuple(sorted(refs, key=_record_ref_sort_key)) or entries != tuple(sorted(
         entries, key=lambda item: _record_ref_sort_key(item.record_ref),
     )):
         raise ValidationError("Parent applicability records and entries must be canonically ordered.")
-    if len(entries) != len(refs) or any(
+
+
+def _validate_parent_applicability_parents(refs, entries):
+    if len(entries) != len(refs):
+        raise ValidationError("Parent applicability entries must be unique and use exact in-foundation parents.")
+    if any(
         item.parent_ref is not None and item.parent_ref not in set(refs) for item in entries
     ):
         raise ValidationError("Parent applicability entries must be unique and use exact in-foundation parents.")

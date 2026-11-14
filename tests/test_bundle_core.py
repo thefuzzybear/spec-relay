@@ -4691,6 +4691,97 @@ class StrictProfileFoundationTests(unittest.TestCase):
                 foundation=foundation, entries=(), blockers=None,
             )
 
+    def test_versioned_manifests_reject_unordered_or_unbound_public_values(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        records = (self._concept("MANIFEST-A"), self._concept("MANIFEST-B"))
+        foundation = validate_profile_foundation_v1(records, (), target_inputs={}, mode="canonical")
+        direct = foundation.direct_applicability_v2
+        with self.assertRaisesRegex(ValidationError, "exact record references"):
+            replace(direct, record_refs=(None,))
+        with self.assertRaisesRegex(ValidationError, "unique and ordered"):
+            replace(direct, record_refs=tuple(reversed(direct.record_refs)))
+        with self.assertRaisesRegex(ValidationError, "bind exact records"):
+            replace(direct, results={
+                records[0].id: direct.results[records[1].id],
+                records[1].id: direct.results[records[0].id],
+            })
+
+        rule = {
+            "rule_id": "test-direct-v1", "algorithm_version": "1",
+            "selected_behavior": "preserve the direct value when there is no parent",
+            "unknown_policy": "block",
+        }
+        rule_sha = context_identity_sha256("parent_applicability_rule", rule)
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+            entries=tuple(ParentApplicabilityEntryV1(None, record.reference(), True) for record in records),
+            blockers=(),
+        )
+        with self.assertRaisesRegex(ValidationError, "version is unsupported"):
+            replace(parent, schema_version="parent-applicability-v2")
+        with self.assertRaisesRegex(ValidationError, "rule SHA"):
+            replace(parent, rule_descriptor={**rule, "algorithm_version": "2"})
+        with self.assertRaisesRegex(ValidationError, "exact in-foundation parents"):
+            replace(parent, entries=(parent.entries[0], replace(
+                parent.entries[1], parent_ref=replace(records[0].reference(), id="OUTSIDE"),
+            )))
+
+        manifest = resolve_obligation_manifest_v2(foundation, parent)
+        with self.assertRaisesRegex(ValidationError, "policy identities"):
+            replace(manifest, parent_rule_id=" ")
+        with self.assertRaisesRegex(ValidationError, "Optional manifest inputs"):
+            replace(manifest, check_catalog_sha256="short")
+        with self.assertRaisesRegex(ValidationError, "known records"):
+            replace(manifest, owners={**manifest.owners, "UNKNOWN": "owner"})
+        with self.assertRaisesRegex(ValidationError, "typed check IDs"):
+            replace(manifest, evidence_mappings={**manifest.evidence_mappings, records[0].id: ["CHECK-1"]})
+        with self.assertRaisesRegex(ValidationError, "exact records"):
+            replace(manifest, applicability={records[0].id: True})
+
+    def test_versioned_link_values_and_supersedes_policy_keep_public_boundaries(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        current = CanonicalRecord("COMP-CURRENT", 1, "component", 1, {
+            "responsibility": "current", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [],
+        })
+        old = CanonicalRecord("COMP-OLD", 1, "component", 1, {
+            "responsibility": "old", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [], "lifecycle": "superseded",
+        })
+        edge = GraphEdge("spec-relay-link.supersedes.v1", current.reference(), old.reference(), {})
+        valid = validate_profile_foundation_v1(
+            (current, old), (), semantic_edges=(edge,), target_inputs={}, mode="canonical",
+        )
+        self.assertTrue(valid.strict_links.valid)
+        with self.assertRaisesRegex(ValidationError, "unsupported"):
+            replace(valid.strict_links, schema_version="spec-relay-links-v2")
+        with self.assertRaisesRegex(ValidationError, "typed edges"):
+            replace(valid.strict_links, edges=(None,))
+
+        not_superseded = CanonicalRecord("COMP-NOT-OLD", 1, "component", 1, {
+            "responsibility": "not old", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [], "lifecycle": "active",
+        })
+        invalid = GraphEdge(
+            "spec-relay-link.supersedes.v1", current.reference(), not_superseded.reference(), {},
+        )
+        result = validate_profile_foundation_v1(
+            (current, not_superseded), (), semantic_edges=(invalid,),
+            target_inputs={}, mode="canonical",
+        )
+        self.assertIn("invalid_supersedes", {item.code for item in result.strict_links.findings})
+
 class ContextBundleStorageMutationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
