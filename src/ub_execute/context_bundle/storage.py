@@ -2433,7 +2433,11 @@ def _capture_attempt_tuple(attempt):
 def _validate_prepublication_cleanup_owner(attempt, adapter):
     if attempt[10] is not None:
         raise ConcurrentWriteError("Only an unpublished recovery attempt can enter pre-publication cleanup.")
-    if attempt[8] in {"acquired", "release_pending"}:
+    if attempt[8] == "release_pending":
+        return
+    cleanup_ready = getattr(adapter, "recovery_lease_cleanup_ready", None)
+    if (attempt[8] == "acquired" and callable(cleanup_ready)
+            and cleanup_ready(attempt[2], attempt[1], attempt[7]) is True):
         return
     local_lock = getattr(adapter, "recovery_lease_valid", None)
     if attempt[8] == "reserved" and callable(local_lock) and local_lock(attempt[2], attempt[1], attempt[7]) is True:

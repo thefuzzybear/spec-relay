@@ -47,6 +47,9 @@ class WorkspaceCaptureAdapter(Protocol):
     def release_edit_lease(self, lease_id: str) -> None: ...
     def acquire_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> str: ...
     def recovery_lease_valid(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
+    def recovery_lease_is_active(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
+    def recovery_lease_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
+    def mark_recovery_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def recovery_lease_restore_owner(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def release_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> bool: ...
     def patch_bytes(self, before: bytes, after: bytes) -> bytes | None: ...
@@ -185,8 +188,11 @@ class GitWorkingTreeCaptureAdapter:
         if (opened.st_dev, opened.st_ino) != (device, inode):
             raise ConcurrentWriteError("The recovery ticket no longer names its original Git lock resource.")
         local = self._recovery_handles.get(ticket_id)
-        if local is not None and local[2] == "active" and local != (generation, owner_nonce, "active"):
-            raise ConcurrentWriteError("Another local recovery call owns this ticket.")
+        if local is not None:
+            if local[:2] != (generation, owner_nonce):
+                raise ConcurrentWriteError("Another local recovery call owns this ticket.")
+            if local[2] in {"active", "cleanup_ready"}:
+                return True
         self._recovery_handles[ticket_id] = (generation, owner_nonce, "active")
         return True
 
@@ -210,7 +216,27 @@ class GitWorkingTreeCaptureAdapter:
 
     def recovery_lease_valid(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
         current = self._recovery_handles.get(ticket_id)
-        return current == (generation, owner_nonce, "active") and self.edit_lease_valid(ticket_id)
+        return current in {
+            (generation, owner_nonce, "active"),
+            (generation, owner_nonce, "cleanup_ready"),
+        } and self.edit_lease_valid(ticket_id)
+
+    def recovery_lease_is_active(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
+        return (self._recovery_handles.get(ticket_id) == (generation, owner_nonce, "active")
+                and self.edit_lease_valid(ticket_id))
+
+    def recovery_lease_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
+        return (self._recovery_handles.get(ticket_id) == (generation, owner_nonce, "cleanup_ready")
+                and self.edit_lease_valid(ticket_id))
+
+    def mark_recovery_cleanup_ready(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
+        current = self._recovery_handles.get(ticket_id)
+        if current == (generation, owner_nonce, "cleanup_ready"):
+            return self.edit_lease_valid(ticket_id)
+        if current != (generation, owner_nonce, "active") or not self.edit_lease_valid(ticket_id):
+            return False
+        self._recovery_handles[ticket_id] = (generation, owner_nonce, "cleanup_ready")
+        return True
 
     def recovery_lease_restore_owner(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
         current = self._recovery_handles.get(ticket_id)
@@ -222,7 +248,10 @@ class GitWorkingTreeCaptureAdapter:
         return True
 
     def release_recovery_lease(self, ticket_id: str, generation: int, owner_nonce: str) -> bool:
-        if self._recovery_handles.get(ticket_id) != (generation, owner_nonce, "active"):
+        if self._recovery_handles.get(ticket_id) not in {
+            (generation, owner_nonce, "active"),
+            (generation, owner_nonce, "cleanup_ready"),
+        }:
             return False
         self._recovery_handles[ticket_id] = (generation, owner_nonce, "cleanup")
         released = self.release_edit_lease(ticket_id)
@@ -849,12 +878,39 @@ def _reconcile_legacy_capture(store, adapter, journal, idempotency_key):
 
 def _reconcile_git_capture(store, adapter, journal, key):
     unresolved = _unresolved_git_recovery_attempt(store, adapter, journal, key)
+    if unresolved is not None and unresolved["phase"] == "acquired":
+        if _recovery_cleanup_ready(adapter, unresolved):
+            return _finish_ready_prepublication_cleanup(store, adapter, journal, key, unresolved)
+        if _recovery_call_is_active(adapter, unresolved):
+            raise ConcurrentWriteError("A local recovery call still owns this ticket.")
     if unresolved is not None and unresolved["phase"] in {"release_pending", "retirement_proven"}:
         return _finish_git_recovery_attempt(store, adapter, journal, unresolved, key)
     result = _terminal_git_capture_result(store, journal, key, unresolved)
     if result is not None:
         return result
     return _run_git_recovery_generation(store, adapter, journal, key, unresolved)
+
+
+def _recovery_cleanup_ready(adapter, attempt):
+    check = getattr(adapter, "recovery_lease_cleanup_ready", None)
+    return callable(check) and check(attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"]) is True
+
+
+def _recovery_call_is_active(adapter, attempt):
+    check = getattr(adapter, "recovery_lease_is_active", None)
+    return callable(check) and check(attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"]) is True
+
+
+def _finish_ready_prepublication_cleanup(store, adapter, journal, key, attempt):
+    try:
+        pending = store.mark_capture_recovery_release_pending(key, attempt, adapter)
+        released = store.release_capture_recovery_attempt(key, pending, adapter, published=False)
+    except (CapturePolicyDenied, ConcurrentWriteError, DigestMismatchError, ValidationError):
+        raise
+    except Exception:
+        return Reconciliation("recovery_required", _capture_state_digest(journal))
+    status = "recovery_required" if released else "cleanup_pending"
+    return Reconciliation(status, _capture_state_digest(journal))
 
 
 def _terminal_git_capture_result(store, journal, key, unresolved):
@@ -1008,7 +1064,12 @@ def _cleanup_failed_git_recovery(store, adapter, key, acquired):
     if acquired is None or acquired["phase"] != "acquired":
         return
     try:
-        pending = store.mark_capture_recovery_release_pending(key, acquired)
+        mark_ready = getattr(adapter, "mark_recovery_cleanup_ready", None)
+        if not callable(mark_ready) or mark_ready(
+            acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+        ) is not True:
+            return
+        pending = store.mark_capture_recovery_release_pending(key, acquired, adapter)
         store.release_capture_recovery_attempt(key, pending, adapter, published=False)
     except Exception:
         pass

@@ -4862,6 +4862,277 @@ except KeyboardInterrupt:
             self.assertEqual(head_before, store.read_head("workspace"))
             self.assertEqual("called\n", marker.read_text())
 
+    def test_recovery_retries_cleanup_after_cleanup_intent_database_failure(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-cleanup-intent-database-retry"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            journal = store.capture_operation(key)
+            observations_before = store.capture_observations(key)
+            events_before = store.events("workspace")
+            head_before = store.read_head("workspace")
+            artifacts_before = self._artifact_contents(store)
+
+            class Policy(_TestGitCapturePolicy):
+                def __init__(self): self.packet_calls = self.file_calls = self.path_calls = 0
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_paths(self, paths): self.path_calls += 1; return True
+                def admit_packet(self, packet): self.packet_calls += 1; return True
+                def admit_file(self, path, content): self.file_calls += 1; return True
+
+            class FailFirstSnapshot(GitWorkingTreeCaptureAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.snapshot_calls = 0
+                def snapshot_for_policy(self, expected_identity):
+                    self.snapshot_calls += 1
+                    if self.snapshot_calls == 1:
+                        raise RuntimeError("injected post-acquisition snapshot failure")
+                    return super().snapshot_for_policy(expected_identity)
+
+            policy = Policy()
+            adapter = FailFirstSnapshot(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            original_cleanup = store.mark_capture_recovery_release_pending
+            failure_once = {"enabled": True}
+            def fail_cleanup_intent_once(key_arg, attempt, adapter_arg=None):
+                if failure_once["enabled"]:
+                    failure_once["enabled"] = False
+                    raise sqlite3.OperationalError("injected cleanup-intent failure")
+                return original_cleanup(key_arg, attempt, adapter_arg)
+            store.mark_capture_recovery_release_pending = fail_cleanup_intent_once
+
+            first = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("recovery_required", first.status)
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("acquired", attempt["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
+            after_failure_counts = (
+                store.capture_operation(key), store.capture_observations(key),
+                store.events("workspace"), store.read_head("workspace"),
+                self._artifact_contents(store),
+            )
+            self.assertEqual((journal, observations_before, events_before, head_before, artifacts_before), after_failure_counts)
+            self.assertEqual("called\n", marker.read_text())
+
+            # A fresh adapter may perform the ordinary packet preflight, but it
+            # cannot adopt the held ticket or inspect source files.
+            fresh_policy = Policy()
+            class CountingFreshAdapter(GitWorkingTreeCaptureAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.snapshot_calls = 0
+                def snapshot_for_policy(self, expected_identity):
+                    self.snapshot_calls += 1
+                    return super().snapshot_for_policy(expected_identity)
+            fresh = CountingFreshAdapter(root, ("owned.txt",), self._actor, exclusion_policy=fresh_policy)
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, fresh, idempotency_key=key)
+            self.assertEqual(0, fresh_policy.file_calls)
+            self.assertGreaterEqual(fresh_policy.packet_calls, 1)
+            self.assertEqual(0, fresh.snapshot_calls)
+            self.assertEqual("acquired", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
+            self.assertEqual(after_failure_counts, (
+                store.capture_operation(key), store.capture_observations(key),
+                store.events("workspace"), store.read_head("workspace"),
+                self._artifact_contents(store),
+            ))
+
+            # The same adapter resumes exact cleanup without another source read.
+            packet_calls = policy.packet_calls
+            path_calls = policy.path_calls
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("recovery_required", result.status)
+            closed = store.capture_recovery_attempts(key)[0]
+            self.assertEqual((attempt["generation"], attempt["ticket_id"], attempt["owner_nonce"]),
+                             (closed["generation"], closed["ticket_id"], closed["owner_nonce"]))
+            self.assertEqual("closed_prepublication", closed["phase"])
+            self.assertFalse(adapter.edit_lease_valid(attempt["ticket_id"]))
+            self.assertEqual(packet_calls, policy.packet_calls)
+            self.assertEqual(path_calls, policy.path_calls)
+            self.assertEqual(1, adapter.snapshot_calls)
+            self.assertEqual(after_failure_counts, (
+                store.capture_operation(key), store.capture_observations(key),
+                store.events("workspace"), store.read_head("workspace"),
+                self._artifact_contents(store),
+            ))
+            self.assertEqual("called\n", marker.read_text())
+
+            # A new attempt can proceed after exact cleanup and cannot replay the callback.
+            next_policy = Policy()
+            next_adapter = GitWorkingTreeCaptureAdapter(
+                root, ("owned.txt",), self._actor, exclusion_policy=next_policy,
+            )
+            recovered = reconcile_capture(store, next_adapter, idempotency_key=key)
+            self.assertEqual("unknown_after_restart", recovered.status)
+            attempts = store.capture_recovery_attempts(key)
+            self.assertEqual([1, 2], [item["generation"] for item in attempts])
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_active_same_adapter_recovery_cannot_be_reclassified_as_cleanup_ready(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-active-call-not-cleanup-ready"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            entered = threading.Event()
+            resume = threading.Event()
+
+            class Policy(_TestGitCapturePolicy):
+                def __init__(self): self.packet_calls = self.file_calls = 0
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_packet(self, packet): self.packet_calls += 1; return True
+                def admit_file(self, path, content): self.file_calls += 1; return True
+
+            class PausedSnapshot(GitWorkingTreeCaptureAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.snapshot_calls = 0
+                def snapshot_for_policy(self, expected_identity):
+                    self.snapshot_calls += 1
+                    entered.set()
+                    if not resume.wait(5):
+                        raise TimeoutError("The active recovery fixture did not resume.")
+                    return super().snapshot_for_policy(expected_identity)
+
+            policy = Policy()
+            adapter = PausedSnapshot(root, ("owned.txt",), self._actor, exclusion_policy=policy)
+            outcomes = []
+            def recover_first():
+                try:
+                    outcomes.append(reconcile_capture(store, adapter, idempotency_key=key))
+                except BaseException as exc:
+                    outcomes.append(exc)
+            first_call = threading.Thread(target=recover_first)
+            first_call.start()
+            self.assertTrue(entered.wait(5))
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("acquired", attempt["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
+            counts_before = (
+                store.capture_observations(key), store.events("workspace"),
+                store.read_head("workspace"), self._artifact_contents(store),
+                policy.file_calls, adapter.snapshot_calls,
+            )
+
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual("acquired", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                attempt["ticket_id"], attempt["generation"], attempt["owner_nonce"],
+            ))
+            self.assertEqual(counts_before, (
+                store.capture_observations(key), store.events("workspace"),
+                store.read_head("workspace"), self._artifact_contents(store),
+                policy.file_calls, adapter.snapshot_calls,
+            ))
+            resume.set()
+            first_call.join(5)
+            self.assertFalse(first_call.is_alive())
+            self.assertEqual(1, len(outcomes))
+            self.assertFalse(isinstance(outcomes[0], BaseException), repr(outcomes[0]))
+            self.assertEqual("unknown_after_restart", outcomes[0].status)
+            self.assertEqual("closed_published", store.capture_recovery_attempts(key)[0]["phase"])
+            self.assertEqual("called\n", marker.read_text())
+
+    def test_recovery_rechecks_inventory_after_acquiring_exact_ticket(self):
+        from ub_execute.context_bundle.capture import (
+            CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            (root / "extra.txt").write_bytes(b"unselected")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "recovery-inventory-changes-after-acquisition"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"partial after")
+            store = BundleStore(database)
+            journal = store.capture_operation(key)
+            observations_before = store.capture_observations(key)
+            events_before = store.events("workspace")
+            head_before = store.read_head("workspace")
+            artifacts_before = self._artifact_contents(store)
+
+            class Policy(_TestGitCapturePolicy):
+                def __init__(self): self.path_calls = self.packet_calls = self.file_calls = 0
+                def identity(self): return CapturePolicyIdentity("recovery-policy", "v1", "c" * 64)
+                def admit_paths(self, paths): self.path_calls += 1; return True
+                def admit_packet(self, packet): self.packet_calls += 1; return True
+                def admit_file(self, path, content): self.file_calls += 1; return True
+
+            class InventoryChangesOnAcquire(GitWorkingTreeCaptureAdapter):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.snapshot_calls = 0
+                    self.acquire_calls = 0
+                    self.admissions_at_acquire = None
+                def acquire_recovery_lease(self, ticket_id, generation, owner_nonce):
+                    result = super().acquire_recovery_lease(ticket_id, generation, owner_nonce)
+                    self.acquire_calls += 1
+                    self.admissions_at_acquire = (
+                        policy.packet_calls, policy.path_calls, policy.file_calls,
+                    )
+                    self.paths = ("extra.txt", "owned.txt")
+                    return result
+                def snapshot_for_policy(self, expected_identity):
+                    self.snapshot_calls += 1
+                    return super().snapshot_for_policy(expected_identity)
+
+            policy = Policy()
+            adapter = InventoryChangesOnAcquire(
+                root, ("owned.txt",), self._actor, exclusion_policy=policy,
+            )
+            with self.assertRaises(ConcurrentWriteError):
+                reconcile_capture(store, adapter, idempotency_key=key)
+
+            self.assertEqual(1, adapter.acquire_calls)
+            self.assertEqual(0, adapter.snapshot_calls)
+            self.assertEqual(0, policy.file_calls)
+            self.assertIsNotNone(adapter.admissions_at_acquire)
+            self.assertEqual(
+                adapter.admissions_at_acquire,
+                (policy.packet_calls, policy.path_calls, policy.file_calls),
+            )
+            attempt = store.capture_recovery_attempts(key)[0]
+            self.assertEqual("closed_prepublication", attempt["phase"])
+            self.assertFalse(adapter.edit_lease_valid(attempt["ticket_id"]))
+            self.assertEqual(journal, store.capture_operation(key))
+            self.assertEqual(observations_before, store.capture_observations(key))
+            self.assertEqual(events_before, store.events("workspace"))
+            self.assertEqual(head_before, store.read_head("workspace"))
+            self.assertEqual(artifacts_before, self._artifact_contents(store))
+            self.assertEqual("called\n", marker.read_text())
+
     def test_prepublication_release_failure_keeps_exact_ticket_and_allows_next_generation(self):
         from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture
         from ub_execute.context_bundle.errors import ConcurrentWriteError
