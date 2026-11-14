@@ -5665,6 +5665,18 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
             self.assertEqual(reference, retry)
             self.assertEqual("write", provider.requests[-1].action)
 
+            exact = b"exact-budget-bytes"
+            exact_budget = ProfileArtifactBudgetV1(
+                "budget-exact", "9" * 64, len(exact), "context_profile_v1",
+            )
+            exact_reference = authority.write_profile_artifact(
+                exact, "application/octet-stream", exact_budget, operation_id="op-write-exact",
+            )
+            self.assertEqual(len(exact), exact_reference.byte_length)
+            self.assertEqual(exact, authority.read_profile_artifact(
+                exact_reference, exact_budget, operation_id="op-read-exact",
+            ))
+
     def test_carrier_alone_and_mismatched_or_stale_admission_fail_closed(self):
         from contextlib import contextmanager
         from ub_execute.context_bundle.authority import AuthorityError
@@ -5761,6 +5773,10 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
                     raise RuntimeError("provider unavailable")
                 if self.mode == "missing_context_manager":
                     return object()
+                if self.mode == "missing_enter":
+                    return type("ExitOnly", (), {"__exit__": lambda *_args: False})()
+                if self.mode == "missing_exit":
+                    return type("EnterOnly", (), {"__enter__": lambda *_args: None})()
                 provider = self
 
                 class Lease:
@@ -5785,10 +5801,45 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
             budget = ProfileArtifactBudgetV1("budget-lifecycle", "3" * 64, 32, "context_profile_v1")
             provider = Provider()
             authority = self._authority(store, provider)
-            for mode in ("admission_error", "missing_context_manager", "enter_error", "exit_error"):
+            for mode in (
+                "admission_error", "missing_context_manager", "missing_enter", "missing_exit",
+                "enter_error", "exit_error",
+            ):
                 provider.mode = mode
                 with self.subTest(mode=mode), self.assertRaises(AuthorityError):
                     authority.read_profile_artifact(reference, budget, operation_id=f"op-{mode}")
+
+    def test_profile_artifact_admission_rejects_invalid_and_boundary_expiry(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from ub_execute.context_bundle.authority import AuthorityError
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            expires_at = 100
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                yield ProfileArtifactAdmissionV1(
+                    request, "lease-expiry", self.expires_at, "through_operation",
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "profile-expiry.sqlite3")
+            digest = store.put_artifact(b"expires")
+            reference = store.artifact_reference(digest)
+            budget = ProfileArtifactBudgetV1("budget-expiry", "8" * 64, 32, "context_profile_v1")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            invalid_expiries = ((True, "invalid expiry"), (float("nan"), "invalid expiry"),
+                                (100, "has expired"))
+            with patch("ub_execute.context_bundle.authority.time.time", return_value=100):
+                for expiry, message in invalid_expiries:
+                    provider.expires_at = expiry
+                    with self.subTest(expiry=expiry), self.assertRaisesRegex(AuthorityError, message):
+                        authority.read_profile_artifact(
+                            reference, budget, operation_id=f"op-expiry-{type(expiry).__name__}",
+                        )
 
     def test_bounded_read_rejects_missing_mismatched_and_corrupt_artifact_rows(self):
         from contextlib import closing, contextmanager

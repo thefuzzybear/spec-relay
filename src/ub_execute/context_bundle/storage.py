@@ -373,8 +373,6 @@ class BundleStore:
 
     def _read_profile_artifact(self, reference, budget):
         _validate_profile_artifact_reference(reference, budget)
-        if reference.byte_length > budget.byte_ceiling:
-            raise ValidationError("Profile artifact exceeds its admitted byte ceiling.")
         with closing(self._connect()) as db:
             row = db.execute(
                 "SELECT media_type,length(content),"
@@ -448,23 +446,10 @@ class BundleStore:
 
     def events(self, stream: str, after_revision: int = 0) -> list[dict[str, Any]]:
         with closing(self._connect()) as db:
-            rows = db.execute(
-                "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 FROM bundle_events "
-                "WHERE stream=? ORDER BY revision", (stream,),
-            ).fetchall()
-        events = [_event_from_row(stream, row) for row in rows]
-        prior_digest = None
-        for event in events:
-            if event["parent_sha256"] != prior_digest:
-                raise DigestMismatchError("Event parent SHA does not match its preceding event.")
-            actual = context_identity_sha256("event", {
-                "revision": event["revision"], "event_type": event["event_type"],
-                "stream": stream, "payload": event["payload"], "parent_sha256": prior_digest,
-            })
-            if event["event_sha256"] != actual:
-                raise DigestMismatchError("Event content does not match its recorded SHA.")
-            prior_digest = actual
-        return [event for event in events if event["revision"] > after_revision]
+            return [
+                event for event in _verified_stream_events(db, stream)
+                if event["revision"] > after_revision
+            ]
 
     def read_event_page(self, cursor: EventCursor, *, limit: int = MAX_EVENT_PAGE_ROWS,
                         max_bytes: int = MAX_EVENT_PAGE_BYTES) -> VerifiedEventPage:
@@ -1092,31 +1077,37 @@ def _load_event_page_rows(db, cursor, limit):
 
 
 def _last_verified_stream_event(db, stream):
+    last_event = None
+    for event in _verified_stream_events(db, stream):
+        last_event = event
+    return last_event
+
+
+def _verified_stream_events(db, stream):
     rows = db.execute(
         "SELECT revision,event_type,payload,idempotency_key,created_at,event_sha256,parent_sha256 "
         "FROM bundle_events WHERE stream=? ORDER BY revision", (stream,),
     )
     prior_digest = None
-    last_event = None
+    expected_revision = 1
     page = rows.fetchmany(MAX_EVENT_PAGE_ROWS)
     while page:
         for row in page:
-            last_event, prior_digest = _verify_stream_event_row(stream, row, prior_digest)
+            event = _event_from_row(stream, row)
+            if event["parent_sha256"] != prior_digest:
+                raise DigestMismatchError("Event parent SHA does not match its preceding event.")
+            if event["revision"] != expected_revision:
+                raise DigestMismatchError("Event stream revisions are not contiguous from genesis.")
+            actual = context_identity_sha256("event", {
+                "revision": event["revision"], "event_type": event["event_type"],
+                "stream": stream, "payload": event["payload"], "parent_sha256": prior_digest,
+            })
+            if event["event_sha256"] != actual:
+                raise DigestMismatchError("Event content does not match its recorded SHA.")
+            yield event
+            prior_digest = actual
+            expected_revision += 1
         page = rows.fetchmany(MAX_EVENT_PAGE_ROWS)
-    return last_event
-
-
-def _verify_stream_event_row(stream, row, prior_digest):
-    event = _event_from_row(stream, row)
-    if event["parent_sha256"] != prior_digest:
-        raise DigestMismatchError("Event parent SHA does not match its preceding event.")
-    actual = context_identity_sha256("event", {
-        "revision": event["revision"], "event_type": event["event_type"],
-        "stream": stream, "payload": event["payload"], "parent_sha256": prior_digest,
-    })
-    if event["event_sha256"] != actual:
-        raise DigestMismatchError("Event content does not match its recorded SHA.")
-    return event, actual
 
 
 def _build_event_page(cursor, selected, has_more):

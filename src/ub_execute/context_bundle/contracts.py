@@ -1146,6 +1146,7 @@ class ResolvedObligationManifestV2:
     schema_version: str
     p0_policy_id: str
     p0_policy_sha256: str
+    p0_policy: Mapping[str, Any]
     parent_rule_id: str
     parent_rule_sha256: str
     foundation_sha256: str
@@ -1173,6 +1174,7 @@ class ResolvedObligationManifestV2:
 
     def __post_init__(self):
         _validate_resolved_obligation_manifest_v2(self)
+        object.__setattr__(self, "p0_policy", freeze_json(self.p0_policy))
         object.__setattr__(self, "record_refs", tuple(self.record_refs))
         object.__setattr__(self, "required_ids", tuple(sorted(set(self.required_ids))))
         object.__setattr__(self, "applicable_scenario_ids", tuple(sorted(set(self.applicable_scenario_ids))))
@@ -3695,6 +3697,8 @@ def _validate_resolved_manifest_identity(value):
             raise ValidationError("Optional manifest inputs must be null or full digests.")
     if not _is_nonblank_text(value.p0_policy_id) or not _is_nonblank_text(value.parent_rule_id):
         raise ValidationError("Resolved obligation manifest needs both policy identities.")
+    if not isinstance(value.p0_policy, Mapping) or dict(value.p0_policy) != _P0_PROJECTION_POLICY:
+        raise ValidationError("Resolved obligation manifest needs the declared P0 projection policy descriptor.")
     if value.p0_policy_id != P0_PROJECTION_POLICY_V1_ID or value.p0_policy_sha256 != context_identity_sha256(
         "obligation_derivation_policy", _P0_PROJECTION_POLICY,
     ):
@@ -3757,6 +3761,7 @@ def _resolved_obligation_manifest_v2_body(value):
     return {
         "schema_version": value.schema_version,
         "p0_policy_id": value.p0_policy_id, "p0_policy_sha256": value.p0_policy_sha256,
+        "p0_policy": dict(value.p0_policy),
         "parent_rule_id": value.parent_rule_id, "parent_rule_sha256": value.parent_rule_sha256,
         "foundation_sha256": value.foundation_sha256,
         "parent_applicability_sha256": value.parent_applicability_sha256,
@@ -3820,6 +3825,7 @@ def _resolved_obligation_manifest_fields(foundation, inherited_applicability, va
     return {
         "schema_version": RESOLVED_OBLIGATION_MANIFEST_V2_VERSION,
         "p0_policy_id": P0_PROJECTION_POLICY_V1_ID, "p0_policy_sha256": policy_sha,
+        "p0_policy": dict(_P0_PROJECTION_POLICY),
         "parent_rule_id": inherited_applicability.rule_descriptor["rule_id"],
         "parent_rule_sha256": inherited_applicability.rule_sha256,
         "foundation_sha256": foundation.foundation_sha256,

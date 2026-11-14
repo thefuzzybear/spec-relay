@@ -1229,6 +1229,47 @@ class BundleStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(DigestMismatchError, "Event content does not match its recorded SHA"):
                 store.read_head("corrupt-history")
 
+    def test_full_history_readers_reject_a_rehashed_revision_gap_before_filtering(self):
+        import sqlite3
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "revision-gap.sqlite3")
+            store.append_event("gap-history", 0, "created", {"value": 1})
+            with sqlite3.connect(store.path) as db:
+                db.execute("DROP TRIGGER bundle_events_no_update")
+                db.execute("DROP TRIGGER IF EXISTS bundle_heads_no_update")
+                row = db.execute(
+                    "SELECT event_type,payload,parent_sha256 FROM bundle_events WHERE stream=? AND revision=1",
+                    ("gap-history",),
+                ).fetchone()
+                event_type, payload_text, parent_sha256 = row
+                payload = json.loads(payload_text)
+                digest = context_identity_sha256("event", {
+                    "revision": 2, "event_type": event_type, "stream": "gap-history",
+                    "payload": payload, "parent_sha256": parent_sha256,
+                })
+                db.execute(
+                    "UPDATE bundle_events SET revision=2,event_sha256=? WHERE stream=? AND revision=1",
+                    (digest, "gap-history"),
+                )
+                db.execute(
+                    "UPDATE bundle_heads SET revision=2,digest=? WHERE stream=?",
+                    (digest, "gap-history"),
+                )
+
+            checks = (
+                lambda: store.read_head("gap-history"),
+                lambda: store.events("gap-history"),
+                lambda: store.events("gap-history", after_revision=1),
+            )
+            for read in checks:
+                with self.subTest(read=read), self.assertRaisesRegex(
+                    DigestMismatchError, r"Event stream revisions are not contiguous from genesis\."
+                ):
+                    read()
+
     def test_read_head_preserves_sqlite_input_errors_from_events_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BundleStore(Path(directory) / "bundle.sqlite3")
@@ -2956,6 +2997,26 @@ class ContractsCompatibilityV2BoundaryTests(unittest.TestCase):
             install_legacy_barrier(path)
             result = verify_legacy_barrier(path)
             self.assertTrue(result.profile_tables_separate, result.error)
+            self.assertIn("views may not be indexed", result.error)
+            with sqlite3.connect(path) as db:
+                before = tuple(db.execute(
+                    "SELECT name,type,sql FROM sqlite_master WHERE name IN "
+                    "('context_records','context_events','context_tool_spans','objects','events','tool_spans') "
+                    "ORDER BY name"
+                ))
+            self.assertEqual(6, len(before))
+
+            install_legacy_barrier(path)
+            repeated = verify_legacy_barrier(path)
+            self.assertTrue(repeated.profile_tables_separate, repeated.error)
+            self.assertIn("views may not be indexed", repeated.error)
+            with sqlite3.connect(path) as db:
+                after = tuple(db.execute(
+                    "SELECT name,type,sql FROM sqlite_master WHERE name IN "
+                    "('context_records','context_events','context_tool_spans','objects','events','tool_spans') "
+                    "ORDER BY name"
+                ))
+            self.assertEqual(before, after)
 
 
 if __name__ == "__main__":
@@ -4451,6 +4512,10 @@ class StrictProfileFoundationTests(unittest.TestCase):
             GraphEdge("spec-relay-link.implements.v1", task.reference(), replace(requirement.reference(), revision=2), {}),
             GraphEdge("spec-relay-link.implements.v1", task.reference(), scenario.reference(), {}),
         )
+        expected_codes = (
+            "unknown_relation", "wrong_endpoint_kind", "unsupported_properties",
+            "stale_reference", "wrong_endpoint_kind",
+        )
         for index, edge in enumerate(invalid_edges):
             with self.subTest(relation=edge.relation_schema_id, source=edge.source.kind, target=edge.target.kind):
                 foundation = validate_profile_foundation_v1(
@@ -4458,9 +4523,8 @@ class StrictProfileFoundationTests(unittest.TestCase):
                     target_inputs={}, mode="canonical",
                 )
                 codes = {item.code for item in foundation.strict_links.findings}
-                self.assertTrue(codes)
+                self.assertEqual({expected_codes[index]}, codes)
                 if index == len(invalid_edges) - 1:
-                    self.assertIn("wrong_endpoint_kind", codes)
                     with self.assertRaisesRegex(ValidationError, "findings must be unique"):
                         replace(
                             foundation.strict_links,
@@ -4600,6 +4664,40 @@ class StrictProfileFoundationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "does not match the exact direct result"):
             resolve_obligation_manifest_v2(foundation, bad_parent)
 
+    def test_resolved_manifest_exposes_and_binds_the_native_policy_descriptor(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        record = self._concept("NATIVE-POLICY-MANIFEST")
+        foundation = validate_profile_foundation_v1((record,), (), target_inputs={}, mode="canonical")
+        rule = {
+            "rule_id": "test-direct-v1", "algorithm_version": "1",
+            "selected_behavior": "preserve the direct value when there is no parent",
+            "unknown_policy": "block",
+        }
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule,
+            rule_sha256=context_identity_sha256("parent_applicability_rule", rule),
+            foundation=foundation,
+            entries=(ParentApplicabilityEntryV1(None, record.reference(), True),),
+            blockers=(),
+        )
+        manifest = resolve_obligation_manifest_v2(foundation, parent)
+        self.assertEqual({
+            "policy_id": "p0-native-obligation-projection-v1",
+            "algorithm_version": "1",
+            "required_ids": "canonical graph obligations",
+            "scenario_policy": "applicability true",
+            "unknown_policy": "block",
+        }, dict(manifest.p0_policy))
+        with self.assertRaisesRegex(ValidationError, "declared P0 projection policy"):
+            replace(manifest, p0_policy={**manifest.p0_policy, "unknown_policy": "allow"})
+
     def test_parent_and_resolved_manifests_canonicalize_and_freeze_their_inputs(self):
         from dataclasses import replace
         from ub_execute.context_bundle.contracts import (
@@ -4707,11 +4805,23 @@ class StrictProfileFoundationTests(unittest.TestCase):
             replace(direct, record_refs=(None,))
         with self.assertRaisesRegex(ValidationError, "unique and ordered"):
             replace(direct, record_refs=tuple(reversed(direct.record_refs)))
+        with self.assertRaisesRegex(ValidationError, "unique and ordered"):
+            replace(direct, record_refs=(direct.record_refs[0], direct.record_refs[0]))
+        with self.assertRaisesRegex(ValidationError, "cover exact records"):
+            replace(direct, results={records[0].id: direct.results[records[0].id]})
+        with self.assertRaisesRegex(ValidationError, "cover exact records"):
+            replace(direct, results={
+                **direct.results, "EXTRA-RESULT": direct.results[records[0].id],
+            })
         with self.assertRaisesRegex(ValidationError, "bind exact records"):
             replace(direct, results={
                 records[0].id: direct.results[records[1].id],
                 records[1].id: direct.results[records[0].id],
             })
+        with self.assertRaisesRegex(ValidationError, "version is not supported"):
+            replace(direct, schema_version="direct-applicability-v3")
+        with self.assertRaisesRegex(ValidationError, "needs exact full digests"):
+            replace(direct, schema_sha256="short")
 
         rule = {
             "rule_id": "test-direct-v1", "algorithm_version": "1",
@@ -4744,6 +4854,60 @@ class StrictProfileFoundationTests(unittest.TestCase):
             replace(manifest, evidence_mappings={**manifest.evidence_mappings, records[0].id: ["CHECK-1"]})
         with self.assertRaisesRegex(ValidationError, "exact records"):
             replace(manifest, applicability={records[0].id: True})
+
+    def test_direct_applicability_v2_readiness_blocks_findings_and_unknown_values(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            DirectApplicabilityManifestV2, ProfileFindingV1, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        record = self._concept("READY-TRUE")
+        clean = validate_profile_foundation_v1(
+            (record,), (), target_inputs={}, mode="canonical",
+        ).direct_applicability_v2
+        self.assertFalse(clean.readiness_blocked)
+        clean_result = clean.results[record.id]
+        for changes, message in (
+            ({"record_ref": None}, "exact record and tri-state result"),
+            ({"value": 1}, "exact record and tri-state result"),
+            ({"source_refs": ("SRC-UNBOUND",)}, "exact record references"),
+            ({"source_provenance": (object(),)}, "typed references"),
+            ({"finding_codes": ("unregistered-code",)}, "unsupported"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValidationError, message):
+                replace(clean_result, **changes)
+
+        unknown_record = self._concept("READY-UNKNOWN", {"equals": {"platform": "web"}})
+        unknown = validate_profile_foundation_v1(
+            (unknown_record,), (), target_inputs={}, mode="canonical",
+        ).direct_applicability_v2
+        self.assertIsNone(unknown.results[unknown_record.id].value)
+        self.assertEqual((unknown_record.id,), unknown.blocking_record_ids)
+        self.assertTrue(unknown.readiness_blocked)
+
+        finding = ProfileFindingV1("content", "incomplete_projection", record.id)
+        finding_values = ({
+            "stage": item.stage, "code": item.code, "record_id": item.record_id,
+        } for item in (finding,))
+        body = {
+            "schema_version": clean.schema_version,
+            "schema_sha256": clean.schema_sha256,
+            "target_snapshot_sha256": clean.target_snapshot_sha256,
+            "record_refs": [item.to_mapping() for item in clean.record_refs],
+            "results": {key: item.to_mapping() for key, item in clean.results.items()},
+            "blocking_record_ids": [],
+            "findings": list(finding_values),
+        }
+        finding_manifest = DirectApplicabilityManifestV2(
+            clean.schema_version, clean.schema_sha256, clean.target_snapshot_sha256,
+            clean.record_refs, clean.results, (), (finding,),
+            context_identity_sha256("direct_applicability_v2", body),
+        )
+        self.assertTrue(all(result.value is not None for result in finding_manifest.results.values()))
+        self.assertTrue(finding_manifest.findings)
+        self.assertTrue(finding_manifest.readiness_blocked)
 
     def test_versioned_link_values_and_supersedes_policy_keep_public_boundaries(self):
         from dataclasses import replace
@@ -4781,6 +4945,31 @@ class StrictProfileFoundationTests(unittest.TestCase):
             target_inputs={}, mode="canonical",
         )
         self.assertIn("invalid_supersedes", {item.code for item in result.strict_links.findings})
+        self_edge = GraphEdge("spec-relay-link.supersedes.v1", current.reference(), current.reference(), {})
+        self_result = validate_profile_foundation_v1(
+            (current,), (), semantic_edges=(self_edge,), target_inputs={}, mode="canonical",
+        )
+        self.assertEqual({"invalid_supersedes"}, {item.code for item in self_result.strict_links.findings})
+
+    def test_external_declared_field_edge_requires_matching_record_projection(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        concept = self._concept("UNDECLARED-SOURCE-LINK")
+        source = CanonicalRecord("UNDECLARED-SOURCE", 1, "source", 1, {
+            "authority": {
+                "source_type": "document", "decision_status": "draft",
+                "approval_refs": [], "applicability": None,
+            },
+            "locator": "docs/unapproved.md",
+            "raw_artifact_ref": None,
+            "inclusion_reason": "context only",
+        })
+        edge = GraphEdge("domain_concept.source_refs.v1", concept.reference(), source.reference(), {})
+        result = validate_profile_foundation_v1(
+            (concept, source), (), semantic_edges=(edge,), target_inputs={}, mode="canonical",
+        )
+        self.assertEqual({"undeclared_field_link"}, {item.code for item in result.strict_links.findings})
 
 class ContextBundleStorageMutationTests(unittest.TestCase):
     def setUp(self):
@@ -10616,6 +10805,7 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
 
         references = (
             ({"id": "SRC-ID-ONLY"}, True),
+            ({"id": "SRC-REVISION-ZERO", "revision": 0}, False),
             ({"id": "SRC-REVISION", "revision": 2}, True),
             ({"id": "SRC-REVISION-BOOL", "revision": True}, False),
             ({"id": "SRC-DIGEST", "digest": "a" * 64}, True),
@@ -10636,6 +10826,58 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
                     for item in completeness.findings
                 )
                 self.assertEqual(not expected_valid, has_source_ref_finding)
+
+    def test_content_schema_reports_exact_source_artifact_and_semantic_findings(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        base_source = {
+            "authority": {
+                "source_type": "approved_spec", "decision_status": "draft",
+                "approval_refs": [], "applicability": None,
+            },
+            "locator": "spec.md#source", "inclusion_reason": "Required source material.",
+        }
+        artifact_cases = (
+            ({"digest": "a" * 64, "media_type": "text/plain", "byte_length": True},
+             {"raw_artifact_ref.byte_length"}),
+            ({"digest": "a" * 64, "media_type": "text/plain", "byte_length": -1},
+             {"raw_artifact_ref.byte_length"}),
+            ({"digest": "a" * 64, "media_type": " ", "byte_length": 4},
+             {"raw_artifact_ref.media_type"}),
+            ({"digest": "bad", "media_type": "text/plain", "byte_length": 4},
+             {"raw_artifact_ref.digest"}),
+            ({"digest": "a" * 64, "media_type": "text/plain", "byte_length": 4, "extra": 1},
+             {"raw_artifact_ref"}),
+            ({"media_type": "text/plain", "byte_length": 4}, {
+                "raw_artifact_ref", "raw_artifact_ref.digest",
+            }),
+            ({"digest": "a" * 64}, {
+                "raw_artifact_ref", "raw_artifact_ref.media_type", "raw_artifact_ref.byte_length",
+            }),
+        )
+        for index, (artifact_ref, expected_fields) in enumerate(artifact_cases):
+            with self.subTest(artifact_ref=artifact_ref):
+                record = CanonicalRecord(f"SRC-EXACT-ARTIFACT-{index}", 1, "source", 1, {
+                    **base_source, "raw_artifact_ref": artifact_ref,
+                })
+                result = validate_graph_bundle((record,), (), mode="canonical").content_completeness
+                actual = {
+                    item.field for item in result.findings if item.record_id == record.id
+                }
+                self.assertEqual(expected_fields, actual)
+
+        decision = CanonicalRecord("DECISION-EXACT-SHAPES", 1, "decision", 1, {
+            "chosen_behavior": "keep the selected behavior",
+            "rationale": "The evidence supports this choice.",
+            "alternatives": [], "status": "accepted", "source_refs": [],
+            "lifecycle": "paused", "validity": "maybe", "obligation": "recommended",
+        })
+        decision_result = validate_graph_bundle((decision,), (), mode="canonical").content_completeness
+        actual = {
+            item.field for item in decision_result.findings if item.record_id == decision.id
+        }
+        self.assertEqual({"source_refs", "lifecycle", "validity", "obligation"}, actual)
 
     def test_public_bundle_validation_rejects_each_invalid_control_field(self):
         from ub_execute.context_bundle.contracts import validate_bundle
@@ -10740,6 +10982,14 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
             RecordContentSchema("example", (), (("field", "text"),))
         with self.assertRaisesRegex(ValidationError, "alternatives must list multiple"):
             RecordContentSchema("example", ("field",), (("field", "text"),), (("field",),))
+
+    def test_unregistered_object_shape_helper_has_bounded_unit_contract(self):
+        """Unit-only: no closed V1 schema currently selects the object shape."""
+        from ub_execute.context_bundle.contracts import _content_shape_object
+
+        self.assertTrue(_content_shape_object({"key": "value"}))
+        self.assertFalse(_content_shape_object({}))
+        self.assertFalse(_content_shape_object([]))
 
     def test_applicability_result_and_manifest_constructor_bindings(self):
         from dataclasses import replace
