@@ -2323,7 +2323,7 @@ def _grant_from_row(row):
 def _capture_lease_resource(lease_id):
     try:
         label, device, inode = lease_id.rsplit(":", 2)
-        if not label or not device or not inode:
+        if not all((label, device, inode)):
             raise ValueError
         return int(device), int(inode)
     except (AttributeError, ValueError) as exc:

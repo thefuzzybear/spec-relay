@@ -4121,14 +4121,108 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
             "request_digest": "d" * 64,
         }
 
-    def _begin_capture(self, key="capture-selected"):
+    def _begin_capture(self, key="capture-selected", lease_id="lease-selected"):
         before = self.store.put_artifact(b"before")
         packet = self.store.put_artifact({"packet_id": "selected"}, "application/json")
         self.store.begin_capture(
-            key, {"key": key}, before, packet, None, "lease-selected",
+            key, {"key": key}, before, packet, None, lease_id,
             {"principal_id": "host:selected-test", "issuer": "test-host"},
         )
         return before, packet
+
+    @staticmethod
+    def _execute_sql(database, statement):
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute(statement)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_recovery_history_rejects_an_after_digest_that_disagrees_with_its_observation(self):
+        key = "recovery-history-after-digest-mismatch"
+        before, _packet = self._begin_capture(key)
+        self.store.set_capture_state(key, "callback_running", None, {})
+        self.store.observe_capture(
+            key, expected_state="callback_running", next_state="incomplete",
+            after_sha=before, category="callback_error", patch_unavailable=True,
+        )
+        journal_before = self.store.capture_operation(key)
+        observations_before = self.store.capture_observations(key)
+        alternate_sha = self.store.put_artifact(b"different observed state")
+        self._execute_sql(
+            self.store.path,
+            "UPDATE bundle_capture_operations SET after_artifact_sha256='" + alternate_sha
+            + "' WHERE idempotency_key='" + key + "'",
+        )
+        corrupt_journal = self.store.capture_operation(key)
+        self.assertEqual(alternate_sha, corrupt_journal.after_artifact_sha256)
+
+        with self.assertRaises(DigestMismatchError):
+            self.store.recover_capture(
+                key, expected_state="incomplete", old_lease_id="lease-selected",
+                recovery_lease_id="recovery:1:2", after_sha=alternate_sha,
+                patch_unavailable=True,
+            )
+
+        self.assertEqual(corrupt_journal, self.store.capture_operation(key))
+        self.assertEqual(observations_before, self.store.capture_observations(key))
+        self.assertEqual([], self.store.events("workspace"))
+        self.assertIsNone(self.store.read_head("workspace"))
+
+    def test_legacy_ticket_guard_rejects_each_invalid_fence_field(self):
+        from ub_execute.context_bundle.storage import _validate_legacy_recovery_ticket
+
+        original = "original:1:2"
+        ticket = "recovery:1:2"
+        valid_lease = ("release_pending", ticket)
+        valid_operation = ("cleanup_pending", None, None, None, original)
+        cases = (
+            (None, valid_operation, "The legacy recovery fence is not a completed publication."),
+            (("active", ticket), valid_operation, "The legacy recovery fence is not a completed publication."),
+            (("release_pending", ""), valid_operation, "The legacy recovery fence is not a completed publication."),
+            (valid_lease, None, "The legacy recovery fence is not a completed publication."),
+            (valid_lease, ("callback_running", None, None, None, original),
+             "The legacy recovery fence is not a completed publication."),
+        )
+        for lease, operation, error in cases:
+            with self.subTest(lease=lease, operation=operation), self.assertRaisesRegex(
+                ConcurrentWriteError, error.replace(".", r"\.")
+            ):
+                _validate_legacy_recovery_ticket(lease, operation)
+        self.assertEqual(ticket, _validate_legacy_recovery_ticket(valid_lease, valid_operation))
+
+    def test_recovery_journal_pointer_contract_rejects_missing_or_behind_operation(self):
+        from ub_execute.context_bundle.storage import _validate_recovery_journal_observation_pointer
+
+        cases = ((None, 1), (("incomplete", 4, 0), 1))
+        for operation, sequence in cases:
+            with self.subTest(operation=operation, sequence=sequence), self.assertRaisesRegex(
+                DigestMismatchError, "observation is not present in the capture journal"
+            ):
+                _validate_recovery_journal_observation_pointer(operation, sequence)
+
+    def test_same_attempt_contract_rejects_missing_row_or_expected_mapping(self):
+        from ub_execute.context_bundle.storage import _require_same_capture_attempt
+
+        valid_row = ("capture", 1, "ticket:1:2", "a" * 64, "b" * 64, 1, 1, "nonce",
+                     "reserved", 0, None, None, 1.0)
+        cases = ((None, {}), (valid_row, None))
+        for row, expected in cases:
+            with self.subTest(row=row is None, expected=expected), self.assertRaisesRegex(
+                ConcurrentWriteError, "exact capture recovery generation is unavailable"
+            ):
+                _require_same_capture_attempt(row, expected)
+
+    def test_capture_lease_resource_rejects_each_empty_component(self):
+        from ub_execute.context_bundle.storage import _capture_lease_resource
+
+        for lease_id in (":1:2", "capture::2", "capture:1:"):
+            with self.subTest(lease_id=lease_id), self.assertRaisesRegex(
+                ConcurrentWriteError, "no exact lock resource identity"
+            ):
+                _capture_lease_resource(lease_id)
+        self.assertEqual((1, 2), _capture_lease_resource("capture:1:2"))
 
     def _observe_capture(self, key="capture-selected"):
         self._begin_capture(key)
@@ -7923,6 +8017,29 @@ class RecoveryLeaseAdapterContractTests(unittest.TestCase):
             root, ("lease-probe.txt",), lambda: {"principal_id": "operator", "issuer": "local"},
         )
 
+    def _reserved_interrupted_capture(self, directory, key, *, before=b"before", after=b"before"):
+        from ub_execute.context_bundle.capture import (
+            _capture_inventory_sha256, _capture_origin_sha256, _parse_snapshot,
+        )
+
+        root = Path(directory) / "repo"
+        root.mkdir()
+        self._git_root(root)
+        (root / "owned.txt").write_bytes(before)
+        database = root / "context.sqlite3"
+        marker = Path(directory) / "callback-count.txt"
+        self._leave_interrupted_git_capture(root, database, key, marker, after)
+        store = BundleStore(database)
+        journal = store.capture_operation(key)
+        snapshot = _parse_snapshot(store.read_artifact(journal.before_artifact_sha256), None)
+        inventory = tuple(snapshot["selected_paths"])
+        inventory_sha = _capture_inventory_sha256(key, inventory)
+        origin_sha = _capture_origin_sha256(journal, inventory_sha)
+        attempt = store.reserve_capture_recovery_attempt(
+            key, origin_sha256=origin_sha, inventory_sha256=inventory_sha,
+        )
+        return root, database, marker, store, journal, attempt, origin_sha, inventory_sha
+
     def test_recovery_ticket_and_owner_inputs_fail_before_lock_open(self):
         import uuid
         from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
@@ -8616,6 +8733,50 @@ class RecoveryLeaseAdapterContractTests(unittest.TestCase):
                 self.assertEqual(0, adapter.snapshots)
                 self.assertEqual([journal.idempotency_key], store.finished)
 
+    def test_saved_patch_uses_the_latest_durable_observation(self):
+        from ub_execute.context_bundle.capture import CaptureJournal, CaptureState, reconcile_capture
+
+        actor = {"principal_id": "legacy-operator", "issuer": "local"}
+        after_sha = "a" * 64
+        observations = (
+            {"patch_artifact_sha256": "b" * 64, "patch_unavailable": False},
+            {"patch_artifact_sha256": "c" * 64, "patch_unavailable": False},
+        )
+        journal = CaptureJournal(
+            "saved-latest-patch-observation", "c" * 64, CaptureState.CLEANUP_PENDING,
+            "d" * 64, "e" * 64, after_sha, None,
+            {"category": "completed", "workspace_artifact_sha256": after_sha,
+             "patch_artifact_sha256": "f" * 64},
+            actor, "original-resource:1:2", "f" * 64,
+        )
+
+        class LegacyStore:
+            def __init__(self): self.recovery = None
+            def capture_operation(self, requested_key): return journal
+            def capture_pending_recovery(self, requested_key): return None
+            def capture_observations(self, requested_key): return observations
+            def recover_capture(self, requested_key, **kwargs):
+                self.recovery = (requested_key, kwargs)
+                return "cleanup_pending"
+            def finish_capture_cleanup(self, requested_key): return None
+
+        class Adapter:
+            def __init__(self): self.snapshots = 0
+            def admitted_actor(self): return actor
+            def acquire_edit_lease(self, operation_id): return "recovery-resource:1:2"
+            def release_edit_lease(self, lease_id): return True
+            def lease_resource_matches(self, old, new): return old.rsplit(":", 2)[1:] == new.rsplit(":", 2)[1:]
+            def snapshot(self):
+                self.snapshots += 1
+                raise AssertionError("A saved after artifact must not trigger a new snapshot.")
+
+        store, adapter = LegacyStore(), Adapter()
+        result = reconcile_capture(store, adapter, idempotency_key=journal.idempotency_key)
+        self.assertEqual("committed", result.status)
+        self.assertEqual(observations[-1]["patch_artifact_sha256"], store.recovery[1]["patch_sha"])
+        self.assertFalse(store.recovery[1]["patch_unavailable"])
+        self.assertEqual(0, adapter.snapshots)
+
     def test_recovery_attempt_reread_rejects_each_changed_origin_reference(self):
         from ub_execute.context_bundle.capture import (
             CapturePolicyIdentity, GitWorkingTreeCaptureAdapter, reconcile_capture,
@@ -9175,3 +9336,377 @@ class RecoveryLeaseAdapterContractTests(unittest.TestCase):
             self.assertEqual(1, len(store.capture_observations(key)))
             self.assertEqual(1, len(store.events("workspace")))
             self.assertEqual("called\n", marker.read_text())
+
+    def test_saved_recovery_patch_uses_latest_observation_and_unavailable_marker(self):
+        from ub_execute.context_bundle.capture import CaptureJournal, CaptureState, reconcile_capture
+
+        actor = {"principal_id": "legacy-operator", "issuer": "local"}
+        after_sha = "a" * 64
+        cases = (
+            (
+                "latest-patch-wins",
+                (
+                    {"patch_artifact_sha256": "b" * 64, "patch_unavailable": False},
+                    {"patch_artifact_sha256": "c" * 64, "patch_unavailable": False},
+                ),
+                "c" * 64, False,
+            ),
+            (
+                "latest-unavailable-wins",
+                (
+                    {"patch_artifact_sha256": "b" * 64, "patch_unavailable": False},
+                    {"patch_artifact_sha256": None, "patch_unavailable": True},
+                ),
+                None, True,
+            ),
+        )
+        for key, observations, expected_patch, expected_unavailable in cases:
+            journal = CaptureJournal(
+                key, "c" * 64, CaptureState.CLEANUP_PENDING,
+                "d" * 64, "e" * 64, after_sha, None,
+                {"category": "completed", "workspace_artifact_sha256": after_sha,
+                 "patch_artifact_sha256": "d" * 64},
+                actor, "original-resource:1:2", "f" * 64,
+            )
+
+            class LegacyStore:
+                def __init__(self): self.recovery = None
+                def capture_operation(self, requested_key): return journal
+                def capture_pending_recovery(self, requested_key): return None
+                def capture_observations(self, requested_key): return observations
+                def recover_capture(self, requested_key, **kwargs):
+                    self.recovery = (requested_key, kwargs)
+                    return "cleanup_pending"
+                def finish_capture_cleanup(self, requested_key): return None
+
+            class Adapter:
+                def __init__(self): self.snapshots = 0; self.released = []
+                def admitted_actor(self): return actor
+                def acquire_edit_lease(self, operation_id): return "recovery-resource:1:2"
+                def release_edit_lease(self, lease_id): self.released.append(lease_id); return True
+                def lease_resource_matches(self, old, new): return old.rsplit(":", 2)[1:] == new.rsplit(":", 2)[1:]
+                def snapshot(self):
+                    self.snapshots += 1
+                    raise AssertionError("Saved recovery bytes must not trigger a new snapshot.")
+
+            store, adapter = LegacyStore(), Adapter()
+            result = reconcile_capture(store, adapter, idempotency_key=key)
+            self.assertEqual("committed", result.status)
+            self.assertEqual(expected_patch, store.recovery[1]["patch_sha"])
+            self.assertEqual(expected_unavailable, store.recovery[1]["patch_unavailable"])
+            self.assertEqual(0, adapter.snapshots)
+
+    def test_reserved_attempt_identity_mismatches_fail_before_adapter_acquisition(self):
+        from ub_execute.context_bundle.errors import DigestMismatchError
+
+        for field in ("origin_sha256", "inventory_sha256"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                _root, _database, _marker, store, _journal, attempt, _origin, _inventory = (
+                    self._reserved_interrupted_capture(directory, f"identity-mismatch-{field}")
+                )
+                original = attempt[field]
+                replacement = "e" * 64 if original != "e" * 64 else "f" * 64
+                self._execute_sql(
+                    store.path,
+                    f"UPDATE bundle_capture_recovery_attempt SET {field}='{replacement}' "
+                    f"WHERE operation_key='{attempt['operation_key']}' AND generation={attempt['generation']}",
+                )
+                corrupted = store.capture_recovery_attempts(attempt["operation_key"])[0]
+
+                class NoAcquisition:
+                    calls = 0
+                    def acquire_recovery_lease(self, *args): self.calls += 1
+
+                adapter = NoAcquisition()
+                with self.assertRaises(DigestMismatchError):
+                    store.acquire_capture_recovery_attempt(attempt["operation_key"], corrupted, adapter)
+                self.assertEqual(0, adapter.calls)
+                self.assertEqual(corrupted, store.capture_recovery_attempts(attempt["operation_key"])[0])
+
+    def test_reservation_rejects_each_wrong_origin_input_without_inserting_attempt(self):
+        from ub_execute.context_bundle.capture import CapturePolicyIdentity
+        from ub_execute.context_bundle.capture import _capture_inventory_sha256, _capture_origin_sha256, _parse_snapshot
+
+        for field in ("origin_sha256", "inventory_sha256"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "repo"
+                root.mkdir()
+                self._git_root(root)
+                (root / "owned.txt").write_bytes(b"before")
+                database = root / "context.sqlite3"
+                marker = Path(directory) / "callback-count.txt"
+                key = f"reservation-wrong-{field}"
+                self._leave_interrupted_git_capture(root, database, key, marker, b"before")
+                store = BundleStore(database)
+                journal = store.capture_operation(key)
+                snapshot = _parse_snapshot(store.read_artifact(journal.before_artifact_sha256), None)
+                inventory = tuple(snapshot["selected_paths"])
+                inventory_sha = _capture_inventory_sha256(key, inventory)
+                origin_sha = _capture_origin_sha256(journal, inventory_sha)
+                wrong = "e" * 64 if (origin_sha if field == "origin_sha256" else inventory_sha) != "e" * 64 else "f" * 64
+                supplied_origin = wrong if field == "origin_sha256" else origin_sha
+                supplied_inventory = wrong if field == "inventory_sha256" else inventory_sha
+                with self.assertRaises(ConcurrentWriteError):
+                    store.reserve_capture_recovery_attempt(
+                        key, origin_sha256=supplied_origin, inventory_sha256=supplied_inventory,
+                    )
+                self.assertEqual((), store.capture_recovery_attempts(key))
+                self.assertEqual(journal, store.capture_operation(key))
+
+    def test_acquisition_interrupt_after_commit_keeps_the_new_owner(self):
+        import inspect
+        import sys
+        from ub_execute.context_bundle.storage import BundleStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            _root, _database, _marker, store, _journal, attempt, _origin, _inventory = (
+                self._reserved_interrupted_capture(directory, "acquire-committed-return-interrupt")
+            )
+            root = Path(directory) / "repo"
+            adapter = self._adapter(root)
+            before = store.capture_recovery_attempts(attempt["operation_key"])[0]
+            trace_state = {"raised": False}
+            source, first_line = inspect.getsourcelines(BundleStore.acquire_capture_recovery_attempt)
+            return_lines = [
+                first_line + index for index, line in enumerate(source)
+                if line.strip() == "return result"
+            ]
+            self.assertEqual(1, len(return_lines))
+            return_line = return_lines[0]
+            previous_trace = sys.gettrace()
+            previous_local_traces = {}
+
+            def interrupt_before_return(frame, event, argument):
+                if event == "call":
+                    previous_local = previous_trace(frame, event, argument) if previous_trace else None
+                else:
+                    previous_local = previous_local_traces.get(frame)
+                    if previous_local is not None:
+                        previous_local = previous_local(frame, event, argument)
+                if previous_local is None:
+                    previous_local_traces.pop(frame, None)
+                else:
+                    previous_local_traces[frame] = previous_local
+                if (not trace_state["raised"] and event == "line"
+                        and frame.f_code.co_name == "acquire_capture_recovery_attempt"
+                        and frame.f_lineno == return_line):
+                    trace_state["raised"] = True
+                    raise KeyboardInterrupt("injected after acquisition commit")
+                return interrupt_before_return
+
+            sys.settrace(interrupt_before_return)
+            try:
+                with self.assertRaisesRegex(KeyboardInterrupt, "after acquisition commit"):
+                    store.acquire_capture_recovery_attempt(attempt["operation_key"], before, adapter)
+            finally:
+                sys.settrace(previous_trace)
+
+            self.assertTrue(trace_state["raised"])
+            acquired = store.capture_recovery_attempts(attempt["operation_key"])[0]
+            self.assertEqual("acquired", acquired["phase"])
+            self.assertEqual(before["attempt_row_version"] + 1, acquired["attempt_row_version"])
+            self.assertNotEqual(before["owner_nonce"], acquired["owner_nonce"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+            self.assertTrue(adapter.release_recovery_lease(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+
+    def test_public_recovery_rejects_wrong_publication_ticket_without_partial_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _root, _database, _marker, store, journal, attempt, _origin, _inventory = (
+                self._reserved_interrupted_capture(directory, "wrong-publication-ticket")
+            )
+            adapter = self._adapter(Path(directory) / "repo")
+            acquired = store.acquire_capture_recovery_attempt(attempt["operation_key"], attempt, adapter)
+            wrong_ticket = acquired["ticket_id"] + "-wrong"
+            operation_before = store.capture_operation(acquired["operation_key"])
+            observations_before = store.capture_observations(acquired["operation_key"])
+            attempts_before = store.capture_recovery_attempts(acquired["operation_key"])
+
+            with self.assertRaisesRegex(ConcurrentWriteError, "not the acquired ticket for publication"):
+                store.recover_capture(
+                    acquired["operation_key"], expected_state=journal.state.value,
+                    old_lease_id=journal.host_lease_id, recovery_lease_id=wrong_ticket,
+                    after_sha=journal.before_artifact_sha256, patch_unavailable=True,
+                    recovery_attempt=acquired,
+                )
+
+            self.assertEqual(operation_before, store.capture_operation(acquired["operation_key"]))
+            self.assertEqual(observations_before, store.capture_observations(acquired["operation_key"]))
+            self.assertEqual(attempts_before, store.capture_recovery_attempts(acquired["operation_key"]))
+            self.assertTrue(adapter.recovery_lease_valid(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+            adapter.release_recovery_lease(acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"])
+
+    def test_publication_requires_matching_ticket_phase_and_empty_pointer_before_sql_update(self):
+        import sqlite3 as sqlite_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            _root, _database, _marker, store, journal, attempt, _origin, _inventory = (
+                self._reserved_interrupted_capture(directory, "publication-phase-before-update")
+            )
+            requested_updates = []
+            real_connect = sqlite_module.connect
+
+            def authorizer(action, table, column, database_name, trigger_name):
+                if action == sqlite_module.SQLITE_UPDATE and table == "bundle_capture_recovery_attempt":
+                    requested_updates.append((table, column))
+                return sqlite_module.SQLITE_OK
+
+            def connect_with_public_authorizer(*args, **kwargs):
+                connection = real_connect(*args, **kwargs)
+                connection.set_authorizer(authorizer)
+                return connection
+
+            with patch(
+                "ub_execute.context_bundle.storage.sqlite3.connect",
+                side_effect=connect_with_public_authorizer,
+            ), self.assertRaisesRegex(
+                ConcurrentWriteError, "not the acquired ticket for publication"
+            ):
+                store.recover_capture(
+                    attempt["operation_key"], expected_state=journal.state.value,
+                    old_lease_id=journal.host_lease_id, recovery_lease_id=attempt["ticket_id"],
+                    after_sha=journal.before_artifact_sha256, patch_unavailable=True,
+                    recovery_attempt=attempt,
+                )
+
+            self.assertEqual([], requested_updates)
+            self.assertEqual("callback_running", store.capture_operation(attempt["operation_key"]).state.value)
+            self.assertEqual((), store.capture_observations(attempt["operation_key"]))
+            self.assertEqual("reserved", store.capture_recovery_attempts(attempt["operation_key"])[0]["phase"])
+
+    def test_changed_after_trigger_rejects_missing_event_and_invalid_no_event_observation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git_root(root)
+            (root / "owned.txt").write_bytes(b"before")
+            database = root / "context.sqlite3"
+            marker = Path(directory) / "callback-count.txt"
+            key = "gap-no-event-trigger-changed-after"
+            self._leave_interrupted_git_capture(root, database, key, marker, b"before")
+            store = BundleStore(database)
+            journal = store.capture_operation(key)
+            before_sha = journal.before_artifact_sha256
+            store.observe_capture(
+                key, expected_state="callback_running", next_state="incomplete",
+                after_sha=before_sha, category="callback_error", patch_unavailable=True,
+            )
+            journal = store.capture_operation(key)
+            from ub_execute.context_bundle.capture import (
+                _capture_inventory_sha256, _capture_origin_sha256, _parse_snapshot,
+            )
+            manifest = _parse_snapshot(store.read_artifact(before_sha), None)
+            inventory = tuple(manifest["selected_paths"])
+            inventory_sha = _capture_inventory_sha256(key, inventory)
+            origin_sha = _capture_origin_sha256(journal, inventory_sha)
+            reserved = store.reserve_capture_recovery_attempt(
+                key, origin_sha256=origin_sha, inventory_sha256=inventory_sha,
+            )
+            adapter = self._adapter(root)
+            acquired = store.acquire_capture_recovery_attempt(key, reserved, adapter)
+            altered_after_sha = store.put_artifact(b"triggered changed after bytes")
+            self._execute_sql(
+                database,
+                "CREATE TRIGGER alter_after_on_recovery_state AFTER UPDATE OF state "
+                "ON bundle_capture_operations WHEN NEW.idempotency_key='" + key + "' BEGIN "
+                "UPDATE bundle_capture_operations SET after_artifact_sha256='" + altered_after_sha
+                + "' WHERE idempotency_key='" + key + "'; END",
+            )
+            operation_before = store.capture_operation(key)
+            observations_before = store.capture_observations(key)
+            attempts_before = store.capture_recovery_attempts(key)
+
+            with self.assertRaises(DigestMismatchError):
+                store.recover_capture(
+                    key, expected_state="incomplete", old_lease_id=journal.host_lease_id,
+                    recovery_lease_id=acquired["ticket_id"], after_sha=before_sha,
+                    patch_unavailable=True, recovery_attempt=acquired,
+                )
+
+            self.assertEqual(operation_before, store.capture_operation(key))
+            self.assertEqual(observations_before, store.capture_observations(key))
+            self.assertEqual(attempts_before, store.capture_recovery_attempts(key))
+            self.assertEqual([], store.events("workspace"))
+            self.assertIsNone(store.read_head("workspace"))
+            self.assertTrue(adapter.recovery_lease_valid(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+            self.assertTrue(adapter.release_recovery_lease(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+
+    def test_release_rejects_a_journal_version_advanced_after_release_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _root, database, _marker, store, _journal, reserved, _origin, _inventory = (
+                self._reserved_interrupted_capture(directory, "release-stale-journal-version")
+            )
+            adapter = self._adapter(Path(directory) / "repo")
+            acquired = store.acquire_capture_recovery_attempt(reserved["operation_key"], reserved, adapter)
+            self.assertTrue(adapter.mark_recovery_cleanup_ready(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+            pending = store.mark_capture_recovery_release_pending(
+                acquired["operation_key"], acquired, adapter,
+            )
+            self._execute_sql(
+                database,
+                "UPDATE bundle_capture_operations SET journal_version=journal_version+1 "
+                "WHERE idempotency_key='" + acquired["operation_key"] + "'",
+            )
+            operation_before = store.capture_operation(acquired["operation_key"])
+            attempt_before = store.capture_recovery_attempts(acquired["operation_key"])[0]
+
+            with self.assertRaisesRegex(ConcurrentWriteError, "journal version changed before cleanup"):
+                store.release_capture_recovery_attempt(
+                    acquired["operation_key"], pending, adapter, published=False,
+                )
+
+            self.assertEqual(operation_before, store.capture_operation(acquired["operation_key"]))
+            self.assertEqual(attempt_before, store.capture_recovery_attempts(acquired["operation_key"])[0])
+            self.assertEqual("release_pending", attempt_before["phase"])
+            self.assertTrue(adapter.recovery_lease_valid(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+            self.assertTrue(adapter.release_recovery_lease(
+                acquired["ticket_id"], acquired["generation"], acquired["owner_nonce"],
+            ))
+
+    def test_publication_pointer_rejects_malformed_event_identity_before_digest_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _root, database, _marker, store, journal, reserved, _origin, _inventory = (
+                self._reserved_interrupted_capture(directory, "malformed-published-pointer")
+            )
+            adapter = self._adapter(Path(directory) / "repo")
+            acquired = store.acquire_capture_recovery_attempt(reserved["operation_key"], reserved, adapter)
+            store.recover_capture(
+                reserved["operation_key"], expected_state=journal.state.value,
+                old_lease_id=journal.host_lease_id, recovery_lease_id=acquired["ticket_id"],
+                after_sha=journal.before_artifact_sha256, patch_unavailable=True,
+                recovery_attempt=acquired,
+            )
+            published = store.capture_recovery_attempts(reserved["operation_key"])[0]
+            self.assertEqual("release_pending", published["phase"])
+            self._execute_sql(
+                database,
+                "UPDATE bundle_capture_recovery_attempt SET published_event_sha256='malformed' "
+                "WHERE operation_key='" + reserved["operation_key"] + "' AND generation="
+                + str(published["generation"]),
+            )
+            corrupted = store.capture_recovery_attempts(reserved["operation_key"])[0]
+
+            with self.assertRaisesRegex(ConcurrentWriteError, "no published evidence"):
+                store.verify_capture_recovery_publication(reserved["operation_key"], corrupted)
+
+            self.assertEqual(corrupted, store.capture_recovery_attempts(reserved["operation_key"])[0])
+            self.assertEqual(1, len(store.events("workspace")))
+            self.assertTrue(adapter.recovery_lease_valid(
+                published["ticket_id"], published["generation"], published["owner_nonce"],
+            ))
+            self.assertTrue(adapter.release_recovery_lease(
+                published["ticket_id"], published["generation"], published["owner_nonce"],
+            ))
