@@ -7218,7 +7218,9 @@ class RecoveryLeaseAdapterContractTests(unittest.TestCase):
     def _adapter(self, root):
         from ub_execute.context_bundle.capture import GitWorkingTreeCaptureAdapter
 
-        return GitWorkingTreeCaptureAdapter(root, (), lambda: {"principal_id": "operator", "issuer": "local"})
+        return GitWorkingTreeCaptureAdapter(
+            root, ("lease-probe.txt",), lambda: {"principal_id": "operator", "issuer": "local"},
+        )
 
     def test_recovery_lease_reuse_rejects_absent_and_stale_local_handle(self):
         from ub_execute.context_bundle.errors import ConcurrentWriteError
