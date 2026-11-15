@@ -11782,6 +11782,18 @@ class ContractSurvivorBoundaryMatrixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "findings must be unique and canonically ordered"):
             replace(targets.strict_links, findings=(finding_b, finding_a))
 
+        target_finding_b = ProfileLinkFindingV1(
+            "wrong_endpoint_kind", "spec-relay-link.implements.v1", "TASK-SAME", "REQ-B",
+        )
+        target_finding_a = ProfileLinkFindingV1(
+            "wrong_endpoint_kind", "spec-relay-link.implements.v1", "TASK-SAME", "REQ-A",
+        )
+        with self.assertRaisesRegex(ValidationError, "findings must be unique and canonically ordered"):
+            replace(
+                targets.strict_links,
+                findings=(target_finding_b, target_finding_a),
+            )
+
     def test_body_link_duplicates_with_same_properties_have_duplicate_finding(self):
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
         from ub_execute.context_bundle.identity import CanonicalRecord
