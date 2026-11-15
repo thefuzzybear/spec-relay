@@ -1817,6 +1817,9 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
             ("wrong_value", DigestMismatchError),
             ("missing_intent", ConcurrentWriteError),
             ("corrupted_intent", DigestMismatchError),
+            ("successor_key", ConcurrentWriteError),
+            ("successor_receipt_id", ConcurrentWriteError),
+            ("successor_receipt_target", ConcurrentWriteError),
         )
         for case, expected_error in cases:
             with self.subTest(case=case):
@@ -1894,6 +1897,42 @@ class AtomicAuthorityTransitionTests(unittest.TestCase):
                         db.execute(
                             "UPDATE bundle_authority_transitions SET target_json=? WHERE idempotency_key=?",
                             (canonical_json(stored).decode("utf-8"), later_operation_id),
+                        )
+                    elif case == "successor_key":
+                        transition = next(
+                            item for item in self.store.authority_transitions()
+                            if item["idempotency_key"] == later_operation_id
+                        )
+                        alternate_key = later_operation_id + "-valid-grant"
+                        alternate_grant = self.store.resolve_authority_grant(
+                            alternate_key, transition["receipt"]["receipt_id"],
+                            fresh_admission=lambda _permission: {
+                                "principal_id": transition["principal_id"],
+                                "issuer": transition["issuer"],
+                                "request_digest": transition["request_digest"],
+                            },
+                        )
+                        self.assertEqual(transition["receipt"]["receipt_id"], alternate_grant["receipt_id"])
+                        cursor = db.execute(
+                            "UPDATE bundle_authority_transitions SET idempotency_key=? WHERE idempotency_key=?",
+                            (alternate_key, later_operation_id),
+                        )
+                        self.assertEqual(1, cursor.rowcount)
+                    elif case in {"successor_receipt_id", "successor_receipt_target"}:
+                        row = db.execute(
+                            "SELECT receipt_json FROM bundle_authority_transitions WHERE idempotency_key=?",
+                            (later_operation_id,),
+                        ).fetchone()
+                        stored_receipt = json.loads(row[0])
+                        if case == "successor_receipt_id":
+                            stored_receipt["receipt_id"] = "different-receipt-id"
+                        else:
+                            stored_receipt["target"] = {
+                                **stored_receipt["target"], "policy_sha256": "0" * 64,
+                            }
+                        db.execute(
+                            "UPDATE bundle_authority_transitions SET receipt_json=? WHERE idempotency_key=?",
+                            (canonical_json(stored_receipt).decode("utf-8"), later_operation_id),
                         )
                     db.commit()
                 finally:
@@ -5893,6 +5932,49 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValidationError):
                 replace(budget, **changes)
 
+    def test_profile_artifact_access_request_checks_scope_and_operation_id(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.storage import ProfileArtifactAccessRequestV1
+
+        request = ProfileArtifactAccessRequestV1(
+            "read", ArtifactReference("a" * 64, "application/octet-stream", 0),
+            "budget-request", "b" * 64, 0, "context_profile_v1", "profile_artifact", "read-1",
+        )
+        for changes in ({"scope": "other_scope"}, {"operation_id": " "}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(
+                ValidationError, "fixed scope and operation ID"
+            ):
+                replace(request, **changes)
+
+    def test_blank_operation_id_fails_before_provider_admission_or_storage(self):
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.identity import sha256_bytes
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+
+        class Provider:
+            calls = 0
+
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                self.calls += 1
+                yield object()
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "blank-operation.sqlite3")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            budget = ProfileArtifactBudgetV1("budget-blank-op", "c" * 64, 32, "context_profile_v1")
+            content = b"must not be stored"
+            with self.assertRaisesRegex(ValidationError, "fixed scope and operation ID"):
+                authority.write_profile_artifact(
+                    content, "application/octet-stream", budget, operation_id=" ",
+                )
+            self.assertEqual(0, provider.calls)
+            with self.assertRaisesRegex(DigestMismatchError, "unavailable"):
+                store.read_artifact(sha256_bytes(content))
+
     def test_bounded_write_and_read_require_matching_live_provider_lease(self):
         from contextlib import contextmanager
         from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
@@ -6041,6 +6123,39 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
                 )
             self.assertEqual(1, provider.calls)
 
+    def test_bounded_read_normalizes_same_length_text_storage_corruption(self):
+        import sqlite3
+        from contextlib import contextmanager
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            @contextmanager
+            def admit_profile_artifact_access(self, request):
+                yield ProfileArtifactAdmissionV1(
+                    request, "lease-text-corruption", time.time() + 60, "through_operation",
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "text-corruption.sqlite3")
+            original = b"same-length-bytes"
+            digest = store.put_artifact(original)
+            reference = store.artifact_reference(digest)
+            with sqlite3.connect(store.path) as db:
+                db.execute("DROP TRIGGER bundle_artifacts_no_update")
+                db.execute(
+                    "UPDATE bundle_artifacts SET content=? WHERE digest=?",
+                    ("x" * len(original), digest),
+                )
+            authority = self._authority(store, Provider())
+            budget = ProfileArtifactBudgetV1(
+                "budget-text-corruption", "d" * 64, len(original), "context_profile_v1",
+            )
+            with self.assertRaisesRegex(DigestMismatchError, "bounded profile read returned incomplete"):
+                authority.read_profile_artifact(
+                    reference, budget, operation_id="read-text-corruption",
+                )
+
     def test_storage_contract_rejects_overbudget_write_before_commit_guard(self):
         """The storage backstop remains effective if the public early guard is bypassed."""
         import hashlib
@@ -6112,6 +6227,42 @@ class ProfileArtifactBudgetTests(unittest.TestCase):
                 provider.mode = mode
                 with self.subTest(mode=mode), self.assertRaises(AuthorityError):
                     authority.read_profile_artifact(reference, budget, operation_id=f"op-{mode}")
+
+    def test_enter_only_lease_with_valid_admission_is_rejected_before_write(self):
+        from ub_execute.context_bundle.authority import AuthorityError
+        from ub_execute.context_bundle.errors import DigestMismatchError
+        from ub_execute.context_bundle.identity import sha256_bytes
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1, ProfileArtifactBudgetV1
+
+        class Provider:
+            def __init__(self):
+                self.enter_calls = 0
+
+            def admit_profile_artifact_access(self, request):
+                provider = self
+
+                class EnterOnly:
+                    def __enter__(self):
+                        provider.enter_calls += 1
+                        return ProfileArtifactAdmissionV1(
+                            request, "lease-enter-only", time.time() + 60, "through_operation",
+                        )
+
+                return EnterOnly()
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = BundleStore(Path(directory) / "enter-only-write.sqlite3")
+            provider = Provider()
+            authority = self._authority(store, provider)
+            budget = ProfileArtifactBudgetV1("budget-enter-only", "e" * 64, 32, "context_profile_v1")
+            content = b"no write without a held lease"
+            with self.assertRaisesRegex(AuthorityError, "did not hold an artifact lease"):
+                authority.write_profile_artifact(
+                    content, "application/octet-stream", budget, operation_id="enter-only-write",
+                )
+            self.assertEqual(0, provider.enter_calls)
+            with self.assertRaisesRegex(DigestMismatchError, "unavailable"):
+                store.read_artifact(sha256_bytes(content))
 
     def test_profile_artifact_admission_rejects_invalid_and_boundary_expiry(self):
         from contextlib import contextmanager

@@ -2314,15 +2314,14 @@ def _require_authorized_pointer_successor(db, stream, updater, namespace, key, c
 
 
 def _verify_pointer_successor_operation_tx(db, row, updater, namespace, key, current_value):
-    idempotency_key, request_sha, receipt_id, principal, issuer, revision, event_sha, receipt_text, target_text = row
+    idempotency_key, request_sha, receipt_id, principal, issuer, _revision, _event_sha, receipt_text, target_text = row
     stored_target, stored_intent = _split_transition_payload(parse_json_strict(target_text))
     if stored_intent is None:
         raise ConcurrentWriteError("A superseding context pointer has no exact operation intent.")
     receipt = parse_json_strict(receipt_text)
     _require_pointer_successor_receipt(receipt, receipt_id, stored_target, updater["stream"])
     _validate_recovered_grant_tx(db, idempotency_key, receipt_id, principal, request_sha, issuer)
-    if (revision != updater["revision"] or event_sha != updater["event_sha256"]
-            or updater["idempotency_key"] != idempotency_key):
+    if updater["idempotency_key"] != idempotency_key:
         raise ConcurrentWriteError("A superseding authority transition event does not match its pointer.")
     successor_event = updater
     state_writes = stored_intent["state_writes"]

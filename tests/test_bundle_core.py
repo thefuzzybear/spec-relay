@@ -5132,6 +5132,7 @@ class ContextBundleStorageMutationTests(unittest.TestCase):
         self.assertEqual([], self.store.events("workspace"))
         self.assertIsNone(self.store.read_head("workspace"))
 
+
     def test_legacy_ticket_guard_rejects_each_invalid_fence_field(self):
         from ub_execute.context_bundle.storage import _validate_legacy_recovery_ticket
 
@@ -11450,3 +11451,669 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
             nonempty.generic_validation.obligations.graph_binding_sha256,
             nonempty.legacy_graph_sha256,
         )
+
+
+class ContractSurvivorBoundaryMatrixTests(unittest.TestCase):
+    @staticmethod
+    def _concept(record_id, applicability=None):
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        body = {"meaning": "A defined term", "examples": ["one"], "distinctions": []}
+        if applicability is not None:
+            body["applicability"] = applicability
+        return CanonicalRecord(record_id, 1, "domain_concept", 1, body)
+
+    def test_content_schema_constructor_checks_each_text_and_shape_boundary(self):
+        from ub_execute.context_bundle.contracts import RecordContentSchema
+        from ub_execute.context_bundle.errors import ValidationError
+
+        with self.assertRaisesRegex(ValidationError, "kind and required content"):
+            RecordContentSchema(" ", ("field",), (("field", "text"),))
+        for shapes in (("field",), (("field",),), (("field", "text", "extra"),)):
+            with self.subTest(shapes=shapes), self.assertRaisesRegex(
+                ValidationError, "field shapes must use the declared shape names"
+            ):
+                RecordContentSchema("sample", ("field",), shapes)
+        for shape in (
+            ((" ", "text"),), (("field", "unknown-shape"),),
+            (("field", "text"), ("field", "sequence")),
+        ):
+            with self.subTest(shape=shape), self.assertRaises(ValidationError):
+                RecordContentSchema("sample", ("field",), shape)
+
+    def test_v1_applicability_result_checks_identity_digest_and_value_fields(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import validate_bundle
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        records = (CanonicalRecord("REQ-MATRIX", 1, "requirement", 1, {
+            "observable_outcome": "A defined outcome", "criterion_ids": [],
+            "applicability": {"equals": {"platform": "web"}},
+        }),)
+        result = validate_bundle(records, mode="canonical", target_inputs={"platform": "web"}, edges=())
+        item = result.direct_applicability.results["REQ-MATRIX"]
+        invalid = (
+            ({"record_id": " "}, "exact obligation record identity"),
+            ({"record_kind": "domain_concept"}, "exact obligation record identity"),
+            ({"record_revision": 0}, "positive or unknown"),
+            ({"record_revision": True}, "positive or unknown"),
+            ({"record_sha256": "short"}, "exact record and target digests"),
+            ({"target_snapshot_sha256": "short"}, "exact record and target digests"),
+            ({"value": 1}, "true, false, or unknown"),
+        )
+        for changes, message in invalid:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValidationError, message):
+                replace(item, **changes)
+
+    def test_v1_applicability_manifest_rejects_each_unbound_member(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import validate_bundle
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        records = (CanonicalRecord("REQ-MANIFEST-MATRIX", 1, "requirement", 1, {
+            "observable_outcome": "A defined outcome", "criterion_ids": [],
+        }),)
+        manifest = validate_bundle(records, mode="canonical", target_inputs={}, edges=()).direct_applicability
+        result = manifest.results["REQ-MANIFEST-MATRIX"]
+        invalid = (
+            ({"target_snapshot_sha256": "short"}, "full target and content digests"),
+            ({"digest": "short"}, "full target and content digests"),
+            ({"results": {"bad-key": result}}, "exact record and target"),
+            ({"results": {"REQ-MANIFEST-MATRIX": object()}}, "typed result contract"),
+            ({"required_record_ids": ("MISSING",)}, "Every required record"),
+            ({"blocking_record_ids": ("REQ-MANIFEST-MATRIX",)}, "projections do not match"),
+        )
+        for changes, message in invalid:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValidationError, message):
+                replace(manifest, **changes)
+
+    def test_profile_value_objects_reject_each_bad_identifier_field(self):
+        from ub_execute.context_bundle.contracts import (
+            ApplicabilitySourceProvenance, DirectApplicabilitySourceProvenanceV2,
+            ProfileFindingV1, ProfileLinkFindingV1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = CanonicalRecord("SRC-IDENTITY-MATRIX", 1, "source", 1, {}).reference()
+        component = CanonicalRecord("COMP-IDENTITY-MATRIX", 1, "component", 1, {}).reference()
+        invalid_provenance = (
+            ({"record_id": " "}, "stable record ID"),
+            ({"revision": 0}, "positive or unknown"),
+            ({"revision": True}, "positive or unknown"),
+            ({"kind": " "}, "non-empty text or unknown"),
+            ({"content_sha256": "short"}, "content digest"),
+        )
+        valid_provenance = ApplicabilitySourceProvenance("SRC-IDENTITY-MATRIX", 1, "source", "a" * 64)
+        for changes, message in invalid_provenance:
+            values = {
+                "record_id": valid_provenance.record_id, "revision": valid_provenance.revision,
+                "kind": valid_provenance.kind, "content_sha256": valid_provenance.content_sha256,
+            }
+            values.update(changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValidationError, message):
+                ApplicabilitySourceProvenance(**values)
+
+        for proof_ref, artifact, message in (
+            (component, None, "exact source record"),
+            (source, object(), "immutable artifact type"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValidationError, message):
+                DirectApplicabilitySourceProvenanceV2(proof_ref, artifact)
+
+        for values, message in (
+            ((" ", "valid", None), "stage and code"),
+            (("valid", " ", None), "stage and code"),
+            (("valid", "valid", " "), "record IDs must be non-empty or null"),
+        ):
+            with self.subTest(values=values), self.assertRaisesRegex(ValidationError, message):
+                ProfileFindingV1(*values)
+
+        for values, message in (
+            ((" ", "rel", None, None), "code and relation"),
+            (("code", " ", None, None), "code and relation"),
+            (("code", "rel", " ", None), "IDs must be non-empty or null"),
+            (("code", "rel", None, " "), "IDs must be non-empty or null"),
+        ):
+            with self.subTest(values=values), self.assertRaisesRegex(ValidationError, message):
+                ProfileLinkFindingV1(*values)
+
+    def test_content_completeness_checks_registry_record_and_finding_identities(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ContentSchemaFinding, validate_graph_bundle,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+
+        complete = validate_graph_bundle((self._concept("CONTENT-IDENTITY"),), (), mode="canonical")
+        result = complete.content_completeness
+        invalid = (
+            ({"registry_sha256": "short"}, "full registry and result digests"),
+            ({"digest": "short"}, "full registry and result digests"),
+            ({"record_digests": {" ": "a" * 64}}, "record identities need full digests"),
+            ({"record_digests": {"CONTENT-IDENTITY": "short"}}, "record identities need full digests"),
+            ({"checked_record_ids": (), "unspecified_record_ids": ()}, "record sets do not match"),
+            ({"findings": (ContentSchemaFinding("invalid_field", "UNKNOWN-CONTENT", "meaning"),)},
+             "refer to an identified record"),
+        )
+        for changes, message in invalid:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValidationError, message):
+                replace(result, **changes)
+
+    def test_profile_foundation_coverage_hash_ignores_nonsequence_claim_containers(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+
+        empty = validate_profile_foundation_v1((), (), mode="canonical", target_inputs={})
+        malformed = validate_profile_foundation_v1(
+            (), (), mode="canonical", target_inputs={},
+            planned_coverage="not-a-sequence", observed_evidence="not-a-sequence",
+        )
+        self.assertEqual(empty.coverage_inputs_sha256, malformed.coverage_inputs_sha256)
+
+    def test_draft_applicability_keeps_invalid_revisions_unknown_and_source_provenance_exact(self):
+        from ub_execute.context_bundle.contracts import validate_bundle
+
+        records = (
+            {"id": "SRC-DRAFT-REVISION", "kind": "source", "revision": 1},
+            {"id": "REQ-REVISION-ZERO", "kind": "requirement", "revision": 0,
+             "criterion_ids": [], "source_refs": ["SRC-DRAFT-REVISION", "SRC-MISSING-REVISION"]},
+            {"id": "REQ-REVISION-BOOL", "kind": "requirement", "revision": True,
+             "criterion_ids": [], "source_refs": ["SRC-DRAFT-REVISION"]},
+            {"id": "REQ-REVISION-ONE", "kind": "requirement", "revision": 1,
+             "criterion_ids": [], "source_refs": ["SRC-DRAFT-REVISION"]},
+        )
+        validation = validate_bundle(records, mode="draft", target_inputs={})
+        results = validation.direct_applicability.results
+        self.assertIsNone(results["REQ-REVISION-ZERO"].record_revision)
+        self.assertIsNone(results["REQ-REVISION-BOOL"].record_revision)
+        self.assertEqual(1, results["REQ-REVISION-ONE"].record_revision)
+        for record_id in ("REQ-REVISION-ZERO", "REQ-REVISION-BOOL", "REQ-REVISION-ONE"):
+            self.assertEqual(("SRC-DRAFT-REVISION",), tuple(
+                item.record_id for item in results[record_id].source_provenance
+            ))
+        self.assertEqual(1, results["REQ-REVISION-ONE"].source_provenance[0].revision)
+
+    def test_content_schema_accepts_zero_artifact_length_and_revision_one(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = CanonicalRecord("SRC-ZERO-BYTES", 1, "source", 1, {
+            "authority": {
+                "source_type": "approved_spec", "decision_status": "draft",
+                "approval_refs": [], "applicability": None,
+            },
+            "locator": "empty.txt", "inclusion_reason": "An empty source is permitted.",
+            "raw_artifact_ref": {
+                "digest": "a" * 64, "media_type": "text/plain", "byte_length": 0,
+            },
+        })
+        compact = CanonicalRecord("DOM-COMPACT-REVISION-ONE", 1, "domain_concept", 1, {
+            "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+            "source_refs": [{"id": "SRC-ONE", "revision": 1}],
+        })
+        result = validate_graph_bundle((source, compact), (), mode="canonical").content_completeness
+        self.assertNotIn((source.id, "raw_artifact_ref.byte_length"), {
+            (item.record_id, item.field) for item in result.findings
+        })
+        self.assertNotIn((compact.id, "source_refs"), {
+            (item.record_id, item.field) for item in result.findings
+        })
+
+    def test_public_content_shapes_reject_nontext_content_and_malformed_references(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        requirement = CanonicalRecord("REQ-NONCONTENT", 1, "requirement", 1, {
+            "observable_outcome": 42, "criterion_ids": ["AC-1"],
+        })
+        malformed_references = CanonicalRecord("DOM-BAD-REFERENCE-ITEM", 1, "domain_concept", 1, {
+            "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+            "source_refs": [42],
+        })
+        blank_reference = CanonicalRecord("DOM-BLANK-REFERENCE-ID", 1, "domain_concept", 1, {
+            "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+            "source_refs": [{"id": " "}],
+        })
+        result = validate_graph_bundle(
+            (requirement, malformed_references, blank_reference),
+            (), mode="canonical",
+        ).content_completeness
+        invalid = {(item.record_id, item.field) for item in result.findings if item.code == "invalid_field"}
+        self.assertTrue({
+            (requirement.id, "observable_outcome"),
+            (malformed_references.id, "source_refs"),
+            (blank_reference.id, "source_refs"),
+        } <= invalid)
+
+    def test_direct_applicability_v2_orders_keys_by_name_and_skips_non_source_refs(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        not_source = CanonicalRecord("DOM-NOT-SOURCE", 1, "domain_concept", 1, {
+            "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+        })
+        requirement = CanonicalRecord("REQ-NON-SOURCE-REF", 1, "requirement", 1, {
+            "observable_outcome": "A defined result", "criterion_ids": [],
+            "source_refs": [not_source.id],
+        })
+        predicate = CanonicalRecord("REQ-PREDICATE-ORDER", 1, "requirement", 1, {
+            "observable_outcome": "A defined result", "criterion_ids": [],
+            "applicability": {"equals": {"a": "z", "z": "a"}},
+        })
+        foundation = validate_profile_foundation_v1(
+            (not_source, requirement, predicate), (), mode="canonical", target_inputs={"a": []},
+        )
+        self.assertEqual((), foundation.direct_applicability_v2.results[
+            requirement.id
+        ].source_provenance)
+        self.assertEqual(
+            ("target_input_malformed",),
+            foundation.direct_applicability_v2.results[predicate.id].finding_codes,
+        )
+
+    def test_profile_findings_sort_by_record_and_link_endpoints(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        component_a = CanonicalRecord("COMP-A-SORT", 1, "component", 1, {
+            "responsibility": "A", "inputs": [], "outputs": [], "ownership": "team", "interfaces": [],
+        })
+        component_b = CanonicalRecord("COMP-B-SORT", 1, "component", 1, {
+            "responsibility": "B", "inputs": [], "outputs": [], "ownership": "team", "interfaces": [],
+        })
+        old = CanonicalRecord("COMP-OLD-SORT", 1, "component", 1, {
+            "responsibility": "old", "inputs": [], "outputs": [], "ownership": "team", "interfaces": [],
+            "lifecycle": "active",
+        })
+        reverse_edges = (
+            GraphEdge("spec-relay-link.supersedes.v1", component_b.reference(), old.reference(), {}),
+            GraphEdge("spec-relay-link.supersedes.v1", component_a.reference(), old.reference(), {}),
+        )
+        result = validate_profile_foundation_v1(
+            (component_b, old, component_a), (), semantic_edges=reverse_edges,
+            target_inputs={}, mode="canonical",
+        )
+        supersedes = tuple(
+            item.source_id for item in result.strict_links.findings
+            if item.code == "invalid_supersedes"
+        )
+        self.assertEqual((component_a.id, component_b.id), supersedes)
+
+        target_a = CanonicalRecord("REQ-A-TARGET-SORT", 1, "requirement", 1, {
+            "observable_outcome": "A", "criterion_ids": [],
+        })
+        target_b = CanonicalRecord("REQ-B-TARGET-SORT", 1, "requirement", 1, {
+            "observable_outcome": "B", "criterion_ids": [],
+        })
+        source = CanonicalRecord("TASK-LINK-SOURCE-SORT", 1, "task", 1, {
+            "accountable_owner": "team", "criterion_ids": ["REQ-A-TARGET-SORT"],
+            "context_refs": [], "scope": "scope", "depends_on": [], "checks": [], "tdd_contract": "tests",
+        })
+        source_edges = (
+            GraphEdge("spec-relay-link.uses_contract.v1", source.reference(), target_b.reference(), {}),
+            GraphEdge("spec-relay-link.uses_contract.v1", source.reference(), target_a.reference(), {}),
+        )
+        targets = validate_profile_foundation_v1(
+            (target_b, source, target_a), (), semantic_edges=source_edges,
+            target_inputs={}, mode="canonical",
+        )
+        ordered_targets = tuple(
+            item.target_id for item in targets.strict_links.findings
+            if item.code in {"wrong_endpoint_kind", "undeclared_field_link"}
+        )
+        self.assertEqual((target_a.id, target_b.id), ordered_targets)
+
+    def test_body_link_duplicates_with_same_properties_have_duplicate_finding(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        target = CanonicalRecord("CONTRACT-BODY-LINK", 1, "contract", 1, {
+            "input_shape": "input", "output_shape": "output", "invariants": [],
+            "errors": [], "limits": [], "compatibility_rules": [],
+        })
+        link = {
+            "relation_schema_id": "spec-relay-link.uses_contract.v1",
+            "target": target.reference().to_mapping(), "properties": {},
+        }
+        component = CanonicalRecord("COMP-BODY-LINK", 1, "component", 1, {
+            "responsibility": "work", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [], "links": [link, link],
+        })
+        result = validate_profile_foundation_v1(
+            (component, target), (), mode="canonical", target_inputs={},
+        )
+        self.assertIn("duplicate_within_form", {item.code for item in result.strict_links.findings})
+
+    def test_resolved_manifest_single_member_mismatches_keep_specific_errors(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        record = self._concept("RESOLVED-SURVIVOR")
+        foundation = validate_profile_foundation_v1((record,), (), target_inputs={}, mode="canonical")
+        rule = {
+            "rule_id": "survivor-parent-rule", "algorithm_version": "1",
+            "selected_behavior": "retain the direct value when no parent applies",
+            "unknown_policy": "block",
+        }
+        rule_sha = context_identity_sha256("parent_applicability_rule", rule)
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+            entries=(ParentApplicabilityEntryV1(None, record.reference(), True),), blockers=(),
+        )
+        manifest = resolve_obligation_manifest_v2(foundation, parent)
+
+        with self.assertRaisesRegex(ValidationError, "Resolved required IDs must be unique, ordered"):
+            replace(manifest, required_ids=("UNKNOWN",))
+        with self.assertRaisesRegex(ValidationError, "Resolved scenario IDs must be unique, ordered"):
+            replace(manifest, applicable_scenario_ids=(record.id,))
+        with self.assertRaisesRegex(ValidationError, "bind known records to non-empty text"):
+            replace(manifest, owners={record.id: " "})
+        with self.assertRaisesRegex(ValidationError, "typed check IDs"):
+            replace(manifest, evidence_mappings={record.id: (" ",)})
+
+    def test_parent_applicability_rejects_malformed_rule_and_independent_row_shapes(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import RecordRef, context_identity_sha256
+
+        records = (self._concept("PARENT-A"), self._concept("PARENT-B"))
+        foundation = validate_profile_foundation_v1(records, (), target_inputs={}, mode="canonical")
+        rule = {
+            "rule_id": "survivor-parent-rule", "algorithm_version": "1",
+            "selected_behavior": "retain the direct value when no parent applies",
+            "unknown_policy": "block",
+        }
+        rule_sha = context_identity_sha256("parent_applicability_rule", rule)
+        entries = tuple(ParentApplicabilityEntryV1(None, item.reference(), True) for item in records)
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+            entries=entries, blockers=(),
+        )
+        with self.assertRaisesRegex(ValidationError, "unsupported shape"):
+            replace(parent, rule_descriptor=list(rule))
+
+        blank_rule = {**rule, "rule_id": " "}
+        with self.assertRaisesRegex(ValidationError, "rule descriptor is not supported"):
+            ParentApplicabilityV1.create(
+                rule_descriptor=blank_rule,
+                rule_sha256=context_identity_sha256("parent_applicability_rule", blank_rule),
+                foundation=foundation, entries=entries, blockers=(),
+            )
+        unsupported_policy = {**rule, "unknown_policy": "allow"}
+        with self.assertRaisesRegex(ValidationError, "rule descriptor is not supported"):
+            ParentApplicabilityV1.create(
+                rule_descriptor=unsupported_policy,
+                rule_sha256=context_identity_sha256("parent_applicability_rule", unsupported_policy),
+                foundation=foundation, entries=entries, blockers=(),
+            )
+
+        duplicate_ref = records[0].reference()
+        duplicate_entries = (
+            ParentApplicabilityEntryV1(None, duplicate_ref, True),
+            ParentApplicabilityEntryV1(None, duplicate_ref, True),
+        )
+        with self.assertRaisesRegex(ValidationError, "cover exact foundation records"):
+            replace(parent, record_refs=(duplicate_ref, duplicate_ref), entries=duplicate_entries)
+        with self.assertRaisesRegex(ValidationError, "canonically ordered"):
+            replace(parent, entries=tuple(reversed(parent.entries)))
+
+    def test_parent_resolution_binds_each_foundation_identity_component(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        record = self._concept("PARENT-BINDING")
+        foundation = validate_profile_foundation_v1((record,), (), target_inputs={}, mode="canonical")
+        alternate_foundation = validate_profile_foundation_v1(
+            (record,), (), target_inputs={}, declared_coverage={"UNBOUND-CRITERION": []},
+        )
+        self.assertEqual(foundation.record_refs, alternate_foundation.record_refs)
+        self.assertEqual(foundation.target_snapshot_sha256, alternate_foundation.target_snapshot_sha256)
+        self.assertEqual(foundation.direct_applicability_v2.digest,
+                         alternate_foundation.direct_applicability_v2.digest)
+        rule = {
+            "rule_id": "parent-binding-rule", "algorithm_version": "1",
+            "selected_behavior": "retain direct values", "unknown_policy": "block",
+        }
+        rule_sha = context_identity_sha256("parent_applicability_rule", rule)
+        entry = ParentApplicabilityEntryV1(None, record.reference(), True)
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule, rule_sha256=rule_sha, foundation=foundation,
+            entries=(entry,), blockers=(),
+        )
+        with self.assertRaisesRegex(ValidationError, "exact foundation inputs"):
+            resolve_obligation_manifest_v2(alternate_foundation, parent)
+
+        def rebuild_parent(**changes):
+            values = {
+                "schema_version": parent.schema_version,
+                "rule_descriptor": parent.rule_descriptor,
+                "rule_sha256": parent.rule_sha256,
+                "foundation_sha256": parent.foundation_sha256,
+                "direct_applicability_sha256": parent.direct_applicability_sha256,
+                "record_refs": parent.record_refs,
+                "target_snapshot_sha256": parent.target_snapshot_sha256,
+                "entries": parent.entries,
+                "blockers": parent.blockers,
+            }
+            values.update(changes)
+            body = {
+                "schema_version": values["schema_version"],
+                "rule_descriptor": dict(values["rule_descriptor"]),
+                "rule_sha256": values["rule_sha256"],
+                "foundation_sha256": values["foundation_sha256"],
+                "direct_applicability_sha256": values["direct_applicability_sha256"],
+                "record_refs": [item.to_mapping() for item in values["record_refs"]],
+                "target_snapshot_sha256": values["target_snapshot_sha256"],
+                "entries": [item.to_mapping() for item in values["entries"]],
+                "blockers": tuple(sorted(set(values["blockers"]))),
+            }
+            values["digest"] = context_identity_sha256("parent_applicability", body)
+            return ParentApplicabilityV1(**values)
+
+        for field, value in (
+            ("direct_applicability_sha256", "a" * 64),
+            ("target_snapshot_sha256", "b" * 64),
+        ):
+            malformed = rebuild_parent(**{field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(
+                ValidationError, "exact foundation inputs"
+            ):
+                resolve_obligation_manifest_v2(foundation, malformed)
+
+        other_ref = replace(record.reference(), revision=2)
+        other_entry = ParentApplicabilityEntryV1(None, other_ref, True)
+        malformed_refs = rebuild_parent(record_refs=(other_ref,), entries=(other_entry,))
+        with self.assertRaisesRegex(ValidationError, "exact foundation inputs"):
+            resolve_obligation_manifest_v2(foundation, malformed_refs)
+
+    def test_sealed_foundation_rejects_a_tampered_noncanonical_generic_view(self):
+        from copy import copy
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+            validate_bundle,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        record = self._concept("SEALED-FOUNDATION-GENERIC-MODE")
+        foundation = validate_profile_foundation_v1((record,), (), target_inputs={}, mode="canonical")
+        rule = {
+            "rule_id": "sealed-foundation-mode-rule", "algorithm_version": "1",
+            "selected_behavior": "retain direct applicability", "unknown_policy": "block",
+        }
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule,
+            rule_sha256=context_identity_sha256("parent_applicability_rule", rule),
+            foundation=foundation,
+            entries=(ParentApplicabilityEntryV1(None, record.reference(), True),), blockers=(),
+        )
+        draft_mode = replace(foundation.generic_validation, mode="draft")
+        self.assertEqual(foundation.generic_validation.obligations, draft_mode.obligations)
+        self.assertEqual((), validate_bundle((), mode="draft").findings)
+        tampered = copy(foundation)
+        object.__setattr__(tampered, "generic_validation", draft_mode)
+        with self.assertRaisesRegex(ValidationError, "canonical generic validation"):
+            resolve_obligation_manifest_v2(tampered, parent)
+
+    def test_profile_schema_rejects_nonstring_kind_even_when_it_has_strip(self):
+        from ub_execute.context_bundle.contracts import RecordContentSchema
+        from ub_execute.context_bundle.errors import ValidationError
+
+        class StringLike:
+            def strip(self):
+                return "not a string"
+
+        with self.assertRaisesRegex(ValidationError, "kind and required content"):
+            RecordContentSchema(StringLike(), ("field",), (("field", "text"),))
+
+    def test_record_content_schema_separates_source_and_repository_anchor_fields(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        source = CanonicalRecord("SRC-BAD-LOCATOR", 1, "source", 1, {
+            "authority": {
+                "source_type": "approved_spec", "decision_status": "draft",
+                "approval_refs": [], "applicability": None,
+            },
+            "locator": 42,
+            "raw_artifact_ref": {"digest": "a" * 64, "media_type": "text/plain", "byte_length": 0},
+            "inclusion_reason": "A useful reason.",
+        })
+        anchor = CanonicalRecord("ANCHOR-INVALID-STATUS", 1, "repository_anchor", 1, {
+            "repository_revision": "b" * 40, "path": "src/example.py", "digest": "bad",
+            "status": "unknown",
+        })
+        result = validate_graph_bundle((source, anchor), (), mode="canonical").content_completeness
+        fields = {(item.record_id, item.field) for item in result.findings if item.code == "invalid_field"}
+        self.assertIn((source.id, "locator"), fields)
+        self.assertIn((anchor.id, "digest"), fields)
+        self.assertIn((anchor.id, "status"), fields)
+
+    def test_repository_anchor_shape_fields_keep_exact_valid_missing_and_invalid_findings(self):
+        from ub_execute.context_bundle.contracts import validate_graph_bundle
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        def result(record_id, content):
+            record = CanonicalRecord(record_id, 1, "repository_anchor", 1, content)
+            validation = validate_graph_bundle((record,), (), mode="canonical")
+            return validation.content_completeness
+
+        common = {
+            "repository_revision": "b" * 40, "path": "src/example.py", "symbol": "run",
+        }
+        valid = result("ANCHOR-SHAPE-VALID", {
+            **common, "digest": "c" * 64, "status": "planned",
+        })
+        self.assertEqual((), valid.findings)
+
+        missing = result("ANCHOR-SHAPE-MISSING", common)
+        self.assertEqual(
+            (
+                ("missing_field", "digest"),
+                ("missing_field", "status"),
+            ),
+            tuple((item.code, item.field) for item in missing.findings),
+        )
+
+        invalid = result("ANCHOR-SHAPE-INVALID", {
+            **common, "digest": "bad", "status": "unknown",
+        })
+        self.assertEqual(
+            (
+                ("invalid_field", "digest"),
+                ("invalid_field", "status"),
+            ),
+            tuple((item.code, item.field) for item in invalid.findings),
+        )
+
+    def test_foundation_blockers_sort_same_code_by_record_id(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord
+
+        records = (
+            CanonicalRecord("UNSUPPORTED-B", 1, "unsupported-kind", 1, {}),
+            CanonicalRecord("UNSUPPORTED-A", 1, "unsupported-kind", 1, {}),
+        )
+        foundation = validate_profile_foundation_v1(records, (), target_inputs={}, mode="canonical")
+        record_kind_ids = tuple(
+            item.record_id for item in foundation.blockers
+            if item.stage == "generic" and item.code == "record_kind"
+        )
+        self.assertEqual(("UNSUPPORTED-A", "UNSUPPORTED-B"), record_kind_ids)
+
+    def test_supersedes_rejects_cross_kind_targets_even_when_target_is_superseded(self):
+        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
+
+        component = CanonicalRecord("COMP-CROSS-SUPERSEDES", 1, "component", 1, {
+            "responsibility": "new", "inputs": [], "outputs": [],
+            "ownership": "team", "interfaces": [],
+        })
+        contract = CanonicalRecord("CONTRACT-CROSS-SUPERSEDES", 1, "contract", 1, {
+            "input_shape": "input", "output_shape": "output", "invariants": [],
+            "errors": [], "limits": [], "compatibility_rules": [], "lifecycle": "superseded",
+        })
+        edge = GraphEdge("spec-relay-link.supersedes.v1", component.reference(), contract.reference(), {})
+        result = validate_profile_foundation_v1(
+            (component, contract), (), semantic_edges=(edge,), target_inputs={}, mode="canonical",
+        )
+        self.assertIn("invalid_supersedes", {item.code for item in result.strict_links.findings})
+
+    def test_resolved_manifest_record_references_are_typed_and_canonically_ordered(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.contracts import (
+            ParentApplicabilityEntryV1, ParentApplicabilityV1,
+            resolve_obligation_manifest_v2, validate_profile_foundation_v1,
+        )
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.context_bundle.identity import context_identity_sha256
+
+        records = (self._concept("RESOLVED-A"), self._concept("RESOLVED-B"))
+        foundation = validate_profile_foundation_v1(records, (), target_inputs={}, mode="canonical")
+        rule = {
+            "rule_id": "resolved-order-rule", "algorithm_version": "1",
+            "selected_behavior": "keep direct applicability", "unknown_policy": "block",
+        }
+        parent = ParentApplicabilityV1.create(
+            rule_descriptor=rule,
+            rule_sha256=context_identity_sha256("parent_applicability_rule", rule),
+            foundation=foundation,
+            entries=tuple(ParentApplicabilityEntryV1(None, item.reference(), True) for item in records),
+            blockers=(),
+        )
+        manifest = resolve_obligation_manifest_v2(foundation, parent)
+        with self.assertRaisesRegex(ValidationError, "exact references"):
+            replace(manifest, record_refs=(None,))
+        with self.assertRaisesRegex(ValidationError, "unique and canonically ordered"):
+            replace(manifest, record_refs=tuple(reversed(manifest.record_refs)))
+
+    def test_draft_revision_shape_keeps_positive_integer_boundary(self):
+        from ub_execute.context_bundle.contracts import validate_bundle
+
+        records = tuple({
+            "id": f"DOM-DRAFT-REV-{index}", "kind": "domain_concept", "revision": value,
+            "meaning": "A concept", "examples": ["sample"], "distinctions": [],
+        } for index, value in enumerate((1, 0, True)))
+        result = validate_bundle(records, mode="draft").content_completeness
+        invalid = {(item.record_id, item.field) for item in result.findings if item.code == "invalid_field"}
+        self.assertNotIn((records[0]["id"], "revision"), invalid)
+        self.assertIn((records[1]["id"], "revision"), invalid)
+        self.assertIn((records[2]["id"], "revision"), invalid)

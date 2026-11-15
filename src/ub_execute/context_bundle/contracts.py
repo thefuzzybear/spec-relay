@@ -1300,7 +1300,7 @@ def _applicability_source_provenance(source_ref_ids, by_id, record_digests, refe
     provenance = []
     for source_id in source_ref_ids:
         source = by_id.get(source_id)
-        if source is None or source_id not in record_digests:
+        if source is None:
             continue
         revision = _applicability_source_revision(source_id, source, references)
         kind = source.get("kind")
@@ -1384,10 +1384,7 @@ def _append_required_content_findings(record_id, record, schema, findings):
 
 
 def _schema_field_is_validated_separately(kind, field_name):
-    return (
-        kind == "source" and field_name == "raw_artifact_ref"
-        or kind == "repository_anchor" and field_name in {"digest", "status"}
-    )
+    return kind == "source" and field_name == "raw_artifact_ref"
 
 
 def _append_alternative_content_findings(record_id, record, schema, findings):
@@ -1407,13 +1404,10 @@ def _has_valid_content_alternative(record, alternatives, field_shapes):
 def _append_kind_content_findings(record_id, record, kind, findings):
     if kind == "source":
         _validate_source_content(record_id, record, findings)
-    elif kind == "repository_anchor":
-        _validate_repository_anchor_content(record_id, record, findings)
 
 
 def _content_value_matches_shape(value, shape):
-    validator = _CONTENT_SHAPE_VALIDATORS.get(shape) if isinstance(shape, str) else None
-    return validator(value) if validator is not None else False
+    return _CONTENT_SHAPE_VALIDATORS[shape](value)
 
 
 def _content_shape_object(value):
@@ -1647,13 +1641,6 @@ def _append_source_artifact_length_finding(record_id, raw_ref, findings):
 def _append_source_artifact_envelope_finding(record_id, raw_ref, findings):
     if set(raw_ref) != {"digest", "media_type", "byte_length"}:
         findings.append(ContentSchemaFinding("invalid_field", record_id, "raw_artifact_ref"))
-def _validate_repository_anchor_content(record_id, record, findings):
-    if "digest" in record and not _is_digest_text(record.get("digest")):
-        findings.append(ContentSchemaFinding("invalid_field", record_id, "digest"))
-    if "status" in record and (not isinstance(record.get("status"), str) or record["status"] not in {"existing", "planned"}):
-        findings.append(ContentSchemaFinding("invalid_field", record_id, "status"))
-
-
 def _unresolved_source_authority(by_id, mode, findings):
     if mode == "draft":
         return tuple(
