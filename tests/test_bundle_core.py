@@ -11481,6 +11481,11 @@ class ContractSurvivorBoundaryMatrixTests(unittest.TestCase):
             with self.subTest(shape=shape), self.assertRaises(ValidationError):
                 RecordContentSchema("sample", ("field",), shape)
 
+        with self.assertRaisesRegex(
+            ValidationError, "Record content field shapes must use the declared shape names"
+        ):
+            RecordContentSchema("sample", ("field",), ((" ", "text"),))
+
     def test_v1_applicability_result_checks_identity_digest_and_value_fields(self):
         from dataclasses import replace
         from ub_execute.context_bundle.contracts import validate_bundle
@@ -11714,7 +11719,10 @@ class ContractSurvivorBoundaryMatrixTests(unittest.TestCase):
         )
 
     def test_profile_findings_sort_by_record_and_link_endpoints(self):
+        from dataclasses import replace
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.contracts import ProfileLinkFindingV1
+        from ub_execute.context_bundle.errors import ValidationError
         from ub_execute.context_bundle.identity import CanonicalRecord, GraphEdge
 
         component_a = CanonicalRecord("COMP-A-SORT", 1, "component", 1, {
@@ -11765,6 +11773,15 @@ class ContractSurvivorBoundaryMatrixTests(unittest.TestCase):
         )
         self.assertEqual((target_a.id, target_b.id), ordered_targets)
 
+        finding_b = ProfileLinkFindingV1(
+            "wrong_endpoint_kind", "spec-relay-link.implements.v1", "TASK-B", "REQ-TARGET",
+        )
+        finding_a = ProfileLinkFindingV1(
+            "wrong_endpoint_kind", "spec-relay-link.implements.v1", "TASK-A", "REQ-TARGET",
+        )
+        with self.assertRaisesRegex(ValidationError, "findings must be unique and canonically ordered"):
+            replace(targets.strict_links, findings=(finding_b, finding_a))
+
     def test_body_link_duplicates_with_same_properties_have_duplicate_finding(self):
         from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
         from ub_execute.context_bundle.identity import CanonicalRecord
@@ -11784,7 +11801,13 @@ class ContractSurvivorBoundaryMatrixTests(unittest.TestCase):
         result = validate_profile_foundation_v1(
             (component, target), (), mode="canonical", target_inputs={},
         )
-        self.assertIn("duplicate_within_form", {item.code for item in result.strict_links.findings})
+        body_link_findings = tuple(
+            item.code for item in result.strict_links.findings
+            if item.relation_schema_id == "spec-relay-link.uses_contract.v1"
+            and item.source_id == component.id and item.target_id == target.id
+        )
+        self.assertEqual(("duplicate_within_form",), body_link_findings)
+        self.assertNotIn("conflicting_within_form", body_link_findings)
 
     def test_resolved_manifest_single_member_mismatches_keep_specific_errors(self):
         from dataclasses import replace
