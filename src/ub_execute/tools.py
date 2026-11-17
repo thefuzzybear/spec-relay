@@ -59,10 +59,13 @@ DESCRIPTIONS = {
     "task_attempt_extend": "Add a bounded task retry allowance after an authorized failed-premise diagnosis. Preserve prior attempts and validation gates.",
     "task_qualification_configure": "Configure audited per-case qualification commands on unchanged source. Retain existing checks and require fresh evidence and independent review.",
     "task_dispatch_ready": "Read dispatch blockers, remaining attempts, dependencies, concurrency, and required model before native agent creation.",
+    "run_walkthrough_start": "Start a pinned app walkthrough for one required scenario.",
+    "run_walkthrough_record": "Record one actual step observation with its source, artifact, and served build IDs.",
+    "run_walkthrough_finish": "Finish a walkthrough and derive its criterion status from current observations.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
-OBJECT = {"bundle", "details", "config", "proposal", "service"}
+OBJECT = {"bundle", "details", "config", "proposal", "service", "observation"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
 
 

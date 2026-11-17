@@ -106,8 +106,16 @@ from .retrieval import (
     RetrievalGraphRelationV1, RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1, RetrievalRecordV1,
     RetrievalRequestV1, RetrievalResultV1, RetrievalSnapshotV1, build_index_generation,
 )
+from .acceptance import (
+    WalkthroughObservationV1, WalkthroughProfileV1, WalkthroughScenarioV1,
+    WalkthroughStepV1, app_completion_blockers, finish_walkthrough,
+    make_walkthrough_start, validate_observation,
+)
 
 __all__ = [
+    "WalkthroughObservationV1", "WalkthroughProfileV1", "WalkthroughScenarioV1",
+    "WalkthroughStepV1", "app_completion_blockers", "finish_walkthrough",
+    "make_walkthrough_start", "validate_observation",
     "HybridContextRetriever", "IndexGenerationWriter", "IndexInputAuthority", "IndexInputV1", "ProfileAdmission",
     "MlxAdapterStatusV1", "MlxEmbeddingAdapter", "RetrievalAuthorizer", "RetrievalHitV1", "RetrievalIndex",
     "RetrievalGraphRelationV1",

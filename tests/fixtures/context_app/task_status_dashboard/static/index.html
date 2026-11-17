@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task status dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Disposable acceptance fixture</p>
+      <h1>Task status dashboard</h1>
+      <p>Use the fixture role control to check read and write behavior.</p>
+    </header>
+    <section aria-labelledby="build-title">
+      <h2 id="build-title">Served build identities</h2>
+      <dl id="build-identities"><dt>Loading</dt><dd>Reading build information</dd></dl>
+    </section>
+    <section class="controls" aria-label="Task controls">
+      <label>Fixture role
+        <select id="role"><option value="viewer">Viewer</option><option value="editor">Editor</option></select>
+      </label>
+      <label>Status filter
+        <select id="status-filter">
+          <option value="">All statuses</option><option value="open">Open</option>
+          <option value="in_progress">In progress</option><option value="done">Done</option>
+        </select>
+      </label>
+      <label>Title contains
+        <input id="title-filter" type="text" autocomplete="off">
+      </label>
+      <button id="apply-filter" type="button">Apply filters</button>
+    </section>
+    <section aria-labelledby="create-title">
+      <h2 id="create-title">Create task</h2>
+      <form id="create-form">
+        <label for="draft">Task title</label>
+        <input id="draft" name="title" type="text" maxlength="512" autocomplete="off">
+        <button type="submit">Create</button>
+      </form>
+    </section>
+    <section aria-labelledby="tasks-title">
+      <div class="list-heading"><h2 id="tasks-title">Tasks</h2><button id="retry" type="button" hidden>Retry</button></div>
+      <p id="message" role="status" aria-live="polite">Loading tasks</p>
+      <p id="page-summary"></p>
+      <ol id="tasks"></ol>
+      <button id="next-page" type="button" hidden>Next page</button>
+    </section>
+  </main>
+</body>
+</html>

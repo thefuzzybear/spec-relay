@@ -10,8 +10,10 @@ import unittest
 from unittest.mock import patch
 
 import test_execution
+import test_bundle_core as _context_test_bootstrap  # noqa: F401
 from ub_execute.runtime import WorkflowError
 from ub_execute.tools import catalog, call
+from ub_execute.context_bundle.identity import canonical_json
 
 
 class LifecycleTest(unittest.TestCase):
@@ -57,6 +59,58 @@ class LifecycleTest(unittest.TestCase):
         self.fixture.register(run, 'independent-final', 'final_review', run['id'])
         self.runtime.run_review_record(run['id'], 'independent-final', ['REQ-1'], [], 'Verify the complete requirement.')
         return self.runtime.run_complete(run['id'], 'The reviewed specification is complete.')
+
+    def test_app_acceptance_profile_blocks_test_only_completion_until_walkthrough_passes(self):
+        def sha(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+
+        scenario = {
+            'scenario_id': 'SC-APP', 'criterion_ids': ['CRIT-APP'],
+            'fixture_id': 'local-copy-1', 'role': 'editor',
+            'frontend_build_id': sha('frontend'), 'backend_build_id': sha('backend'),
+            'fixture_build_id': sha('fixture'), 'environment_sha256': sha('environment'),
+            'starting_state_sha256': sha('starting state'),
+            'steps': [{'step_id': 'create', 'required_sources': ['browser', 'http', 'database'],
+                       'expected': {'status': 201, 'title': 'New task'}}],
+        }
+        profile_body = {
+            'profile_id': 'synthetic-app-acceptance-v1', 'criterion_ids': ['CRIT-APP'],
+            'scenarios': [scenario],
+        }
+        profile_body['profile_sha256'] = hashlib.sha256(canonical_json(profile_body)).hexdigest()
+        self.fixture.bundle['app_acceptance'] = profile_body
+        self.fixture.bundle['checks']['test']['argv'] = [
+            sys.executable, '-c', 'from calc import add; assert add(2, 3) == 5',
+        ]
+        run = self.fixture.create()
+        self.integrate(run, self.fixture.claim(run))
+        with self.assertRaisesRegex(WorkflowError, 'walkthrough_missing:SC-APP'):
+            self.complete(run)
+
+        started = self.runtime.run_walkthrough_start(
+            run['id'], 'SC-APP', scenario['frontend_build_id'], scenario['backend_build_id'],
+            scenario['fixture_build_id'], scenario['environment_sha256'], scenario['fixture_id'],
+            scenario['role'], scenario['starting_state_sha256'], 'Record current fixture behavior.',
+        )
+        for source in ('browser', 'http', 'database'):
+            self.runtime.run_walkthrough_record(run['id'], started['walkthrough_id'], {
+                'step_id': 'create', 'source_type': source,
+                'actual': {'status': 201, 'title': 'New task'},
+                'correlation_id': 'corr-1' if source == 'http' else None,
+                'artifact_sha256': sha('artifact-' + source),
+                'observed_at': '2026-11-18T00:00:00Z',
+                'frontend_build_id': scenario['frontend_build_id'],
+                'backend_build_id': scenario['backend_build_id'],
+                'fixture_build_id': scenario['fixture_build_id'],
+            }, 'Record an actual step observation.')
+        finished = self.runtime.run_walkthrough_finish(
+            run['id'], started['walkthrough_id'], scenario['frontend_build_id'],
+            scenario['backend_build_id'], scenario['fixture_build_id'], scenario['environment_sha256'],
+            scenario['fixture_id'], scenario['role'], 'Finish the observed scenario.',
+        )
+        self.assertEqual('passed', finished['status'])
+        self.assertEqual('complete', self.runtime.run_complete(
+            run['id'], 'Complete after the current app walkthrough passes.')['status'])
 
     def test_attached_run_uses_prepared_parent_and_child_source(self):
         fixture = self.fixture

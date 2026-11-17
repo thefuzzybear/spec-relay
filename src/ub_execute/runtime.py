@@ -733,11 +733,130 @@ class Runtime(AgentPolicy, Lifecycle):
             reviews = self.store.list(db, "final_review", run_id)
             need(reviews and reviews[-1]["fingerprint"] == digest and reviews[-1]["commit"] == run["integration_commit"] and not reviews[-1]["findings"],
                  "A current final specification review is missing.")
+            if "app_acceptance" in run["bundle"]:
+                from .context_bundle.acceptance import WalkthroughProfileV1, app_completion_blockers
+
+                profile = WalkthroughProfileV1.from_value(run["bundle"]["app_acceptance"])
+                walkthroughs = self.store.list(db, "walkthrough_finish", run_id)
+                blockers = app_completion_blockers(
+                    profile, walkthroughs, candidate_commit=run["integration_commit"],
+                    source_fingerprint=digest, runtime_sha256=runner,
+                )
+                need(not blockers, "App walkthrough evidence blocks completion: " + ", ".join(blockers))
             run["status"] = "complete"
             self.store.put(db, "run", run)
             self.store.event(db, run_id, "run_completed", reason, {"commit": run["integration_commit"]})
         cleanup = self._auto_cleanup(run)
         return {**self._summary(run), **({"cleanup": cleanup} if cleanup else {})}
+
+    def run_walkthrough_start(self, run_id, scenario_id, frontend_build_id,
+                              backend_build_id, fixture_build_id, environment_sha256,
+                              fixture_id, role, starting_state_sha256, reason):
+        text(reason, "a walkthrough start reason")
+        from .context_bundle.acceptance import WalkthroughProfileV1, make_walkthrough_start
+
+        with self.store.transaction() as db:
+            run = self._run(db, run_id, active=True)
+            need("app_acceptance" in run["bundle"], "This run has no app acceptance profile.")
+            profile = WalkthroughProfileV1.from_value(run["bundle"]["app_acceptance"])
+            walkthrough_id = identifier("walkthrough")
+            start = make_walkthrough_start(
+                run_id=run_id, walkthrough_id=walkthrough_id, profile=profile,
+                scenario_id=scenario_id, candidate_commit=git(run["worktree"], "rev-parse", "HEAD"),
+                source_fingerprint=fingerprint(run["worktree"]), runtime_sha256=runner_fingerprint(),
+                environment_sha256=environment_sha256, fixture_id=fixture_id, role=role,
+                starting_state_sha256=starting_state_sha256,
+                build_ids={"frontend_build_id": frontend_build_id,
+                           "backend_build_id": backend_build_id,
+                           "fixture_build_id": fixture_build_id},
+            )
+            start["id"] = walkthrough_id
+            start["run_id"] = run_id
+            self.store.put(db, "walkthrough", start)
+            self.store.event(db, run_id, "walkthrough_started", reason, {
+                "walkthrough_id": walkthrough_id, "scenario_id": scenario_id,
+                "profile_sha256": profile.profile_sha256,
+            })
+        return {"run_id": run_id, "walkthrough_id": walkthrough_id,
+                "scenario_id": scenario_id, "status": "running"}
+
+    def run_walkthrough_record(self, run_id, walkthrough_id, observation, reason):
+        text(reason, "a walkthrough observation reason")
+        from .context_bundle.acceptance import (
+            WalkthroughObservationV1, WalkthroughProfileV1, validate_observation,
+        )
+
+        need(isinstance(observation, dict), "Provide one typed walkthrough observation object.")
+        try:
+            item = WalkthroughObservationV1(**observation)
+        except (TypeError, ValueError) as exc:
+            raise WorkflowError("Walkthrough observation is invalid.") from exc
+        with self.store.transaction() as db:
+            run = self._run(db, run_id, active=True)
+            profile = WalkthroughProfileV1.from_value(run["bundle"].get("app_acceptance"))
+            start = self.store.get(db, "walkthrough", walkthrough_id)
+            need(start["run_id"] == run_id, "Walkthrough belongs to another run.")
+            need(not self.store.list(db, "walkthrough_finish", run_id)
+                 or not any(value["walkthrough_id"] == walkthrough_id
+                            for value in self.store.list(db, "walkthrough_finish", run_id)),
+                 "This walkthrough already finished.")
+            try:
+                validate_observation(profile, start, item)
+            except ValueError as exc:
+                raise WorkflowError(str(exc)) from exc
+            record = item.to_mapping()
+            record.update({"id": identifier("walkthrough-step"), "run_id": run_id,
+                           "walkthrough_id": walkthrough_id,
+                           "profile_sha256": profile.profile_sha256})
+            self.store.put(db, "walkthrough_observation", record)
+            self.store.event(db, run_id, "walkthrough_observation_recorded", reason, {
+                "walkthrough_id": walkthrough_id, "step_id": item.step_id,
+                "source_type": item.source_type, "artifact_sha256": item.artifact_sha256,
+            })
+        return {"run_id": run_id, "walkthrough_id": walkthrough_id,
+                "step_id": item.step_id, "recorded": True}
+
+    def run_walkthrough_finish(self, run_id, walkthrough_id, frontend_build_id,
+                               backend_build_id, fixture_build_id, environment_sha256,
+                               fixture_id, role, reason):
+        text(reason, "a walkthrough finish reason")
+        from .context_bundle.acceptance import (
+            WalkthroughObservationV1, WalkthroughProfileV1, finish_walkthrough,
+        )
+
+        with self.store.transaction() as db:
+            run = self._run(db, run_id, active=True)
+            profile = WalkthroughProfileV1.from_value(run["bundle"].get("app_acceptance"))
+            start = self.store.get(db, "walkthrough", walkthrough_id)
+            need(start["run_id"] == run_id, "Walkthrough belongs to another run.")
+            need(not any(value["walkthrough_id"] == walkthrough_id
+                         for value in self.store.list(db, "walkthrough_finish", run_id)),
+                 "This walkthrough already finished.")
+            rows = [value for value in self.store.list(db, "walkthrough_observation", run_id)
+                    if value["walkthrough_id"] == walkthrough_id]
+            observations = [WalkthroughObservationV1(**{
+                key: row[key] for key in (
+                    "step_id", "source_type", "actual", "correlation_id", "artifact_sha256",
+                    "observed_at", "frontend_build_id", "backend_build_id", "fixture_build_id",
+                )
+            }) for row in rows]
+            outcome = finish_walkthrough(
+                profile, start, observations,
+                candidate_commit=git(run["worktree"], "rev-parse", "HEAD"),
+                source_fingerprint=fingerprint(run["worktree"]), runtime_sha256=runner_fingerprint(),
+                environment_sha256=environment_sha256, fixture_id=fixture_id, role=role,
+                build_ids={"frontend_build_id": frontend_build_id,
+                           "backend_build_id": backend_build_id,
+                           "fixture_build_id": fixture_build_id},
+            )
+            outcome.update({"id": identifier("walkthrough-finish"), "run_id": run_id,
+                            "walkthrough_id": walkthrough_id})
+            self.store.put(db, "walkthrough_finish", outcome)
+            self.store.event(db, run_id, "walkthrough_finished", reason, {
+                "walkthrough_id": walkthrough_id, "scenario_id": outcome["scenario_id"],
+                "status": outcome["status"], "blockers": outcome["blockers"],
+            })
+        return outcome
 
     @staticmethod
     def _current_final_check(job, check_id, digest, runner):

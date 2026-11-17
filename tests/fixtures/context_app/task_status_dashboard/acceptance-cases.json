@@ -1,0 +1,529 @@
+{
+  "acceptance_criteria": [
+    {
+      "expected": "POST /api/tasks by editor with a valid title returns 201 and a displayed task with a positive integer ID, normalized title, open status, and UTC microsecond timestamps.",
+      "id": "CRIT-1A",
+      "proof": [
+        "browser observation",
+        "HTTP request and response",
+        "read-only SQLite row"
+      ],
+      "requirement_id": "REQ-1"
+    },
+    {
+      "expected": "PATCH /api/tasks/{id} by editor with an allowed changed status returns 200. The returned and stored status match. updated_at is greater than its prior value by at least one microsecond.",
+      "id": "CRIT-1B",
+      "proof": [
+        "browser observation",
+        "HTTP request and response",
+        "before-and-after SQLite rows"
+      ],
+      "requirement_id": "REQ-1"
+    },
+    {
+      "expected": "The two seeded Inbox tasks have distinct positive integer IDs and remain separate in API results and SQLite.",
+      "id": "CRIT-1C",
+      "proof": [
+        "browser IDs",
+        "API records",
+        "SQLite rows"
+      ],
+      "requirement_id": "REQ-1"
+    },
+    {
+      "expected": "Exact status and case-sensitive Unicode substring filters combine with AND, return ascending IDs, and report total after filtering. Inbox returns IDs 1 and 3. inbox returns none. Caf\u00e9 (U+00E9) returns ID 4 only. Cafe followed by U+0301 returns ID 5 only.",
+      "id": "CRIT-2A",
+      "proof": [
+        "browser filter state and result",
+        "HTTP request and response"
+      ],
+      "requirement_id": "REQ-2"
+    },
+    {
+      "expected": "With five unfiltered rows, offsets 0, 2, and 4 return IDs [1,2], [3,4], and [5] in order. Offset 0 and 2 are marked partial; offset 4 reports one of five and no further page. No fixture mutation occurs during this journey.",
+      "id": "CRIT-2B",
+      "proof": [
+        "browser observation",
+        "HTTP page responses"
+      ],
+      "requirement_id": "REQ-2"
+    },
+    {
+      "expected": "Raw, untrimmed draft text remains in per-fixture localStorage and the input after refresh and failed or denied requests. Successful create clears it.",
+      "id": "CRIT-3A",
+      "proof": [
+        "browser value and localStorage observations before and after each action"
+      ],
+      "requirement_id": "REQ-3"
+    },
+    {
+      "expected": "Saved IDs, normalized titles, statuses, and timestamps remain after restart with the same SQLite file.",
+      "id": "CRIT-3B",
+      "proof": [
+        "before-and-after SQLite rows",
+        "post-restart API response",
+        "browser observation"
+      ],
+      "requirement_id": "REQ-3"
+    },
+    {
+      "expected": "Missing or unknown X-Fixture-Role returns 401. Viewer create and status change return 403. No rejected request changes rows or clears the draft. The header is a fixture control, not authentication evidence.",
+      "id": "CRIT-4A",
+      "proof": [
+        "HTTP request and response",
+        "before-and-after SQLite rows and draft"
+      ],
+      "requirement_id": "REQ-4"
+    },
+    {
+      "expected": "Invalid normalized title, status, filter, or offset returns 400. Unknown task ID returns 404. Rejected requests leave rows and draft unchanged.",
+      "id": "CRIT-4B",
+      "proof": [
+        "HTTP request and response",
+        "before-and-after SQLite rows and draft"
+      ],
+      "requirement_id": "REQ-4"
+    },
+    {
+      "expected": "Owned server startup parameter injects exactly one list 503. An explicit user Retry makes the next list request return 200 with expected IDs. Rows do not change.",
+      "id": "CRIT-5A",
+      "proof": [
+        "ordered HTTP responses",
+        "browser retry observation",
+        "SQLite rows"
+      ],
+      "requirement_id": "REQ-5"
+    },
+    {
+      "expected": "Owned unavailable-DB fixture mode returns 503 without initializing a replacement database. The UI shows unavailable state and no cached data as current. Restore the same database file and verify unchanged rows.",
+      "id": "CRIT-5B",
+      "proof": [
+        "browser observation",
+        "HTTP response",
+        "database path and before-and-after SQLite rows"
+      ],
+      "requirement_id": "REQ-5"
+    }
+  ],
+  "api_contract": {
+    "correlation_id": "Record one for every observed API request.",
+    "errors": {
+      "injected_or_unavailable_database": 503,
+      "invalid_title_status_filter_offset": 400,
+      "unknown_task": 404
+    },
+    "missing_or_unknown_role": 401,
+    "order": "Ascending positive integer SQLite ID.",
+    "pagination": {
+      "accepted_offsets": [
+        0,
+        2,
+        4
+      ],
+      "journey_mutations": "None during pagination walkthrough",
+      "page_size": 2,
+      "snapshot_promise": false,
+      "total": "After filters"
+    },
+    "role_header": "X-Fixture-Role",
+    "roles": [
+      "editor",
+      "viewer"
+    ],
+    "routes": {
+      "build_info": "GET /api/build-info",
+      "create": "POST /api/tasks",
+      "list": "GET /api/tasks",
+      "update": "PATCH /api/tasks/{id}"
+    },
+    "status_filter": "Exact enum value.",
+    "success_codes": {
+      "create": 201,
+      "list": 200,
+      "status_update": 200
+    },
+    "title_filter": "Case-sensitive Unicode substring on stored title. No normalization or case folding. Combine with status filter using AND. Absent or empty filter means no title filter. Reject C0/C1 controls and surrogates with 400.",
+    "viewer_write": 403
+  },
+  "brief_sha256": "7d9efaee99ae8f2676ecb20d706b6aea888d371f7c57dd69ffc968ee3e2fe8d6",
+  "bundle_name": "second-pilot-task-status-dashboard",
+  "changed_build_invalidation_case": {
+    "condition": "Any frontend/backend source byte, schema byte, seed byte, scenario version, or other bound evidence input changes.",
+    "expected": "Recompute affected build and fixture IDs. Mark dependent observations stale. Rerun affected scenarios on current identities. Retain prior evidence as history.",
+    "id": "INVALIDATE-CHANGED-BUILD"
+  },
+  "context_inventory": [
+    "source-brief.md",
+    "acceptance-cases.json",
+    "fixture seed",
+    "schema",
+    "server.py",
+    "static/index.html",
+    "static/app.js",
+    "static/style.css",
+    "approved task checks and browser adapter instructions"
+  ],
+  "dependencies": {
+    "combined_qualification": [
+      "P1",
+      "P3",
+      "P4 native knowledge admission",
+      "admitted MLX profile",
+      "P5",
+      "combined runtime and retrieval evidence",
+      "compatibility and performance evidence",
+      "P6",
+      "Spark pilot",
+      "approved task graph",
+      "all existing source/test/runtime/environment/database/lease/review/completion gates",
+      "five independent rubric reviews at each required checkpoint",
+      "fresh combined-revision final review",
+      "host checks"
+    ],
+    "local_observation": [
+      "Python standard library",
+      "SQLite",
+      "ordinary browser",
+      "temporary writable directory"
+    ]
+  },
+  "draft_contract": {
+    "clear": "Only after successful create",
+    "key": "task-status-dashboard:draft:<fixture_id>",
+    "retention": "Refresh, failed request, denied request",
+    "storage": "Browser localStorage",
+    "value": "Raw untrimmed text"
+  },
+  "evidence_rules": {
+    "api": "Actual method, path, public fixture role header, status, response body digest, and correlation ID.",
+    "persistence": "Read-only SQLite observations before/after mutation and after restart. Record same database path during unavailable case.",
+    "provenance": "Record actual observation source. Do not claim authentication or qualification from fixture controls. A screenshot alone does not prove API behavior or persistence.",
+    "ui": "Observed browser actions and visible results, with all three build IDs at walkthrough start and finish. Use an admitted browser adapter or explicit observed manual procedure."
+  },
+  "exclusions": [
+    "Spark product source and rules",
+    "production data",
+    "credentials and environment secret files",
+    "unrelated run state",
+    "user browser profiles",
+    "data outside temporary fixture directory"
+  ],
+  "execution_constraints": [
+    "Keep every existing implementation, test, runtime, environment, database, lease, review, and completion gate.",
+    "Require five independent rubric reviews at each required checkpoint.",
+    "Do not claim qualification from the source brief or local fixture alone.",
+    "Do not close with a failed, blocked, stale, skipped, or unknown required scenario.",
+    "Preserve user drafts and saved reports during the pilot.",
+    "Do not change the frozen plan or add app behavior beyond this brief."
+  ],
+  "expected_footprint": {
+    "files": [
+      "server.py",
+      "schema.sql",
+      "seed.json",
+      "static/index.html",
+      "static/app.js",
+      "static/style.css"
+    ],
+    "fixture_root": "tests/fixtures/context_app/task_status_dashboard/",
+    "scope": "P5/P6 existing task scope only. Use approved scope amendment before any out-of-scope edit."
+  },
+  "fault_contract": {
+    "external_effects": false,
+    "public_fault_route": false,
+    "single_list_failure": "Owned server startup parameter injects exactly one list 503; next read succeeds if database is available. User selects Retry.",
+    "unavailable_database": "Owned fixture startup fault/setup refuses database open and initialization, so it cannot create a replacement empty database. Restore the same saved file and compare rows."
+  },
+  "fixture_seed": [
+    {
+      "created_at": "2026-01-01T00:00:01.000000Z",
+      "id": 1,
+      "status": "open",
+      "title": "Inbox",
+      "updated_at": "2026-01-01T00:00:01.000000Z"
+    },
+    {
+      "created_at": "2026-01-01T00:00:02.000000Z",
+      "id": 2,
+      "status": "in_progress",
+      "title": "Review",
+      "updated_at": "2026-01-01T00:00:02.000000Z"
+    },
+    {
+      "created_at": "2026-01-01T00:00:03.000000Z",
+      "id": 3,
+      "status": "done",
+      "title": "Inbox",
+      "updated_at": "2026-01-01T00:00:03.000000Z"
+    },
+    {
+      "created_at": "2026-01-01T00:00:04.000000Z",
+      "id": 4,
+      "status": "open",
+      "title": "Caf\u00e9",
+      "updated_at": "2026-01-01T00:00:04.000000Z"
+    },
+    {
+      "created_at": "2026-01-01T00:00:05.000000Z",
+      "id": 5,
+      "status": "done",
+      "title": "Cafe\u0301",
+      "updated_at": "2026-01-01T00:00:05.000000Z"
+    }
+  ],
+  "identity_rules": {
+    "backend_files": [
+      "server.py",
+      "schema.sql"
+    ],
+    "fixture_id": "Lowercase SHA256 of serialized fixture object.",
+    "fixture_object_keys": [
+      "scenario_version",
+      "schema_sha256",
+      "seed_sha256"
+    ],
+    "fixture_object_values": {
+      "scenario_version": 1,
+      "schema_sha256": "raw-byte SHA256 of schema.sql",
+      "seed_sha256": "raw-byte SHA256 of seed.json"
+    },
+    "fixture_serialization": "UTF-8 compact JSON object with sorted keys, ensure_ascii true, separators comma and colon, no trailing newline.",
+    "frontend_backend_id": "Lowercase SHA256 of serialized manifest array for its exact file list.",
+    "frontend_files": [
+      "static/index.html",
+      "static/app.js",
+      "static/style.css"
+    ],
+    "manifest_entry": "Object with exactly ASCII fields path and sha256. JSON object keys sort lexicographically.",
+    "manifest_order": "Sort entries by UTF-8 path bytes.",
+    "manifest_serialization": "UTF-8 compact JSON array, ensure_ascii true, separators comma and colon, sorted object keys, no trailing newline.",
+    "other_bound_identity": "P5/P6 separately bind criterion and scenario revisions and source, test, runtime, and dependency identities. These build IDs add no hashing purpose to P0.",
+    "raw_file_sha256": "Lowercase SHA256 of exact raw file bytes.",
+    "runtime_behavior": "Server computes frontend and backend IDs dynamically from files. GET /api/build-info returns them. Page reads and displays them. Hashed files do not embed their own computed IDs."
+  },
+  "ownership": {
+    "app_fixture": "P5",
+    "combined_tests_and_full_flow": "P6",
+    "source_status": "Proposed input only until P1 planning, review, and freeze."
+  },
+  "requirements": [
+    {
+      "criteria": [
+        "CRIT-1A",
+        "CRIT-1B",
+        "CRIT-1C"
+      ],
+      "id": "REQ-1",
+      "title": "Create and update tasks"
+    },
+    {
+      "criteria": [
+        "CRIT-2A",
+        "CRIT-2B"
+      ],
+      "id": "REQ-2",
+      "title": "Filter and report partial lists"
+    },
+    {
+      "criteria": [
+        "CRIT-3A",
+        "CRIT-3B"
+      ],
+      "id": "REQ-3",
+      "title": "Preserve drafts and saved tasks"
+    },
+    {
+      "criteria": [
+        "CRIT-4A",
+        "CRIT-4B"
+      ],
+      "id": "REQ-4",
+      "title": "Enforce editor permissions and input rules"
+    },
+    {
+      "criteria": [
+        "CRIT-5A",
+        "CRIT-5B"
+      ],
+      "id": "REQ-5",
+      "title": "Show retry and unavailable data states"
+    }
+  ],
+  "scenarios": [
+    {
+      "cleanup": "Delete only this journey temporary directory after evidence capture.",
+      "criterion_ids": [
+        "CRIT-1A",
+        "CRIT-1B"
+      ],
+      "expected": [
+        "Create returns 201 with normalized title `New task`, positive integer ID, open status, and UTC timestamps.",
+        "Update returns 200 and updated_at is greater than its prior timestamp by at least one microsecond.",
+        "Browser, API, and SQLite values agree.",
+        "Successful create clears the draft."
+      ],
+      "id": "SC-01",
+      "initial_state": "Fresh database contains seed IDs 1-5. Browser draft is empty.",
+      "role": "editor",
+      "steps": [
+        "Open the page and record all three build IDs.",
+        "Set the fixture role control to editor.",
+        "Enter `  New task\t` and create it.",
+        "Record the normalized title, ID, status, and timestamps in UI and HTTP response.",
+        "Change status to in_progress.",
+        "Read the API record and query SQLite."
+      ],
+      "title": "Editor creates and updates a task"
+    },
+    {
+      "cleanup": "Use only this journey temporary database.",
+      "criterion_ids": [
+        "CRIT-1C",
+        "CRIT-2A",
+        "CRIT-2B"
+      ],
+      "expected": [
+        "Status open AND title Inbox returns ID 1.",
+        "Inbox returns IDs 1 and 3. Lowercase inbox returns no rows.",
+        "Caf\u00e9 returns ID 4 only. Decomposed Cafe\u0301 returns ID 5 only.",
+        "Rows are sorted by ascending ID and totals are calculated after filtering.",
+        "Unfiltered offsets return [1,2], [3,4], [5]. First two pages are partial; final page reports one of five."
+      ],
+      "id": "SC-02",
+      "initial_state": "Fresh database contains the exact five seed rows. No writes occur during this journey.",
+      "role": "viewer",
+      "steps": [
+        "Filter status open and title substring Inbox.",
+        "Filter title substring Inbox, then lowercase inbox.",
+        "Filter title substring Caf\u00e9 (U+00E9), then Cafe followed by U+0301.",
+        "Clear filters and request offsets 0, 2, and 4."
+      ],
+      "title": "Filter, paginate, and retain equal and Unicode titles"
+    },
+    {
+      "cleanup": "Stop the owned server. Remove only the temporary browser profile and database.",
+      "criterion_ids": [
+        "CRIT-3A",
+        "CRIT-3B"
+      ],
+      "expected": [
+        "The exact raw draft remains before create.",
+        "Successful create clears the draft.",
+        "The saved task retains its ID, normalized title, status, and timestamps after restart."
+      ],
+      "id": "SC-03",
+      "initial_state": "Fresh isolated browser profile and database.",
+      "role": "editor",
+      "steps": [
+        "Enter raw draft `  Draft text\t` and do not submit it.",
+        "Record the per-fixture localStorage value.",
+        "Refresh and record the input value.",
+        "Create the task and record its ID.",
+        "Stop and restart the server with the same database file.",
+        "Reload and inspect the saved task in UI, API, and SQLite."
+      ],
+      "title": "Preserve draft and saved tasks across refresh and restart"
+    },
+    {
+      "cleanup": "Use only the isolated temporary database.",
+      "criterion_ids": [
+        "CRIT-4A",
+        "CRIT-4B"
+      ],
+      "expected": [
+        "Missing and unknown role return 401.",
+        "Viewer writes return 403.",
+        "Invalid title, status, filter, and offset return 400. Unknown ID returns 404.",
+        "No rejected request changes rows or clears the raw draft."
+      ],
+      "id": "SC-04",
+      "initial_state": "Snapshot seeded rows. Enter one raw unsaved draft.",
+      "role": "viewer then editor",
+      "steps": [
+        "Omit X-Fixture-Role on a read request.",
+        "Use an unknown role on a read request.",
+        "As viewer, submit create and status-change requests.",
+        "As editor, submit whitespace-only, over-120-code-point, C0/C1-control, and surrogate titles.",
+        "As editor, submit unknown status, invalid filter controls, malformed offset, and offset 6.",
+        "As editor, update an unknown task ID.",
+        "Compare rows and draft with the initial snapshot."
+      ],
+      "title": "Reject unauthorized writes and invalid input"
+    },
+    {
+      "cleanup": "Stop server and delete only the temporary fixture directory.",
+      "criterion_ids": [
+        "CRIT-5A"
+      ],
+      "expected": [
+        "The first list response is 503.",
+        "The explicit retry response is 200 with the expected list.",
+        "Only one failure is injected. No rows change."
+      ],
+      "id": "SC-05",
+      "initial_state": "Start the owned server with its one-list-failure startup parameter. The fault is not a public route.",
+      "role": "viewer",
+      "steps": [
+        "Open the task list.",
+        "Record the first request and response.",
+        "Select Retry once.",
+        "Record the next request, response, UI, and database rows."
+      ],
+      "title": "Retry one transient list failure"
+    },
+    {
+      "cleanup": "Restore normal database access before removing only the temporary fixture directory.",
+      "criterion_ids": [
+        "CRIT-5B"
+      ],
+      "expected": [
+        "Unavailable mode returns 503 and does not initialize or create another database.",
+        "UI states that data is unavailable and does not show cached rows as current.",
+        "Normal mode opens the same original file and returns the original rows."
+      ],
+      "id": "SC-06",
+      "initial_state": "Save the original database path and read-only row digest. Stop the normal server.",
+      "role": "viewer",
+      "steps": [
+        "Start the owned server in database-unavailable fixture mode.",
+        "Request the list and record UI and API observations.",
+        "Stop fault-mode server.",
+        "Restore normal mode against the same database path.",
+        "Read the rows and compare with the saved digest."
+      ],
+      "title": "Show unavailable database state without replacing saved data"
+    }
+  ],
+  "schema_version": 1,
+  "scope_note": "Synthetic local fixture only. Not production evidence and not a substitute for Spark, P4 admission, MLX, host checks, or full implementation gates.",
+  "status": "proposed_source_input_pending_p1_review_and_freeze",
+  "timestamp_contract": {
+    "create": "Set created_at and updated_at to the creation time.",
+    "format": "YYYY-MM-DDTHH:MM:SS.ffffffZ",
+    "status_change": "Set updated_at to max(actual UTC time, prior updated_at plus one microsecond).",
+    "timezone": "UTC"
+  },
+  "title_validation": {
+    "case_conversion": "none",
+    "length": "1_to_120_Unicode_code_points_after_trimming_including_internal_spaces",
+    "preserve": "all_other_Unicode",
+    "reject_remaining_codepoints": [
+      "C0 U+0000-U+001F",
+      "C1 U+007F-U+009F",
+      "surrogates U+D800-U+DFFF"
+    ],
+    "trim_characters": [
+      "U+0020",
+      "U+0009",
+      "U+000D",
+      "U+000A"
+    ],
+    "trim_only_at": "leading_and_trailing",
+    "unicode_normalization": "none"
+  },
+  "walkthrough_rejection_case": {
+    "condition": "Any required step fails, lacks evidence, has unobserved results, or has contradictory UI/API/database observations.",
+    "expected": "Mark the linked criterion failed or blocked. Reject task or full completion even if tests pass.",
+    "id": "REJECT-FAILED-WALKTHROUGH"
+  }
+}
