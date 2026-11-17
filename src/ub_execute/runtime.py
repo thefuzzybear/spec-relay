@@ -82,13 +82,35 @@ def _job_log_tails(job, tail_bytes):
 
 class Runtime(AgentPolicy, Lifecycle):
     def __init__(self, state, performance_details=False, *, context_authority_provider=None,
-                 context_retriever=None, walkthrough_evidence_verifier=None):
+                 context_retriever=None, walkthrough_evidence_verifier=None,
+                 context_retrieval_profile=None, context_retrieval_authorizer=None,
+                 context_retrieval_embedder=None, context_retrieval_admission=None,
+                 context_retrieval_source_is_current=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
         self.context_authority_provider = context_authority_provider
+        self.context_retrieval_profile = context_retrieval_profile
+        self.context_retrieval_authorizer = context_retrieval_authorizer
+        self.context_retrieval_embedder = context_retrieval_embedder
+        self.context_retrieval_admission = context_retrieval_admission
+        self.context_retrieval_source_is_current = context_retrieval_source_is_current
+        self._context_retriever_composed = False
         self.context_retriever = context_retriever
+        if (self.context_retriever is None and context_retrieval_profile is not None
+                and context_retrieval_authorizer is not None
+                and context_retrieval_admission is not None
+                and callable(context_retrieval_source_is_current)):
+            from .context_bundle.retrieval import compose_sqlite_context_retriever
+            self.context_retriever = compose_sqlite_context_retriever(
+                self.store.root, profile=context_retrieval_profile,
+                authorizer=context_retrieval_authorizer,
+                admission=context_retrieval_admission,
+                source_is_current=context_retrieval_source_is_current,
+                embedder=context_retrieval_embedder,
+            )
+            self._context_retriever_composed = True
         self.walkthrough_evidence_verifier = walkthrough_evidence_verifier
         self._context_bundle_store = None
         self._context_authority_verifier = None
@@ -113,7 +135,13 @@ class Runtime(AgentPolicy, Lifecycle):
                 "planning_freeze_and_transitions": "typed_planning_api_requires_verified_receipt_and_target",
                 "baseline_capture": "contract_available_no_runtime_profile_adapter",
                 "task_map_and_execution_adjustments": "contract_available_no_runtime_profile_adapter",
-                "retrieval": "injected_retriever_admission_checked_per_query" if self.context_retriever else "unavailable_no_admitted_service_adapter",
+                "retrieval": (
+                    "composed_sqlite_with_injected_authority_freshness_and_admission"
+                    if self._context_retriever_composed else
+                    "injected_retriever_admission_checked_per_query" if self.context_retriever else
+                    "unavailable_no_admitted_service_adapter"
+                ),
+                "retrieval_index_build": "unavailable_no_admitted_source_index_builder",
                 "semantic_retrieval": "adapter_gated_no_admitted_mlx_backend",
                 "host_authority": "available_with_injected_provider" if self.context_authority_provider else "unavailable",
             },

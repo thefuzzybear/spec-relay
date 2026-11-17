@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Protocol, Sequence
 import json
 import math
@@ -467,6 +467,7 @@ class SQLiteRetrievalIndex:
             if generation is None or generation["status"] != "published":
                 raise AuthorityError("Retrieval generation is unavailable or outside this namespace.")
             lexical_ids = ()
+            lexical_candidates = ()
             if "fts5" in allowed_modes:
                 terms = tuple(dict.fromkeys(re.findall(r"[^\W_]+", request.query, flags=re.UNICODE)))
                 if terms:
@@ -478,10 +479,10 @@ class SQLiteRetrievalIndex:
                         "ORDER BY bm25(retrieval_fts),record_id COLLATE NOCASE,record_id LIMIT ?",
                         (match, request.generation_id, namespace_sha, max_records),
                     ).fetchall()
-                    lexical_ids = tuple(row["record_id"] for row in found)
-            candidate_ids = list(lexical_ids)
+                    lexical_candidates = tuple(row["record_id"] for row in found)
+            candidate_ids = []
             exact_terms = tuple(dict.fromkeys(term.casefold() for term in request.exact_terms))
-            if "exact" in allowed_modes and exact_terms and len(candidate_ids) < max_records:
+            if "exact" in allowed_modes and exact_terms:
                 placeholders = ",".join("?" for _ in exact_terms)
                 exact_rows = db.execute(
                     "SELECT DISTINCT record_id FROM retrieval_exact_terms WHERE generation_id=? "
@@ -490,6 +491,9 @@ class SQLiteRetrievalIndex:
                 ).fetchall()
                 candidate_ids.extend(row["record_id"] for row in exact_rows
                                      if row["record_id"] not in candidate_ids)
+            candidate_ids.extend(row for row in lexical_candidates
+                                 if row not in candidate_ids and len(candidate_ids) < max_records)
+            lexical_ids = tuple(row for row in lexical_candidates if row in candidate_ids)
             if len(candidate_ids) < max_records:
                 placeholders = ",".join("?" for _ in candidate_ids)
                 exclusion = f"AND record_id NOT IN ({placeholders})" if candidate_ids else ""
@@ -511,6 +515,9 @@ class SQLiteRetrievalIndex:
                                 for item in candidate_ids if item in record_json)
             else:
                 records = ()
+            if "dense" not in allowed_modes:
+                records = tuple(replace(item, vector=None) if item.vector is not None else item
+                                for item in records)
             complete = generation["total_records"] == len(records)
             semantic_state = generation["semantic_state"] if complete else "unavailable"
             return RetrievalSnapshotV1(
@@ -805,6 +812,35 @@ class HybridContextRetriever:
             profile_sha256=self.profile.sha256, retrieval_policy_id=self.profile.fusion_policy_id,
             semantic_state=semantic_state, retrieval_mode=mode, hits=tuple(hits), truncated=truncated,
         )
+
+
+def compose_sqlite_context_retriever(state_directory: str | Path, *,
+                                    profile: RetrievalProfileV1,
+                                    authorizer: RetrievalAuthorizer,
+                                    admission: ProfileAdmission,
+                                    source_is_current: Callable[[RetrievalRecordV1], bool],
+                                    embedder: MlxEmbeddingAdapter | None = None
+                                    ) -> HybridContextRetriever:
+    """Compose the runtime reader from trusted host adapters and owned state.
+
+    This factory has no public index-write route. A configured host must provide
+    authorization, profile admission, and current-source checks before retrieval
+    can read records. The embedding service is optional, so lexical retrieval can
+    remain available while dense retrieval reports unavailable.
+    """
+    if (not isinstance(profile, RetrievalProfileV1)
+            or not callable(getattr(authorizer, "authorize", None))
+            or not callable(getattr(admission, "require_admitted", None))
+            or not callable(source_is_current)
+            or (embedder is not None and (
+                not callable(getattr(embedder, "status", None))
+                or not callable(getattr(embedder, "embed_batch", None))))):
+        raise AuthorityError("SQLite retrieval needs trusted profile, authorization, admission, and freshness adapters.")
+    return HybridContextRetriever(
+        profile=profile, authorizer=authorizer,
+        index=SQLiteRetrievalIndex(Path(state_directory) / "context-retrieval.sqlite3"),
+        embedder=embedder, admission=admission, source_is_current=source_is_current,
+    )
 
 
 def _unit_vector(values: Sequence[float], dimension: int) -> tuple[float, ...]:

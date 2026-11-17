@@ -51,15 +51,17 @@ def record(name: str, *, vector=None, exact_keys=(), namespace=NAMESPACE, genera
 
 
 class _Authorizer:
-    def __init__(self, modes=frozenset({"exact", "fts5", "dense"}), *, wrong_scope=False):
+    def __init__(self, modes=frozenset({"exact", "fts5", "dense"}), *, wrong_scope=False,
+                 max_candidates=20):
         self.modes = modes
         self.wrong_scope = wrong_scope
+        self.max_candidates = max_candidates
         self.calls = 0
 
     def authorize(self, request):
         self.calls += 1
         namespace = RetrievalNamespaceV1("other", "bundle-a", "run-a", sha("base")) if self.wrong_scope else request.namespace
-        return RetrievalPermitV1(namespace, request.generation_id, self.modes, 20, 1000)
+        return RetrievalPermitV1(namespace, request.generation_id, self.modes, self.max_candidates, 1000)
 
 
 class _Index:
@@ -353,6 +355,41 @@ class IndexGenerationTests(unittest.TestCase):
                 hit.lexical_rank for hit in result.hits if hit.record.ref.id == "doc-1"))
             self.assertIsNotNone(next(
                 hit.dense_rank for hit in result.hits if hit.record.ref.id == "doc-0"))
+            lexical_only = service(
+                reopened, authorizer=_Authorizer(frozenset({"fts5"})),
+                embedder=_Embedder(), admission=_Admission(),
+            ).search(RetrievalRequestV1(NAMESPACE, generation, "text 1", "document"))
+            self.assertEqual("lexical_only", lexical_only.retrieval_mode)
+            self.assertEqual("unavailable", lexical_only.semantic_state)
+            self.assertTrue(all(hit.record.vector is None and hit.dense_rank is None
+                                for hit in lexical_only.hits))
+
+    def test_sqlite_exact_matches_get_candidate_slots_before_fts_fill(self):
+        with tempfile.TemporaryDirectory() as root:
+            writer = SQLiteRetrievalIndex(Path(root) / "retrieval.sqlite3")
+            generation = writer.begin(NAMESPACE, PROFILE.sha256, None)
+            rows = []
+            for record_id, body in (("a", "common lexical text"),
+                                    ("b", "common lexical text"),
+                                    ("z-target", "approved target record")):
+                rows.append(RetrievalRecordV1(
+                    namespace=NAMESPACE, generation_id=generation, profile_sha256=PROFILE.sha256,
+                    ref=RecordRef(record_id, 1, "source", 1, sha(body)),
+                    source_revision="rev-1", source_state="accepted", authority="approved",
+                    source_anchor=record_id + ":1", content_sha256=sha(body), text=body,
+                ))
+            writer.add_batch(generation, rows)
+            writer.publish(generation, expected_active_generation=None)
+            result = service(
+                writer, authorizer=_Authorizer(frozenset({"exact", "fts5"}), max_candidates=2),
+            ).search(RetrievalRequestV1(
+                NAMESPACE, generation, "common", "document", exact_terms=("z-target",),
+            ))
+            self.assertEqual(2, len(result.hits))
+            target = next(hit for hit in result.hits if hit.record.ref.id == "z-target")
+            self.assertEqual(1, target.exact_rank)
+            self.assertEqual(1, next(hit.lexical_rank for hit in result.hits
+                                    if hit.record.ref.id in {"a", "b"}))
 
     def test_sqlite_generation_publish_uses_active_generation_compare_and_swap(self):
         with tempfile.TemporaryDirectory() as root:

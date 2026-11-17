@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -83,6 +84,111 @@ class PublicContextBundleTest(unittest.TestCase):
         self.assertEqual(result["semantic_state"], "unavailable")
         self.assertEqual(result["hits"], [])
         self.assertIn("No admitted knowledge service", result["reason"])
+        self.assertEqual(
+            "unavailable_no_admitted_source_index_builder",
+            Runtime(temporary).context_bundle_capabilities()["runtime"]["retrieval_index_build"],
+        )
+        self.assertFalse((Path(temporary) / "context-retrieval.sqlite3").exists())
+
+    def test_runtime_composes_authorized_sqlite_retrieval_and_reopens_persisted_generation(self):
+        from ub_execute.context_bundle.identity import RecordRef
+        from ub_execute.context_bundle.retrieval import (
+            MlxAdapterStatusV1, RetrievalNamespaceV1, RetrievalPermitV1,
+            RetrievalProfileV1, RetrievalRecordV1, SQLiteRetrievalIndex,
+        )
+
+        def sha(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+
+        profile = RetrievalProfileV1(
+            profile_id="runtime-test-v1", model_id="test/pinned-embedder",
+            checkpoint_sha256=sha("checkpoint"), tokenizer_sha256=sha("tokenizer"),
+            inference_sha256=sha("inference"), normalization_id="l2_unit_v1",
+            dimension=3, document_prefix="doc: ", code_query_prefix="code: ",
+            document_query_prefix="query: ", chunking_policy_sha256=sha("chunking"),
+        )
+        namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))
+
+        class Authorizer:
+            def __init__(inner_self):
+                inner_self.calls = 0
+
+            def authorize(inner_self, request):
+                inner_self.calls += 1
+                return RetrievalPermitV1(
+                    request.namespace, request.generation_id,
+                    frozenset({"exact", "fts5", "dense"}), 20, 10**12,
+                )
+
+        class Admission:
+            def __init__(inner_self):
+                inner_self.calls = []
+
+            def require_admitted(inner_self, requested_profile, generation_id):
+                inner_self.calls.append((requested_profile.sha256, generation_id))
+
+        class Embedder:
+            def status(inner_self):
+                return MlxAdapterStatusV1("ready", profile.sha256, profile.model_id, 3, 2)
+
+            def embed_batch(inner_self, texts, **kwargs):
+                return [(1.0, 0.0, 0.0) for _ in texts]
+
+        authorizer, admission, embedder = Authorizer(), Admission(), Embedder()
+        freshness_checks = []
+        is_current = lambda row: freshness_checks.append(row.ref.id) is None
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(
+                temporary, context_retrieval_profile=profile,
+                context_retrieval_authorizer=authorizer,
+                context_retrieval_embedder=embedder,
+                context_retrieval_admission=admission,
+                context_retrieval_source_is_current=is_current,
+            )
+            self.assertEqual(
+                "composed_sqlite_with_injected_authority_freshness_and_admission",
+                runtime.context_bundle_capabilities()["runtime"]["retrieval"],
+            )
+            index = SQLiteRetrievalIndex(Path(temporary) / "context-retrieval.sqlite3")
+            generation = index.begin(namespace, profile.sha256, None)
+            text = "Needle content with current source proof."
+            index.add_batch(generation, (RetrievalRecordV1(
+                namespace=namespace, generation_id=generation, profile_sha256=profile.sha256,
+                ref=RecordRef("SRC-1", 1, "source", 1, sha(text)),
+                source_revision="rev-1", source_state="accepted", authority="approved",
+                source_anchor="SRC-1#body", content_sha256=sha(text), text=text,
+                exact_keys=("REQ-1",), vector=(1.0, 0.0, 0.0),
+            ),))
+            index.publish(generation, expected_active_generation=None)
+            request = {
+                "namespace": {
+                    "project_id": namespace.project_id, "bundle_id": namespace.bundle_id,
+                    "run_id": namespace.run_id, "baseline_sha256": namespace.baseline_sha256,
+                    "overlay_sha256": namespace.overlay_sha256,
+                },
+                "generation_id": generation, "query": "needle", "query_kind": "document",
+                "exact_terms": ["REQ-1"],
+            }
+            result = runtime.context_retrieve(request)
+            self.assertEqual("hybrid", result["retrieval_mode"])
+            self.assertEqual("SRC-1", result["hits"][0]["record_id"])
+            self.assertEqual(1, result["hits"][0]["dense_rank"])
+            self.assertEqual(["SRC-1"], freshness_checks)
+            self.assertEqual(1, len(admission.calls))
+            self.assertEqual(1, authorizer.calls)
+
+            restarted = Runtime(
+                temporary, context_retrieval_profile=profile,
+                context_retrieval_authorizer=authorizer,
+                context_retrieval_embedder=embedder,
+                context_retrieval_admission=admission,
+                context_retrieval_source_is_current=is_current,
+            )
+            reopened_result = restarted.context_retrieve(request)
+            self.assertEqual(result["hits"], reopened_result["hits"])
+            self.assertEqual(2, len(admission.calls))
+            self.assertEqual(2, authorizer.calls)
+            self.assertEqual(["SRC-1", "SRC-1"], freshness_checks)
 
     def test_mcp_and_cli_expose_the_additive_status_tool(self):
         requests = [
