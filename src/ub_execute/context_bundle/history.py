@@ -16,6 +16,8 @@ _HISTORY_EVENT_TYPES = frozenset({
     "context_packet_supplied", "context_supplemented", "evidence_invalidated",
     "capture_gap_observed", "reversion_proposed", "reversion_applied",
     "diagnosis_recorded", "repair_recorded", "review_recorded",
+    "execution_budget_changed", "task_map_amended",
+    "worker_execution_started", "worker_execution_outcome", "worker_execution_cancelled",
 })
 _SHA_LENGTH = 64
 
