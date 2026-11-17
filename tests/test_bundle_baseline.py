@@ -1,0 +1,195 @@
+"""Behavior tests for immutable repository baselines."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from ub_execute.context_bundle.baseline import capture_repository_baseline, read_repository_baseline
+from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity
+from ub_execute.context_bundle.errors import DigestMismatchError, ValidationError
+from ub_execute.context_bundle.identity import sha256_bytes
+from ub_execute.context_bundle.storage import BundleStore, ProfileArtifactBudgetV1
+
+
+class TestCapturePolicy:
+    def __init__(self, denied_paths=()):
+        self.denied_paths = set(denied_paths)
+        self.file_checks = []
+
+    def identity(self):
+        return CapturePolicyIdentity("test-policy", "1", "a" * 64)
+
+    def admit_paths(self, requested):
+        return all(path not in self.denied_paths for path in requested)
+
+    def admit_packet(self, packet):
+        return True
+
+    def admit_file(self, path, content):
+        self.file_checks.append(path)
+        return path not in self.denied_paths
+
+
+class TestProfileArtifactWriter:
+    def __init__(self, store):
+        self.store = store
+        self.operations = []
+
+    def write_profile_artifact(self, content, media_type, budget, *, operation_id):
+        self.operations.append(operation_id)
+        digest = self.store.put_artifact(content, media_type)
+        return self.store.artifact_reference(digest)
+
+    def read_profile_artifact(self, reference, budget, *, operation_id):
+        self.operations.append(operation_id)
+        return self.store.read_artifact_reference(reference)
+
+
+class RepositoryBaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "repo"
+        self.root.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.email", "test@example.invalid")
+        self._git("config", "user.name", "Test Runner")
+        (self.root / "tracked.txt").write_bytes(b"original\x00content")
+        (self.root / "run.sh").write_text("#!/bin/sh\necho ready\n", encoding="utf-8")
+        os.chmod(self.root / "run.sh", 0o755)
+        (self.root / "ignored.cache").write_bytes(b"excluded generated data")
+        (self.root / ".gitignore").write_text("ignored.cache\n", encoding="utf-8")
+        (self.root / "private.txt").write_bytes(b"private source bytes")
+        (self.root / "link.txt").symlink_to("tracked.txt")
+        self._git("add", ".gitignore", "tracked.txt", "run.sh", "private.txt", "link.txt")
+        self._git("commit", "-qm", "fixture")
+        self.store = BundleStore(Path(self.temp.name) / "profile" / "store.sqlite")
+        self.writer = TestProfileArtifactWriter(self.store)
+        self.budget = ProfileArtifactBudgetV1("baseline-test", "b" * 64, 2 * 1024 * 1024, "test-profile")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _git(self, *args):
+        result = subprocess.run(["git", "-C", str(self.root), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return result.stdout
+
+    def test_full_eligible_baseline_records_git_identity_inventory_and_raw_artifacts(self):
+        """The manifest captures tracked, untracked, binary, executable, and symlink state."""
+        (self.root / "untracked.bin").write_bytes(b"new\x00untracked")
+        policy = TestCapturePolicy()
+        result = capture_repository_baseline(
+            self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="baseline-fixture", operation_id="capture-1",
+            idempotency_key="baseline-fixture-1",
+        )
+
+        self.assertEqual(result.object_format, "sha1")
+        self.assertEqual(result.head_commit, self._git("rev-parse", "HEAD").decode().strip())
+        self.assertEqual(result.entry_count, 7)
+        self.assertEqual(result.record.kind, "repository_baseline")
+        self.assertEqual(len(result.baseline_sha256), 64)
+        snapshot = read_repository_baseline(
+            self.store, self.writer, result.manifest, self.budget, operation_id="read-manifest",
+        )
+        manifest = snapshot.manifest
+        self.assertEqual(manifest["tree_sha256"], result.tree_sha256)
+        self.assertEqual(manifest["complete"], True)
+        shard_ref = manifest["shards"][0]
+        shard = json.loads(self.store.read_artifact_reference(self._reference(shard_ref)))
+        entries = {item["path"]: item for item in shard["entries"]}
+        self.assertEqual(entries["ignored.cache"]["exclusion_reason"], "git_ignored")
+        self.assertEqual(entries["tracked.txt"]["raw_sha256"], sha256_bytes(b"original\x00content"))
+        self.assertEqual(self.store.read_artifact_reference(self._reference(entries["tracked.txt"]["artifact"])), b"original\x00content")
+        self.assertEqual(snapshot.raw_artifacts["tracked.txt"], b"original\x00content")
+        self.assertEqual(snapshot.entries["link.txt"].symlink_target, "tracked.txt")
+        self.assertEqual(entries["run.sh"]["mode"] & 0o111, 0o111)
+        self.assertEqual(entries["link.txt"]["symlink_target"], "tracked.txt")
+        self.assertTrue(any(item.startswith("capture-1:raw:tracked.txt:") for item in self.writer.operations))
+        event = self.store.events("repository-baseline:baseline-fixture")
+        self.assertEqual(event[0]["payload"]["baseline_sha256"], result.baseline_sha256)
+
+    def test_path_policy_denies_private_file_before_file_admission_or_publication(self):
+        """A denied path is listed without reading or hashing its content."""
+        policy = TestCapturePolicy({"private.txt"})
+        result = capture_repository_baseline(
+            self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="baseline-denied", operation_id="capture-denied",
+            idempotency_key="baseline-denied-1",
+        )
+        self.assertNotIn("private.txt", policy.file_checks)
+        snapshot = read_repository_baseline(
+            self.store, self.writer, result.manifest, self.budget, operation_id="read-denied",
+        )
+        manifest = snapshot.manifest
+        private = snapshot.entries["private.txt"].to_mapping()
+        self.assertEqual(private["kind"], "excluded")
+        self.assertNotIn("raw_sha256", private)
+        self.assertNotIn("artifact", private)
+        self.assertNotIn("private.txt", snapshot.raw_artifacts)
+
+    def test_missing_host_capture_policy_and_overbudget_content_fail_closed(self):
+        """Capture requires host exclusion and byte admission before publication."""
+        with self.assertRaisesRegex(ValidationError, "exclusion policy"):
+            capture_repository_baseline(
+                self.root, self.store, self.writer, self.budget, object(),
+                baseline_id="no-policy", operation_id="no-policy", idempotency_key="no-policy",
+            )
+        small_budget = ProfileArtifactBudgetV1("small", "b" * 64, 4, "test-profile")
+        with self.assertRaisesRegex(ValidationError, "byte ceiling"):
+            capture_repository_baseline(
+                self.root, self.store, self.writer, small_budget, TestCapturePolicy(),
+                baseline_id="overbudget", operation_id="overbudget", idempotency_key="overbudget",
+            )
+        self.assertEqual(self.store.events("repository-baseline:overbudget"), [])
+
+    def test_artifact_writer_digest_mismatch_blocks_baseline_publication(self):
+        """The manifest never binds a raw path to an artifact with different bytes."""
+        class CorruptWriter(TestProfileArtifactWriter):
+            def write_profile_artifact(inner_self, content, media_type, budget, *, operation_id):
+                super(CorruptWriter, inner_self).write_profile_artifact(
+                    content, media_type, budget, operation_id=operation_id,
+                )
+                return self._reference({
+                    "digest": "0" * 64, "media_type": media_type, "byte_length": len(content),
+                })
+
+        writer = CorruptWriter(self.store)
+        with self.assertRaisesRegex(DigestMismatchError, "reference"):
+            capture_repository_baseline(
+                self.root, self.store, writer, self.budget, TestCapturePolicy(),
+                baseline_id="baseline-corrupt", operation_id="capture-corrupt",
+                idempotency_key="baseline-corrupt-1",
+            )
+        self.assertEqual(self.store.events("repository-baseline:baseline-corrupt"), [])
+
+    def test_capture_rejects_a_host_policy_that_changes_during_inventory_read(self):
+        """One exact host policy identity must govern every path and file decision."""
+        class ChangingPolicy(TestCapturePolicy):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.identity_calls = 0
+
+            def identity(inner_self):
+                inner_self.identity_calls += 1
+                digest = "a" * 64 if inner_self.identity_calls == 1 else "c" * 64
+                return CapturePolicyIdentity("test-policy", "1", digest)
+
+        with self.assertRaisesRegex(CapturePolicyDenied, "changed during"):
+            capture_repository_baseline(
+                self.root, self.store, self.writer, self.budget, ChangingPolicy(),
+                baseline_id="baseline-policy-change", operation_id="capture-policy-change",
+                idempotency_key="baseline-policy-change-1",
+            )
+        self.assertEqual(self.store.events("repository-baseline:baseline-policy-change"), [])
+
+    @staticmethod
+    def _reference(value):
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        return ArtifactReference(value["digest"], value["media_type"], value["byte_length"])
+
+
+if __name__ == "__main__":
+    unittest.main()

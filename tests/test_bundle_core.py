@@ -11207,17 +11207,32 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     ContentSchemaFinding(*values)
 
-    def test_record_content_schema_marks_unspecified_record_kinds_uncovered(self):
+    def test_user_journey_content_schema_checks_complete_and_incomplete_content(self):
         from ub_execute.context_bundle.contracts import validate_graph_bundle
         from ub_execute.context_bundle.identity import CanonicalRecord
 
-        journey = CanonicalRecord("UJ-SCHEMA", 1, "user_journey", 1, {"scenario_ids": ["SC-1"]})
-        validation = validate_graph_bundle((journey,), (), mode="canonical")
-        completeness = getattr(validation, "content_completeness", None)
-        self.assertIsNotNone(completeness)
-        self.assertIn("UJ-SCHEMA", completeness.unspecified_record_ids)
+        complete = CanonicalRecord("UJ-SCHEMA", 1, "user_journey", 1, {
+            "actor": "account holder", "goal": "review a payment",
+            "preconditions": [], "steps": ["open payment", "review details"],
+            "expected_outcomes": ["payment details appear"], "scenario_ids": ["SC-1"],
+            "requirement_ids": ["REQ-1"],
+        })
+        validation = validate_graph_bundle((complete,), (), mode="canonical")
+        completeness = validation.content_completeness
+        self.assertIn("UJ-SCHEMA", completeness.checked_record_ids)
+        self.assertNotIn("UJ-SCHEMA", completeness.unspecified_record_ids)
+        self.assertTrue(completeness.complete)
+
+        incomplete = CanonicalRecord("UJ-INCOMPLETE", 1, "user_journey", 1, {
+            "actor": "account holder", "scenario_ids": ["SC-1"],
+        })
+        validation = validate_graph_bundle((incomplete,), (), mode="canonical")
+        completeness = validation.content_completeness
         self.assertFalse(completeness.complete)
-        self.assertFalse(any(finding.record_id == "UJ-SCHEMA" for finding in completeness.findings))
+        self.assertEqual(
+            {"goal", "preconditions", "steps", "expected_outcomes", "requirement_ids"},
+            {finding.field for finding in completeness.findings if finding.record_id == "UJ-INCOMPLETE"},
+        )
 
     def test_canonical_applicability_binds_exact_record_source_and_target_identities(self):
         from ub_execute.context_bundle.contracts import validate_graph_bundle
@@ -11371,11 +11386,40 @@ class VersionedApplicabilityAndContentSchemaTests(unittest.TestCase):
                 self.assertFalse(_content_artifact_reference(value))
 
     def test_profile_link_registry_identity_pins_endpoint_kind_sets(self):
-        from ub_execute.context_bundle.contracts import validate_profile_foundation_v1
+        from ub_execute.context_bundle.contracts import (
+            _profile_relation_registry, validate_profile_foundation_v1,
+        )
+
+        all_kinds = {
+            "source", "domain_concept", "decision", "component", "contract", "workflow",
+            "constraint", "requirement", "acceptance_criterion", "user_journey", "scenario",
+            "task", "policy", "baseline", "review", "authority", "repository_anchor",
+            "open_question",
+        }
+        registry = _profile_relation_registry()
+        existing_relations = {
+            "requirement.criterion_ids.v1": ({"requirement"}, {"acceptance_criterion"}),
+            "requirement.source_refs.v1": ({"requirement"}, {"source"}),
+            "criterion.requirement_ids.v1": ({"acceptance_criterion"}, {"requirement"}),
+            "criterion.scenario_ids.v1": ({"acceptance_criterion"}, {"scenario"}),
+            "criterion.accountable_task.v1": ({"acceptance_criterion"}, {"task"}),
+            "scenario.criterion_ids.v1": ({"scenario"}, {"acceptance_criterion"}),
+            "journey.scenario_ids.v1": ({"user_journey"}, {"scenario"}),
+            "task.requirement_ids.v1": ({"task"}, {"requirement"}),
+            "task.criterion_ids.v1": ({"task"}, {"acceptance_criterion"}),
+            "task.depends_on.v1": ({"task"}, {"task"}),
+        }
+        for relation_id, expected_endpoints in existing_relations.items():
+            self.assertEqual(expected_endpoints, registry[relation_id], relation_id)
+        self.assertEqual(({"user_journey"}, {"requirement"}),
+                         registry["journey.requirement_ids.v1"])
+        self.assertEqual((all_kinds, all_kinds), registry["spec-relay-link.supersedes.v1"])
+        for kind in all_kinds:
+            self.assertEqual(({kind}, all_kinds), registry[f"{kind}.context_refs.v1"], kind)
 
         result = validate_profile_foundation_v1((), (), mode="canonical", target_inputs={})
         self.assertEqual(
-            "d6504b81ed8f05451573502fb66b5519578abc4a3f16ad092bd3de1774674bfd",
+            "ac1a84773443d21b87b8bfb0d7deb230d029a8f5fbbfc198326626109094b090",
             result.strict_links.registry_sha256,
         )
 

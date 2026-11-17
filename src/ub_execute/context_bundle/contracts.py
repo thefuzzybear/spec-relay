@@ -445,6 +445,12 @@ RECORD_CONTENT_SCHEMAS_V1 = MappingProxyType({
         (("preconditions", "sequence"), ("action", "content"), ("expected_observations", "nonempty_sequence"),
          ("negative_conditions", "sequence"), ("evidence_needs", "sequence")),
     ),
+    "user_journey": RecordContentSchema(
+        "user_journey", ("actor", "goal", "preconditions", "steps", "expected_outcomes", "scenario_ids", "requirement_ids"),
+        (("actor", "text"), ("goal", "content"), ("preconditions", "sequence"),
+         ("steps", "nonempty_sequence"), ("expected_outcomes", "nonempty_sequence"),
+         ("scenario_ids", "nonempty_references"), ("requirement_ids", "nonempty_references")),
+    ),
     "task": RecordContentSchema(
         "task", ("accountable_owner", "criterion_ids", "context_refs", "scope", "depends_on", "checks", "tdd_contract"),
         (("accountable_owner", "text"), ("criterion_ids", "nonempty_references"), ("context_refs", "references"),
@@ -2833,6 +2839,7 @@ _RELATIONS = {
     ("acceptance_criterion", "accountable_task"): ("task", "criterion.accountable_task.v1"),
     ("scenario", "criterion_ids"): ("acceptance_criterion", "scenario.criterion_ids.v1"),
     ("user_journey", "scenario_ids"): ("scenario", "journey.scenario_ids.v1"),
+    ("user_journey", "requirement_ids"): ("requirement", "journey.requirement_ids.v1"),
     ("task", "requirement_ids"): ("requirement", "task.requirement_ids.v1"),
     ("task", "criterion_ids"): ("acceptance_criterion", "task.criterion_ids.v1"),
     ("task", "depends_on"): ("task", "task.depends_on.v1"),
