@@ -107,6 +107,64 @@ class LifecycleTest(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'walkthrough_missing:SC-APP'):
             self.runtime.run_complete(run['id'], 'Caller-supplied observations do not complete the walkthrough.')
 
+        # This injected verifier represents trusted server composition. It binds
+        # each observation to the exact run and build. It does not qualify a
+        # production host adapter or prove that the local fixture was observed.
+        from ub_execute.context_bundle.acceptance import (
+            WalkthroughEvidenceVerificationV1, WalkthroughObservationV1,
+        )
+
+        class BoundFixtureVerifier:
+            def verify_observation(inner_self, *, run_id, walkthrough_id, profile,
+                                   start, observation):
+                return WalkthroughEvidenceVerificationV1(
+                    adapter_id='test-injected-verifier', run_id=run_id,
+                    walkthrough_id=walkthrough_id, profile_sha256=profile.profile_sha256,
+                    scenario_sha256=start['scenario_sha256'],
+                    source_type=observation.source_type,
+                    source_reference='test-fixture://' + observation.artifact_sha256,
+                    source_revision='fixture-revision-1',
+                    artifact_sha256=observation.artifact_sha256,
+                    observation_sha256=sha(canonical_json(observation.to_mapping()).decode()),
+                    candidate_commit=start['candidate_commit'],
+                    source_fingerprint=start['source_fingerprint'],
+                    runtime_sha256=start['runtime_sha256'],
+                    environment_sha256=start['environment_sha256'],
+                    fixture_id=start['fixture_id'], role=start['role'],
+                    build_ids=start['build_ids'],
+                )
+
+        self.runtime.walkthrough_evidence_verifier = BoundFixtureVerifier()
+        verified_start = self.runtime.run_walkthrough_start(
+            run['id'], 'SC-APP', scenario['frontend_build_id'], scenario['backend_build_id'],
+            scenario['fixture_build_id'], scenario['environment_sha256'], scenario['fixture_id'],
+            scenario['role'], scenario['starting_state_sha256'], 'Start the injected verifier case.',
+        )
+        for source in ('browser', 'http', 'database'):
+            observation = {
+                'step_id': 'create', 'source_type': source,
+                'actual': {'status': 201, 'title': 'New task'},
+                'correlation_id': 'corr-verified' if source == 'http' else None,
+                'artifact_sha256': sha('verified-artifact-' + source),
+                'observed_at': '2026-11-18T00:00:00Z',
+                'frontend_build_id': scenario['frontend_build_id'],
+                'backend_build_id': scenario['backend_build_id'],
+                'fixture_build_id': scenario['fixture_build_id'],
+            }
+            self.runtime.run_walkthrough_record(
+                run['id'], verified_start['walkthrough_id'], observation,
+                'Record evidence through the injected verifier.',
+            )
+        outcome = self.runtime.run_walkthrough_finish(
+            run['id'], verified_start['walkthrough_id'], scenario['frontend_build_id'],
+            scenario['backend_build_id'], scenario['fixture_build_id'],
+            scenario['environment_sha256'], scenario['fixture_id'], scenario['role'],
+            'Finish the injected verifier case.',
+        )
+        self.assertEqual(outcome['status'], 'passed')
+        self.assertEqual(len(outcome['evidence_verifications']), 3)
+        self.assertEqual(self.complete(run)['status'], 'complete')
+
     def test_attached_run_uses_prepared_parent_and_child_source(self):
         fixture = self.fixture
         self.attach(dependencies=True)

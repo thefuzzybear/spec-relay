@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Mapping, Protocol, Sequence
 import hashlib
 import re
 
@@ -13,6 +13,21 @@ from .identity import canonical_json, freeze_json, sha256_bytes
 
 _SOURCE_TYPES = {"browser", "http", "database", "host_receipt", "manual"}
 _TERMINAL = {"passed", "failed", "blocked", "stale"}
+
+
+class WalkthroughEvidenceVerifier(Protocol):
+    """Trusted host boundary for artifact-backed app observations.
+
+    Implementations must resolve the observation artifact from host-owned storage,
+    verify its digest and source identity, and attest the served build and current
+    run identity. Caller fields alone are never sufficient. The runtime must only
+    receive an implementation from trusted server composition.
+    """
+
+    def verify_observation(self, *, run_id: str, walkthrough_id: str,
+                           profile: "WalkthroughProfileV1", start: Mapping,
+                           observation: "WalkthroughObservationV1"
+                           ) -> "WalkthroughEvidenceVerificationV1": ...
 
 
 def _sha(value):

@@ -29,6 +29,29 @@ class ReceiptVerifier(Protocol):
     def admit_historical_read(self, expected: Mapping[str, Any], *, operation_id: str, historical_result: Mapping[str, Any]) -> "CurrentAdmission": ...
 
 
+class PlanningFreezeHostProvider(ReceiptVerifier, Protocol):
+    """Typed boundary for an admitted host authority service.
+
+    A composition may implement this protocol only when it derives peer identity,
+    verifies signed host receipts, checks current delegation and revocation, and
+    holds the complete dependency lease through the local transaction. This
+    protocol is not itself an authority provider.
+    """
+
+    def approve_planning_freeze(self, request: "PlanningFreezeApprovalRequest") -> "PreparedPlanningFreezeApproval": ...
+    def verify_planning_freeze_approval(self, approval: "PreparedPlanningFreezeApproval") -> bool: ...
+    def admit_planning_freeze(self, approval: "PreparedPlanningFreezeApproval",
+                              receipt: Mapping[str, Any], operation: Mapping[str, Any],
+                              dependencies: Sequence["SourceApprovalDependency"]) -> "PlanningFreezeLease": ...
+    def check_planning_freeze_lease(self, lease: "PlanningFreezeLease") -> bool: ...
+    def release_planning_freeze_lease(self, lease: "PlanningFreezeLease",
+                                      outcome: "PlanningFreezeOutcome") -> None: ...
+    def recover_planning_freeze_lease(self, operation_id: str,
+                                      request_sha256: str) -> "RecoveredPlanningFreezeLease": ...
+    def verify_recovered_planning_freeze_lease(self,
+                                               recovered: "RecoveredPlanningFreezeLease") -> bool: ...
+
+
 _FREEZE_VALIDATION_SEAL = object()
 
 
