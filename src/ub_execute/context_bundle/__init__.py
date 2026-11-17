@@ -100,8 +100,19 @@ from .task_map import (
 from .execution import (
     WorkerAttemptOutcomeV1, WorkerResultV1, run_bounded_worker,
 )
+from .retrieval import (
+    HybridContextRetriever, IndexGenerationWriter, IndexInputAuthority, IndexInputV1, ProfileAdmission,
+    MlxAdapterStatusV1, MlxEmbeddingAdapter, RetrievalAuthorizer, RetrievalHitV1, RetrievalIndex,
+    RetrievalGraphRelationV1, RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1, RetrievalRecordV1,
+    RetrievalRequestV1, RetrievalResultV1, RetrievalSnapshotV1, build_index_generation,
+)
 
 __all__ = [
+    "HybridContextRetriever", "IndexGenerationWriter", "IndexInputAuthority", "IndexInputV1", "ProfileAdmission",
+    "MlxAdapterStatusV1", "MlxEmbeddingAdapter", "RetrievalAuthorizer", "RetrievalHitV1", "RetrievalIndex",
+    "RetrievalGraphRelationV1",
+    "RetrievalNamespaceV1", "RetrievalPermitV1", "RetrievalProfileV1", "RetrievalRecordV1",
+    "RetrievalRequestV1", "RetrievalResultV1", "RetrievalSnapshotV1", "build_index_generation",
     "ContextDeliveryPolicyV1", "ContextPageV1", "ContextReadinessV1", "ContextSearchHitV1",
     "ContextSearchResultV1", "TaskBriefingV1", "build_task_briefing", "continue_task_briefing",
     "context_readiness", "context_search", "exact_context_read", "record_context_page_supplied",

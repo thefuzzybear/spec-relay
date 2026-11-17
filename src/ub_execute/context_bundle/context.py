@@ -11,6 +11,7 @@ from .errors import ValidationError
 from .identity import CanonicalRecord, RecordRef, canonical_json, freeze_json, json_value, sha256_bytes
 from .history import RuntimeHistory
 from .planning import PlanningSnapshot
+from .retrieval import RetrievalNamespaceV1, RetrievalResultV1
 
 
 _PART_NAMES = tuple(f"part_{index}" for index in range(1, 9))
@@ -85,7 +86,7 @@ class TaskBriefingV1:
         if (not _text(self.task_id) or type(self.plan_revision) is not int or self.plan_revision < 0
                 or not _digest(self.plan_sha256) or not _digest(self.packet_sha256)):
             raise ValidationError("Task briefing must retain its exact task, plan, and packet identities.")
-        if self.retrieval_mode not in {"exact_only", "lexical_only"}:
+        if self.retrieval_mode not in {"exact_only", "lexical_only", "hybrid"}:
             raise ValidationError("Task briefing must name its supported retrieval mode.")
         if self.required_complete and (self.continuation_refs or self.coverage_gaps):
             raise ValidationError("A complete task briefing cannot contain missing required context.")
@@ -131,6 +132,9 @@ def build_task_briefing(
     revision_sha256: str,
     policy: ContextDeliveryPolicyV1 | None = None,
     query: str | None = None,
+    retrieval_result: RetrievalResultV1 | None = None,
+    retrieval_namespace: RetrievalNamespaceV1 | None = None,
+    retrieval_generation_id: str | None = None,
 ) -> TaskBriefingV1:
     """Resolve mandatory task context before deterministic lexical support."""
     if not isinstance(snapshot, PlanningSnapshot) or not _text(task_id) or not _digest(revision_sha256):
@@ -144,25 +148,67 @@ def build_task_briefing(
         raise ValidationError("Task context must target an exact task in the frozen plan.")
     required_ids = _mandatory_closure(snapshot, task, by_id)
     required_records = [by_id[record_id] for record_id in required_ids]
-    supporting = _rank_supporting_records(
+    lexical_support = _rank_supporting_records(
         task, query if query is not None else _task_query(task),
         [record for record in snapshot.records if record.id not in required_ids],
         policy.max_supporting_records,
     )
+    retrieval_evidence = []
+    if retrieval_result is not None:
+        if (not isinstance(retrieval_result, RetrievalResultV1)
+                or retrieval_namespace is None or retrieval_generation_id is None
+                or retrieval_result.namespace != retrieval_namespace
+                or retrieval_result.generation_id != retrieval_generation_id):
+            raise ValidationError("Retrieved task context must match its exact authorized namespace and generation.")
+        if retrieval_result.retrieval_mode not in {"hybrid", "lexical_only", "exact_only"}:
+            raise ValidationError("Retrieved task context must name a supported retrieval mode.")
+        for hit in retrieval_result.hits:
+            indexed = hit.record
+            planned = by_id.get(indexed.ref.id)
+            if planned is None or planned.reference() != indexed.ref:
+                raise ValidationError("Retrieved task support must bind to an exact record in this plan snapshot.")
+            if planned.id not in required_ids and planned not in lexical_support:
+                lexical_support.append(planned)
+            retrieval_evidence.append({
+                "ref": indexed.ref.to_mapping(), "source_revision": indexed.source_revision,
+                "source_state": indexed.source_state, "authority": indexed.authority,
+                "source_anchor": indexed.source_anchor, "chunk_sha256": indexed.content_sha256,
+                "exact_rank": hit.exact_rank, "lexical_rank": hit.lexical_rank,
+                "dense_rank": hit.dense_rank, "dense_score": hit.dense_score,
+                "rank_score": hit.rank_score,
+            })
+        lexical_support = lexical_support[:policy.max_supporting_records]
+    supporting = lexical_support
     selected = required_records + supporting
     refs = tuple(record.reference() for record in sorted(selected, key=lambda item: item.id))
     required_refs = tuple(by_id[record_id].reference() for record_id in sorted(required_ids))
     parts = _sections(snapshot, task, required_ids, supporting, by_id)
+    evidence_by_id = {item["ref"]["id"]: item for item in retrieval_evidence}
+    for section in parts:
+        if section["name"] == "part_8":
+            for row in section["records"]:
+                evidence = evidence_by_id.get(row["reference"]["id"])
+                if evidence is not None:
+                    row["retrieval_evidence"] = evidence
     packet_body = {
         "schema": "spec-relay-task-briefing-v1", "task_id": task_id,
         "plan_revision": snapshot.revision, "plan_sha256": revision_sha256,
         "planning_content_sha256": snapshot.review_content_sha256,
         "part_names": list(_PART_NAMES), "sections": parts,
-        "retrieval_policy": "snapshot-lexical-v1",
+        "retrieval_policy": (retrieval_result.retrieval_policy_id
+                             if retrieval_result is not None else "snapshot-lexical-v1"),
+        "retrieval_profile_sha256": (retrieval_result.profile_sha256
+                                     if retrieval_result is not None else None),
+        "retrieval_generation_id": (retrieval_result.generation_id
+                                    if retrieval_result is not None else None),
+        "retrieval_semantic_state": (retrieval_result.semantic_state
+                                     if retrieval_result is not None else "unsupported"),
+        "retrieval_evidence": retrieval_evidence,
         "supporting_limit": policy.max_supporting_records,
         "required_record_refs": [ref.to_mapping() for ref in required_refs],
         "supporting_record_refs": [record.reference().to_mapping() for record in supporting],
-        "retrieval_mode": "lexical_only" if supporting else "exact_only",
+        "retrieval_mode": (retrieval_result.retrieval_mode if retrieval_result is not None
+                            else ("lexical_only" if supporting else "exact_only")),
         "target_inputs": json_value(snapshot.target_inputs),
     }
     packet_sha = sha256_bytes(canonical_json(packet_body))
@@ -180,7 +226,7 @@ def build_task_briefing(
         task_id, snapshot.revision, revision_sha256, packet_sha, refs,
         tuple(sorted(required_ids)), _PART_NAMES, pages, len(complete_pages),
         tuple((page.content_sha256, _page_refs(page)) for page in complete_pages),
-        "lexical_only" if supporting else "exact_only",
+        packet_body["retrieval_mode"],
         len(complete_pages) > 1 or bool(continuation_refs),
         continuation_refs, gaps, required_complete,
     )
