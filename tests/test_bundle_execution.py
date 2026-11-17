@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from dataclasses import replace
+import math
 from pathlib import Path
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
@@ -413,6 +414,29 @@ class BoundedWorkerTests(unittest.TestCase):
             )
         self.assertEqual([2], delays)
         self.assertEqual(["checked"], attempts)
+
+    def test_terminal_failure_replay_returns_events_and_nonfinite_deadlines_are_rejected(self):
+        run_args = {
+            "preflight": lambda: None, "sleep": lambda _: None,
+            "cancelled": lambda: False, "history": self.history,
+            "operation_sha256": "c" * 64, "admission": self.admission,
+        }
+        with self.assertRaises(PermanentWorkerFailure):
+            run_bounded_worker(
+                "terminal", lambda *_: (_ for _ in ()).throw(PermanentWorkerFailure("permanent")),
+                **run_args,
+            )
+        replay = run_bounded_worker("terminal", lambda *_: self.fail("terminal failures must not rerun"),
+                                    **run_args)
+        self.assertEqual("failed", replay.status)
+        self.assertEqual(1, replay.attempts)
+        self.assertEqual("PermanentWorkerFailure", replay.outcomes[0].error_type)
+
+        for deadline in (math.nan, math.inf, -math.inf):
+            with self.subTest(deadline=deadline), self.assertRaisesRegex(ValidationError, "positive finite"):
+                run_bounded_worker(
+                    "invalid-deadline", lambda *_: None, **{**run_args, "deadline_seconds": deadline},
+                )
 
     def test_exact_operation_retry_replays_result_and_rejects_changed_inputs(self):
         calls = []

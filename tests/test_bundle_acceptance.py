@@ -72,7 +72,7 @@ def finish_identity(began):
 
 
 class WalkthroughEvidenceTests(unittest.TestCase):
-    def test_all_required_sources_and_actual_assertions_pass(self):
+    def test_caller_asserted_observations_cannot_pass_without_host_verification(self):
         profile_value = profile()
         began = start(profile_value)
         observations = tuple(observation(source) for source in ("browser", "http", "database"))
@@ -84,9 +84,18 @@ class WalkthroughEvidenceTests(unittest.TestCase):
             **finish_identity(began),
             build_ids=began["build_ids"],
         )
-        self.assertEqual("passed", result["status"])
+        self.assertEqual("blocked", result["status"])
+        self.assertIn("walkthrough_evidence_unverified", result["blockers"])
         self.assertEqual(["CRIT-A", "CRIT-B"], result["criterion_ids"])
         self.assertEqual(3, len(result["observation_shas"]))
+        forged = finish_walkthrough(
+            profile_value, began, observations, candidate_commit="commit-1",
+            source_fingerprint=sha("source"), runtime_sha256=sha("runtime"),
+            **finish_identity(began), build_ids=began["build_ids"],
+            verified_evidence=({"adapter_id": "caller-asserted"},) * len(observations),
+        )
+        self.assertEqual("blocked", forged["status"])
+        self.assertIn("walkthrough_evidence_unverified", forged["blockers"])
 
     def test_missing_database_observation_blocks(self):
         profile_value, began = profile(), start()
@@ -157,12 +166,17 @@ class WalkthroughEvidenceTests(unittest.TestCase):
             profile_value, (passed,), candidate_commit="commit-1",
             source_fingerprint=sha("source"), runtime_sha256=sha("runtime"),
         )
-        self.assertEqual((), blockers)
+        self.assertIn("walkthrough_blocked:SC-A", blockers)
+        forged_pass = {**passed, "status": "passed"}
+        self.assertIn("walkthrough_unverified:SC-A", app_completion_blockers(
+            profile_value, (forged_pass,), candidate_commit="commit-1",
+            source_fingerprint=sha("source"), runtime_sha256=sha("runtime"),
+        ))
         self.assertIn("walkthrough_missing:SC-A", app_completion_blockers(
             profile_value, (), candidate_commit="commit-1",
             source_fingerprint=sha("source"), runtime_sha256=sha("runtime"),
         ))
-        self.assertIn("walkthrough_stale:SC-A", app_completion_blockers(
+        self.assertIn("walkthrough_blocked:SC-A", app_completion_blockers(
             profile_value, (passed,), candidate_commit="other-commit",
             source_fingerprint=sha("source"), runtime_sha256=sha("runtime"),
         ))

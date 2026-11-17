@@ -411,7 +411,7 @@ class RecoveryTest(unittest.TestCase):
 
     def test_original_catalog_is_unchanged(self):
         definitions = tools.catalog()
-        self.assertEqual([item['name'] for item in definitions[47:]],
+        self.assertEqual([item['name'] for item in definitions[47:50]],
                          ['task_attempt_extend', 'task_qualification_configure', 'task_dispatch_ready'])
         digest = hashlib.sha256(json.dumps(definitions[:47], sort_keys=True).encode()).hexdigest()
         self.assertEqual(digest, '62b635ed0108cffd91d3f3a1b70806f161fc4e00a7df7d5c47d7f38473d0f0f4')

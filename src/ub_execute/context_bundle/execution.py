@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from time import monotonic as _monotonic
 from typing import Callable, Protocol
 
@@ -129,7 +130,7 @@ def _run_worker_loop(
     prior_permanent = next((outcome for outcome in outcomes_by_attempt.values()
                             if not outcome["retryable"]), None)
     if prior_permanent is not None:
-        return _worker_result(operation_id, outcomes_by_attempt, history, None)
+        return _worker_result(operation_id, events, history, None)
     next_attempt = max(outcomes_by_attempt, default=0) + 1
     while next_attempt <= len(_RETRY_DELAYS) + 1:
         if not lease.valid():
@@ -208,7 +209,9 @@ def _validate_worker_request(operation_id, worker, preflight, sleep, cancelled,
             or not callable(cancelled) or not isinstance(history, RuntimeHistory)
             or not _digest(operation_sha256)):
         raise ValidationError("Bounded worker requires exact operation identity and host lifecycle callbacks.")
-    if deadline_seconds is not None and (type(deadline_seconds) not in (int, float) or deadline_seconds <= 0):
+    if deadline_seconds is not None and (
+            type(deadline_seconds) not in (int, float) or not math.isfinite(deadline_seconds)
+            or deadline_seconds <= 0):
         raise ValidationError("Worker deadline must be a positive finite duration.")
 
 

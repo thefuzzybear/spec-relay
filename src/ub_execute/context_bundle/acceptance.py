@@ -149,6 +149,90 @@ class WalkthroughObservationV1:
         }
 
 
+@dataclass(frozen=True)
+class WalkthroughEvidenceVerificationV1:
+    """Host adapter attestation binding an observed step to its artifact and source."""
+
+    adapter_id: str
+    run_id: str
+    walkthrough_id: str
+    profile_sha256: str
+    scenario_sha256: str
+    source_type: str
+    source_reference: str
+    source_revision: str
+    artifact_sha256: str
+    observation_sha256: str
+    candidate_commit: str
+    source_fingerprint: str
+    runtime_sha256: str
+    environment_sha256: str
+    fixture_id: str
+    role: str
+    build_ids: Mapping[str, str]
+
+    def __post_init__(self):
+        if (not _text(self.adapter_id) or not _text(self.run_id) or not _text(self.walkthrough_id)
+                or not _sha(self.profile_sha256) or not _sha(self.scenario_sha256)
+                or self.source_type not in _SOURCE_TYPES
+                or not _text(self.source_reference) or not _text(self.source_revision)
+                or not _sha(self.artifact_sha256) or not _sha(self.observation_sha256)
+                or not _text(self.candidate_commit)
+                or any(not _sha(value) for value in (
+                    self.source_fingerprint, self.runtime_sha256, self.environment_sha256))
+                or not _text(self.fixture_id) or not _text(self.role)
+                or set(self.build_ids) != {"frontend_build_id", "backend_build_id", "fixture_build_id"}
+                or any(not _sha(value) for value in self.build_ids.values())):
+            raise ValidationError("Walkthrough host verification needs exact artifact, source, and served-build provenance.")
+        object.__setattr__(self, "build_ids", freeze_json(self.build_ids))
+
+    def to_mapping(self):
+        body = {
+            "adapter_id": self.adapter_id, "run_id": self.run_id,
+            "walkthrough_id": self.walkthrough_id, "profile_sha256": self.profile_sha256,
+            "scenario_sha256": self.scenario_sha256, "source_type": self.source_type,
+            "source_reference": self.source_reference, "source_revision": self.source_revision,
+            "artifact_sha256": self.artifact_sha256, "observation_sha256": self.observation_sha256,
+            "candidate_commit": self.candidate_commit, "source_fingerprint": self.source_fingerprint,
+            "runtime_sha256": self.runtime_sha256, "environment_sha256": self.environment_sha256,
+            "fixture_id": self.fixture_id, "role": self.role, "build_ids": dict(self.build_ids),
+        }
+        return {**body, "verification_sha256": sha256_bytes(canonical_json(body))}
+
+    @classmethod
+    def from_value(cls, value):
+        if not isinstance(value, Mapping):
+            raise ValidationError("Walkthrough evidence needs host verification.")
+        fields = {
+            "adapter_id", "run_id", "walkthrough_id", "profile_sha256", "scenario_sha256",
+            "source_type", "source_reference", "source_revision", "artifact_sha256",
+            "observation_sha256", "candidate_commit", "source_fingerprint", "runtime_sha256",
+            "environment_sha256", "fixture_id", "role", "build_ids", "verification_sha256",
+        }
+        if set(value) != fields:
+            raise ValidationError("Walkthrough host verification has incomplete provenance.")
+        proof = cls(**{key: value[key] for key in fields - {"verification_sha256"}})
+        if value["verification_sha256"] != proof.to_mapping()["verification_sha256"]:
+            raise ValidationError("Walkthrough host verification digest does not match its provenance.")
+        return proof
+
+    def binds(self, observation, start):
+        return (
+            self.run_id == start["run_id"] and self.walkthrough_id == start["walkthrough_id"]
+            and self.profile_sha256 == start["profile_sha256"]
+            and self.scenario_sha256 == start["scenario_sha256"]
+            and self.source_type == observation.source_type
+            and self.artifact_sha256 == observation.artifact_sha256
+            and self.observation_sha256 == sha256_bytes(canonical_json(observation.to_mapping()))
+            and self.candidate_commit == start["candidate_commit"]
+            and self.source_fingerprint == start["source_fingerprint"]
+            and self.runtime_sha256 == start["runtime_sha256"]
+            and self.environment_sha256 == start["environment_sha256"]
+            and self.fixture_id == start["fixture_id"] and self.role == start["role"]
+            and dict(self.build_ids) == dict(start["build_ids"])
+        )
+
+
 def make_walkthrough_start(*, run_id: str, walkthrough_id: str, profile: WalkthroughProfileV1,
                            scenario_id: str, candidate_commit: str, source_fingerprint: str,
                            runtime_sha256: str, environment_sha256: str,
@@ -193,7 +277,8 @@ def finish_walkthrough(profile: WalkthroughProfileV1, start: Mapping,
                        observations: Sequence[WalkthroughObservationV1], *,
                        candidate_commit: str, source_fingerprint: str,
                        runtime_sha256: str, environment_sha256: str,
-                       fixture_id: str, role: str, build_ids: Mapping[str, str]) -> dict:
+                       fixture_id: str, role: str, build_ids: Mapping[str, str],
+                       verified_evidence: Sequence[WalkthroughEvidenceVerificationV1] = ()) -> dict:
     scenario = profile.scenario(start.get("scenario_id"))
     stale = (start.get("profile_sha256") != profile.profile_sha256
              or candidate_commit != start.get("candidate_commit")
@@ -212,6 +297,12 @@ def finish_walkthrough(profile: WalkthroughProfileV1, start: Mapping,
     if stale:
         return {"status": "stale", "blockers": ["walkthrough_identity_changed"],
                 "scenario_id": scenario.scenario_id, "criterion_ids": list(scenario.criterion_ids)}
+    evidence_valid = len(verified_evidence) == len(observations)
+    if evidence_valid:
+        evidence_valid = all(
+            isinstance(proof, WalkthroughEvidenceVerificationV1) and proof.binds(observation, start)
+            for observation, proof in zip(observations, verified_evidence, strict=True)
+        )
     observations_by_step: dict[str, list[WalkthroughObservationV1]] = {}
     failures = []
     for observation in observations:
@@ -226,15 +317,18 @@ def finish_walkthrough(profile: WalkthroughProfileV1, start: Mapping,
         absent = set(step.required_sources) - seen_sources
         if absent:
             missing.append(f"{step.step_id}:missing_sources:{','.join(sorted(absent))}")
-    status = "failed" if failures else ("blocked" if missing else "passed")
+    evidence_blockers = [] if evidence_valid else ["walkthrough_evidence_unverified"]
+    status = "failed" if failures else ("blocked" if missing or evidence_blockers else "passed")
     return {
-        "status": status, "blockers": failures + missing,
+        "status": status, "blockers": failures + missing + evidence_blockers,
         "scenario_id": scenario.scenario_id, "criterion_ids": list(scenario.criterion_ids),
         "profile_sha256": profile.profile_sha256, "scenario_sha256": start["scenario_sha256"],
         "candidate_commit": start["candidate_commit"],
         "source_fingerprint": start["source_fingerprint"], "runtime_sha256": start["runtime_sha256"],
         "build_ids": dict(start["build_ids"]),
         "observation_shas": [sha256_bytes(canonical_json(item.to_mapping())) for item in observations],
+        "evidence_verifications": ([item.to_mapping() for item in verified_evidence]
+                                    if evidence_valid else []),
     }
 
 
@@ -262,6 +356,16 @@ def app_completion_blockers(profile: WalkthroughProfileV1, finished: Sequence[Ma
               or evidence.get("build_ids") != _scenario_builds(scenario)
               or not evidence.get("observation_shas")):
             blockers.append(f"walkthrough_stale:{scenario.scenario_id}")
+        else:
+            try:
+                proofs = [WalkthroughEvidenceVerificationV1.from_value(item)
+                          for item in evidence.get("evidence_verifications", ())]
+                if (len(proofs) != len(evidence["observation_shas"])
+                        or [item.observation_sha256 for item in proofs] != evidence["observation_shas"]
+                        or not proofs):
+                    raise ValidationError("Walkthrough evidence verification is incomplete.")
+            except (TypeError, ValidationError):
+                blockers.append(f"walkthrough_unverified:{scenario.scenario_id}")
     return tuple(sorted(blockers))
 
 

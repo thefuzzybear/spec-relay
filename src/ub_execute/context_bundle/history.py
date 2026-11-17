@@ -351,11 +351,20 @@ def apply_authorized_reversion(
             if workspace.current_snapshot_sha256() != after:
                 raise ConcurrentWriteError("The source snapshot changed during reversion.")
         except BaseException as exc:
+            try:
+                current_after_failure = workspace.current_snapshot_sha256()
+                _require_sha(current_after_failure, "post-failure source snapshot SHA")
+                candidate_preserved = current_after_failure == request.expected_current_sha256
+            except BaseException:
+                current_after_failure = None
+                candidate_preserved = False
             history.append(
                 "runtime_outcome", {
                     "schema": "spec-relay-reversion-outcome-v1", "status": "failed",
                     "request_sha256": request.request_sha256,
-                    "failure_type": type(exc).__name__, "candidate_preserved": True,
+                    "failure_type": type(exc).__name__,
+                    "current_source_snapshot_sha256": current_after_failure,
+                    "candidate_preserved": candidate_preserved,
                 }, expected_revision=expected_revision + 1,
                 idempotency_key=f"{idempotency_key}:failed",
             )

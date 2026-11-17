@@ -107,12 +107,13 @@ from .retrieval import (
     RetrievalRequestV1, RetrievalResultV1, RetrievalSnapshotV1, build_index_generation,
 )
 from .acceptance import (
-    WalkthroughObservationV1, WalkthroughProfileV1, WalkthroughScenarioV1,
+    WalkthroughEvidenceVerificationV1, WalkthroughObservationV1, WalkthroughProfileV1, WalkthroughScenarioV1,
     WalkthroughStepV1, app_completion_blockers, finish_walkthrough,
     make_walkthrough_start, validate_observation,
 )
 
 __all__ = [
+    "WalkthroughEvidenceVerificationV1",
     "WalkthroughObservationV1", "WalkthroughProfileV1", "WalkthroughScenarioV1",
     "WalkthroughStepV1", "app_completion_blockers", "finish_walkthrough",
     "make_walkthrough_start", "validate_observation",

@@ -35,6 +35,7 @@ class PublicContextBundleTest(unittest.TestCase):
         self.assertEqual(result["runtime"]["retrieval"], "unavailable_no_admitted_service_adapter")
         self.assertEqual(result["runtime"]["semantic_retrieval"], "adapter_gated_no_admitted_mlx_backend")
         self.assertEqual(result["runtime"]["host_authority"], "unavailable")
+        self.assertEqual(result["runtime"]["walkthrough_evidence"], "unavailable_no_host_evidence_verifier")
         self.assertEqual(result["release_qualification"], "not_claimed")
 
     def test_draft_validation_reports_findings_without_certifying_authority(self):

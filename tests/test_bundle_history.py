@@ -187,6 +187,37 @@ class RuntimeHistoryTests(unittest.TestCase):
         self.assertEqual(repeated, result_sha)
         self.assertEqual(workspace.applied, [patch])
 
+    def test_failed_postflight_reports_inverse_applied_and_candidate_not_preserved(self):
+        self.history.append(
+            "runtime_change_observed", {"candidate_sha256": sha("failed")},
+            expected_revision=0, idempotency_key="failed-change-postflight",
+        )
+        failed_snapshot = b"failed"
+        patch = b"inverse patch bytes"
+        failed_ref = ArtifactReference(sha256_bytes(failed_snapshot), "application/octet-stream", len(failed_snapshot))
+        patch_ref = ArtifactReference(sha256_bytes(patch), "application/octet-stream", len(patch))
+        request = ReversionRequestV1(
+            "run:test", self.store.events("run:test")[0]["event_sha256"], sha("failed"), sha("failed"),
+            failed_ref, patch_ref, "actor-assignment", sha("scope"), "repair failed source change", (sha("req"),),
+        )
+
+        class PostflightFailureWorkspace(TestReversionWorkspace):
+            def apply_inverse(self, inverse_patch):
+                super().apply_inverse(inverse_patch)
+                raise RuntimeError("postflight authority expired")
+
+        workspace = PostflightFailureWorkspace(sha("failed"))
+        with self.assertRaisesRegex(RuntimeError, "authority expired"):
+            apply_authorized_reversion(
+                self.history, request, TestReversionAdmission(), workspace,
+                TestArtifactReader({failed_ref.digest: failed_snapshot, patch_ref.digest: patch}), object(),
+                operation_id="revert-postflight", expected_revision=1,
+                idempotency_key="revert-postflight",
+            )
+        outcome = self.store.events("run:test")[-1]["payload"]
+        self.assertFalse(outcome["candidate_preserved"])
+        self.assertEqual(sha("after revert"), outcome["current_source_snapshot_sha256"])
+
     def test_reversion_rejects_stale_owner_scope_conflicting_lease_and_unauthorized_host(self):
         """The reversion guard checks current SHA, authorship, scope, leases, and host admission."""
         patch = b"inverse"

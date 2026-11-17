@@ -82,13 +82,14 @@ def _job_log_tails(job, tail_bytes):
 
 class Runtime(AgentPolicy, Lifecycle):
     def __init__(self, state, performance_details=False, *, context_authority_provider=None,
-                 context_retriever=None):
+                 context_retriever=None, walkthrough_evidence_verifier=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
         self.context_authority_provider = context_authority_provider
         self.context_retriever = context_retriever
+        self.walkthrough_evidence_verifier = walkthrough_evidence_verifier
         self._context_bundle_store = None
         self._context_authority_verifier = None
 
@@ -106,7 +107,8 @@ class Runtime(AgentPolicy, Lifecycle):
             "runtime": {
                 "legacy_run_workflow": "available",
                 "legacy_task_context_and_readiness": "available_existing_run_scope",
-                "walkthrough_evidence": "available_for_configured_profiles",
+                "walkthrough_evidence": ("available_with_injected_host_verifier"
+                                         if self.walkthrough_evidence_verifier else "unavailable_no_host_evidence_verifier"),
                 "planning_state": "available_with_injected_host_authority_provider",
                 "planning_freeze_and_transitions": "typed_planning_api_requires_verified_receipt_and_target",
                 "baseline_capture": "contract_available_no_runtime_profile_adapter",
@@ -941,7 +943,8 @@ class Runtime(AgentPolicy, Lifecycle):
     def run_walkthrough_record(self, run_id, walkthrough_id, observation, reason):
         text(reason, "a walkthrough observation reason")
         from .context_bundle.acceptance import (
-            WalkthroughObservationV1, WalkthroughProfileV1, validate_observation,
+            WalkthroughEvidenceVerificationV1, WalkthroughObservationV1,
+            WalkthroughProfileV1, validate_observation,
         )
 
         need(isinstance(observation, dict), "Provide one typed walkthrough observation object.")
@@ -962,10 +965,27 @@ class Runtime(AgentPolicy, Lifecycle):
                 validate_observation(profile, start, item)
             except ValueError as exc:
                 raise WorkflowError(str(exc)) from exc
+            verifier = self.walkthrough_evidence_verifier
+            need(verifier is not None and callable(getattr(verifier, "verify_observation", None)),
+                 "App walkthrough evidence needs a configured host verifier that reads and binds the referenced artifact.")
+            current_commit = git(run["worktree"], "rev-parse", "HEAD")
+            current_fingerprint = fingerprint(run["worktree"])
+            current_runtime = runner_fingerprint()
+            need(current_commit == start["candidate_commit"]
+                 and current_fingerprint == start["source_fingerprint"]
+                 and current_runtime == start["runtime_sha256"],
+                 "Walkthrough evidence is stale against the current candidate or runtime.")
+            proof = verifier.verify_observation(
+                run_id=run_id, walkthrough_id=walkthrough_id, profile=profile,
+                start=dict(start), observation=item,
+            )
+            need(isinstance(proof, WalkthroughEvidenceVerificationV1) and proof.binds(item, start),
+                 "Host verifier did not return an artifact-bound walkthrough verification.")
             record = item.to_mapping()
             record.update({"id": identifier("walkthrough-step"), "run_id": run_id,
                            "walkthrough_id": walkthrough_id,
-                           "profile_sha256": profile.profile_sha256})
+                           "profile_sha256": profile.profile_sha256,
+                           "evidence_verification": proof.to_mapping()})
             self.store.put(db, "walkthrough_observation", record)
             self.store.event(db, run_id, "walkthrough_observation_recorded", reason, {
                 "walkthrough_id": walkthrough_id, "step_id": item.step_id,
@@ -979,7 +999,8 @@ class Runtime(AgentPolicy, Lifecycle):
                                fixture_id, role, reason):
         text(reason, "a walkthrough finish reason")
         from .context_bundle.acceptance import (
-            WalkthroughObservationV1, WalkthroughProfileV1, finish_walkthrough,
+            WalkthroughEvidenceVerificationV1, WalkthroughObservationV1,
+            WalkthroughProfileV1, finish_walkthrough,
         )
 
         with self.store.transaction() as db:
@@ -998,6 +1019,10 @@ class Runtime(AgentPolicy, Lifecycle):
                     "observed_at", "frontend_build_id", "backend_build_id", "fixture_build_id",
                 )
             }) for row in rows]
+            need(all(isinstance(row.get("evidence_verification"), dict) for row in rows),
+                 "Walkthrough completion needs verified artifact provenance for every observation.")
+            verifications = [WalkthroughEvidenceVerificationV1.from_value(row["evidence_verification"])
+                             for row in rows]
             outcome = finish_walkthrough(
                 profile, start, observations,
                 candidate_commit=git(run["worktree"], "rev-parse", "HEAD"),
@@ -1006,6 +1031,7 @@ class Runtime(AgentPolicy, Lifecycle):
                 build_ids={"frontend_build_id": frontend_build_id,
                            "backend_build_id": backend_build_id,
                            "fixture_build_id": fixture_build_id},
+                verified_evidence=verifications,
             )
             outcome.update({"id": identifier("walkthrough-finish"), "run_id": run_id,
                             "walkthrough_id": walkthrough_id})

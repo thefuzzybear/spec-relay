@@ -93,24 +93,19 @@ class LifecycleTest(unittest.TestCase):
             scenario['role'], scenario['starting_state_sha256'], 'Record current fixture behavior.',
         )
         for source in ('browser', 'http', 'database'):
-            self.runtime.run_walkthrough_record(run['id'], started['walkthrough_id'], {
-                'step_id': 'create', 'source_type': source,
-                'actual': {'status': 201, 'title': 'New task'},
-                'correlation_id': 'corr-1' if source == 'http' else None,
-                'artifact_sha256': sha('artifact-' + source),
-                'observed_at': '2026-11-18T00:00:00Z',
-                'frontend_build_id': scenario['frontend_build_id'],
-                'backend_build_id': scenario['backend_build_id'],
-                'fixture_build_id': scenario['fixture_build_id'],
-            }, 'Record an actual step observation.')
-        finished = self.runtime.run_walkthrough_finish(
-            run['id'], started['walkthrough_id'], scenario['frontend_build_id'],
-            scenario['backend_build_id'], scenario['fixture_build_id'], scenario['environment_sha256'],
-            scenario['fixture_id'], scenario['role'], 'Finish the observed scenario.',
-        )
-        self.assertEqual('passed', finished['status'])
-        self.assertEqual('complete', self.runtime.run_complete(
-            run['id'], 'Complete after the current app walkthrough passes.')['status'])
+            with self.assertRaisesRegex(WorkflowError, 'host verifier'):
+                self.runtime.run_walkthrough_record(run['id'], started['walkthrough_id'], {
+                    'step_id': 'create', 'source_type': source,
+                    'actual': {'status': 201, 'title': 'New task'},
+                    'correlation_id': 'corr-1' if source == 'http' else None,
+                    'artifact_sha256': sha('artifact-' + source),
+                    'observed_at': '2026-11-18T00:00:00Z',
+                    'frontend_build_id': scenario['frontend_build_id'],
+                    'backend_build_id': scenario['backend_build_id'],
+                    'fixture_build_id': scenario['fixture_build_id'],
+                }, 'Record an observation without an admitted evidence adapter.')
+        with self.assertRaisesRegex(WorkflowError, 'walkthrough_missing:SC-APP'):
+            self.runtime.run_complete(run['id'], 'Caller-supplied observations do not complete the walkthrough.')
 
     def test_attached_run_uses_prepared_parent_and_child_source(self):
         fixture = self.fixture
