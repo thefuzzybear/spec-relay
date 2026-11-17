@@ -105,7 +105,8 @@ from .retrieval import (
     HybridContextRetriever, IndexGenerationWriter, IndexInputAuthority, IndexInputV1, ProfileAdmission,
     MlxAdapterStatusV1, MlxEmbeddingAdapter, RetrievalAuthorizer, RetrievalHitV1, RetrievalIndex,
     RetrievalGraphRelationV1, RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1, RetrievalRecordV1,
-    RetrievalRequestV1, RetrievalResultV1, RetrievalSnapshotV1, build_index_generation,
+    RetrievalRequestV1, RetrievalResultV1, RetrievalSnapshotV1, SQLiteRetrievalIndex,
+    build_index_generation,
 )
 from .acceptance import (
     WalkthroughEvidenceVerificationV1, WalkthroughEvidenceVerifier,
@@ -122,6 +123,7 @@ __all__ = [
     "make_walkthrough_start", "validate_observation",
     "HybridContextRetriever", "IndexGenerationWriter", "IndexInputAuthority", "IndexInputV1", "ProfileAdmission",
     "MlxAdapterStatusV1", "MlxEmbeddingAdapter", "RetrievalAuthorizer", "RetrievalHitV1", "RetrievalIndex",
+    "SQLiteRetrievalIndex",
     "RetrievalGraphRelationV1",
     "RetrievalNamespaceV1", "RetrievalPermitV1", "RetrievalProfileV1", "RetrievalRecordV1",
     "RetrievalRequestV1", "RetrievalResultV1", "RetrievalSnapshotV1", "build_index_generation",

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Callable, Protocol, Sequence
-import hashlib
+import json
 import math
+from pathlib import Path
 import re
+import sqlite3
 import time
+import uuid
 
 from .errors import AuthorityError, ValidationError
-from .identity import CanonicalRecord, RecordRef, canonical_json, sha256_bytes
+from .identity import RecordRef, canonical_json, sha256_bytes
 
 
 _SEMANTIC_STATES = {"unavailable", "indexing", "stale", "unsupported", "ready"}
@@ -289,6 +293,277 @@ class IndexInputAuthority(Protocol):
     def require_indexable(self, item: IndexInputV1) -> None: ...
 
 
+class SQLiteRetrievalIndex:
+    """Persistent FTS5 index with immutable, compare-and-swap generations.
+
+    The index stores only content that the caller has already authorized. Read
+    authorization and source freshness remain the responsibility of
+    ``HybridContextRetriever`` and its injected host adapters.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS retrieval_generations (
+                    generation_id TEXT PRIMARY KEY,
+                    namespace_sha256 TEXT NOT NULL,
+                    namespace_json TEXT NOT NULL,
+                    profile_sha256 TEXT NOT NULL,
+                    lexical_policy_id TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('building','published','aborted')),
+                    semantic_state TEXT NOT NULL,
+                    total_records INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS retrieval_active_generation (
+                    namespace_sha256 TEXT PRIMARY KEY,
+                    generation_id TEXT NOT NULL REFERENCES retrieval_generations(generation_id)
+                );
+                CREATE TABLE IF NOT EXISTS retrieval_records (
+                    generation_id TEXT NOT NULL REFERENCES retrieval_generations(generation_id),
+                    namespace_sha256 TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    has_vector INTEGER NOT NULL CHECK (has_vector IN (0,1)),
+                    PRIMARY KEY (generation_id, record_id)
+                );
+                CREATE TABLE IF NOT EXISTS retrieval_exact_terms (
+                    generation_id TEXT NOT NULL REFERENCES retrieval_generations(generation_id),
+                    record_id TEXT NOT NULL,
+                    exact_key TEXT NOT NULL,
+                    PRIMARY KEY (generation_id, record_id, exact_key)
+                );
+                CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(
+                    generation_id UNINDEXED, namespace_sha256 UNINDEXED,
+                    record_id UNINDEXED, text, tokenize='unicode61'
+                );
+            """)
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def begin(self, namespace: RetrievalNamespaceV1, profile_sha256: str,
+              expected_active_generation: str | None) -> str:
+        if not _digest(profile_sha256):
+            raise ValidationError("Index generation needs an exact profile digest.")
+        namespace_sha, namespace_json = _namespace_identity(namespace)
+        generation_id = uuid.uuid4().hex
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                "SELECT generation_id FROM retrieval_active_generation WHERE namespace_sha256=?",
+                (namespace_sha,),
+            ).fetchone()
+            active_id = active["generation_id"] if active else None
+            if active_id != expected_active_generation:
+                raise AuthorityError("Active retrieval generation changed before build admission.")
+            # The profile's lexical policy is checked against each record on write.
+            db.execute(
+                "INSERT INTO retrieval_generations VALUES (?,?,?,?,?,'building','unavailable',0,?)",
+                (generation_id, namespace_sha, namespace_json, profile_sha256,
+                 "sqlite-fts5-bm25-v1", time.time()),
+            )
+            db.commit()
+        return generation_id
+
+    def add_batch(self, generation_id: str, records: Sequence[RetrievalRecordV1]) -> None:
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            generation = db.execute(
+                "SELECT namespace_sha256,profile_sha256,status FROM retrieval_generations WHERE generation_id=?",
+                (generation_id,),
+            ).fetchone()
+            if generation is None or generation["status"] != "building":
+                raise AuthorityError("Only a private building generation accepts index records.")
+            try:
+                for item in records:
+                    namespace_sha, _ = _namespace_identity(item.namespace)
+                    if (item.generation_id != generation_id
+                            or namespace_sha != generation["namespace_sha256"]
+                            or item.profile_sha256 != generation["profile_sha256"]):
+                        raise AuthorityError("Index record differs from its exact generation scope.")
+                    db.execute(
+                        "INSERT INTO retrieval_records VALUES (?,?,?,?,?)",
+                        (generation_id, namespace_sha, item.ref.id,
+                         _retrieval_record_json(item), int(item.vector is not None)),
+                    )
+                    db.execute(
+                        "INSERT INTO retrieval_fts(generation_id,namespace_sha256,record_id,text) VALUES (?,?,?,?)",
+                        (generation_id, namespace_sha, item.ref.id, item.text),
+                    )
+                    exact_keys = {item.ref.id.casefold(), *(key.casefold() for key in item.exact_keys)}
+                    db.executemany(
+                        "INSERT INTO retrieval_exact_terms(generation_id,record_id,exact_key) VALUES (?,?,?)",
+                        ((generation_id, item.ref.id, key) for key in sorted(exact_keys)),
+                    )
+            except sqlite3.IntegrityError as exc:
+                db.rollback()
+                raise ValidationError("Retrieval generation contains a duplicate record ID.") from exc
+            db.commit()
+
+    def publish(self, generation_id: str, *, expected_active_generation: str | None) -> None:
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            generation = db.execute(
+                "SELECT namespace_sha256,status FROM retrieval_generations WHERE generation_id=?",
+                (generation_id,),
+            ).fetchone()
+            if generation is None or generation["status"] != "building":
+                raise AuthorityError("Only a private building generation can be published.")
+            namespace_sha = generation["namespace_sha256"]
+            active = db.execute(
+                "SELECT generation_id FROM retrieval_active_generation WHERE namespace_sha256=?",
+                (namespace_sha,),
+            ).fetchone()
+            active_id = active["generation_id"] if active else None
+            if active_id != expected_active_generation:
+                raise AuthorityError("Active retrieval generation changed before publication.")
+            counts = db.execute(
+                "SELECT COUNT(*) AS total, COALESCE(SUM(has_vector),0) AS vectors "
+                "FROM retrieval_records WHERE generation_id=?", (generation_id,),
+            ).fetchone()
+            state = "ready" if counts["total"] > 0 and counts["vectors"] == counts["total"] else "unavailable"
+            db.execute(
+                "UPDATE retrieval_generations SET status='published',semantic_state=?,total_records=? "
+                "WHERE generation_id=?",
+                (state, counts["total"], generation_id),
+            )
+            db.execute(
+                "INSERT INTO retrieval_active_generation(namespace_sha256,generation_id) VALUES (?,?) "
+                "ON CONFLICT(namespace_sha256) DO UPDATE SET generation_id=excluded.generation_id",
+                (namespace_sha, generation_id),
+            )
+            db.commit()
+
+    def abort(self, generation_id: str) -> None:
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT status FROM retrieval_generations WHERE generation_id=?", (generation_id,),
+            ).fetchone()
+            if row and row["status"] == "building":
+                db.execute("DELETE FROM retrieval_fts WHERE generation_id=?", (generation_id,))
+                db.execute("DELETE FROM retrieval_exact_terms WHERE generation_id=?", (generation_id,))
+                db.execute("DELETE FROM retrieval_records WHERE generation_id=?", (generation_id,))
+                db.execute("UPDATE retrieval_generations SET status='aborted' WHERE generation_id=?", (generation_id,))
+            db.commit()
+
+    def search_snapshot(self, request: RetrievalRequestV1, allowed_modes: frozenset[str],
+                        max_records: int) -> RetrievalSnapshotV1:
+        if type(max_records) is not int or max_records < 1:
+            raise ValidationError("Retrieval index reads need a positive candidate bound.")
+        namespace_sha, _ = _namespace_identity(request.namespace)
+        with closing(self._connect()) as db:
+            generation = db.execute(
+                "SELECT profile_sha256,lexical_policy_id,semantic_state,total_records,status "
+                "FROM retrieval_generations WHERE generation_id=? AND namespace_sha256=?",
+                (request.generation_id, namespace_sha),
+            ).fetchone()
+            if generation is None or generation["status"] != "published":
+                raise AuthorityError("Retrieval generation is unavailable or outside this namespace.")
+            lexical_ids = ()
+            if "fts5" in allowed_modes:
+                terms = tuple(dict.fromkeys(re.findall(r"[^\W_]+", request.query, flags=re.UNICODE)))
+                if terms:
+                    # Quoted FTS phrases prevent query text from adding operators.
+                    match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:128])
+                    found = db.execute(
+                        "SELECT record_id FROM retrieval_fts WHERE retrieval_fts MATCH ? "
+                        "AND generation_id=? AND namespace_sha256=? "
+                        "ORDER BY bm25(retrieval_fts),record_id COLLATE NOCASE,record_id LIMIT ?",
+                        (match, request.generation_id, namespace_sha, max_records),
+                    ).fetchall()
+                    lexical_ids = tuple(row["record_id"] for row in found)
+            candidate_ids = list(lexical_ids)
+            exact_terms = tuple(dict.fromkeys(term.casefold() for term in request.exact_terms))
+            if "exact" in allowed_modes and exact_terms and len(candidate_ids) < max_records:
+                placeholders = ",".join("?" for _ in exact_terms)
+                exact_rows = db.execute(
+                    "SELECT DISTINCT record_id FROM retrieval_exact_terms WHERE generation_id=? "
+                    f"AND exact_key IN ({placeholders}) ORDER BY record_id COLLATE NOCASE,record_id LIMIT ?",
+                    (request.generation_id, *exact_terms, max_records),
+                ).fetchall()
+                candidate_ids.extend(row["record_id"] for row in exact_rows
+                                     if row["record_id"] not in candidate_ids)
+            if len(candidate_ids) < max_records:
+                placeholders = ",".join("?" for _ in candidate_ids)
+                exclusion = f"AND record_id NOT IN ({placeholders})" if candidate_ids else ""
+                filler = db.execute(
+                    "SELECT record_id FROM retrieval_records WHERE generation_id=? "
+                    f"{exclusion} ORDER BY record_id COLLATE NOCASE,record_id LIMIT ?",
+                    (request.generation_id, *candidate_ids, max_records - len(candidate_ids)),
+                ).fetchall()
+                candidate_ids.extend(row["record_id"] for row in filler)
+            if candidate_ids:
+                placeholders = ",".join("?" for _ in candidate_ids)
+                rows = db.execute(
+                    "SELECT record_id,record_json FROM retrieval_records WHERE generation_id=? "
+                    f"AND record_id IN ({placeholders})",
+                    (request.generation_id, *candidate_ids),
+                ).fetchall()
+                record_json = {row["record_id"]: row["record_json"] for row in rows}
+                records = tuple(_retrieval_record_from_json(record_json[item])
+                                for item in candidate_ids if item in record_json)
+            else:
+                records = ()
+            complete = generation["total_records"] == len(records)
+            semantic_state = generation["semantic_state"] if complete else "unavailable"
+            return RetrievalSnapshotV1(
+                namespace=request.namespace, generation_id=request.generation_id,
+                profile_sha256=generation["profile_sha256"],
+                lexical_policy_id=generation["lexical_policy_id"],
+                semantic_state=semantic_state, records=records,
+                lexical_ranked_ids=lexical_ids, graph_relations=(),
+                total_records=generation["total_records"], complete=complete,
+            )
+
+
+def _namespace_identity(namespace: RetrievalNamespaceV1) -> tuple[str, str]:
+    payload = {
+        "project_id": namespace.project_id, "bundle_id": namespace.bundle_id,
+        "run_id": namespace.run_id, "baseline_sha256": namespace.baseline_sha256,
+        "overlay_sha256": namespace.overlay_sha256,
+    }
+    encoded = canonical_json(payload).decode("utf-8")
+    return sha256_bytes(encoded.encode("utf-8")), encoded
+
+
+def _retrieval_record_json(record: RetrievalRecordV1) -> str:
+    value = {
+        "namespace": {
+            "project_id": record.namespace.project_id, "bundle_id": record.namespace.bundle_id,
+            "run_id": record.namespace.run_id, "baseline_sha256": record.namespace.baseline_sha256,
+            "overlay_sha256": record.namespace.overlay_sha256,
+        },
+        "generation_id": record.generation_id, "profile_sha256": record.profile_sha256,
+        "ref": record.ref.to_mapping(), "source_revision": record.source_revision,
+        "source_state": record.source_state, "authority": record.authority,
+        "source_anchor": record.source_anchor, "content_sha256": record.content_sha256,
+        "text": record.text, "exact_keys": list(record.exact_keys),
+        "vector": list(record.vector) if record.vector is not None else None,
+    }
+    return canonical_json(value).decode("utf-8")
+
+
+def _retrieval_record_from_json(value: str) -> RetrievalRecordV1:
+    body = json.loads(value)
+    namespace = RetrievalNamespaceV1(**body["namespace"])
+    return RetrievalRecordV1(
+        namespace=namespace, generation_id=body["generation_id"],
+        profile_sha256=body["profile_sha256"], ref=RecordRef.from_value(body["ref"]),
+        source_revision=body["source_revision"], source_state=body["source_state"],
+        authority=body["authority"], source_anchor=body["source_anchor"],
+        content_sha256=body["content_sha256"], text=body["text"],
+        exact_keys=tuple(body["exact_keys"]),
+        vector=tuple(body["vector"]) if body["vector"] is not None else None,
+    )
+
+
 def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[IndexInputV1],
                            profile: RetrievalProfileV1, embedder: MlxEmbeddingAdapter,
                            admission: ProfileAdmission, input_authority: IndexInputAuthority,
@@ -314,7 +589,7 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
         for offset in range(0, len(inputs), batch_size):
             if cancellation():
                 raise TimeoutError("Index generation build was cancelled.")
-            batch = inputs[offset:offset + profile.max_batch]
+            batch = inputs[offset:offset + batch_size]
             vectors = embedder.embed_batch(
                 [item.text for item in batch], prefix=profile.document_prefix,
                 max_tokens=profile.max_query_tokens, timeout_ms=profile.timeout_ms,

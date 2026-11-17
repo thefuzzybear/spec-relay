@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from ub_execute.context_bundle.retrieval import (
     MlxAdapterStatusV1, RetrievalGraphRelationV1, RetrievalHitV1, RetrievalProfileV1,
     RetrievalRecordV1, RetrievalRequestV1,
     RetrievalResultV1, RetrievalSnapshotV1,
-    build_index_generation,
+    SQLiteRetrievalIndex, build_index_generation,
 )
 
 
@@ -306,6 +307,87 @@ class IndexGenerationTests(unittest.TestCase):
         self.assertEqual(2, len(embedder.calls))
         self.assertEqual([2, 1], [len(batch[0]) for batch in embedder.calls])
         self.assertTrue(all(call[1] == new_profile.document_prefix for call in embedder.calls))
+
+    def test_embedding_batches_respect_the_adapter_cap_below_profile_limit(self):
+        writer, embedder = self.Writer(), _Embedder(max_batch=2)
+        result = build_index_generation(
+            namespace=NAMESPACE, inputs=self.inputs(5), profile=PROFILE,
+            embedder=embedder, admission=_Admission(),
+            input_authority=_InputAuthority(), writer=writer,
+        )
+        self.assertEqual("new-generation", result)
+        self.assertEqual([2, 2, 1], [len(batch[0]) for batch in embedder.calls])
+        self.assertEqual([2, 2, 1], [len(batch) for _, batch in writer.batches])
+
+    def test_sqlite_fts_generation_persists_records_and_publishes_atomically(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "retrieval.sqlite3"
+            writer = SQLiteRetrievalIndex(path)
+            generation = build_index_generation(
+                namespace=NAMESPACE, inputs=self.inputs(5), profile=PROFILE,
+                embedder=_Embedder(), admission=_Admission(),
+                input_authority=_InputAuthority(), writer=writer,
+            )
+            reopened = SQLiteRetrievalIndex(path)
+            snapshot = reopened.search_snapshot(
+                RetrievalRequestV1(NAMESPACE, generation, "text 1", "document"),
+                frozenset({"fts5", "dense"}), 10,
+            )
+            self.assertEqual(generation, snapshot.generation_id)
+            self.assertTrue(snapshot.complete)
+            self.assertEqual("ready", snapshot.semantic_state)
+            self.assertEqual(5, len(snapshot.records))
+            self.assertEqual("doc-1", snapshot.lexical_ranked_ids[0])
+            self.assertEqual("text 1", next(
+                item.text for item in snapshot.records if item.ref.id == "doc-1"))
+            result = service(
+                reopened, authorizer=_Authorizer(frozenset({"exact", "fts5", "dense"})),
+                embedder=_Embedder(), admission=_Admission(),
+            ).search(RetrievalRequestV1(
+                NAMESPACE, generation, "text 1", "document", exact_terms=("doc-3",),
+            ))
+            self.assertEqual("hybrid", result.retrieval_mode)
+            self.assertEqual(1, next(
+                hit.exact_rank for hit in result.hits if hit.record.ref.id == "doc-3"))
+            self.assertIsNotNone(next(
+                hit.lexical_rank for hit in result.hits if hit.record.ref.id == "doc-1"))
+            self.assertIsNotNone(next(
+                hit.dense_rank for hit in result.hits if hit.record.ref.id == "doc-0"))
+
+    def test_sqlite_generation_publish_uses_active_generation_compare_and_swap(self):
+        with tempfile.TemporaryDirectory() as root:
+            writer = SQLiteRetrievalIndex(Path(root) / "retrieval.sqlite3")
+            first = writer.begin(NAMESPACE, PROFILE.sha256, None)
+            second = writer.begin(NAMESPACE, PROFILE.sha256, None)
+            writer.add_batch(first, ())
+            writer.publish(first, expected_active_generation=None)
+            with self.assertRaisesRegex(AuthorityError, "changed"):
+                writer.publish(second, expected_active_generation=None)
+            writer.abort(second)
+            with self.assertRaises(AuthorityError):
+                writer.search_snapshot(
+                    RetrievalRequestV1(NAMESPACE, second, "query", "document"),
+                    frozenset({"fts5"}), 10,
+                )
+
+    def test_sqlite_abort_removes_private_generation_records_and_fts_rows(self):
+        with tempfile.TemporaryDirectory() as root:
+            writer = SQLiteRetrievalIndex(Path(root) / "retrieval.sqlite3")
+            generation = writer.begin(NAMESPACE, PROFILE.sha256, None)
+            row = self.inputs(1)[0]
+            writer.add_batch(generation, (RetrievalRecordV1(
+                namespace=NAMESPACE, generation_id=generation, profile_sha256=PROFILE.sha256,
+                ref=row.ref, source_revision=row.source_revision,
+                source_state=row.source_state, authority=row.authority,
+                source_anchor=row.source_anchor, content_sha256=sha(row.text), text=row.text,
+                exact_keys=row.exact_keys, vector=(1.0, 0.0, 0.0),
+            ),))
+            writer.abort(generation)
+            with self.assertRaises(AuthorityError):
+                writer.search_snapshot(
+                    RetrievalRequestV1(NAMESPACE, generation, row.text, "document"),
+                    frozenset({"fts5"}), 10,
+                )
 
     def test_build_failure_aborts_without_publication(self):
         writer = self.Writer()
