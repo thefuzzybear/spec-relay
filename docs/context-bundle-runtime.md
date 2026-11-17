@@ -1,0 +1,23 @@
+# Context bundle runtime status
+
+The `context_bundle_capabilities` MCP tool and generic CLI `call` command report the integration boundaries for the context bundle work.
+
+The first 50 tool definitions remain pinned to the 0.6.0 compatibility fixture. Walkthrough tools and capability reporting are appended after those definitions. Existing CLI commands and MCP call behavior remain available.
+
+`context_bundle_validate` accepts draft records through `tools/call` or `ub-execute call`. It returns structural and obligation findings. Draft source labels do not establish authority, and draft validation never marks a bundle freeze-ready.
+
+The planning, baseline, budget, task map, retrieval, and walkthrough contracts are versioned Python interfaces. Current runtime wiring is partial:
+
+- Existing run tools remain the supported run lifecycle.
+- Existing `task_context`, `task_readiness`, and `workflow_status` tools provide read-only information for legacy run tasks. They do not yet build profile-specific P3 briefing packets.
+- Draft bundle inspection is available. It does not write planning state or approve a freeze.
+- Walkthrough evidence is available only when the run has a configured acceptance profile. `run_complete` derives blockers from the current saved observations.
+- Authenticated planning state can be replayed through `context_planning_state` when the embedding host injects its `AuthorityVerifier` provider. The runtime keeps that planning ledger in a separate `context-bundles.sqlite3` file. Planning transitions still use the typed `PlanningEventStore` methods with host-issued receipts and exact authority targets; MCP does not accept raw transition payloads or receipts.
+- Baseline profile capture and task map adjustments do not yet have runtime profile adapters.
+- `context_retrieve` accepts a typed namespace and bounded query through an injected retriever. Without that adapter it returns `unavailable` and no hits. Semantic retrieval requires the retrieval profile admission and a ready MLX adapter; the runtime does not create or download a model.
+- Host authority is unavailable by default. Local contract validation does not grant authority to change planning state or execution policy.
+- Pilot and release qualification are not claimed by this status response.
+
+The Python retrieval interface accepts injected, typed index and embedding boundaries. Integrators must provide an admitted service, enforce namespace authorization and freshness, and supply current qualification evidence before enabling retrieval. Do not download models or dependencies as part of a tool call.
+
+Use the public catalog to inspect current argument schemas. The `call` command and MCP `tools/call` route through the same validator and runtime methods.

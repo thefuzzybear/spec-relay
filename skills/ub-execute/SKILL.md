@@ -7,6 +7,10 @@ description: Execute a reviewed specification through native Codex sub-agents, i
 
 Spec Relay release: **0.6.0**.
 
+Context bundle integration is in development. Read [context bundle runtime status](../../docs/context-bundle-runtime.md) before using its planning, retrieval, or walkthrough features. The public `context_bundle_capabilities` tool reports current wiring and unavailable backends. Do not treat contract availability as host authority, an admitted retrieval service, a completed pilot, or release qualification.
+
+Use `context_bundle_validate` for draft inspection only. It does not establish source authority or freeze readiness. Use `context_planning_state` only when the host supplies the configured authority provider. Use the typed planning store methods for authorized transitions. `context_retrieve` requires an injected authorized retriever. Keep existing run tools as the run lifecycle until a configured context-profile adapter is available.
+
 Use this skill to implement an existing specification. Use EGM separately when the user needs to create or revise the specification.
 
 Read [UBMode principles](references/ub-principles.md). Apply Make it Work, Make it Right, and Practice to each task.

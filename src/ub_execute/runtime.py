@@ -81,14 +81,172 @@ def _job_log_tails(job, tail_bytes):
 
 
 class Runtime(AgentPolicy, Lifecycle):
-    def __init__(self, state, performance_details=False):
+    def __init__(self, state, performance_details=False, *, context_authority_provider=None,
+                 context_retriever=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
+        self.context_authority_provider = context_authority_provider
+        self.context_retriever = context_retriever
+        self._context_bundle_store = None
+        self._context_authority_verifier = None
 
     def performance_report(self, run_id=None, after=0, limit=100):
         return _performance_report(self.store, run_id, after, limit)
+
+    def context_bundle_capabilities(self):
+        """Report integration state without implying host or model admission."""
+        return {
+            "contract_versions": {
+                "planning": ["v1"], "repository_baseline": ["v1"],
+                "execution_budget": ["v1"], "task_map": ["v1"],
+                "retrieval": ["v1"], "app_walkthrough": ["v1"],
+            },
+            "runtime": {
+                "legacy_run_workflow": "available",
+                "legacy_task_context_and_readiness": "available_existing_run_scope",
+                "walkthrough_evidence": "available_for_configured_profiles",
+                "planning_state": "available_with_injected_host_authority_provider",
+                "planning_freeze_and_transitions": "typed_planning_api_requires_verified_receipt_and_target",
+                "baseline_capture": "contract_available_no_runtime_profile_adapter",
+                "task_map_and_execution_adjustments": "contract_available_no_runtime_profile_adapter",
+                "retrieval": "injected_retriever_admission_checked_per_query" if self.context_retriever else "unavailable_no_admitted_service_adapter",
+                "semantic_retrieval": "adapter_gated_no_admitted_mlx_backend",
+                "host_authority": "available_with_injected_provider" if self.context_authority_provider else "unavailable",
+            },
+            "release_qualification": "not_claimed",
+        }
+
+    def _context_planning_store(self):
+        if self.context_authority_provider is None:
+            raise WorkflowError("Context planning state needs an injected host authority provider.")
+        if self._context_authority_verifier is None:
+            from .context_bundle.authority import AuthorityVerifier
+            from .context_bundle.storage import BundleStore
+            self._context_bundle_store = BundleStore(self.store.root / "context-bundles.sqlite3")
+            self._context_authority_verifier = AuthorityVerifier(
+                self.context_authority_provider, self._context_bundle_store,
+            )
+        return self._context_authority_verifier
+
+    def context_planning_state(self, stream):
+        """Read authenticated planning history through the composed verifier."""
+        text(stream, "a planning stream ID")
+        from .context_bundle.planning import PlanningEventStore
+        state = PlanningEventStore(self._context_planning_store(), stream).state()
+        return {
+            "stream": state.stream,
+            "event_revision": state.event_revision,
+            "event_head_sha256": state.event_head_sha256,
+            "planning_revision": state.planning_revision,
+            "review_content_sha256": state.review_content_sha256,
+            "report_set_sha256": state.report_set_sha256,
+            "event_set_sha256": state.event_set_sha256,
+            "frozen": state.frozen,
+            "unresolved_material_findings": list(state.unresolved_material_findings),
+            "findings": [{
+                "finding_id": item.finding.finding_id,
+                "state": item.state,
+                "severity": item.finding.severity,
+                "summary": item.finding.summary,
+                "affected_record_ids": list(item.finding.affected_record_ids),
+                "criterion_ids": list(item.finding.criterion_ids),
+            } for item in state.findings],
+            "conflicts": [{
+                "conflict_id": item.conflict_id,
+                "finding_ids": list(item.finding_ids),
+                "conflict_type": item.conflict_type,
+                "proposition": item.proposition,
+            } for item in state.conflicts],
+        }
+
+    def context_retrieve(self, request):
+        """Run a typed query only through an explicitly injected authorized retriever."""
+        need(isinstance(request, dict), "Provide a typed context retrieval request object.")
+        from .context_bundle.retrieval import HybridContextRetriever, RetrievalNamespaceV1, RetrievalRequestV1
+        allowed = {"namespace", "generation_id", "query", "query_kind", "exact_terms", "limit", "require_semantic"}
+        need(set(request) <= allowed and {"namespace", "generation_id", "query", "query_kind"} <= set(request),
+             "Retrieval request is missing required fields or contains unknown fields.")
+        namespace_value = request["namespace"]
+        need(isinstance(namespace_value, dict) and set(namespace_value) == {
+            "project_id", "bundle_id", "run_id", "baseline_sha256", "overlay_sha256",
+        }, "Retrieval namespace must use the exact versioned fields.")
+        namespace = RetrievalNamespaceV1(**namespace_value)
+        exact_terms = request.get("exact_terms", [])
+        need(isinstance(exact_terms, list), "Retrieval exact_terms must be an array.")
+        typed_request = RetrievalRequestV1(
+            namespace=namespace,
+            generation_id=request["generation_id"], query=request["query"],
+            query_kind=request["query_kind"], exact_terms=tuple(exact_terms),
+            limit=request.get("limit", 10), require_semantic=request.get("require_semantic", False),
+        )
+        if self.context_retriever is None:
+            return {"semantic_state": "unavailable", "retrieval_mode": None,
+                    "generation_id": typed_request.generation_id, "hits": [],
+                    "reason": "No admitted knowledge service adapter is configured."}
+        need(isinstance(self.context_retriever, HybridContextRetriever),
+             "Context retrieval needs the versioned, authorized hybrid retriever.")
+        result = self.context_retriever.search(typed_request)
+        return {
+            "semantic_state": result.semantic_state,
+            "retrieval_mode": result.retrieval_mode,
+            "generation_id": result.generation_id,
+            "profile_sha256": result.profile_sha256,
+            "retrieval_policy_id": result.retrieval_policy_id,
+            "truncated": result.truncated,
+            "hits": [{
+                "record_id": hit.record.ref.id,
+                "record_revision": hit.record.ref.revision,
+                "content_sha256": hit.record.content_sha256,
+                "source_revision": hit.record.source_revision,
+                "source_state": hit.record.source_state,
+                "authority": hit.record.authority,
+                "source_anchor": hit.record.source_anchor,
+                "text": hit.record.text,
+                "rank_score": hit.rank_score,
+                "exact_rank": hit.exact_rank,
+                "lexical_rank": hit.lexical_rank,
+                "dense_rank": hit.dense_rank,
+                "graph_rank": hit.graph_rank,
+                "dense_score": hit.dense_score,
+            } for hit in result.hits],
+        }
+
+    def context_bundle_validate(self, bundle):
+        """Inspect JSON draft records without asserting source authority."""
+        from .context_bundle.contracts import validate_bundle
+
+        need(isinstance(bundle, dict), "Provide a context bundle object.")
+        allowed = {"records", "target_inputs", "declared_coverage"}
+        need(set(bundle) <= allowed and "records" in bundle,
+             "Draft context bundle needs records and only supported inspection fields.")
+        need(isinstance(bundle["records"], list), "Draft context bundle records must be an array.")
+        need(len(bundle["records"]) <= 4096,
+             "Draft context bundle exceeds the inspection record limit.")
+        need(bundle.get("target_inputs") is None or isinstance(bundle.get("target_inputs"), dict),
+             "Draft target inputs must be an object.")
+        need(bundle.get("declared_coverage") is None or isinstance(bundle.get("declared_coverage"), dict),
+             "Draft declared coverage must be an object.")
+        result = validate_bundle(
+            bundle["records"], mode="draft",
+            target_inputs=bundle.get("target_inputs"),
+            declared_coverage=bundle.get("declared_coverage"),
+        )
+        return {
+            "mode": result.mode,
+            "stage": result.stage,
+            "valid": result.valid,
+            "canonicalizable": result.canonicalizable,
+            "freeze_ready": result.freeze_ready,
+            "authority_resolved": result.authority_resolved,
+            "obligations": list(result.obligations.required_ids),
+            "findings": [
+                {"code": item.code, "record_id": item.record_id, "message": item.message}
+                for item in result.findings
+            ],
+            "unresolved_authority": [item.record_id for item in result.unresolved_authority],
+        }
 
     def bundle_advice(self, bundle):
         return _bundle_advice(bundle)

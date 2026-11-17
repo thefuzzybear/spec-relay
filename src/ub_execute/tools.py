@@ -62,10 +62,14 @@ DESCRIPTIONS = {
     "run_walkthrough_start": "Start a pinned app walkthrough for one required scenario.",
     "run_walkthrough_record": "Record one actual step observation with its source, artifact, and served build IDs.",
     "run_walkthrough_finish": "Finish a walkthrough and derive its criterion status from current observations.",
+    "context_bundle_capabilities": "Report which context bundle components are integrated and which remain unavailable.",
+    "context_bundle_validate": "Inspect a draft context bundle for structural and obligation findings. Draft source authority remains unverified.",
+    "context_planning_state": "Read a durable planning stream after authenticated history replay through the configured host provider.",
+    "context_retrieve": "Search an authorized, versioned context index through the configured retrieval adapter.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_retrieve"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
-OBJECT = {"bundle", "details", "config", "proposal", "service", "observation"}
+OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
 
 
