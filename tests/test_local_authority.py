@@ -3,6 +3,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sqlite3
 import time
 import unittest
 
@@ -66,10 +67,11 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         return OpenSSLEd25519Key(public_key_path=public, private_key_path=private,
                                  openssl=self.openssl)
 
-    def _service(self):
+    def _service(self, **kwargs):
         return UnixAuthorityService(
             self.socket_path, self.database_path, signer=self.host,
             bootstrap_verifier=self.bootstrap, bootstrap_policy=self.policy,
+            **kwargs,
         )
 
     def _target(self, action="source_approval", scope=("source:approve",)):
@@ -150,11 +152,77 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             self.provider.revoke_receipt(other_receipt["receipt_id"], operation_id="revoke-1")
 
+    def test_receipt_revocation_exact_retry_survives_delegation_revocation(self):
+        receipt = self.provider.issue_authority_receipt(
+            self._target(), operation_id="revoke-retry-receipt", operation_sha256="a" * 64)
+        audit = self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-retry-op")
+        self.provider.revoke_delegation(self.policy, operation_id="revoke-retry-policy")
+        self.assertEqual(audit, self.provider.revoke_receipt(
+            receipt["receipt_id"], operation_id="revoke-retry-op"))
+
+    def test_authenticated_wrapper_rejects_wrong_or_malformed_revocation_audit(self):
+        class ForgedAuditProvider:
+            def __init__(self, result):
+                self.result = result
+
+            def revoke_receipt(self, receipt_id, *, operation_id):
+                return self.result
+
+            def verify_receipt(self, receipt):
+                raise NotImplementedError
+
+            def admit_current(self, receipt, expected, *, permission, operation_id):
+                raise NotImplementedError
+
+            def admit_historical_read(self, expected, *, operation_id, historical_result):
+                raise NotImplementedError
+
+            def verify_revocation_audit(self, audit):
+                return True
+
+        store = BundleStore(self.root / "forged-audit.sqlite")
+        forged = {"action": "authority_receipt_revoke", "operation_id": "prior-operation",
+                  "result": {"receipt_id": "receipt-1"}}
+        verifier = AuthorityVerifier(ForgedAuditProvider(forged), store)
+        with self.assertRaises(AuthorityError):
+            verifier.revoke_authenticated("receipt-1", operation_id="requested-operation")
+        self.assertFalse(store.authority_receipt_revoked("receipt-1"))
+        verifier = AuthorityVerifier(ForgedAuditProvider({
+            "action": "authority_receipt_revoke", "operation_id": "requested-operation",
+            "result": None,
+        }), store)
+        with self.assertRaises(AuthorityError):
+            verifier.revoke_authenticated("receipt-1", operation_id="requested-operation")
+
+    def test_signed_orphan_receipt_is_rejected_without_ledger_row(self):
+        target = self._target()
+        receipt = self.provider.issue_authority_receipt(
+            target, operation_id="orphan-receipt-operation", operation_sha256="a" * 64,
+        )
+        with sqlite3.connect(self.database_path) as db:
+            db.execute("DELETE FROM local_authority_receipts WHERE receipt_id=?",
+                       (receipt["receipt_id"],))
+        with self.assertRaises(AuthorityError):
+            self.provider.verify_receipt(receipt)
+        with self.assertRaises(AuthorityError):
+            self.provider.admit_current(
+                receipt, {**target, "operation_sha256": "a" * 64}, permission="read",
+                operation_id="orphan-receipt-operation",
+            )
+
     def test_freeze_lease_is_exact_durable_and_recovered_from_persistent_ledger(self):
         empty_dependencies = ()
+        target_ref = RecordRef("PLAN-SOCKET", 1, "planning_bundle", 1, "2" * 64)
+        target = self._target("planning_freeze", ("planning:freeze",))
+        target.update({
+            "target_record_ref": target_ref.to_mapping(),
+            "graph_binding_sha256": "4" * 64,
+            "prior_manifest_sha256": "5" * 64,
+            "report_set_sha256": "3" * 64,
+        })
         request = PlanningFreezeApprovalRequest(
             "freeze-operation-1", "1" * 64,
-            RecordRef("PLAN-SOCKET", 1, "planning_bundle", 1, "2" * 64),
+            target_ref, context_identity_sha256("authority_target", target),
             self.policy.delegation_id, self.policy.delegation_version,
             "3" * 64, self.policy.policy_sha256, ("planning:freeze",),
             empty_dependencies,
@@ -163,7 +231,12 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         )
         prepared = self.provider.approve_planning_freeze(request)
         self.assertTrue(self.provider.verify_planning_freeze_approval(prepared))
-        target = self._target("planning_freeze", ("planning:freeze",))
+        mismatched_target = self._target("planning_freeze", ("planning:freeze",))
+        with self.assertRaises(AuthorityError):
+            self.provider.issue_planning_freeze_receipt(
+                prepared, mismatched_target, operation_id=request.operation_id,
+                operation_sha256="6" * 64,
+            )
         operation_id, operation_sha = request.operation_id, "6" * 64
         receipt = self.provider.issue_planning_freeze_receipt(
             prepared, target, operation_id=operation_id, operation_sha256=operation_sha,
@@ -207,6 +280,42 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.assertEqual("committed", recovered.status)
         self.assertEqual("7" * 64, recovered.committed_event_sha256)
         self.assertTrue(provider.verify_recovered_planning_freeze_lease(recovered))
+
+    def test_expired_freeze_lease_is_not_current_but_stays_fenced_for_recovery(self):
+        self.service.close()
+        self.service = self._service(freeze_lease_ttl_seconds=0.02).start()
+        provider = UnixSocketPlanningFreezeProvider(self.socket_path, self.host)
+        target_ref = RecordRef("PLAN-SOCKET", 1, "planning_bundle", 1, "2" * 64)
+        target = self._target("planning_freeze", ("planning:freeze",))
+        target.update({"target_record_ref": target_ref.to_mapping(),
+                       "graph_binding_sha256": "4" * 64,
+                       "prior_manifest_sha256": "5" * 64,
+                       "report_set_sha256": "3" * 64})
+        request = PlanningFreezeApprovalRequest(
+            "freeze-expiring-operation", "1" * 64, target_ref,
+            context_identity_sha256("authority_target", target),
+            self.policy.delegation_id, self.policy.delegation_version,
+            "3" * 64, self.policy.policy_sha256, ("planning:freeze",), (),
+            context_identity_sha256("freeze_dependencies", {"dependencies": []}),
+            0, None, "4" * 64, "5" * 64, "fixture-validator-v1")
+        prepared = provider.approve_planning_freeze(request)
+        operation_sha = "6" * 64
+        receipt = provider.issue_planning_freeze_receipt(
+            prepared, target, operation_id=request.operation_id,
+            operation_sha256=operation_sha)
+        lease = provider.admit_planning_freeze(
+            prepared, receipt, {"operation_id": request.operation_id,
+                                "operation_sha256": operation_sha, "target": target}, ())
+        time.sleep(0.04)
+        self.assertFalse(provider.check_planning_freeze_lease(lease))
+        recovered = provider.recover_planning_freeze_lease(request.operation_id,
+                                                            request.request_sha256)
+        self.assertEqual("held_same_fence", recovered.status)
+        with self.assertRaises(AuthorityError):
+            provider.revoke_receipt(receipt["receipt_id"], operation_id="expired-revoke")
+        self.assertTrue(provider.release_planning_freeze_lease(
+            lease, PlanningFreezeOutcome("aborted", request.operation_id,
+                                         request.request_sha256, None)))
 
     def test_delegation_revocation_is_durable_audited_and_idempotent(self):
         first = self.provider.revoke_delegation(self.policy, operation_id="revoke-policy-1")

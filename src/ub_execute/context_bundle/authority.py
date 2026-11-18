@@ -216,6 +216,7 @@ class PlanningFreezeApprovalRequest:
     operation_id: str
     review_content_sha256: str
     target_ref: RecordRef
+    authority_target_sha256: str
     final_delegation_id: str
     final_delegation_version: int
     report_set_sha256: str
@@ -229,11 +230,16 @@ class PlanningFreezeApprovalRequest:
     manifest_sha256: str
     validator_version: str
 
+    def __post_init__(self):
+        if not _is_sha256(self.authority_target_sha256):
+            raise AuthorityError("Planning freeze approval needs the digest of the exact authority target.")
+
     def to_mapping(self):
         return dict([
             ("operation_id", self.operation_id),
             ("review_content_sha256", self.review_content_sha256),
             ("target_ref", self.target_ref.to_mapping()),
+            ("authority_target_sha256", self.authority_target_sha256),
             ("report_set_sha256", self.report_set_sha256),
             ("final_delegation_id", self.final_delegation_id),
             ("final_delegation_version", self.final_delegation_version),
@@ -682,9 +688,12 @@ class AuthorityVerifier:
         except Exception as exc:
             raise AuthorityError("The host rejected exact receipt revocation.") from exc
         verify_audit = getattr(self._host_verifier, "verify_revocation_audit", None)
+        nested_result = result.get("result") if isinstance(result, Mapping) else None
         if (not isinstance(result, Mapping) or not callable(verify_audit)
                 or result.get("action") != "authority_receipt_revoke"
-                or result.get("result", {}).get("receipt_id") != receipt_id
+                or result.get("operation_id") != operation_id
+                or not isinstance(nested_result, Mapping)
+                or nested_result.get("receipt_id") != receipt_id
                 or verify_audit(result) is not True):
             raise AuthorityError("The host did not return a durable audit for exact receipt revocation.")
         self._store.revoke_authority_receipt(receipt_id)
@@ -1145,6 +1154,7 @@ def _planning_freeze_request(validated, target, operation_id):
         operation_id=operation_id,
         review_content_sha256=validated.review_content_sha256,
         target_ref=validated.target_ref,
+        authority_target_sha256=context_identity_sha256("authority_target", target.to_claim()),
         final_delegation_id=target.delegation_id,
         final_delegation_version=target.delegation_version,
         report_set_sha256=target.report_set_sha256,
