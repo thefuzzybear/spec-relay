@@ -876,7 +876,7 @@ def _validate_freeze_authority_target(snapshot, target, planning_state, policy, 
             raise ValidationError(f"The authority target must pin the exact {label}.")
 
 
-def commit_planning_freeze(*, authority_verifier, target, receipt: Mapping[str, Any],
+def commit_planning_freeze(*, authority_verifier, target, receipt: Mapping[str, Any] | None = None,
                            operation_id: str, validated: ValidatedPlanningFreeze,
                            prepared_approval, payload: Mapping[str, Any], state_writes=()):
     """Commit one authenticated exact-target freeze through the verifier lease."""
@@ -887,6 +887,11 @@ def commit_planning_freeze(*, authority_verifier, target, receipt: Mapping[str, 
         raise ValidationError("Freeze payload must retain the exact reviewed content identity.")
     if not _nonblank(operation_id):
         raise ValidationError("Planning freeze needs an idempotent operation ID.")
+    if receipt is None:
+        receipt = authority_verifier.issue_planning_freeze_receipt(
+            validated, target, prepared_approval, operation_id=operation_id,
+            event_type="planning_freeze", payload=payload, state_writes=tuple(state_writes),
+        )
     return authority_verifier.commit_transition(
         receipt, target, idempotency_key=operation_id,
         event_type="planning_freeze", payload=payload,

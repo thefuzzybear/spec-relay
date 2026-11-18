@@ -1,0 +1,1270 @@
+"""Private Unix-socket authority service for exact Spec Relay operations.
+
+This module supplies a repository-side service and client adapter. It does not
+claim that a local UID proves human presence or protects against another process
+with the same UID. Production use requires an admitted signer, an independently
+approved delegation bootstrap, and the host process composition described in
+the design. The module installs no service and reads no Keychain data.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import base64
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import socketserver
+import sqlite3
+import stat
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from typing import Any, Mapping, Protocol
+
+from .authority import (
+    CurrentAdmission, PreparedPlanningFreezeApproval, PlanningFreezeLease,
+    PlanningFreezeOutcome, RecoveredPlanningFreezeLease, VerifiedPrincipal,
+)
+from .errors import AuthorityError, ValidationError
+from .identity import CanonicalRecord, canonical_json, context_identity_sha256, json_value, sha256_bytes
+
+
+_MAX_FRAME = 2 * 1024 * 1024
+_PROTOCOL_VERSION = 1
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class SignatureProvider(Protocol):
+    def sign(self, message: bytes) -> bytes: ...
+    def verify(self, message: bytes, signature: bytes) -> bool: ...
+
+
+class _ClosingSQLiteConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
+class OpenSSLEd25519Key:
+    """Ed25519 signing through the installed OpenSSL command.
+
+    The service must receive a private key from trusted host composition. This
+    class does not generate or install keys. A private key file owned by the same
+    UID is not protected from hostile same-UID processes.
+    """
+
+    def __init__(self, *, public_key_path: str | Path,
+                 private_key_path: str | Path | None = None,
+                 openssl: str = "/opt/homebrew/bin/openssl"):
+        self.public_key_path = Path(public_key_path).resolve(strict=True)
+        self.private_key_path = (Path(private_key_path).resolve(strict=True)
+                                 if private_key_path is not None else None)
+        self.openssl = openssl
+        if self.private_key_path is not None:
+            details = self.private_key_path.stat()
+            if (details.st_uid != os.geteuid()
+                    or stat.S_IMODE(details.st_mode) & 0o077):
+                raise AuthorityError("The authority signing key must be owner-only and owned by the service UID.")
+
+    def sign(self, message: bytes) -> bytes:
+        if self.private_key_path is None:
+            raise AuthorityError("No host signing key is configured.")
+        with tempfile.TemporaryDirectory(prefix="ub-authority-sign-") as directory:
+            os.chmod(directory, 0o700)
+            input_path = Path(directory) / "message.bin"
+            input_path.write_bytes(message)
+            os.chmod(input_path, 0o600)
+            result = subprocess.run(
+                [self.openssl, "pkeyutl", "-sign", "-rawin", "-inkey",
+                 str(self.private_key_path), "-in", str(input_path)],
+                capture_output=True, check=False,
+            )
+            if result.returncode:
+                raise AuthorityError("The configured host signer rejected the signing request.")
+            return result.stdout
+
+    def verify(self, message: bytes, signature: bytes) -> bool:
+        with tempfile.TemporaryDirectory(prefix="ub-authority-verify-") as directory:
+            os.chmod(directory, 0o700)
+            input_path = Path(directory) / "message.bin"
+            signature_path = Path(directory) / "signature.bin"
+            input_path.write_bytes(message)
+            signature_path.write_bytes(signature)
+            os.chmod(input_path, 0o600)
+            os.chmod(signature_path, 0o600)
+            result = subprocess.run(
+                [self.openssl, "pkeyutl", "-verify", "-pubin", "-inkey",
+                 str(self.public_key_path), "-rawin", "-in", str(input_path),
+                 "-sigfile", str(signature_path)],
+                capture_output=True, check=False,
+            )
+            return result.returncode == 0
+
+
+@dataclass(frozen=True)
+class DelegationPolicyV1:
+    """Immutable host policy with an external bootstrap signature."""
+
+    principal_uid: int
+    issuer: str
+    delegation_id: str
+    delegation_version: int
+    allowed_actions: tuple[str, ...]
+    allowed_scopes: tuple[str, ...]
+    expires_at: float
+    policy_sha256: str
+    bootstrap_signature: str
+
+    def __post_init__(self):
+        if (type(self.principal_uid) is not int or self.principal_uid < 0
+                or not self.issuer.strip() or not self.delegation_id.strip()
+                or type(self.delegation_version) is not int or self.delegation_version < 1
+                or not self.allowed_actions or tuple(sorted(set(self.allowed_actions))) != self.allowed_actions
+                or not self.allowed_scopes or tuple(sorted(set(self.allowed_scopes))) != self.allowed_scopes
+                or any(not item.strip() for item in (*self.allowed_actions, *self.allowed_scopes))
+                or not math.isfinite(self.expires_at) or self.expires_at <= 0
+                or not _is_sha(self.policy_sha256) or not self.bootstrap_signature):
+            raise ValidationError("Delegation bootstrap policy is invalid or incomplete.")
+        if self.policy_sha256 != self.computed_sha256:
+            raise ValidationError("Delegation policy digest does not match its exact claims.")
+
+    def claims(self):
+        return {
+            "version": 1, "principal_uid": self.principal_uid,
+            "issuer": self.issuer, "delegation_id": self.delegation_id,
+            "delegation_version": self.delegation_version,
+            "allowed_actions": list(self.allowed_actions),
+            "allowed_scopes": list(self.allowed_scopes), "expires_at": self.expires_at,
+        }
+
+    @property
+    def computed_sha256(self):
+        return sha256_bytes(b"spec-relay-delegation-policy-v1\0" + canonical_json(self.claims()))
+
+    @classmethod
+    def approved(cls, *, principal_uid: int, issuer: str, delegation_id: str,
+                 delegation_version: int, allowed_actions: tuple[str, ...],
+                 allowed_scopes: tuple[str, ...], expires_at: float,
+                 bootstrap_signer: SignatureProvider) -> "DelegationPolicyV1":
+        """Create a policy proof from an independently held bootstrap signer."""
+        values = {
+            "version": 1, "principal_uid": principal_uid, "issuer": issuer,
+            "delegation_id": delegation_id, "delegation_version": delegation_version,
+            "allowed_actions": list(sorted(set(allowed_actions))),
+            "allowed_scopes": list(sorted(set(allowed_scopes))), "expires_at": expires_at,
+        }
+        digest = sha256_bytes(b"spec-relay-delegation-policy-v1\0" + canonical_json(values))
+        signature = base64.b64encode(bootstrap_signer.sign(canonical_json({**values, "policy_sha256": digest}))).decode("ascii")
+        return cls(principal_uid, issuer, delegation_id, delegation_version,
+                   tuple(values["allowed_actions"]), tuple(values["allowed_scopes"]),
+                   expires_at, digest, signature)
+
+
+class UnixAuthorityService:
+    """Embedded host service. The caller owns process lifetime and socket path."""
+
+    def __init__(self, socket_path: str | Path, database_path: str | Path, *,
+                 signer: SignatureProvider | None,
+                 bootstrap_verifier: SignatureProvider | None,
+                 bootstrap_policy: DelegationPolicyV1 | None):
+        if signer is None or bootstrap_verifier is None or bootstrap_policy is None:
+            raise AuthorityError("Host signer and externally verified delegation bootstrap are required.")
+        self.socket_path = Path(socket_path).resolve()
+        self.database_path = Path(database_path).resolve()
+        self.signer = signer
+        self.bootstrap_verifier = bootstrap_verifier
+        self.policy = bootstrap_policy
+        claims = {**bootstrap_policy.claims(), "policy_sha256": bootstrap_policy.policy_sha256}
+        try:
+            signature = base64.b64decode(bootstrap_policy.bootstrap_signature, validate=True)
+        except Exception as exc:
+            raise AuthorityError("The delegation bootstrap signature is invalid.") from exc
+        if not bootstrap_verifier.verify(canonical_json(claims), signature):
+            raise AuthorityError("The delegation bootstrap signature is not trusted.")
+        self._server = None
+        self._thread = None
+        self._initialize_ledger()
+
+    def _connect(self):
+        self.database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent_stat = self.database_path.parent.stat()
+        if parent_stat.st_uid != os.geteuid() or stat.S_IMODE(parent_stat.st_mode) & 0o077:
+            raise AuthorityError("Authority database directory must be service-owned and owner-only.")
+        if self.database_path.exists():
+            file_stat = self.database_path.stat()
+            if (not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid != os.geteuid()
+                    or stat.S_IMODE(file_stat.st_mode) & 0o077):
+                raise AuthorityError("Authority database must be a service-owned owner-only regular file.")
+        else:
+            descriptor = os.open(self.database_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+        db = sqlite3.connect(self.database_path, timeout=30, isolation_level=None,
+                             factory=_ClosingSQLiteConnection)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def _initialize_ledger(self):
+        with self._connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS local_authority_policy (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), policy_json TEXT NOT NULL,
+                    policy_sha256 TEXT NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)),
+                    revoked_at REAL, revoked_by_uid INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_receipts (
+                    receipt_id TEXT PRIMARY KEY, receipt_json TEXT NOT NULL,
+                    operation_id TEXT NOT NULL, operation_sha256 TEXT NOT NULL,
+                    target_sha256 TEXT NOT NULL, revoked_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_prepared (
+                    operation_id TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
+                    approval_json TEXT NOT NULL, created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_freezes (
+                    operation_id TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
+                    operation_sha256 TEXT NOT NULL, receipt_id TEXT NOT NULL,
+                    dependency_set_sha256 TEXT NOT NULL, dependencies_json TEXT NOT NULL,
+                    lease_json TEXT NOT NULL, status TEXT NOT NULL,
+                    event_sha256 TEXT, outcome_sha256 TEXT, updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_admissions (
+                    lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+                    expires_at REAL NOT NULL, admission_json TEXT NOT NULL,
+                    UNIQUE(operation_id)
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_audit (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, audit_id TEXT NOT NULL UNIQUE,
+                    operation_id TEXT NOT NULL,
+                    actor_uid INTEGER NOT NULL, action TEXT NOT NULL, target_sha256 TEXT NOT NULL,
+                    result_sha256 TEXT NOT NULL, signed_audit_json TEXT NOT NULL, created_at REAL NOT NULL
+                );
+            """)
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS local_authority_one_receipt_per_operation "
+                       "ON local_authority_receipts(operation_id)")
+            prior = db.execute("SELECT policy_json,policy_sha256 FROM local_authority_policy WHERE singleton=1").fetchone()
+            current = canonical_json({**self.policy.claims(), "policy_sha256": self.policy.policy_sha256,
+                                      "bootstrap_signature": self.policy.bootstrap_signature}).decode()
+            if prior is None:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "INSERT INTO local_authority_policy VALUES (1,?,?,1,NULL,NULL)",
+                    (current, self.policy.policy_sha256),
+                )
+                db.commit()
+                self._append_audit(db, "bootstrap:" + self.policy.policy_sha256,
+                                   self.policy.principal_uid, "delegation_bootstrap",
+                                   self.policy.policy_sha256, {"active": True})
+            elif prior["policy_sha256"] != self.policy.policy_sha256 or prior["policy_json"] != current:
+                raise AuthorityError("Stored authority policy differs from the externally approved bootstrap.")
+
+    def start(self):
+        if self._server is not None:
+            return self
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent_stat = self.socket_path.parent.stat()
+        if (parent_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(parent_stat.st_mode) & 0o077):
+            raise AuthorityError("Authority socket directory must be service-owned and owner-only.")
+        if self.socket_path.exists():
+            raise AuthorityError("Authority socket path already exists.")
+        service = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(inner):
+                try:
+                    peer_uid = _peer_uid(inner.request)
+                    if peer_uid != service.policy.principal_uid:
+                        raise AuthorityError("Local peer UID is not delegated by the host policy.")
+                    raw = inner.rfile.readline(_MAX_FRAME + 1)
+                    request = _decode_frame(raw)
+                    result = service._dispatch(peer_uid, request["command"], request["payload"])
+                    response = {"version": _PROTOCOL_VERSION, "request_id": request["request_id"],
+                                "result": result}
+                except Exception as exc:
+                    response = {"version": _PROTOCOL_VERSION,
+                                "request_id": None if "request" not in locals() else request.get("request_id"),
+                                "error": str(exc) if isinstance(exc, AuthorityError) else "Authority command failed."}
+                _sign_object(service.signer, response)
+                encoded = canonical_json(response) + b"\n"
+                if len(encoded) <= _MAX_FRAME:
+                    inner.wfile.write(encoded)
+
+        self._server = socketserver.ThreadingUnixStreamServer(str(self.socket_path), Handler)
+        os.chmod(self.socket_path, 0o600)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, name="ub-local-authority", daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._thread.join(timeout=5)
+            self._server = None
+            self._thread = None
+        try:
+            self.socket_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _dispatch(self, peer_uid: int, command: str, payload: Mapping[str, Any]):
+        if not isinstance(payload, Mapping):
+            raise AuthorityError("Authority command payload must be an object.")
+        routes = {
+            "receipt.issue": self._issue_receipt,
+            "receipt.verify": self._verify_receipt_rpc,
+            "authority.admit": self._admit_current,
+            "authority.historical_read": self._admit_historical_read,
+            "freeze.approve": self._approve_freeze,
+            "freeze.verify_approval": self._verify_approval_rpc,
+            "freeze.issue_receipt": self._issue_freeze_receipt,
+            "freeze.admit": self._admit_freeze,
+            "freeze.check": self._check_freeze_lease,
+            "freeze.release": self._release_freeze_lease,
+            "freeze.recover": self._recover_freeze,
+            "receipt.revoke": self._revoke_receipt,
+            "delegation.revoke": self._revoke_delegation,
+        }
+        action = routes.get(command)
+        if action is None:
+            raise AuthorityError("Unknown local authority command.")
+        return action(peer_uid, payload)
+
+    def _read_active_policy(self, db, peer_uid: int, action: str, scope: tuple[str, ...]):
+        row = db.execute("SELECT policy_json,active FROM local_authority_policy WHERE singleton=1").fetchone()
+        if row is None or not row["active"]:
+            raise AuthorityError("No active host delegation policy is installed.")
+        policy = json.loads(row["policy_json"])
+        if (peer_uid != policy["principal_uid"] or time.time() >= policy["expires_at"]
+                or action not in policy["allowed_actions"]
+                or not set(scope).issubset(policy["allowed_scopes"])):
+            raise AuthorityError("The current host delegation does not permit this exact operation.")
+        return policy
+
+    def _issue_receipt(self, peer_uid, payload):
+        expected = payload.get("expected")
+        operation_id = payload.get("operation_id")
+        operation_sha = payload.get("operation_sha256")
+        if (not isinstance(expected, Mapping) or not _text(operation_id) or not _is_sha(operation_sha)
+                or set(payload) != {"expected", "operation_id", "operation_sha256"}):
+            raise AuthorityError("Receipt request must bind one exact target and operation.")
+        scope = tuple(expected.get("scope", ()))
+        action = expected.get("action")
+        if not _text(action) or not scope:
+            raise AuthorityError("Receipt request has no exact action or scope.")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy = self._read_active_policy(db, peer_uid, action, scope)
+            _require_policy_target(policy, expected)
+            prior = db.execute("SELECT receipt_json,operation_sha256,target_sha256 "
+                               ",revoked_at FROM local_authority_receipts WHERE operation_id=?",
+                               (operation_id,)).fetchone()
+            if prior is not None:
+                if (prior["operation_sha256"] != operation_sha
+                        or prior["target_sha256"] != _target_sha(expected)):
+                    raise AuthorityError("Operation ID already binds another authority receipt.")
+                if prior["revoked_at"] is not None:
+                    raise AuthorityError("The idempotent authority receipt was revoked.")
+                saved = json.loads(prior["receipt_json"])
+                _verify_receipt(self.signer, saved)
+                db.commit()
+                return saved
+            receipt = _make_receipt(policy, expected, operation_id, operation_sha)
+            _sign_object(self.signer, receipt)
+            _store_receipt(db, receipt)
+            self._append_audit(db, operation_id, peer_uid, "receipt_issue",
+                               _target_sha(expected), {"receipt_id": receipt["receipt_id"]})
+            db.commit()
+        return receipt
+
+    def _verify_receipt_rpc(self, peer_uid, payload):
+        receipt = payload.get("receipt")
+        with self._connect() as db:
+            _verify_receipt(self.signer, receipt)
+            row = db.execute("SELECT revoked_at FROM local_authority_receipts WHERE receipt_id=?",
+                             (receipt["receipt_id"],)).fetchone()
+            if row is not None and row["revoked_at"] is not None:
+                raise AuthorityError("The host receipt is revoked.")
+            policy = self._read_active_policy(db, peer_uid, receipt["action"], tuple(receipt["scope"]))
+            if not _receipt_matches_policy(receipt, policy):
+                raise AuthorityError("The signed receipt does not match current host delegation.")
+        return {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"]}
+
+    def _admit_current(self, peer_uid, payload):
+        receipt, expected = payload.get("receipt"), payload.get("expected")
+        permission, operation_id = payload.get("permission"), payload.get("operation_id")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            principal = self._verified_receipt(db, peer_uid, receipt, expected, permission, operation_id)
+            if permission == "write":
+                if expected.get("action") != "planning_freeze":
+                    raise AuthorityError("This provider has no whole-operation lease for non-freeze writes.")
+                freeze = db.execute("SELECT status,receipt_id,operation_sha256,lease_json "
+                                    "FROM local_authority_freezes WHERE operation_id=?",
+                                    (operation_id,)).fetchone()
+                if (freeze is None or freeze["status"] != "held"
+                        or freeze["receipt_id"] != receipt["receipt_id"]
+                        or freeze["operation_sha256"] != receipt["operation_sha256"]):
+                    raise AuthorityError("A planning-freeze write needs its exact held whole-operation lease.")
+                saved_lease = json.loads(freeze["lease_json"])
+                if (not _signed_object_valid(self.signer, saved_lease)
+                        or saved_lease.get("operation_id") != operation_id
+                        or saved_lease.get("final_operation_sha256") != receipt["operation_sha256"]):
+                    raise AuthorityError("The planning-freeze lease does not bind the exact final operation.")
+            target_sha = _target_sha(expected)
+            prior = db.execute("SELECT admission_json,request_sha256,receipt_id,expires_at "
+                               "FROM local_authority_admissions WHERE operation_id=?",
+                               (operation_id,)).fetchone()
+            if prior is not None:
+                if (prior["receipt_id"] != receipt["receipt_id"]
+                        or prior["request_sha256"] != target_sha):
+                    raise AuthorityError("Authority operation ID already binds another admission.")
+                if time.time() >= prior["expires_at"]:
+                    raise AuthorityError("The exact authority admission lease has expired.")
+                admission = json.loads(prior["admission_json"])
+                _verify_signed_object(self.signer, admission)
+                db.commit()
+                return admission
+            admission = _make_current_admission(receipt, expected, permission, operation_id, principal)
+            _sign_object(self.signer, admission)
+            db.execute("INSERT INTO local_authority_admissions VALUES (?,?,?,?,?,?)",
+                       (admission["lease_id"], receipt["receipt_id"], operation_id,
+                        admission["exact_target_sha256"], admission["expires_at"],
+                        canonical_json(admission).decode()))
+            self._append_audit(db, operation_id, peer_uid, "authority_admit",
+                               admission["exact_target_sha256"], {"lease_id": admission["lease_id"]})
+            db.commit()
+        return admission
+
+    def _verified_receipt(self, db, peer_uid, receipt, expected, permission, operation_id):
+        _verify_receipt(self.signer, receipt)
+        expected_target = ({key: value for key, value in expected.items() if key != "operation_sha256"}
+                           if isinstance(expected, Mapping) else None)
+        if (not isinstance(expected, Mapping) or receipt.get("target") != expected_target
+                or receipt.get("operation_id") != operation_id
+                or receipt.get("operation_sha256") != expected.get("operation_sha256")
+                or permission not in {"read", "write"}):
+            raise AuthorityError("The signed receipt does not bind this exact target and operation.")
+        row = db.execute("SELECT revoked_at FROM local_authority_receipts WHERE receipt_id=?",
+                         (receipt["receipt_id"],)).fetchone()
+        if row is not None and row["revoked_at"] is not None:
+            raise AuthorityError("The host receipt is revoked.")
+        policy = self._read_active_policy(db, peer_uid, receipt["action"], tuple(receipt["scope"]))
+        _require_policy_target(policy, expected)
+        if not _receipt_matches_policy(receipt, policy):
+            raise AuthorityError("The signed receipt does not match current host delegation.")
+        return {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"],
+                "policy": policy}
+
+    def _admit_historical_read(self, peer_uid, payload):
+        expected, operation_id = payload.get("expected"), payload.get("operation_id")
+        if not isinstance(expected, Mapping) or not _text(operation_id):
+            raise AuthorityError("Historical read needs an exact target and operation ID.")
+        target_sha = _target_sha(expected)
+        result_sha = sha256_bytes(canonical_json(payload.get("historical_result")))
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy = self._read_active_policy(db, peer_uid, expected.get("action"), tuple(expected.get("scope", ())))
+            _require_policy_target(policy, expected)
+            prior = db.execute("SELECT * FROM local_authority_admissions WHERE operation_id=?",
+                               (operation_id,)).fetchone()
+            if prior is not None:
+                saved = json.loads(prior["admission_json"])
+                audit_row = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
+                                       ("authority_historical_read:" + operation_id,)).fetchone()
+                audit = json.loads(audit_row["signed_audit_json"]) if audit_row else {}
+                if (prior["receipt_id"] != "historical-read:" + operation_id
+                        or prior["request_sha256"] != target_sha
+                        or audit.get("target_sha256") != target_sha
+                        or audit.get("result", {}).get("historical_result_sha256") != result_sha):
+                    raise AuthorityError("Historical read operation ID already binds another result.")
+                _verify_signed_object(self.signer, saved)
+                db.commit()
+                return saved
+            principal = {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"]}
+            admission = _make_current_admission(
+                {"receipt_id": "historical-read:" + operation_id,
+                 "delegation_id": policy["delegation_id"],
+                 "delegation_version": policy["delegation_version"]},
+                expected, "read", operation_id, principal,
+            )
+            _sign_object(self.signer, admission)
+            db.execute("INSERT INTO local_authority_admissions VALUES (?,?,?,?,?,?)",
+                       (admission["lease_id"], admission["receipt_id"], operation_id,
+                        target_sha, admission["expires_at"], canonical_json(admission).decode()))
+            self._append_audit(db, operation_id, peer_uid, "authority_historical_read",
+                               admission["exact_target_sha256"],
+                               {"lease_id": admission["lease_id"],
+                                "historical_result_sha256": sha256_bytes(canonical_json(payload.get("historical_result")))})
+            db.commit()
+        return admission
+
+    def _approve_freeze(self, peer_uid, payload):
+        from .authority import PlanningFreezeApprovalRequest
+        request = _freeze_request(payload.get("request"))
+        mapping = request.to_mapping()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy = self._read_active_policy(db, peer_uid, "planning_freeze", request.scope)
+            if (request.policy_sha256 != policy["policy_sha256"]
+                    or request.final_delegation_id != policy["delegation_id"]
+                    or request.final_delegation_version != policy["delegation_version"]):
+                raise AuthorityError("Planning freeze request differs from the exact current delegation.")
+            prior = db.execute("SELECT request_sha256,approval_json FROM local_authority_prepared WHERE operation_id=?",
+                               (request.operation_id,)).fetchone()
+            if prior is not None:
+                if prior["request_sha256"] != request.request_sha256:
+                    raise AuthorityError("Operation ID already binds another planning freeze request.")
+                return json.loads(prior["approval_json"])
+            actor = f"local-uid:{peer_uid}"
+            record = CanonicalRecord(
+                "freeze-approval-content:" + request.operation_id, 1,
+                "freeze_approval_content", 1,
+                {"approval_request": mapping, "authenticated_actor_id": actor,
+                 "authenticated_issuer": policy["issuer"]},
+            )
+            prepared_mapping = {
+                "request_sha256": request.request_sha256,
+                "approval_content_record": _record_mapping(record),
+                "authenticated_actor_id": actor, "authenticated_issuer": policy["issuer"],
+            }
+            proof = {"version": 1, "kind": "planning_freeze_approval",
+                     "request_sha256": request.request_sha256,
+                     "approval_content_sha256": record.content_sha256,
+                     "principal_id": actor, "issuer": policy["issuer"]}
+            _sign_object(self.signer, proof)
+            prepared_mapping["signed_approval_proof"] = proof
+            encoded = canonical_json(prepared_mapping).decode()
+            db.execute("INSERT INTO local_authority_prepared VALUES (?,?,?,?)",
+                       (request.operation_id, request.request_sha256, encoded, time.time()))
+            self._append_audit(db, request.operation_id, peer_uid, "planning_freeze_approval",
+                               request.request_sha256, {"approval_content_sha256": record.content_sha256})
+            db.commit()
+        return prepared_mapping
+
+    def _verify_approval_rpc(self, peer_uid, payload):
+        prepared = payload.get("prepared")
+        if not isinstance(prepared, Mapping):
+            return False
+        proof = prepared.get("signed_approval_proof")
+        _verify_signed_object(self.signer, proof)
+        with self._connect() as db:
+            row = db.execute("SELECT request_sha256,approval_json FROM local_authority_prepared "
+                             "WHERE operation_id=?",
+                             (prepared.get("approval_content_record", {}).get("id", "").removeprefix(
+                                 "freeze-approval-content:"),)).fetchone()
+        return bool(row and row["request_sha256"] == prepared.get("request_sha256")
+                    and json.loads(row["approval_json"]) == dict(prepared)
+                    and proof.get("approval_content_sha256")
+                    == prepared["approval_content_record"].get("content_sha256"))
+
+    def _issue_freeze_receipt(self, peer_uid, payload):
+        prepared = payload.get("prepared")
+        expected, operation_id, operation_sha = (payload.get("expected"), payload.get("operation_id"),
+                                                  payload.get("operation_sha256"))
+        if not self._verify_approval_rpc(peer_uid, {"prepared": prepared}):
+            raise AuthorityError("Final freeze receipt needs the exact saved host approval.")
+        approval_request = prepared["approval_content_record"]["body"]["approval_request"]
+        if (not isinstance(expected, Mapping) or operation_id != approval_request["operation_id"]
+                or not _is_sha(operation_sha) or expected.get("action") != "planning_freeze"
+                or expected.get("policy_sha256") != approval_request["policy_sha256"]
+                or tuple(expected.get("scope", ())) != tuple(approval_request["scope"])):
+            raise AuthorityError("Final freeze receipt does not match its exact prepared approval.")
+        with self._connect() as db:
+            policy = self._read_active_policy(db, peer_uid, "planning_freeze", tuple(expected["scope"]))
+            _require_policy_target(policy, expected)
+        return self._issue_receipt(peer_uid, {
+            "expected": dict(expected), "operation_id": operation_id,
+            "operation_sha256": operation_sha,
+        })
+
+    def _admit_freeze(self, peer_uid, payload):
+        prepared_map = payload.get("prepared")
+        receipt = payload.get("receipt")
+        operation = payload.get("operation")
+        dependencies = payload.get("dependencies")
+        prepared = _prepared_from_mapping(prepared_map)
+        if (not isinstance(operation, Mapping) or not isinstance(dependencies, list)
+                or operation.get("operation_id") != receipt.get("operation_id")
+                or operation.get("operation_sha256") != receipt.get("operation_sha256")
+                or operation.get("target") != receipt.get("target")):
+            raise AuthorityError("Freeze lease request does not bind the final receipt and operation.")
+        _verify_receipt(self.signer, receipt)
+        approval_request = prepared.approval_content_record.body["approval_request"]
+        dependency_sha = context_identity_sha256("freeze_dependencies", {"dependencies": dependencies})
+        if prepared.request_sha256 != approval_request.get("request_sha256", prepared.request_sha256):
+            raise AuthorityError("Freeze lease request differs from its approved operation identity.")
+        if dependency_sha != approval_request["dependencies_sha256"]:
+            raise AuthorityError("Freeze lease request differs from its approved dependency digest.")
+        if canonical_json(dependencies) != canonical_json(approval_request["source_inventory"]):
+            raise AuthorityError("Freeze lease request does not bind the complete exact source dependency set.")
+        if not self._verify_approval_rpc(peer_uid, {"prepared": prepared_map}):
+            raise AuthorityError("Freeze lease request has no current verified host approval.")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._verified_receipt(
+                db, peer_uid, receipt,
+                {**receipt["target"], "operation_sha256": operation["operation_sha256"]},
+                "write", operation["operation_id"],
+            )
+            for dependency in dependencies:
+                row = db.execute("SELECT receipt_json,revoked_at FROM local_authority_receipts WHERE receipt_id=?",
+                                 (dependency["receipt_id"],)).fetchone()
+                if row is None or row["revoked_at"] is not None:
+                    raise AuthorityError("A freeze source approval is absent or revoked in the host ledger.")
+                source_receipt = json.loads(row["receipt_json"])
+                _verify_receipt(self.signer, source_receipt)
+                if (source_receipt["delegation_id"] != dependency["delegation_id"]
+                        or source_receipt["delegation_version"] != dependency["delegation_version"]
+                        or source_receipt["operation_id"] != dependency["grant_id"]
+                        or source_receipt["target"].get("target_record_ref") != dependency["source_ref"]
+                        or source_receipt["target"].get("action") != "source_approval"
+                        or source_receipt["scope"] != ["source:approve"]):
+                    raise AuthorityError("A source receipt differs from its exact frozen dependency.")
+                self._read_active_policy(db, peer_uid, "source_approval", ("source:approve",))
+            prior = db.execute("SELECT * FROM local_authority_freezes WHERE operation_id=?",
+                               (operation["operation_id"],)).fetchone()
+            if prior is not None:
+                if (prior["request_sha256"] != prepared.request_sha256
+                        or prior["operation_sha256"] != operation["operation_sha256"]
+                        or prior["dependency_set_sha256"] != dependency_sha
+                        or prior["receipt_id"] != receipt["receipt_id"]):
+                    raise AuthorityError("Operation ID already binds a different freeze operation.")
+                db.commit()
+                return json.loads(prior["lease_json"])
+            lease = _make_freeze_lease(prepared, receipt, operation, dependencies, dependency_sha)
+            lease_map = _lease_mapping(lease)
+            _sign_object(self.signer, lease_map)
+            db.execute(
+                "INSERT INTO local_authority_freezes VALUES (?,?,?,?,?,?,?,'held',NULL,NULL,?)",
+                (operation["operation_id"], prepared.request_sha256, operation["operation_sha256"],
+                 receipt["receipt_id"], dependency_sha, canonical_json(dependencies).decode(),
+                 canonical_json(lease_map).decode(), time.time()),
+            )
+            self._append_audit(db, operation["operation_id"], peer_uid, "planning_freeze_admitted",
+                               prepared.request_sha256, {"lease_id": lease.lease_id})
+            db.commit()
+        return lease_map
+
+    def _check_freeze_lease(self, peer_uid, payload):
+        lease = payload.get("lease")
+        lease_id = lease.get("lease_id") if isinstance(lease, Mapping) else None
+        with self._connect() as db:
+            row = db.execute("SELECT status,lease_json FROM local_authority_freezes WHERE operation_id=?",
+                             (lease.get("operation_id"),)).fetchone()
+            if row is None or row["status"] != "held":
+                return False
+            saved = json.loads(row["lease_json"])
+        return (saved.get("lease_id") == lease_id
+                and {key: value for key, value in saved.items() if key != "signature"} == dict(lease)
+                and _signed_object_valid(self.signer, saved))
+
+    def _release_freeze_lease(self, peer_uid, payload):
+        lease, outcome = payload.get("lease"), payload.get("outcome")
+        if not isinstance(lease, Mapping) or not isinstance(outcome, Mapping):
+            raise AuthorityError("Freeze lease release needs an exact lease outcome.")
+        if (outcome.get("operation_id") != lease.get("operation_id")
+                or outcome.get("request_sha256") != lease.get("request_sha256")
+                or outcome.get("status") not in {"committed", "aborted"}
+                or (outcome.get("status") == "committed" and not _is_sha(outcome.get("event_sha256")))
+                or (outcome.get("status") == "aborted" and outcome.get("event_sha256") is not None)):
+            raise AuthorityError("Freeze lease outcome does not match the exact admitted operation.")
+        outcome_payload = dict(outcome)
+        _sign_object(self.signer, outcome_payload)
+        outcome_sha = sha256_bytes(canonical_json(outcome_payload))
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM local_authority_freezes WHERE operation_id=?",
+                             (lease["operation_id"],)).fetchone()
+            saved_lease = json.loads(row["lease_json"]) if row is not None else None
+            if (row is None or not isinstance(saved_lease, Mapping)
+                    or any(saved_lease.get(key) != value for key, value in lease.items())):
+                raise AuthorityError("Freeze release does not name the saved lease.")
+            if row["status"] != "held":
+                if (row["status"] != outcome["status"] or row["event_sha256"] != outcome.get("event_sha256")
+                        or row["outcome_sha256"] != outcome_sha):
+                    raise AuthorityError("Freeze lease already has another durable outcome.")
+                db.commit()
+                return {"released": True, "replayed": True}
+            db.execute("UPDATE local_authority_freezes SET status=?,event_sha256=?,outcome_sha256=?,updated_at=? "
+                       "WHERE operation_id=?",
+                       (outcome["status"], outcome.get("event_sha256"), outcome_sha,
+                        time.time(), lease["operation_id"]))
+            self._append_audit(db, "release:" + lease["operation_id"], peer_uid,
+                               "planning_freeze_release", lease["request_sha256"],
+                               {"status": outcome["status"], "outcome_sha256": outcome_sha})
+            db.commit()
+        return {"released": True, "replayed": False}
+
+    def _recover_freeze(self, peer_uid, payload):
+        operation_id, request_sha = payload.get("operation_id"), payload.get("request_sha256")
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM local_authority_freezes WHERE operation_id=?",
+                             (operation_id,)).fetchone()
+        if row is None:
+            return {"status": "not_admitted_aborted", "operation_id": operation_id,
+                    "request_sha256": request_sha, "lease": None,
+                    "committed_event_sha256": None, "outcome_sha256": None}
+        if row["request_sha256"] != request_sha:
+            return {"status": "conflict", "operation_id": operation_id,
+                    "request_sha256": row["request_sha256"], "lease": json.loads(row["lease_json"]),
+                    "committed_event_sha256": None, "outcome_sha256": row["outcome_sha256"]}
+        status = {"held": "held_same_fence", "committed": "committed", "aborted": "aborted"}[row["status"]]
+        return {"status": status, "operation_id": operation_id, "request_sha256": request_sha,
+                "lease": json.loads(row["lease_json"]),
+                "committed_event_sha256": row["event_sha256"] if status == "committed" else None,
+                "outcome_sha256": row["outcome_sha256"]}
+
+    def _revoke_receipt(self, peer_uid, payload):
+        receipt_id, operation_id = payload.get("receipt_id"), payload.get("operation_id")
+        if not _text(receipt_id) or not _text(operation_id):
+            raise AuthorityError("Receipt revocation needs an exact receipt and operation ID.")
+        scope = ("authority:revoke",)
+        target = {"action": "authority_receipt_revoke", "scope": list(scope),
+                  "receipt_id": receipt_id, "operation_id": operation_id}
+        target_sha = _target_sha(target)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy = self._read_active_policy(db, peer_uid, "authority_receipt_revoke", scope)
+            prior = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
+                               ("authority_receipt_revoke:" + operation_id,)).fetchone()
+            if prior is not None:
+                saved = json.loads(prior["signed_audit_json"])
+                if saved["target_sha256"] != target_sha:
+                    raise AuthorityError("Revocation operation ID already binds another receipt.")
+                db.commit()
+                return saved
+            receipt = db.execute("SELECT receipt_json,revoked_at FROM local_authority_receipts WHERE receipt_id=?",
+                                 (receipt_id,)).fetchone()
+            if receipt is None:
+                raise AuthorityError("The exact receipt is not present in the host ledger.")
+            for active in db.execute("SELECT receipt_id,dependencies_json FROM local_authority_freezes WHERE status='held'"):
+                if active["receipt_id"] == receipt_id or any(
+                    item.get("receipt_id") == receipt_id for item in json.loads(active["dependencies_json"])
+                ):
+                    raise AuthorityError("A held whole-operation lease prevents receipt revocation.")
+            if receipt["revoked_at"] is None:
+                db.execute("UPDATE local_authority_receipts SET revoked_at=? WHERE receipt_id=?",
+                           (time.time(), receipt_id))
+            audit = self._append_audit(db, operation_id, peer_uid, "authority_receipt_revoke",
+                                       target_sha, {"receipt_id": receipt_id, "idempotent": True})
+            db.commit()
+        return audit
+
+    def _revoke_delegation(self, peer_uid, payload):
+        if set(payload) != {"operation_id", "policy_sha256", "delegation_id", "delegation_version"}:
+            raise AuthorityError("Delegation revocation needs its exact policy identity and operation ID.")
+        operation_id = payload.get("operation_id")
+        policy_sha = payload.get("policy_sha256")
+        delegation_id = payload.get("delegation_id")
+        delegation_version = payload.get("delegation_version")
+        if (not _text(operation_id) or not _is_sha(policy_sha) or not _text(delegation_id)
+                or type(delegation_version) is not int or delegation_version < 1):
+            raise AuthorityError("Delegation revocation identity is invalid.")
+        scope = ("authority:revoke",)
+        target = {"action": "authority_delegation_revoke", "scope": list(scope),
+                  "policy_sha256": policy_sha, "delegation_id": delegation_id,
+                  "delegation_version": delegation_version, "operation_id": operation_id}
+        target_sha = _target_sha(target)
+        audit_id = "authority_delegation_revoke:" + operation_id
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
+                               (audit_id,)).fetchone()
+            if prior is not None:
+                saved = json.loads(prior["signed_audit_json"])
+                if saved.get("target_sha256") != target_sha or not _signed_object_valid(self.signer, saved):
+                    raise AuthorityError("Delegation revocation operation ID already binds another target.")
+                db.commit()
+                return saved
+            policy = self._read_active_policy(db, peer_uid, "authority_delegation_revoke", scope)
+            if (policy["policy_sha256"] != policy_sha or policy["delegation_id"] != delegation_id
+                    or policy["delegation_version"] != delegation_version):
+                raise AuthorityError("Delegation revocation differs from the exact active policy.")
+            held = db.execute("SELECT 1 FROM local_authority_freezes WHERE status='held' LIMIT 1").fetchone()
+            if held is not None:
+                raise AuthorityError("A held whole-operation lease prevents delegation revocation.")
+            db.execute("UPDATE local_authority_policy SET active=0,revoked_at=?,revoked_by_uid=? "
+                       "WHERE singleton=1 AND active=1", (time.time(), peer_uid))
+            audit = self._append_audit(db, operation_id, peer_uid, "authority_delegation_revoke",
+                                       target_sha, {"policy_sha256": policy_sha, "idempotent": True})
+            db.commit()
+        return audit
+
+    def _append_audit(self, db, operation_id, actor_uid, action, target_sha, result):
+        body = {"version": 1, "operation_id": operation_id, "actor_uid": actor_uid,
+                "action": action, "target_sha256": target_sha,
+                "result_sha256": sha256_bytes(canonical_json(result)),
+                "result": json_value(result), "created_at": time.time()}
+        _sign_object(self.signer, body)
+        encoded = canonical_json(body).decode()
+        audit_id = action + ":" + operation_id
+        db.execute("INSERT OR IGNORE INTO local_authority_audit "
+                   "(audit_id,operation_id,actor_uid,action,target_sha256,result_sha256,signed_audit_json,created_at) "
+                   "VALUES (?,?,?,?,?,?,?,?)",
+                   (audit_id, operation_id, actor_uid, action, target_sha,
+                    body["result_sha256"], encoded, body["created_at"]))
+        row = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
+                         (audit_id,)).fetchone()
+        saved = json.loads(row["signed_audit_json"])
+        if (saved.get("actor_uid") != actor_uid or saved.get("action") != action
+                or saved.get("target_sha256") != target_sha
+                or saved.get("result_sha256") != body["result_sha256"]):
+            raise AuthorityError("Audit operation ID already binds another exact action or result.")
+        return saved
+
+
+class UnixSocketPlanningFreezeProvider:
+    """P0 provider client. It sends no identity claim through the socket."""
+
+    def __init__(self, socket_path: str | Path, verifier: SignatureProvider, *, timeout: float = 5.0):
+        self.socket_path = Path(socket_path)
+        self.verifier = verifier
+        self.timeout = timeout
+        self._verified_recoveries: set[int] = set()
+
+    def _call(self, command, payload):
+        if not self.socket_path.exists() or not stat.S_ISSOCK(self.socket_path.stat().st_mode):
+            raise AuthorityError("The trusted local authority socket is unavailable.")
+        mode = stat.S_IMODE(self.socket_path.stat().st_mode)
+        if mode & 0o077 or self.socket_path.stat().st_uid != os.geteuid():
+            raise AuthorityError("The local authority socket is not owner-restricted.")
+        request_id = uuid.uuid4().hex
+        request = canonical_json({"version": _PROTOCOL_VERSION, "request_id": request_id,
+                                  "command": command, "payload": payload}) + b"\n"
+        if len(request) > _MAX_FRAME:
+            raise AuthorityError("Authority request exceeds the frame limit.")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.settimeout(self.timeout)
+                channel.connect(str(self.socket_path))
+                channel.sendall(request)
+                response_bytes = _read_frame(channel)
+        except OSError as exc:
+            raise AuthorityError("The trusted local authority service is unavailable.") from exc
+        response = _decode_frame(response_bytes)
+        signature = response.pop("signature", None)
+        _verify_signed_mapping(self.verifier, response, signature)
+        if response.get("version") != _PROTOCOL_VERSION or response.get("request_id") != request_id:
+            raise AuthorityError("The local authority response does not match its request.")
+        if "error" in response:
+            raise AuthorityError(str(response["error"]))
+        if set(response) != {"version", "request_id", "result"}:
+            raise AuthorityError("The local authority response has an invalid schema.")
+        return response["result"]
+
+    def issue_authority_receipt(self, expected, *, operation_id, operation_sha256):
+        return self._call("receipt.issue", {"expected": json_value(expected),
+                                             "operation_id": operation_id,
+                                             "operation_sha256": operation_sha256})
+
+    def verify_receipt(self, receipt):
+        _verify_receipt(self.verifier, receipt)
+        result = self._call("receipt.verify", {"receipt": json_value(receipt)})
+        if not isinstance(result, Mapping) or set(result) != {"principal_id", "issuer"}:
+            raise AuthorityError("The host receipt verifier returned an invalid principal.")
+        return VerifiedPrincipal(result["principal_id"], result["issuer"])
+
+    def admit_current(self, receipt, expected, *, permission, operation_id):
+        result = self._call("authority.admit", {
+            "receipt": json_value(receipt), "expected": json_value(expected),
+            "permission": permission, "operation_id": operation_id,
+        })
+        proof = result.pop("signature", None)
+        _verify_signed_mapping(self.verifier, result, proof)
+        result["scope"] = tuple(result["scope"])
+        return CurrentAdmission(**result)
+
+    def admit_historical_read(self, expected, *, operation_id, historical_result):
+        result = self._call("authority.historical_read", {
+            "expected": json_value(expected), "operation_id": operation_id,
+            "historical_result": json_value(historical_result),
+        })
+        proof = result.pop("signature", None)
+        _verify_signed_mapping(self.verifier, result, proof)
+        result["scope"] = tuple(result["scope"])
+        return CurrentAdmission(**result)
+
+    def approve_planning_freeze(self, request):
+        result = self._call("freeze.approve", {"request": request.to_mapping()})
+        return _prepared_from_mapping(result)
+
+    def verify_planning_freeze_approval(self, prepared):
+        try:
+            return self._call("freeze.verify_approval", {"prepared": _prepared_mapping(prepared)}) is True
+        except AuthorityError:
+            return False
+
+    def issue_planning_freeze_receipt(self, prepared, expected, *, operation_id, operation_sha256):
+        return self._call("freeze.issue_receipt", {
+            "prepared": _prepared_mapping(prepared), "expected": json_value(expected),
+            "operation_id": operation_id, "operation_sha256": operation_sha256,
+        })
+
+    def admit_planning_freeze(self, prepared, final_receipt, operation, dependencies):
+        result = self._call("freeze.admit", {
+            "prepared": _prepared_mapping(prepared), "receipt": json_value(final_receipt),
+            "operation": json_value(operation),
+            "dependencies": [item.to_mapping() for item in dependencies],
+        })
+        proof = result.pop("signature", None)
+        _verify_signed_mapping(self.verifier, result, proof)
+        return _lease_from_mapping(result)
+
+    def check_planning_freeze_lease(self, lease):
+        return self._call("freeze.check", {"lease": _lease_mapping(lease)}) is True
+
+    def release_planning_freeze_lease(self, lease, outcome):
+        return self._call("freeze.release", {"lease": _lease_mapping(lease),
+                                             "outcome": _outcome_mapping(outcome)}) is not None
+
+    def recover_planning_freeze_lease(self, operation_id, request_sha256):
+        value = self._call("freeze.recover", {"operation_id": operation_id,
+                                               "request_sha256": request_sha256})
+        if (not isinstance(value, Mapping)
+                or value.get("operation_id") != operation_id
+                or value.get("request_sha256") != request_sha256):
+            raise AuthorityError("Recovered freeze state does not match the exact requested operation.")
+        if value.get("lease") is not None:
+            _verify_signed_object(self.verifier, value["lease"])
+            if (value["lease"].get("operation_id") != operation_id
+                    or value["lease"].get("request_sha256") != request_sha256):
+                raise AuthorityError("Recovered freeze lease does not match its exact operation.")
+        lease = _lease_from_mapping(value["lease"]) if value.get("lease") else None
+        recovered = RecoveredPlanningFreezeLease(
+            value["status"], value["operation_id"], value["request_sha256"], lease,
+            value.get("committed_event_sha256"), value.get("outcome_sha256"),
+        )
+        self._verified_recoveries.add(id(recovered))
+        return recovered
+
+    def verify_recovered_planning_freeze_lease(self, recovered):
+        return (id(recovered) in self._verified_recoveries
+                and (recovered.status == "not_admitted_aborted" or recovered.lease is not None))
+
+    def revoke_receipt(self, receipt_id, *, operation_id):
+        audit = self._call("receipt.revoke", {"receipt_id": receipt_id, "operation_id": operation_id})
+        if (not isinstance(audit, Mapping) or audit.get("action") != "authority_receipt_revoke"
+                or audit.get("operation_id") != operation_id
+                or audit.get("result", {}).get("receipt_id") != receipt_id
+                or not self.verify_revocation_audit(audit)):
+            raise AuthorityError("The host did not return a signed audit for this exact revocation.")
+        return audit
+
+    def revoke_delegation(self, policy: DelegationPolicyV1, *, operation_id: str):
+        if not isinstance(policy, DelegationPolicyV1):
+            raise AuthorityError("Delegation revocation needs the exact typed policy identity.")
+        audit = self._call("delegation.revoke", {
+            "operation_id": operation_id, "policy_sha256": policy.policy_sha256,
+            "delegation_id": policy.delegation_id,
+            "delegation_version": policy.delegation_version,
+        })
+        if (not isinstance(audit, Mapping)
+                or audit.get("action") != "authority_delegation_revoke"
+                or audit.get("operation_id") != operation_id
+                or audit.get("result", {}).get("policy_sha256") != policy.policy_sha256
+                or not self.verify_revocation_audit(audit)):
+            raise AuthorityError("The host did not return a signed audit for this exact delegation revocation.")
+        return audit
+
+    def verify_revocation_audit(self, audit):
+        if (not isinstance(audit, Mapping)
+                or audit.get("action") not in {"authority_receipt_revoke", "authority_delegation_revoke"}
+                or not _text(audit.get("operation_id"))
+                or not _is_sha(audit.get("target_sha256"))
+                or not isinstance(audit.get("result"), Mapping)
+                or audit["result"].get("idempotent") is not True
+                or audit.get("result_sha256") != sha256_bytes(canonical_json(audit["result"]))):
+            return False
+        if (audit["action"] == "authority_receipt_revoke"
+                and not _text(audit["result"].get("receipt_id"))):
+            return False
+        if (audit["action"] == "authority_delegation_revoke"
+                and not _is_sha(audit["result"].get("policy_sha256"))):
+            return False
+        return _signed_object_valid(self.verifier, audit)
+
+
+def _peer_uid(peer: socket.socket) -> int:
+    if hasattr(socket, "SO_PEERCRED"):
+        raw = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, uid, _ = struct.unpack("3i", raw)
+        return uid
+    if hasattr(socket, "LOCAL_PEERCRED"):
+        # Darwin xucred begins with version (u32), uid (u32), group count (i16).
+        raw = peer.getsockopt(0, socket.LOCAL_PEERCRED, 128)
+        version, uid, groups = struct.unpack_from("=IIh", raw)
+        if version != 0 or not 0 <= groups <= 16:
+            raise AuthorityError("The local socket peer credential record is invalid.")
+        return uid
+    raise AuthorityError("This platform has no supported local socket peer credential API.")
+
+
+def _decode_frame(raw: bytes) -> dict:
+    if not raw or len(raw) > _MAX_FRAME or not raw.endswith(b"\n"):
+        raise AuthorityError("Local authority frame is missing or exceeds its bound.")
+    try:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuthorityError("Local authority frame is not valid JSON.") from exc
+    request_schema = (isinstance(value, dict) and set(value) == {
+        "version", "request_id", "command", "payload",
+    } and _text(value.get("command")) and isinstance(value.get("payload"), dict))
+    response_schema = (isinstance(value, dict) and set(value) in ({
+        "version", "request_id", "result", "signature",
+    }, {"version", "request_id", "error", "signature"}))
+    if (not isinstance(value, dict) or value.get("version") != _PROTOCOL_VERSION
+            or not _text(value.get("request_id")) or not (request_schema or response_schema)):
+        raise AuthorityError("Local authority request has an invalid closed schema.")
+    return value
+
+
+def _read_frame(channel: socket.socket) -> bytes:
+    chunks = bytearray()
+    while len(chunks) <= _MAX_FRAME:
+        chunk = channel.recv(min(65536, _MAX_FRAME + 1 - len(chunks)))
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if b"\n" in chunk:
+            return bytes(chunks[:chunks.index(b"\n") + 1])
+    raise AuthorityError("Local authority response is missing or exceeds its bound.")
+
+
+def _is_sha(value):
+    return isinstance(value, str) and _SHA_RE.fullmatch(value) is not None
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _target_sha(expected):
+    return context_identity_sha256("authority_target", dict(expected))
+
+
+def _require_policy_target(policy, expected):
+    if (expected.get("policy_sha256") != policy["policy_sha256"]
+            or expected.get("delegation_id") != policy["delegation_id"]
+            or expected.get("delegation_version") != policy["delegation_version"]
+            or not set(expected.get("scope", ())) <= set(policy["allowed_scopes"])):
+        raise AuthorityError("Exact target does not match the current delegated policy.")
+
+
+def _make_receipt(policy, expected, operation_id, operation_sha256):
+    receipt = {
+        "receipt_id": "host-receipt:" + uuid.uuid4().hex,
+        "operation_id": operation_id, "operation_sha256": operation_sha256,
+        "target": dict(expected), "action": expected["action"],
+        "workflow_stream": expected.get("workflow_stream"),
+        "policy_sha256": expected["policy_sha256"], "scope": list(expected["scope"]),
+        "expected_parent_revision": expected["expected_parent_revision"],
+        "expected_state_head_sha256": expected["expected_state_head_sha256"],
+        "delegation_id": expected["delegation_id"],
+        "delegation_version": expected["delegation_version"],
+        "classification_target_sha256": expected.get("classification_target_sha256"),
+        "graph_binding_sha256": expected.get("graph_binding_sha256"),
+        "report_set_sha256": expected.get("report_set_sha256"),
+        "prior_manifest_sha256": expected.get("prior_manifest_sha256"),
+        "independent_intent_review_ref": expected.get("independent_intent_review_ref"),
+        "source_record_refs": expected.get("source_record_refs"),
+        "expires_at": min(policy["expires_at"], time.time() + 86400),
+    }
+    return receipt
+
+
+def _receipt_body(receipt):
+    if not isinstance(receipt, Mapping) or "signature" not in receipt:
+        raise AuthorityError("A signed host authority receipt is required.")
+    return {key: value for key, value in receipt.items() if key != "signature"}
+
+
+def _sign_object(signer, value):
+    value["signature"] = base64.b64encode(signer.sign(canonical_json(value))).decode("ascii")
+    return value
+
+
+def _signed_object_valid(verifier, value):
+    if not isinstance(value, Mapping) or "signature" not in value:
+        return False
+    body = {key: item for key, item in value.items() if key != "signature"}
+    try:
+        signature = base64.b64decode(value["signature"], validate=True)
+    except Exception:
+        return False
+    return verifier.verify(canonical_json(body), signature)
+
+
+def _verify_signed_object(verifier, value):
+    if not _signed_object_valid(verifier, value):
+        raise AuthorityError("The host signature is invalid.")
+
+
+def _verify_signed_mapping(verifier, body, signature):
+    if not isinstance(body, Mapping) or not isinstance(signature, str):
+        raise AuthorityError("The signed host response is incomplete.")
+    try:
+        decoded = base64.b64decode(signature, validate=True)
+    except Exception as exc:
+        raise AuthorityError("The signed host response is invalid.") from exc
+    if not verifier.verify(canonical_json(body), decoded):
+        raise AuthorityError("The signed host response is invalid.")
+
+
+def _verify_receipt(verifier, receipt):
+    _verify_signed_object(verifier, receipt)
+    body = _receipt_body(receipt)
+    if (not _text(body.get("receipt_id")) or not _text(body.get("operation_id"))
+            or not _is_sha(body.get("operation_sha256")) or not isinstance(body.get("target"), Mapping)
+            or body.get("action") != body["target"].get("action")
+            or body.get("scope") != body["target"].get("scope")
+            or not isinstance(body.get("expires_at"), (int, float))
+            or time.time() >= body["expires_at"]):
+        raise AuthorityError("The signed host receipt is expired or incomplete.")
+    for field in ("workflow_stream", "policy_sha256", "expected_parent_revision",
+                  "expected_state_head_sha256", "delegation_id", "delegation_version",
+                  "classification_target_sha256", "graph_binding_sha256", "report_set_sha256",
+                  "prior_manifest_sha256", "independent_intent_review_ref", "source_record_refs"):
+        if body.get(field) != body["target"].get(field):
+            raise AuthorityError("The signed host receipt does not mirror its exact target.")
+
+
+def _receipt_matches_policy(receipt, policy):
+    return (receipt.get("policy_sha256") == policy["policy_sha256"]
+            and receipt.get("delegation_id") == policy["delegation_id"]
+            and receipt.get("delegation_version") == policy["delegation_version"]
+            and receipt.get("issuer", policy["issuer"]) == policy["issuer"]
+            and set(receipt.get("scope", ())) <= set(policy["allowed_scopes"])
+            and receipt.get("action") in policy["allowed_actions"])
+
+
+def _store_receipt(db, receipt):
+    db.execute("INSERT INTO local_authority_receipts "
+               "(receipt_id,receipt_json,operation_id,operation_sha256,target_sha256) VALUES (?,?,?,?,?)",
+               (receipt["receipt_id"], canonical_json(receipt).decode(), receipt["operation_id"],
+                receipt["operation_sha256"], _target_sha(receipt["target"])))
+
+
+def _make_current_admission(receipt, expected, permission, operation_id, principal):
+    now = time.time()
+    return {
+        "principal_id": principal["principal_id"], "issuer": principal["issuer"],
+        "receipt_id": receipt["receipt_id"], "delegation_id": receipt.get("delegation_id"),
+        "delegation_version": receipt.get("delegation_version"),
+        "delegation_status": "active", "action": expected["action"],
+        "scope": list(expected["scope"]), "policy_sha256": expected["policy_sha256"],
+        "expected_parent_revision": expected["expected_parent_revision"],
+        "expected_state_head_sha256": expected["expected_state_head_sha256"],
+        "exact_target_sha256": _target_sha(expected), "permission": permission,
+        "operation_id": operation_id,
+        "lease_id": "authority-lease:" + uuid.uuid4().hex,
+        "lease_guarantee": "through_commit" if permission == "write" else "through_operation",
+        "expires_at": now + 86400,
+    }
+
+
+def _freeze_request(value):
+    from .authority import PlanningFreezeApprovalRequest
+    fields = {"operation_id", "review_content_sha256", "target_ref", "final_delegation_id",
+              "final_delegation_version", "report_set_sha256", "policy_sha256", "scope",
+              "source_inventory", "dependencies_sha256", "preparatory_parent_revision",
+              "preparatory_state_head_sha256", "graph_sha256", "manifest_sha256", "validator_version"}
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise AuthorityError("Planning freeze approval uses an invalid closed request.")
+    from .authority import SourceApprovalDependency
+    from .identity import RecordRef
+    dependencies = tuple(SourceApprovalDependency.from_mapping(item) for item in value["source_inventory"])
+    return PlanningFreezeApprovalRequest(
+        value["operation_id"], value["review_content_sha256"], RecordRef.from_value(value["target_ref"]),
+        value["final_delegation_id"], value["final_delegation_version"], value["report_set_sha256"],
+        value["policy_sha256"], tuple(value["scope"]), dependencies, value["dependencies_sha256"],
+        value["preparatory_parent_revision"], value["preparatory_state_head_sha256"],
+        value["graph_sha256"], value["manifest_sha256"], value["validator_version"],
+    )
+
+
+def _record_mapping(record):
+    return {"id": record.id, "revision": record.revision, "kind": record.kind,
+            "schema_version": record.schema_version, "body": json_value(record.body),
+            "content_sha256": record.content_sha256}
+
+
+def _prepared_mapping(prepared):
+    return {"request_sha256": prepared.request_sha256,
+            "approval_content_record": _record_mapping(prepared.approval_content_record),
+            "authenticated_actor_id": prepared.authenticated_actor_id,
+            "authenticated_issuer": prepared.authenticated_issuer,
+            "signed_approval_proof": json_value(prepared.signed_approval_proof)}
+
+
+def _prepared_from_mapping(value):
+    if not isinstance(value, Mapping) or set(value) != {
+        "request_sha256", "approval_content_record", "authenticated_actor_id",
+        "authenticated_issuer", "signed_approval_proof",
+    }:
+        raise AuthorityError("Prepared host approval has an invalid schema.")
+    row = value["approval_content_record"]
+    record = CanonicalRecord(row["id"], row["revision"], row["kind"], row["schema_version"], row["body"])
+    if record.content_sha256 != row["content_sha256"]:
+        raise AuthorityError("Prepared host approval content digest is invalid.")
+    return PreparedPlanningFreezeApproval(
+        value["request_sha256"], record, value["authenticated_actor_id"],
+        value["authenticated_issuer"], value["signed_approval_proof"],
+    )
+
+
+def _lease_mapping(lease):
+    if isinstance(lease, PlanningFreezeLease):
+        return {"lease_id": lease.lease_id, "provider_epoch": lease.provider_epoch,
+                "fencing_token": lease.fencing_token, "request_sha256": lease.request_sha256,
+                "operation_id": lease.operation_id, "dependency_set_sha256": lease.dependency_set_sha256,
+                "final_operation_sha256": lease.final_operation_sha256, "principal_id": lease.principal_id,
+                "issuer": lease.issuer, "expires_at": lease.expires_at,
+                "lease_guarantee": lease.lease_guarantee,
+                "delegation_refs": [list(item) for item in lease.delegation_refs]}
+    return dict(lease)
+
+
+def _lease_from_mapping(value):
+    if not isinstance(value, Mapping):
+        raise AuthorityError("Host freeze lease is missing.")
+    body = {key: item for key, item in value.items() if key != "signature"}
+    body["delegation_refs"] = tuple(tuple(item) for item in body.get("delegation_refs", ()))
+    return PlanningFreezeLease(**body)
+
+
+def _outcome_mapping(outcome):
+    if isinstance(outcome, PlanningFreezeOutcome):
+        return {"status": outcome.status, "operation_id": outcome.operation_id,
+                "request_sha256": outcome.request_sha256, "event_sha256": outcome.event_sha256}
+    return dict(outcome)
+
+
+def _make_freeze_lease(prepared, receipt, operation, dependencies, dependency_sha):
+    from .authority import PlanningFreezeLease
+    policy = receipt["target"]
+    refs = [(item["receipt_id"], item["grant_id"], item["delegation_id"], item["delegation_version"])
+            for item in dependencies]
+    refs.append((receipt["receipt_id"], operation["operation_id"],
+                 policy["delegation_id"], policy["delegation_version"]))
+    return PlanningFreezeLease(
+        "freeze-lease:" + operation["operation_id"], "local-authority-epoch-v1",
+        "fence:" + uuid.uuid4().hex, prepared.request_sha256, operation["operation_id"],
+        dependency_sha, operation["operation_sha256"],
+        prepared.authenticated_actor_id, prepared.authenticated_issuer,
+        time.time() + 31536000, "through_commit", tuple(sorted(refs)),
+    )
+

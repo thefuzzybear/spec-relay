@@ -1,0 +1,274 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+import test_bundle_core as _context_test_bootstrap  # noqa: F401
+
+from ub_execute.context_bundle.authority import (
+    AuthorityVerifier, PlanningFreezeApprovalRequest, PlanningFreezeOutcome,
+)
+from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.identity import RecordRef, context_identity_sha256
+from ub_execute.context_bundle.storage import BundleStore
+from ub_execute.context_bundle.local_authority import (
+    DelegationPolicyV1, OpenSSLEd25519Key, UnixAuthorityService,
+    UnixSocketPlanningFreezeProvider,
+)
+
+
+class LocalAuthoritySocketTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.openssl = shutil.which("openssl")
+        if cls.openssl is None:
+            raise unittest.SkipTest("OpenSSL is required for Ed25519 socket fixtures.")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ua-", dir="/private/tmp")
+        self.root = Path(self.temp.name)
+        self.bootstrap = self._key("bootstrap")
+        self.host = self._key("host")
+        actions = ("authority_delegation_revoke", "authority_receipt_revoke",
+                   "planning_freeze", "source_approval")
+        scopes = ("authority:revoke", "planning:freeze", "source:approve")
+        self.policy = DelegationPolicyV1.approved(
+            principal_uid=os.geteuid(), issuer="test-host-authority",
+            delegation_id="fixture-delegation", delegation_version=3,
+            allowed_actions=actions, allowed_scopes=scopes,
+            expires_at=time.time() + 3600, bootstrap_signer=self.bootstrap,
+        )
+        self.socket_path = self.root / "authority.sock"
+        self.database_path = self.root / "authority.sqlite"
+        self.service = self._service().start()
+        self.provider = UnixSocketPlanningFreezeProvider(self.socket_path, self.host)
+
+    def tearDown(self):
+        if getattr(self, "service", None) is not None:
+            self.service.close()
+        self.temp.cleanup()
+
+    def _key(self, name):
+        private = self.root / (name + ".private.pem")
+        public = self.root / (name + ".public.pem")
+        subprocess.run(
+            [self.openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+            check=True, capture_output=True,
+        )
+        os.chmod(private, 0o600)
+        subprocess.run(
+            [self.openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+            check=True, capture_output=True,
+        )
+        return OpenSSLEd25519Key(public_key_path=public, private_key_path=private,
+                                 openssl=self.openssl)
+
+    def _service(self):
+        return UnixAuthorityService(
+            self.socket_path, self.database_path, signer=self.host,
+            bootstrap_verifier=self.bootstrap, bootstrap_policy=self.policy,
+        )
+
+    def _target(self, action="source_approval", scope=("source:approve",)):
+        return {
+            "action": action,
+            "workflow_stream": "workflow:socket-fixture",
+            "target_record_ref": RecordRef("TARGET-SOCKET", 1, "source", 1, "a" * 64).to_mapping(),
+            "source_record_refs": [],
+            "independent_intent_review_ref": RecordRef("REVIEW-SOCKET", 1, "review", 1, "b" * 64).to_mapping(),
+            "classification_target_sha256": "c" * 64,
+            "graph_binding_sha256": "d" * 64,
+            "prior_manifest_sha256": None,
+            "report_set_sha256": "e" * 64,
+            "policy_sha256": self.policy.policy_sha256,
+            "scope": list(scope),
+            "expected_parent_revision": 0,
+            "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id,
+            "delegation_version": self.policy.delegation_version,
+        }
+
+    def test_exact_receipts_are_signed_idempotent_and_revocation_is_audited(self):
+        target = self._target()
+        historical = self.provider.admit_historical_read(
+            target, operation_id="historical-read-1", historical_result={"revision": 4},
+        )
+        self.assertEqual(historical, self.provider.admit_historical_read(
+            target, operation_id="historical-read-1", historical_result={"revision": 4},
+        ))
+        with self.assertRaises(AuthorityError):
+            self.provider.admit_historical_read(
+                target, operation_id="historical-read-1", historical_result={"revision": 5},
+            )
+        operation_id, operation_sha = "source-operation-1", "f" * 64
+        first = self.provider.issue_authority_receipt(
+            target, operation_id=operation_id, operation_sha256=operation_sha,
+        )
+        second = self.provider.issue_authority_receipt(
+            target, operation_id=operation_id, operation_sha256=operation_sha,
+        )
+        self.assertEqual(first, second)
+        principal = self.provider.verify_receipt(first)
+        self.assertEqual("local-uid:" + str(os.geteuid()), principal.principal_id)
+        self.assertEqual("test-host-authority", principal.issuer)
+        self.assertEqual(0o600, self.socket_path.stat().st_mode & 0o777)
+        self.assertEqual(0o600, self.database_path.stat().st_mode & 0o777)
+
+        expected = {**target, "operation_sha256": operation_sha}
+        admission = self.provider.admit_current(
+            first, expected, permission="read", operation_id=operation_id,
+        )
+        self.assertEqual(admission, self.provider.admit_current(
+            first, expected, permission="read", operation_id=operation_id,
+        ))
+        self.assertEqual("through_operation", admission.lease_guarantee)
+        with self.assertRaises(AuthorityError):
+            self.provider.admit_current(
+                first, expected, permission="write", operation_id=operation_id,
+            )
+        with self.assertRaises(AuthorityError):
+            self.provider.admit_current(
+                first, {**expected, "report_set_sha256": "9" * 64},
+                permission="read", operation_id=operation_id,
+            )
+
+        audit = self.provider.revoke_receipt(first["receipt_id"], operation_id="revoke-1")
+        self.assertTrue(self.provider.verify_revocation_audit(audit))
+        with self.assertRaises(AuthorityError):
+            self.provider.verify_receipt(first)
+        other_receipt = self.provider.issue_authority_receipt(
+            {**target, "report_set_sha256": "9" * 64},
+            operation_id="source-operation-2", operation_sha256="0" * 64,
+        )
+        local_store = BundleStore(self.root / "bundle.sqlite")
+        verifier = AuthorityVerifier(self.provider, local_store)
+        verifier.revoke_authenticated(other_receipt["receipt_id"], operation_id="revoke-wrapper")
+        self.assertTrue(local_store.authority_receipt_revoked(other_receipt["receipt_id"]))
+        with self.assertRaises(AuthorityError):
+            self.provider.revoke_receipt(other_receipt["receipt_id"], operation_id="revoke-1")
+
+    def test_freeze_lease_is_exact_durable_and_recovered_from_persistent_ledger(self):
+        empty_dependencies = ()
+        request = PlanningFreezeApprovalRequest(
+            "freeze-operation-1", "1" * 64,
+            RecordRef("PLAN-SOCKET", 1, "planning_bundle", 1, "2" * 64),
+            self.policy.delegation_id, self.policy.delegation_version,
+            "3" * 64, self.policy.policy_sha256, ("planning:freeze",),
+            empty_dependencies,
+            context_identity_sha256("freeze_dependencies", {"dependencies": []}),
+            0, None, "4" * 64, "5" * 64, "fixture-validator-v1",
+        )
+        prepared = self.provider.approve_planning_freeze(request)
+        self.assertTrue(self.provider.verify_planning_freeze_approval(prepared))
+        target = self._target("planning_freeze", ("planning:freeze",))
+        operation_id, operation_sha = request.operation_id, "6" * 64
+        receipt = self.provider.issue_planning_freeze_receipt(
+            prepared, target, operation_id=operation_id, operation_sha256=operation_sha,
+        )
+        operation = {"operation_id": operation_id, "operation_sha256": operation_sha,
+                     "target": target}
+        lease = self.provider.admit_planning_freeze(prepared, receipt, operation, ())
+        self.assertTrue(self.provider.check_planning_freeze_lease(lease))
+        blocked = False
+        try:
+            self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-held")
+        except AuthorityError:
+            blocked = True
+        self.assertTrue(blocked, "a held whole-operation lease must block receipt revocation")
+        with self.assertRaises(AuthorityError):
+            self.provider.revoke_delegation(self.policy, operation_id="revoke-delegation-held")
+
+        self.service.close()
+        self.service = None
+        restarted = self._service().start()
+        self.service = restarted
+        provider = UnixSocketPlanningFreezeProvider(self.socket_path, self.host)
+        recovered = provider.recover_planning_freeze_lease(operation_id, request.request_sha256)
+        self.assertEqual("held_same_fence", recovered.status)
+        self.assertTrue(provider.verify_recovered_planning_freeze_lease(recovered))
+        self.assertEqual(lease.lease_id, recovered.lease.lease_id)
+        current = provider.admit_current(
+            receipt, {**target, "operation_sha256": operation_sha},
+            permission="write", operation_id=operation_id,
+        )
+        self.assertEqual("through_commit", current.lease_guarantee)
+        outcome = PlanningFreezeOutcome("committed", operation_id,
+                                        request.request_sha256, "7" * 64)
+        self.assertTrue(provider.release_planning_freeze_lease(lease, outcome))
+        with self.assertRaises(AuthorityError):
+            provider.admit_current(
+                receipt, {**target, "operation_sha256": operation_sha},
+                permission="write", operation_id=operation_id,
+            )
+        recovered = provider.recover_planning_freeze_lease(operation_id, request.request_sha256)
+        self.assertEqual("committed", recovered.status)
+        self.assertEqual("7" * 64, recovered.committed_event_sha256)
+        self.assertTrue(provider.verify_recovered_planning_freeze_lease(recovered))
+
+    def test_delegation_revocation_is_durable_audited_and_idempotent(self):
+        first = self.provider.revoke_delegation(self.policy, operation_id="revoke-policy-1")
+        self.assertTrue(self.provider.verify_revocation_audit(first))
+        replay = self.provider.revoke_delegation(self.policy, operation_id="revoke-policy-1")
+        self.assertEqual(first, replay)
+        with self.assertRaises(AuthorityError):
+            self.provider.issue_authority_receipt(
+                self._target(), operation_id="after-revoke", operation_sha256="9" * 64,
+            )
+        self.service.close()
+        self.service = self._service().start()
+        with self.assertRaises(AuthorityError):
+            self.provider.issue_authority_receipt(
+                self._target(), operation_id="after-restart", operation_sha256="8" * 64,
+            )
+
+    def test_policy_bootstrap_requires_independent_signature_and_socket_peer_uid(self):
+        with self.assertRaises(AuthorityError):
+            UnixAuthorityService(
+                self.root / "no-signer.sock", self.root / "no-signer.sqlite",
+                signer=None, bootstrap_verifier=self.bootstrap,
+                bootstrap_policy=self.policy,
+            )
+        untrusted_bootstrap = self._key("untrusted")
+        with self.assertRaises(AuthorityError):
+            UnixAuthorityService(
+                self.root / "other.sock", self.root / "other.sqlite",
+                signer=self.host, bootstrap_verifier=untrusted_bootstrap,
+                bootstrap_policy=self.policy,
+            )
+
+        wrong_uid_policy = DelegationPolicyV1.approved(
+            principal_uid=os.geteuid() + 1, issuer="test-host-authority",
+            delegation_id="wrong-uid-delegation", delegation_version=1,
+            allowed_actions=("source_approval",), allowed_scopes=("source:approve",),
+            expires_at=time.time() + 3600, bootstrap_signer=self.bootstrap,
+        )
+        self.service.close()
+        self.service = None
+        service = UnixAuthorityService(
+            self.socket_path, self.root / "wrong-uid.sqlite", signer=self.host,
+            bootstrap_verifier=self.bootstrap, bootstrap_policy=wrong_uid_policy,
+        ).start()
+        self.service = service
+        provider = UnixSocketPlanningFreezeProvider(self.socket_path, self.host)
+        with self.assertRaises(AuthorityError):
+            provider.issue_authority_receipt(
+                self._target(), operation_id="wrong-peer", operation_sha256="8" * 64,
+            )
+
+    def test_service_rejects_group_or_world_accessible_state_directory(self):
+        public_directory = self.root / "public"
+        public_directory.mkdir(mode=0o755)
+        os.chmod(public_directory, 0o755)
+        with self.assertRaises(AuthorityError):
+            UnixAuthorityService(
+                public_directory / "authority.sock", public_directory / "authority.sqlite",
+                signer=self.host, bootstrap_verifier=self.bootstrap,
+                bootstrap_policy=self.policy,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

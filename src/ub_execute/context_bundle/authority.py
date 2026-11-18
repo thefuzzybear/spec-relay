@@ -50,6 +50,11 @@ class PlanningFreezeHostProvider(ReceiptVerifier, Protocol):
                                       request_sha256: str) -> "RecoveredPlanningFreezeLease": ...
     def verify_recovered_planning_freeze_lease(self,
                                                recovered: "RecoveredPlanningFreezeLease") -> bool: ...
+    def issue_planning_freeze_receipt(self, approval: "PreparedPlanningFreezeApproval",
+                                      expected: Mapping[str, Any], *, operation_id: str,
+                                      operation_sha256: str) -> Mapping[str, Any]: ...
+    def revoke_receipt(self, receipt_id: str, *, operation_id: str) -> Mapping[str, Any]: ...
+    def verify_revocation_audit(self, audit: Mapping[str, Any]) -> bool: ...
 
 
 _FREEZE_VALIDATION_SEAL = object()
@@ -629,6 +634,60 @@ class AuthorityVerifier:
             raise AuthorityError("Planning-freeze approval needs an authenticated provider proof.")
         _validate_prepared_freeze_approval(prepared, request, operation_id)
         return prepared
+
+    def issue_planning_freeze_receipt(self, validated: ValidatedPlanningFreeze,
+                                      target: AuthorityTarget,
+                                      prepared: PreparedPlanningFreezeApproval,
+                                      *, operation_id: str, event_type: str,
+                                      payload: Mapping[str, Any],
+                                      state_writes: Sequence[StateWrite] = ()) -> Mapping[str, Any]:
+        """Request a final signed receipt after the complete freeze operation is known."""
+        _require_validated_freeze(validated, target)
+        if not isinstance(prepared, PreparedPlanningFreezeApproval):
+            raise AuthorityError("Final planning receipt needs the exact prepared approval.")
+        request = _planning_freeze_request(validated, target, operation_id)
+        _validate_prepared_freeze_approval(prepared, request, operation_id)
+        provider = self._host_verifier
+        issue = getattr(provider, "issue_planning_freeze_receipt", None)
+        verify_approval = getattr(provider, "verify_planning_freeze_approval", None)
+        if not callable(issue) or not callable(verify_approval) or verify_approval(prepared) is not True:
+            raise AuthorityError("The configured host cannot verify approval and issue a final freeze receipt.")
+        writes = _validated_state_writes(tuple(state_writes))
+        operation_sha = authority_operation_sha256(target, event_type, payload, writes)
+        try:
+            receipt = issue(prepared, target.to_claim(), operation_id=operation_id,
+                            operation_sha256=operation_sha)
+            principal = provider.verify_receipt(receipt)
+        except Exception as exc:
+            raise AuthorityError("The host did not sign the exact final planning-freeze operation.") from exc
+        if (not isinstance(principal, VerifiedPrincipal)
+                or receipt.get("target") != target.to_claim()
+                or receipt.get("operation_id") != operation_id
+                or receipt.get("operation_sha256") != operation_sha):
+            raise AuthorityError("The final host receipt does not bind the exact freeze operation.")
+        return freeze_json(receipt)
+
+    def revoke_authenticated(self, receipt_id: str, *, operation_id: str) -> None:
+        """Admit exact host revocation before writing local revocation history.
+
+        This method is for trusted host composition only. It is not exposed by MCP.
+        """
+        if not _nonempty_text(receipt_id) or not _nonempty_text(operation_id):
+            raise AuthorityError("Receipt revocation needs an exact receipt and operation ID.")
+        revoke = getattr(self._host_verifier, "revoke_receipt", None)
+        if not callable(revoke):
+            raise AuthorityError("The host provider has no authenticated receipt-revocation path.")
+        try:
+            result = revoke(receipt_id, operation_id=operation_id)
+        except Exception as exc:
+            raise AuthorityError("The host rejected exact receipt revocation.") from exc
+        verify_audit = getattr(self._host_verifier, "verify_revocation_audit", None)
+        if (not isinstance(result, Mapping) or not callable(verify_audit)
+                or result.get("action") != "authority_receipt_revoke"
+                or result.get("result", {}).get("receipt_id") != receipt_id
+                or verify_audit(result) is not True):
+            raise AuthorityError("The host did not return a durable audit for exact receipt revocation.")
+        self._store.revoke_authority_receipt(receipt_id)
 
     def recover_planning_freeze(self, receipt: Mapping[str, Any], target: AuthorityTarget, *,
                                 idempotency_key: str, event_type: str, payload: Any,
@@ -1670,8 +1729,11 @@ def _validate_admission_lease(admission, expected, permission, operation_id):
         raise AuthorityError("The current delegation is not active.")
     if permission not in {"read", "write"} or admission.permission != permission:
         raise AuthorityError("The current delegation does not grant the required permission.")
-    if admission.operation_id != operation_id or admission.lease_guarantee != "through_commit":
-        raise AuthorityError("The provider lease does not cover this exact operation through commit.")
+    expected_guarantees = {"through_commit"} if permission == "write" else {
+        "through_operation", "through_commit",
+    }
+    if admission.operation_id != operation_id or admission.lease_guarantee not in expected_guarantees:
+        raise AuthorityError("The provider lease does not cover this exact operation.")
     if type(admission.expires_at) not in {int, float} or admission.expires_at <= time.time():
         raise AuthorityError("The current authority lease has expired.")
 

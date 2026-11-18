@@ -114,8 +114,14 @@ from .acceptance import (
     WalkthroughStepV1, app_completion_blockers, finish_walkthrough,
     make_walkthrough_start, validate_observation,
 )
+from .local_authority import (
+    DelegationPolicyV1, OpenSSLEd25519Key, SignatureProvider,
+    UnixAuthorityService, UnixSocketPlanningFreezeProvider,
+)
 
 __all__ = [
+    "DelegationPolicyV1", "OpenSSLEd25519Key", "SignatureProvider",
+    "UnixAuthorityService", "UnixSocketPlanningFreezeProvider",
     "WalkthroughEvidenceVerificationV1",
     "WalkthroughEvidenceVerifier",
     "WalkthroughObservationV1", "WalkthroughProfileV1", "WalkthroughScenarioV1",
