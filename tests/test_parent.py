@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ub_execute.runtime import Runtime
 from ub_execute.store import WorkflowError
+from ub_execute.processes import held_lock
 
 
 def git(root, *args):
@@ -160,3 +162,121 @@ class ParentTest(unittest.TestCase):
             refreshed = self.runtime.store.get(db,'attempt',attempt['id'])
         self.assertEqual(refreshed['base_commit'],parent_head)
         self.assertEqual(refreshed['original_base_commit'],original)
+
+    def test_coordinator_reconcile_adopts_only_verified_out_of_band_schema(self):
+        workspace = self.attach()
+        old, actual = 'old-fingerprint', 'actual-fingerprint'
+        identity = {'host':'127.0.0.1','port':5432,'database':'test'}
+        with self.runtime.store.transaction() as db:
+            record = self.runtime.store.get(db, 'parent_workspace', workspace['id'])
+            record.update(schema_fingerprint=old, database_identity=identity)
+            self.runtime.store.put(db, 'parent_workspace', record)
+        config_path = self.root / 'state' / 'parents' / workspace['id'] / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['database'] = {'expected_identity':identity}
+        config_path.write_text(json.dumps(config))
+        capability = (config_path.parent / 'coordinator.capability').read_text().strip()
+        verified = {'identity':identity, 'schema_fingerprint':actual, 'worker_restricted':True, 'hazards':[]}
+        with patch('ub_execute.parent.inspect_database', return_value=verified):
+            result = self.manager.reconcile(workspace['id'], capability, old, actual, [], True, 'Adopt the inspected schema.')
+        self.assertEqual(result['schema_fingerprint'], actual)
+        self.assertEqual(result['schema_generation'], workspace['schema_generation'] + 1)
+        with self.runtime.store.transaction() as db:
+            event = db.execute("SELECT action, data FROM events WHERE run_id=? ORDER BY time DESC LIMIT 1", (workspace['id'],)).fetchone()
+        self.assertEqual(event[0], 'schema_reconciled')
+        audit = json.loads(event[1])
+        self.assertEqual(audit['native_writers_stopped'], True)
+        self.assertEqual(audit['stopped_attempt_ids'], [])
+
+    def test_coordinator_reconcile_rejects_wrong_expected_fingerprint(self):
+        workspace = self.attach()
+        identity = {'host':'127.0.0.1','port':5432,'database':'test'}
+        with self.runtime.store.transaction() as db:
+            record = self.runtime.store.get(db, 'parent_workspace', workspace['id'])
+            record.update(schema_fingerprint='recorded', database_identity=identity)
+            self.runtime.store.put(db, 'parent_workspace', record)
+        config_path = self.root / 'state' / 'parents' / workspace['id'] / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['database'] = {'expected_identity':identity}
+        config_path.write_text(json.dumps(config))
+        capability = (config_path.parent / 'coordinator.capability').read_text().strip()
+        with self.assertRaisesRegex(WorkflowError, 'expected prior fingerprint'):
+            self.manager.reconcile(workspace['id'], capability, 'wrong', 'actual', [], True, 'Reconcile safely.')
+
+    def _reconcile_fixture(self):
+        workspace = self.attach()
+        old, actual = 'old-fingerprint', 'actual-fingerprint'
+        identity = {'host':'127.0.0.1','port':5432,'database':'test'}
+        with self.runtime.store.transaction() as db:
+            record = self.runtime.store.get(db, 'parent_workspace', workspace['id'])
+            record.update(schema_fingerprint=old, database_identity=identity)
+            self.runtime.store.put(db, 'parent_workspace', record)
+        config_path = self.root / 'state' / 'parents' / workspace['id'] / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['database'] = {'expected_identity':identity}
+        config_path.write_text(json.dumps(config))
+        capability = (config_path.parent / 'coordinator.capability').read_text().strip()
+        return workspace, old, actual, identity, capability
+
+    def test_reconcile_requires_exact_stopped_attestations_for_active_and_paused_runs(self):
+        workspace, old, actual, identity, capability = self._reconcile_fixture()
+        attempts = [
+            {'id':'active-attempt','run_id':'active-run','status':'running'},
+            {'id':'paused-attempt','run_id':'paused-run','status':'submitted'},
+        ]
+        with self.runtime.store.transaction() as db:
+            for run_id, status in [('active-run','active'),('paused-run','paused')]:
+                self.runtime.store.put(db, 'run', {'id':run_id,'workspace_id':workspace['id'],'status':status})
+            for attempt in attempts:
+                self.runtime.store.put(db, 'attempt', attempt)
+        verified = {'identity':identity, 'schema_fingerprint':actual, 'worker_restricted':True, 'hazards':[]}
+        with patch('ub_execute.parent.inspect_database', return_value=verified):
+            with self.assertRaisesRegex(WorkflowError, 'every nonterminal attempt'):
+                self.manager.reconcile(workspace['id'], capability, old, actual, ['active-attempt'], True, 'Stop all native writers.')
+            with self.assertRaisesRegex(WorkflowError, 'every nonterminal attempt'):
+                self.manager.reconcile(workspace['id'], capability, old, actual, ['active-attempt','paused-attempt','extra'], True, 'Stop all native writers.')
+            result = self.manager.reconcile(workspace['id'], capability, old, actual, ['active-attempt','paused-attempt'], True, 'Stop all native writers.')
+        self.assertEqual(result['schema_generation'], workspace['schema_generation'] + 1)
+        with self.runtime.store.transaction() as db:
+            self.assertEqual(self.runtime.store.get(db, 'run', 'active-run')['status'], 'active')
+            self.assertEqual(self.runtime.store.get(db, 'run', 'paused-run')['status'], 'paused')
+            self.assertEqual(self.runtime.store.get(db, 'attempt', 'active-attempt')['status'], 'running')
+
+    def test_reconcile_rejects_bad_capability_actual_identity_and_worker_role(self):
+        workspace, old, actual, identity, capability = self._reconcile_fixture()
+        valid = {'identity':identity, 'schema_fingerprint':actual, 'worker_restricted':True, 'hazards':[]}
+        cases = [
+            ('capability', 'wrong', valid, 'coordinator capability'),
+            ('actual fingerprint', capability, {**valid,'schema_fingerprint':'different'}, 'supplied fingerprint'),
+            ('identity', capability, {**valid,'identity':{'host':'wrong'}}, 'database identity'),
+            ('worker privileges', capability, {**valid,'worker_restricted':False,'hazards':['CREATE']}, 'unsafe privileges'),
+        ]
+        for _, supplied_capability, probe, message in cases:
+            with self.subTest(message=message), patch('ub_execute.parent.inspect_database', return_value=probe):
+                with self.assertRaisesRegex(WorkflowError, message):
+                    self.manager.reconcile(workspace['id'], supplied_capability, old, actual, [], True, 'Check all reconciliation guards.')
+
+    def test_reconcile_rejects_held_worker_and_command_locks(self):
+        workspace, old, actual, identity, capability = self._reconcile_fixture()
+        verified = {'identity':identity, 'schema_fingerprint':actual, 'worker_restricted':True, 'hazards':[]}
+        directory = self.root / 'job'
+        directory.mkdir()
+        with self.runtime.store.transaction() as db:
+            self.runtime.store.put(db, 'run', {'id':'lock-run','workspace_id':workspace['id'],'status':'paused'})
+            self.runtime.store.put(db, 'job', {'id':'lock-job','run_id':'lock-run','status':'completed','directory':str(directory)})
+        for lock_name in ('worker.lock', 'command.lock'):
+            with self.subTest(lock=lock_name), held_lock(directory / lock_name), patch('ub_execute.parent.inspect_database', return_value=verified):
+                with self.assertRaisesRegex(WorkflowError, 'check worker is still active'):
+                    self.manager.reconcile(workspace['id'], capability, old, actual, [], True, 'Check held locks.')
+
+    def test_reconcile_rejects_a_conflicting_database_lease(self):
+        workspace, old, actual, identity, capability = self._reconcile_fixture()
+        with self.runtime.store.transaction() as db:
+            workspace_record = self.runtime.store.get(db, 'parent_workspace', workspace['id'])
+        resource = self.manager._database_resource(workspace_record)
+        conflicting = self.manager.leases.acquire([(resource, 'exclusive')], {'run_id':'other-store','operation':'check'})
+        self.addCleanup(self.manager.leases.release, conflicting)
+        with patch('ub_execute.parent.inspect_database') as probe:
+            with self.assertRaisesRegex(WorkflowError, 'active resource lease'):
+                self.manager.reconcile(workspace['id'], capability, old, actual, [], True, 'Check conflicting lease.')
+        probe.assert_not_called()

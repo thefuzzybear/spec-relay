@@ -153,6 +153,23 @@ A partial result retains the exclusive lease and requires reconciliation.
 Use `--resolution retry` only after inspection checks that the database still matches the prior fingerprint.
 The coordinator also checks its Git staging journal before repeating work.
 
+Use `coordinator reconcile` only when the database schema changed outside the coordinator. The operation does not change the database. It requires the recorded prior fingerprint and the fingerprint from a fresh coordinator probe. It also requires the coordinator capability file. It rejects active schema proposals, checks, workers, and database leases.
+
+Before you run the command, stop each native writer for the workspace. Pass each nonterminal attempt ID with `--stopped-attempt`. The IDs must match all `running` and `submitted` attempts across active and paused runs. The command preserves run and attempt records. It also checks for live check processes and active leases.
+
+```sh
+.venv/bin/python -m ub_execute --state /absolute/state coordinator reconcile \
+  --workspace-id workspace-ID \
+  --capability-file /absolute/state/parents/workspace-ID/coordinator.capability \
+  --expected-fingerprint recorded-prior-fingerprint \
+  --actual-fingerprint freshly-probed-actual-fingerprint \
+  --native-writers-stopped \
+  --stopped-attempt attempt-ID \
+  --reason "Adopt the inspected out-of-band schema."
+```
+
+The coordinator checks the parent Git identity, database identity, and restricted worker role. It records an audit event and advances the schema generation. Earlier evidence remains stored with its original generation.
+
 Dependency installation remains a parent operation.
 Stop dependency readers before installation. Reattach the updated parent to advance its generation.
 Refresh clean children before their next dependency check.

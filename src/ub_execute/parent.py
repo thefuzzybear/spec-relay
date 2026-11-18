@@ -15,6 +15,7 @@ from .parent_database import (DATABASE_KEYS, database_identity, inspect_database
                               clone_worker_environment, create_check_database, drop_check_database)
 from .parent_leases import ParentLeases
 from .node_runtime import inspect_node, VERSION_FILES
+from .processes import is_locked
 
 
 def require(condition, message):
@@ -636,6 +637,57 @@ class ParentManager:
             self.store.event(db,record['run_id'],'schema_applied',reason,{'proposal_id':record['id'],'schema_generation':workspace['schema_generation']})
             self.leases.release(record.get('lease_id'))
             return workspace
+
+    def reconcile(self, workspace_id, capability, expected_fingerprint, actual_fingerprint, stopped_attempt_ids, native_writers_stopped, reason):
+        """Adopt an inspected out-of-band schema without changing the database."""
+        require(isinstance(reason, str) and reason.strip(), 'Provide a reconciliation reason.')
+        require(native_writers_stopped is True, 'Confirm that every native writer for this workspace has stopped.')
+        require(isinstance(expected_fingerprint, str) and expected_fingerprint, 'Provide the expected prior schema fingerprint.')
+        require(isinstance(actual_fingerprint, str) and actual_fingerprint, 'Provide the observed schema fingerprint.')
+        with self.store.transaction() as db:
+            workspace = self._workspace(db, workspace_id)
+            resource = self._database_resource(workspace)
+        lease = self.leases.acquire([(resource, 'exclusive')], {'workspace_id':workspace_id,'operation':'schema_reconcile'})
+        try:
+            with self.store.transaction() as db:
+                workspace = self._workspace(db, workspace_id)
+                self._identity(workspace)
+                capability_file = self._directory(workspace_id) / 'coordinator.capability'
+                stored = capability_file.read_text().strip()
+                require(isinstance(capability, str) and secrets.compare_digest(capability, stored), 'The coordinator capability is invalid.')
+                require(workspace['status'] == 'ready', 'Recover the existing schema intent before reconciliation.')
+                require(workspace.get('schema_fingerprint') == expected_fingerprint, 'The expected prior fingerprint differs from the recorded parent fingerprint.')
+                records = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='schema_proposal'")]
+                require(not any(item.get('workspace_id') == workspace_id and item.get('status') in {'requested', 'reviewed', 'applying'} for item in records), 'An active schema intent blocks reconciliation.')
+                runs = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='run'")]
+                run_ids = {item['id'] for item in runs if item.get('workspace_id') == workspace_id}
+                attempts = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='attempt'") if json.loads(row[0]).get('run_id') in run_ids]
+                required_attestations = {item['id'] for item in attempts if item.get('status') in {'running', 'submitted'}}
+                require(isinstance(stopped_attempt_ids, list) and all(isinstance(value, str) for value in stopped_attempt_ids), 'Attest stopped attempts with a list of attempt IDs.')
+                require(len(stopped_attempt_ids) == len(set(stopped_attempt_ids)) and set(stopped_attempt_ids) == required_attestations,
+                        'Attest every nonterminal attempt exactly once after its native writer has stopped.')
+                jobs = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='job'") if json.loads(row[0]).get('run_id') in run_ids]
+                require(not any(item.get('status') in {'queued', 'running'} for item in jobs), 'An active check blocks reconciliation.')
+                require(not any(self.runtime._worker_alive(item) for item in jobs), 'A check worker is still active.')
+                for job in jobs:
+                    directory = Path(job.get('directory', ''))
+                    require(not any(is_locked(directory / name) for name in ('worker.lock', 'command.lock')), 'A check worker is still active.')
+                config = self._config(workspace)
+                probe = inspect_database(config.get('database'), workspace['parent_path'])
+                require(probe is not None, 'Attach a database before reconciliation.')
+                require(probe.get('identity') == workspace.get('database_identity'), 'The actual database identity differs from the attached parent.')
+                require(probe.get('worker_restricted') is True and not probe.get('hazards'), 'The worker role has unsafe privileges.')
+                require(probe.get('schema_fingerprint') == actual_fingerprint, 'The actual schema fingerprint differs from the supplied fingerprint.')
+                workspace.update(schema_fingerprint=actual_fingerprint, schema_generation=workspace['schema_generation'] + 1)
+                self.store.put(db, 'parent_workspace', workspace)
+                self.store.event(db, workspace_id, 'schema_reconciled', reason,
+                                 {'expected_fingerprint':expected_fingerprint, 'actual_fingerprint':actual_fingerprint,
+                                  'schema_generation':workspace['schema_generation'],
+                                  'native_writers_stopped':native_writers_stopped,
+                                  'stopped_attempt_ids':sorted(stopped_attempt_ids)})
+                return workspace
+        finally:
+            self.leases.release(lease)
 
     def refresh(self, run_id, attempt_id, reason):
         with self.store.transaction() as db:

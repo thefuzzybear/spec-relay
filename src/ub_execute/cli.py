@@ -54,6 +54,14 @@ def build_parser():
     recover.add_argument('--workspace-id', required=True)
     recover.add_argument('--resolution', choices=['retry'])
     recover.add_argument('--reason', required=True)
+    reconcile = operations.add_parser('reconcile')
+    reconcile.add_argument('--workspace-id', required=True)
+    reconcile.add_argument('--capability-file', required=True)
+    reconcile.add_argument('--expected-fingerprint', required=True)
+    reconcile.add_argument('--actual-fingerprint', required=True)
+    reconcile.add_argument('--stopped-attempt', action='append', default=[])
+    reconcile.add_argument('--native-writers-stopped', action='store_true', required=True)
+    reconcile.add_argument('--reason', required=True)
     supervisor = sub.add_parser("supervise")
     supervisor.add_argument("--run-id", required=True)
     supervisor.add_argument("--thread-id", required=True)
@@ -92,6 +100,8 @@ def _coordinator(args):
     runtime = Runtime(args.state)
     if args.operation == 'apply':
         return runtime.coordinator_apply(args.proposal_id, _capability(args.capability_file), args.reason)
+    if args.operation == 'reconcile':
+        return runtime.coordinator_reconcile(args.workspace_id, _capability(args.capability_file), args.expected_fingerprint, args.actual_fingerprint, args.stopped_attempt, args.native_writers_stopped, args.reason)
     return runtime.coordinator_recover(args.workspace_id, args.reason, args.resolution)
 
 
