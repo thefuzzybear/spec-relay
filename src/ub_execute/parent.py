@@ -1,11 +1,15 @@
 """Attach prepared parents and lend their environment to isolated task worktrees."""
 
+from contextlib import contextmanager
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import secrets
+import tempfile
 import time
+import fcntl
 from urllib.parse import urlsplit, urlunsplit
 
 from .store import WorkflowError, identifier
@@ -46,7 +50,9 @@ class ParentManager:
         return self.store.root / 'parents' / workspace_id
 
     def _config(self, workspace):
-        return read_environment_config(self._directory(workspace['id']) / 'config.json')
+        directory = self._directory(workspace['id'])
+        require(not (directory / 'database-rebind.intent').exists(), 'Recover the pending database rebind before using this workspace.')
+        return read_environment_config(directory / 'config.json')
 
     def _workspace(self, db, workspace_id):
         return self.store.get(db, 'parent_workspace', workspace_id)
@@ -71,17 +77,36 @@ class ParentManager:
         os.chmod(directory,0o700)
         config = self._attachment_config(path,config)
         resolved_dependency = self._attachment_dependencies(path,config)
+        database_config = config.get('database')
+        lease = None
+        if database_config:
+            database_config = dict(database_config)
+            database_config.setdefault('admin_env_file',str(Path(path)/'.env'))
+            if not database_config.get('expected_identity'):
+                admin = read_environment(database_config['admin_env_file'])
+                database_config['expected_identity'] = database_identity(admin.get('DATABASE_URL'))
+            config['database'] = database_config
+            resource = self._database_resource({'database_identity':database_config['expected_identity']})
+            lease = self.leases.acquire([(resource,'exclusive')],{'workspace_id':workspace_id,'operation':'workspace_attach'})
+        try:
+            require(not (directory / 'database-rebind.intent').exists(), 'Recover the pending database rebind before attachment.')
+            self._attach_prepared(path,config,reason,branch,identity,workspace_id,directory,resolved_dependency)
+        finally:
+            self.leases.release(lease)
+        return self.context(workspace_id)
+
+    def _attach_prepared(self,path,config,reason,branch,identity,workspace_id,directory,resolved_dependency):
         database = self._attachment_database(path,config,directory)
         probe = inspect_database(database,path)
         manifests = digest_files(path,config['manifest_paths'])
         node = inspect_node(path,resolved_dependency)
         with self.store.transaction() as db:
+            require(not (directory / 'database-rebind.intent').exists(), 'Recover the pending database rebind before attachment.')
             old = self._previous_attachment(db,workspace_id,probe,manifests,node)
             workspace = self._attachment_record(workspace_id,path,identity,branch,resolved_dependency,manifests,old,probe,database,node)
             self._save_attachment_config(directory,config)
             self.store.put(db,'parent_workspace',workspace)
             self.store.event(db,workspace_id,'workspace_attached',reason,{'workspace_id':workspace_id})
-        return self.context(workspace_id)
 
     def _attachment_config(self,path,config):
         config = dict(config)
@@ -194,13 +219,13 @@ class ParentManager:
         resources = [self._dependency_resource(workspace),self._database_resource(workspace)]
         return {**workspace,'leases':self.leases.active(resources), 'isolation_notice':'Native agents share operating system access. Database roles restrict the supplied worker credential. A separate sandbox or broker is required for hard isolation.'}
 
-    def prepare_child(self, db, run, attempt):
+    def prepare_child(self, db, run, attempt, config_override=None):
         if not run.get('workspace_id'):
             return None
         workspace = self._workspace(db,run['workspace_id'])
         self._identity(workspace)
         require(workspace['status'] == 'ready', 'The parent environment requires reconciliation.')
-        config = self._config(workspace)
+        config = config_override or self._config(workspace)
         child = Path(attempt['worktree']).resolve()
         self._check_child_identity(child,workspace,config)
         links = self._child_links(child,workspace,config)
@@ -689,6 +714,237 @@ class ParentManager:
         finally:
             self.leases.release(lease)
 
+    def rebind_database(self, workspace_id, capability, expected_old_identity, expected_old_fingerprint,
+                        target_database, expected_new_identity, expected_new_fingerprint,
+                        stopped_attempt_ids, native_writers_stopped, reason):
+        with self._database_rebind_lock(workspace_id):
+            return self._rebind_database_locked(workspace_id, capability, expected_old_identity,
+                                                expected_old_fingerprint, target_database,
+                                                expected_new_identity, expected_new_fingerprint,
+                                                stopped_attempt_ids, native_writers_stopped, reason)
+
+    def _rebind_database_locked(self, workspace_id, capability, expected_old_identity, expected_old_fingerprint,
+                                target_database, expected_new_identity, expected_new_fingerprint,
+                                stopped_attempt_ids, native_writers_stopped, reason):
+        """Rebind a workspace to an independently prepared, unchanged database."""
+        require(isinstance(reason, str) and reason.strip(), 'Provide a database rebind reason.')
+        require(native_writers_stopped is True, 'Confirm that every native writer for this workspace has stopped.')
+        require(isinstance(stopped_attempt_ids, list) and all(isinstance(value, str) for value in stopped_attempt_ids),
+                'Attest stopped attempts with a list of attempt IDs.')
+        require(len(stopped_attempt_ids) == len(set(stopped_attempt_ids)), 'List each stopped attempt ID once.')
+        directory = self._directory(workspace_id)
+        intent_path = directory / 'database-rebind.intent'
+        require(not intent_path.exists(), 'Recover the pending database rebind before starting another rebind.')
+        with self.store.transaction() as db:
+            workspace = self._workspace(db, workspace_id)
+        self._check_rebind_capability(workspace_id, capability)
+        self._identity(workspace)
+        require(git(workspace['parent_path'], 'rev-parse', 'HEAD') == workspace.get('source_commit'),
+                'Reconcile the parent source commit before database rebind.')
+        config = read_environment_config(directory / 'config.json')
+        require(config.get('database') is not None, 'Attach a source database before rebind.')
+        require(config['database'].get('expected_identity') == expected_old_identity == workspace.get('database_identity'),
+                'The expected source database identity differs from the recorded identity.')
+        require(workspace.get('schema_fingerprint') == expected_old_fingerprint,
+                'The expected source fingerprint differs from the recorded fingerprint.')
+        require(isinstance(target_database, dict), 'Provide the target database configuration as an object.')
+        target = dict(target_database)
+        target.setdefault('admin_env_file', str(Path(workspace['parent_path']) / '.env'))
+        require(target.get('expected_identity') == expected_new_identity, 'The target config identity differs from the expected identity.')
+        self._validate_rebind_target(target, expected_new_identity)
+        probe_old = inspect_database(config['database'], workspace['parent_path'])
+        probe_new = inspect_database(target, workspace['parent_path'])
+        require(probe_old and probe_old.get('identity') == expected_old_identity and
+                probe_old.get('schema_fingerprint') == expected_old_fingerprint,
+                'The source database probe differs from the exact expected identity or fingerprint.')
+        require(probe_new and probe_new.get('identity') == expected_new_identity and
+                probe_new.get('schema_fingerprint') == expected_new_fingerprint,
+                'The target database probe differs from the exact expected identity or fingerprint.')
+        require(probe_old.get('worker_restricted') is True and not probe_old.get('hazards'),
+                'The source worker role has unsafe privileges.')
+        require(probe_new.get('worker_restricted') is True and not probe_new.get('hazards'),
+                'The target worker role has unsafe privileges.')
+        require(expected_new_identity != expected_old_identity, 'The target database must have a different exact identity.')
+        owner = {'workspace_id':workspace_id, 'operation':'database_rebind'}
+        lease_id = 'rebind-' + secrets.token_hex(20)
+        resources = sorted({self._database_resource({**workspace, 'database_identity':identity})
+                            for identity in (expected_old_identity, expected_new_identity)})
+        intent = {'intent_id':'intent-' + secrets.token_hex(24),
+                  'workspace_id':workspace_id, 'lease_id':lease_id, 'resources':resources, 'owner':owner,
+                  'source_identity':expected_old_identity, 'source_fingerprint':expected_old_fingerprint,
+                  'source_database':config['database'],
+                  'target_identity':expected_new_identity, 'target_fingerprint':expected_new_fingerprint,
+                  'target_database':target, 'stopped_attempt_ids':sorted(stopped_attempt_ids),
+                  'native_writers_stopped':True, 'reason':reason}
+        intent['intent_digest'] = _rebind_intent_digest(intent)
+        intent['intent_signature'] = self._rebind_intent_signature(capability, intent)
+        _atomic_private_json(intent_path, intent)
+        return self._recover_database_rebind_locked(workspace_id, capability)
+
+    def recover_database_rebind(self, workspace_id, capability):
+        with self._database_rebind_lock(workspace_id):
+            return self._recover_database_rebind_locked(workspace_id, capability)
+
+    def _recover_database_rebind_locked(self, workspace_id, capability):
+        directory = self._directory(workspace_id)
+        intent_path = directory / 'database-rebind.intent'
+        require(intent_path.is_file() and not intent_path.is_symlink(), 'There is no valid pending database rebind.')
+        intent = read_environment_config(intent_path)
+        digest = _rebind_intent_digest({key:value for key,value in intent.items()
+                                        if key not in {'intent_digest','intent_signature'}})
+        require(secrets.compare_digest(str(intent.get('intent_digest','')), digest),
+                'The private database rebind intent digest is invalid.')
+        require(secrets.compare_digest(str(intent.get('intent_signature','')),
+                                       self._rebind_intent_signature(capability, {**intent,'intent_digest':digest})),
+                'The private database rebind intent signature is invalid.')
+        require(isinstance(intent.get('resources'), list) and len(intent['resources']) == 2,
+                'The private rebind intent has invalid database resources.')
+        require(intent.get('workspace_id') == workspace_id, 'The database rebind intent belongs to another workspace.')
+        self._check_rebind_capability(workspace_id, capability)
+        lease_id = self.leases.acquire([(resource, 'exclusive') for resource in intent['resources']],
+                                       intent['owner'], lease_id=intent['lease_id'])
+        completed = False
+        try:
+            with self.store.transaction() as db:
+                workspace = self._workspace(db, workspace_id)
+                self._identity(workspace)
+                require(git(workspace['parent_path'], 'rev-parse', 'HEAD') == workspace.get('source_commit'),
+                        'Reconcile the parent source commit before database rebind recovery.')
+                require(intent['native_writers_stopped'] is True, 'The native writer stop attestation is missing.')
+                require(workspace.get('database_identity') in (intent['source_identity'], intent['target_identity']),
+                        'The workspace database identity changed during rebind recovery.')
+                config_path = directory / 'config.json'
+                current = read_environment_config(config_path)
+                if workspace.get('database_identity') == intent['source_identity']:
+                    require(current.get('database', {}).get('expected_identity') in (intent['source_identity'], intent['target_identity']),
+                            'The source configuration changed during database rebind recovery.')
+                else:
+                    require(current.get('database', {}).get('expected_identity') == intent['target_identity'],
+                            'The target configuration changed during database rebind recovery.')
+                self._check_rebind_quiescence(db, workspace, intent)
+                runs = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='run'")]
+                old_probe = inspect_database(self._rebind_source_config(intent), workspace['parent_path'])
+                new_probe = inspect_database(intent['target_database'], workspace['parent_path'])
+                require(old_probe and old_probe.get('identity') == intent['source_identity'] and
+                        old_probe.get('schema_fingerprint') == intent['source_fingerprint'],
+                        'The source database changed during rebind recovery.')
+                require(new_probe and new_probe.get('identity') == intent['target_identity'] and
+                        new_probe.get('schema_fingerprint') == intent['target_fingerprint'],
+                        'The target database changed during rebind recovery.')
+                for probe in (old_probe, new_probe):
+                    require(probe.get('worker_restricted') is True and not probe.get('hazards'),
+                            'A database worker role has unsafe privileges.')
+                target_resource = self._database_resource({'database_identity':intent['target_identity']})
+                data_generation = self.leases.advance_data_generation_once(target_resource, intent['intent_id'])
+                if workspace.get('database_identity') == intent['source_identity']:
+                    current['database'] = intent['target_database']
+                    _atomic_private_json(config_path, current)
+                    workspace.update(database_identity=intent['target_identity'],
+                                     schema_fingerprint=intent['target_fingerprint'],
+                                     schema_generation=workspace['schema_generation'] + 1,
+                                     data_generation=data_generation)
+                    self.store.put(db, 'parent_workspace', workspace)
+                    self.store.event(db, workspace_id, 'workspace_database_rebound', intent['reason'],
+                                     {'source_identity':intent['source_identity'],
+                                      'target_identity':intent['target_identity'],
+                                      'source_fingerprint':intent['source_fingerprint'],
+                                      'target_fingerprint':intent['target_fingerprint'],
+                                      'schema_generation':workspace['schema_generation'],
+                                      'data_generation':workspace['data_generation'],
+                                      'native_writers_stopped':True,
+                                      'stopped_attempt_ids':intent['stopped_attempt_ids']})
+                # Update clean children from their recorded worker environments.
+                run_by_id = {item['id']:item for item in runs}
+                attempts = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='attempt'")]
+                target_config = dict(current)
+                target_config['database'] = intent['target_database']
+                for attempt in attempts:
+                    run = run_by_id.get(attempt.get('run_id'))
+                    if not run or run.get('workspace_id') != workspace_id or not attempt.get('parent_environment'):
+                        continue
+                    try:
+                        require_clean(attempt['worktree'])
+                    except WorkflowError:
+                        continue
+                    self.prepare_child(db, run, attempt, config_override=target_config)
+                    self.store.put(db, 'attempt', attempt)
+            self.leases.release(lease_id)
+            intent_path.unlink()
+            completed = True
+            return workspace
+        finally:
+            if completed:
+                self.leases.release(lease_id)
+
+    def _rebind_source_config(self, intent):
+        # The source config is included in the private intent for recovery after
+        # the live config file moves to the target database.
+        require(isinstance(intent.get('source_database'), dict), 'The private rebind intent has no source config.')
+        return intent['source_database']
+
+    def _validate_rebind_target(self, config, expected_identity):
+        worker_file = Path(config.get('worker_env_file',''))
+        require(worker_file.is_file() and not worker_file.is_symlink() and not worker_file.stat().st_mode & 0o077,
+                'Prepare a private restricted worker environment for the target database.')
+        worker = read_environment(worker_file)
+        require(worker.get('DATABASE_URL'), 'The target worker environment has no database URL.')
+        require(database_identity(worker['DATABASE_URL']) == expected_identity,
+                'The target worker credential does not point to the exact target database.')
+        admin_file = Path(config.get('admin_env_file',''))
+        require(admin_file.is_file() and not admin_file.is_symlink() and not admin_file.stat().st_mode & 0o077,
+                'Prepare a private coordinator environment for the target database.')
+        admin = read_environment(admin_file)
+        require(admin.get('DATABASE_URL') and database_identity(admin['DATABASE_URL']) == expected_identity,
+                'The target coordinator credential does not point to the exact target database.')
+
+    def _rebind_intent_signature(self, capability, intent):
+        payload = intent['intent_id'] + ':' + intent['intent_digest']
+        return hmac.new(str(capability).encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+    @contextmanager
+    def _database_rebind_lock(self, workspace_id):
+        directory = self._directory(workspace_id)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = directory / 'database-rebind.lock'
+        require(not lock_path.is_symlink(), 'The database rebind lock must not be a symlink.')
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.fchmod(descriptor, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
+    def _check_rebind_capability(self, workspace_id, capability):
+        capability_file = self._directory(workspace_id) / 'coordinator.capability'
+        require(not capability_file.is_symlink() and not capability_file.stat().st_mode & 0o077,
+                'Use a private coordinator capability file.')
+        require(secrets.compare_digest(str(capability), capability_file.read_text().strip()),
+                'The coordinator capability is invalid.')
+
+    def _check_rebind_quiescence(self, db, workspace, intent):
+        records = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='schema_proposal'")]
+        require(not any(item.get('workspace_id') == workspace['id'] and item.get('status') in {'requested','reviewed','applying'} for item in records),
+                'An active schema intent blocks database rebind.')
+        runs = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='run'")]
+        run_ids = {item['id'] for item in runs if item.get('workspace_id') == workspace['id']}
+        attempts = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='attempt'")]
+        required = {item['id'] for item in attempts if item.get('run_id') in run_ids and item.get('status') in {'running','submitted'}}
+        require(set(intent['stopped_attempt_ids']) == required and len(intent['stopped_attempt_ids']) == len(required),
+                'Attest every nonterminal attempt exactly once after its native writer has stopped.')
+        jobs = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='job'")]
+        jobs = [item for item in jobs if item.get('run_id') in run_ids]
+        require(not any(item.get('status') in {'queued','running'} or self.runtime._worker_alive(item) for item in jobs),
+                'An active check blocks database rebind.')
+        for job in jobs:
+            path = Path(job.get('directory', ''))
+            require(not any(is_locked(path / name) for name in ('worker.lock','command.lock')),
+                    'A check worker is still active.')
+        services = [json.loads(row[0]) for row in db.execute("SELECT data FROM objects WHERE kind='service'")]
+        require(not any(item.get('run_id') in run_ids and item.get('status') not in {'released','stopped'} for item in services),
+                'An active child service blocks database rebind.')
+
     def refresh(self, run_id, attempt_id, reason):
         with self.store.transaction() as db:
             run = self.store.get(db,'run',run_id)
@@ -724,3 +980,29 @@ def read_environment_config(path):
     path = Path(path)
     require(not path.is_symlink() and not path.stat().st_mode & 0o077, 'The parent configuration must remain private.')
     return json.loads(path.read_text())
+
+
+def _rebind_intent_digest(intent):
+    payload = json.dumps(intent, sort_keys=True, separators=(',',':')).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _atomic_private_json(path, value):
+    path = Path(path)
+    require(not path.is_symlink(), 'A private configuration path must not be a symlink.')
+    descriptor, temporary = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(json.dumps(value, sort_keys=True) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

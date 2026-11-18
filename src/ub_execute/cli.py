@@ -62,6 +62,20 @@ def build_parser():
     reconcile.add_argument('--stopped-attempt', action='append', default=[])
     reconcile.add_argument('--native-writers-stopped', action='store_true', required=True)
     reconcile.add_argument('--reason', required=True)
+    rebind = operations.add_parser('rebind-database')
+    rebind.add_argument('--workspace-id', required=True)
+    rebind.add_argument('--capability-file', required=True)
+    rebind.add_argument('--target-database-config-file', required=True)
+    rebind.add_argument('--source-identity', required=True)
+    rebind.add_argument('--source-fingerprint', required=True)
+    rebind.add_argument('--target-identity', required=True)
+    rebind.add_argument('--target-fingerprint', required=True)
+    rebind.add_argument('--stopped-attempt', action='append', default=[])
+    rebind.add_argument('--native-writers-stopped', action='store_true', required=True)
+    rebind.add_argument('--reason', required=True)
+    rebind_recover = operations.add_parser('recover-database-rebind')
+    rebind_recover.add_argument('--workspace-id', required=True)
+    rebind_recover.add_argument('--capability-file', required=True)
     supervisor = sub.add_parser("supervise")
     supervisor.add_argument("--run-id", required=True)
     supervisor.add_argument("--thread-id", required=True)
@@ -102,6 +116,15 @@ def _coordinator(args):
         return runtime.coordinator_apply(args.proposal_id, _capability(args.capability_file), args.reason)
     if args.operation == 'reconcile':
         return runtime.coordinator_reconcile(args.workspace_id, _capability(args.capability_file), args.expected_fingerprint, args.actual_fingerprint, args.stopped_attempt, args.native_writers_stopped, args.reason)
+    if args.operation == 'rebind-database':
+        source_identity = json.loads(args.source_identity)
+        target_identity = json.loads(args.target_identity)
+        target_database = read_private_json(args.target_database_config_file)
+        return runtime.coordinator_rebind_database(args.workspace_id, _capability(args.capability_file),
+            source_identity, args.source_fingerprint, target_database, target_identity, args.target_fingerprint,
+            args.stopped_attempt, args.native_writers_stopped, args.reason)
+    if args.operation == 'recover-database-rebind':
+        return runtime.coordinator_recover_database_rebind(args.workspace_id, _capability(args.capability_file))
     return runtime.coordinator_recover(args.workspace_id, args.reason, args.resolution)
 
 
@@ -110,6 +133,14 @@ def _capability(filename):
     need(not path.is_symlink(), 'Use a private coordinator capability file.')
     need(not path.stat().st_mode & 0o077, 'Use a private coordinator capability file.')
     return path.read_text().strip()
+
+
+def read_private_json(filename):
+    path = Path(filename)
+    need(not path.is_symlink() and not path.stat().st_mode & 0o077, 'Use a private coordinator configuration file.')
+    value = json.loads(path.read_text())
+    need(isinstance(value, dict), 'Use an object in the private coordinator configuration file.')
+    return value
 
 def main():
     args = build_parser().parse_args()

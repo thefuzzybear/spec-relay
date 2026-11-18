@@ -1,9 +1,11 @@
 import importlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -202,6 +204,130 @@ class ParentTest(unittest.TestCase):
         capability = (config_path.parent / 'coordinator.capability').read_text().strip()
         with self.assertRaisesRegex(WorkflowError, 'expected prior fingerprint'):
             self.manager.reconcile(workspace['id'], capability, 'wrong', 'actual', [], True, 'Reconcile safely.')
+
+    def _rebind_fixture(self):
+        workspace = self.attach()
+        suffix = hashlib.sha256(str(self.root).encode()).hexdigest()[:8]
+        source = {'host':'127.0.0.1','port':5432,'database':'source_' + suffix}
+        target = {'host':'127.0.0.1','port':5432,'database':'target_' + suffix}
+        config_path = self.root / 'state' / 'parents' / workspace['id'] / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['database'] = {'expected_identity':source,'admin_env_file':str(self.root / 'source.env')}
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        with self.runtime.store.transaction() as db:
+            current = self.runtime.store.get(db, 'parent_workspace', workspace['id'])
+            current.update(database_identity=source, schema_fingerprint='source-schema')
+            self.runtime.store.put(db, 'parent_workspace', current)
+            run = {'id':'preserved-run','workspace_id':workspace['id'],'status':'paused','integration_commit':'saved-commit'}
+            self.runtime.store.put(db, 'run', run)
+            self.runtime.store.put(db, 'attempt', {'id':'preserved-attempt','run_id':'preserved-run',
+                                                    'status':'running','candidate_commit':'saved-candidate'})
+        capability = (config_path.parent / 'coordinator.capability').read_text().strip()
+        target_worker = self.root / 'target-worker.json'
+        target_worker.write_text(json.dumps({'DATABASE_URL':f"postgresql://worker:private@127.0.0.1:5432/{target['database']}"}))
+        target_worker.chmod(0o600)
+        target_admin = self.root / 'target-admin.json'
+        target_admin.write_text(json.dumps({'DATABASE_URL':f"postgresql://owner:private@127.0.0.1:5432/{target['database']}"}))
+        target_admin.chmod(0o600)
+        target_database = {'expected_identity':target,'admin_env_file':str(target_admin),
+                           'worker_env_file':str(target_worker)}
+        probes = {
+            source['database']:{'identity':source,'schema_fingerprint':'source-schema','worker_restricted':True,'hazards':[]},
+            target['database']:{'identity':target,'schema_fingerprint':'feature-schema','worker_restricted':True,'hazards':[]},
+        }
+        return workspace, source, target, capability, target_database, probes
+
+    def test_database_rebind_updates_workspace_and_preserves_run_records(self):
+        workspace, source, target, capability, target_database, probes = self._rebind_fixture()
+        with patch('ub_execute.parent.inspect_database', side_effect=lambda config, _path: probes[config['expected_identity']['database']]):
+            result = self.manager.rebind_database(workspace['id'], capability, source, 'source-schema', target_database,
+                                                  target, 'feature-schema', ['preserved-attempt'], True,
+                                                  'Use the cloned feature test database.')
+        self.assertEqual(result['database_identity'], target)
+        self.assertEqual(result['schema_fingerprint'], 'feature-schema')
+        self.assertEqual(result['schema_generation'], workspace['schema_generation'] + 1)
+        self.assertEqual(result['data_generation'], workspace['data_generation'] + 1)
+        resource = self.manager._database_resource({'database_identity':target})
+        self.assertEqual(result['data_generation'], self.manager.leases.data_generation(resource))
+        self.assertEqual(self.manager.context(workspace['id'])['data_generation'], result['data_generation'])
+        with self.runtime.store.transaction() as db:
+            run = self.runtime.store.get(db, 'run', 'preserved-run')
+            attempt = self.runtime.store.get(db, 'attempt', 'preserved-attempt')
+            event = db.execute("SELECT action, data FROM events WHERE run_id=? ORDER BY sequence DESC LIMIT 1", (workspace['id'],)).fetchone()
+        self.assertEqual(run['integration_commit'], 'saved-commit')
+        self.assertEqual(run['status'], 'paused')
+        self.assertEqual(attempt['status'], 'running')
+        self.assertEqual(attempt['candidate_commit'], 'saved-candidate')
+        self.assertEqual(event[0], 'workspace_database_rebound')
+        self.assertNotIn('env_file', event[1])
+
+    def test_database_rebind_rejects_unprepared_target_worker_before_intent(self):
+        workspace, source, target, capability, target_database, probes = self._rebind_fixture()
+        worker_file = Path(target_database['worker_env_file'])
+        worker_file.chmod(0o644)
+        with patch('ub_execute.parent.inspect_database', side_effect=lambda config, _path: probes[config['expected_identity']['database']]):
+            with self.assertRaisesRegex(WorkflowError, 'private restricted worker'):
+                self.manager.rebind_database(workspace['id'], capability, source, 'source-schema', target_database,
+                                             target, 'feature-schema', [], True, 'Reject an unprepared target.')
+        intent = self.root / 'state' / 'parents' / workspace['id'] / 'database-rebind.intent'
+        self.assertFalse(intent.exists())
+        self.assertEqual(self.manager.leases.active([self.manager._database_resource({'database_identity':source}),
+                                                     self.manager._database_resource({'database_identity':target})]), [])
+
+    def test_database_rebind_lock_serializes_same_workspace(self):
+        workspace = self.attach()
+        entered = threading.Event()
+
+        def acquire_lock():
+            with self.manager._database_rebind_lock(workspace['id']):
+                entered.set()
+
+        with self.manager._database_rebind_lock(workspace['id']):
+            worker = threading.Thread(target=acquire_lock)
+            worker.start()
+            self.assertFalse(entered.wait(0.05))
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(entered.is_set())
+
+    def test_database_rebind_recovers_after_config_swap_and_store_rollback(self):
+        workspace, source, target, capability, target_database, probes = self._rebind_fixture()
+        original_put = self.runtime.store.put
+        did_fail = False
+
+        def fail_after_config_write(db, kind, value):
+            nonlocal did_fail
+            if kind == 'parent_workspace' and value.get('database_identity') == target and not did_fail:
+                did_fail = True
+                raise RuntimeError('simulated coordinator crash')
+            return original_put(db, kind, value)
+
+        with patch('ub_execute.parent.inspect_database', side_effect=lambda config, _path: probes[config['expected_identity']['database']]), \
+             patch.object(self.runtime.store, 'put', side_effect=fail_after_config_write):
+            with self.assertRaisesRegex(RuntimeError, 'simulated coordinator crash'):
+                self.manager.rebind_database(workspace['id'], capability, source, 'source-schema', target_database,
+                                             target, 'feature-schema', ['preserved-attempt'], True,
+                                             'Recover the private config swap.')
+        intent = self.root / 'state' / 'parents' / workspace['id'] / 'database-rebind.intent'
+        self.assertTrue(intent.is_file())
+        saved_intent = intent.read_text()
+        altered = json.loads(saved_intent)
+        altered['target_fingerprint'] = 'unapproved-fingerprint'
+        intent.write_text(json.dumps(altered))
+        intent.chmod(0o600)
+        with patch('ub_execute.parent.inspect_database', side_effect=lambda config, _path: probes[config['expected_identity']['database']]):
+            with self.assertRaisesRegex(WorkflowError, 'intent digest'):
+                self.manager.recover_database_rebind(workspace['id'], capability)
+        intent.write_text(saved_intent)
+        intent.chmod(0o600)
+        with patch('ub_execute.parent.inspect_database', side_effect=lambda config, _path: probes[config['expected_identity']['database']]):
+            result = self.manager.recover_database_rebind(workspace['id'], capability)
+        self.assertEqual(result['database_identity'], target)
+        resource = self.manager._database_resource({'database_identity':target})
+        self.assertEqual(self.manager.leases.data_generation(resource), 1)
+        self.assertEqual(self.manager.context(workspace['id'])['data_generation'], 1)
+        self.assertFalse(intent.exists())
 
     def _reconcile_fixture(self):
         workspace = self.attach()

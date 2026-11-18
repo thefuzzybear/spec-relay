@@ -68,6 +68,16 @@ class Lifecycle:
     def coordinator_reconcile(self, workspace_id, capability, expected_fingerprint, actual_fingerprint, stopped_attempt_ids, native_writers_stopped, reason):
         return ParentManager(self).reconcile(workspace_id, capability, expected_fingerprint, actual_fingerprint, stopped_attempt_ids, native_writers_stopped, reason)
 
+    def coordinator_rebind_database(self, workspace_id, capability, source_identity, source_fingerprint,
+                                    target_database, target_identity, target_fingerprint,
+                                    stopped_attempt_ids, native_writers_stopped, reason):
+        return ParentManager(self).rebind_database(workspace_id, capability, source_identity, source_fingerprint,
+                                                   target_database, target_identity, target_fingerprint,
+                                                   stopped_attempt_ids, native_writers_stopped, reason)
+
+    def coordinator_recover_database_rebind(self, workspace_id, capability):
+        return ParentManager(self).recover_database_rebind(workspace_id, capability)
+
     def _provisional_task(self, db, run, attempt, task):
         records = [record for record in self.store.list(db, 'schema_proposal', run['id'])
                    if record['attempt_id'] == attempt['id'] and record['status'] == 'applied']

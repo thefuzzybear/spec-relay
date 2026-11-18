@@ -170,6 +170,42 @@ Before you run the command, stop each native writer for the workspace. Pass each
 
 The coordinator checks the parent Git identity, database identity, and restricted worker role. It records an audit event and advances the schema generation. Earlier evidence remains stored with its original generation.
 
+## Database rebind
+
+Use a coordinator rebind only when a prepared parent must move from one unchanged local test database to another. The operation does not clone, write, or delete either database. Prepare the target database and its restricted worker credential before the rebind.
+
+The coordinator requires the exact recorded source identity and schema fingerprint. It probes both databases. It requires the exact target identity and schema fingerprint. Both worker roles must pass the restricted privilege probe. The source and target identities must differ.
+
+Stop every native writer and child service. Pass each running or submitted attempt ID once. The coordinator rejects active schema intents, checks, and database leases. It also checks worker and command locks.
+
+Keep the target database configuration in a private JSON file with mode `600`. It must contain the database configuration object used by `workspace_attach`. Its `worker_env_file` and `admin_env_file` must exist and have mode `600`. Both URLs must point to the exact target identity. The worker probe must confirm restricted privileges. The coordinator does not provision grants or change either database during rebind. Do not put passwords or URLs in command arguments. The capability file must also have mode `600`.
+
+```sh
+.venv/bin/python -m ub_execute --state /absolute/state coordinator rebind-database \
+  --workspace-id workspace-ID \
+  --capability-file /absolute/state/parents/workspace-ID/coordinator.capability \
+  --target-database-config-file /absolute/private/target-database.json \
+  --source-identity '{"host":"127.0.0.1","port":5432,"database":"isolated_staging"}' \
+  --source-fingerprint recorded-source-fingerprint \
+  --target-identity '{"host":"127.0.0.1","port":5432,"database":"feature_test"}' \
+  --target-fingerprint observed-target-fingerprint \
+  --native-writers-stopped \
+  --stopped-attempt attempt-ID \
+  --reason "Use the prepared feature test database."
+```
+
+The coordinator serializes rebinds for one workspace. It stores a private, signed recovery intent before it changes the workspace. It locks both database identities with one recoverable lease. It then writes the target config atomically and updates the workspace in one state transaction. If the process stops during this sequence, workspace operations remain blocked until recovery completes.
+
+Recover with the same private capability file:
+
+```sh
+.venv/bin/python -m ub_execute --state /absolute/state coordinator recover-database-rebind \
+  --workspace-id workspace-ID \
+  --capability-file /absolute/state/parents/workspace-ID/coordinator.capability
+```
+
+Recovery probes both databases again and checks the saved identities and fingerprints. It rejects any change. It refreshes clean children that already have a parent environment. Dirty children need a clean Git state and an explicit `workspace_refresh` call. Schema and data generations advance. Earlier evidence stays stored with its original generations. Runs, tasks, attempts, and commits stay unchanged.
+
 Dependency installation remains a parent operation.
 Stop dependency readers before installation. Reattach the updated parent to advance its generation.
 Refresh clean children before their next dependency check.

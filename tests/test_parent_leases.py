@@ -52,3 +52,36 @@ class ParentLeaseTest(unittest.TestCase):
             self.second.finish_data_writer(reader,'database:fixture')
         self.assertEqual(self.first.data_generation('database:fixture'),0)
         self.first.release(reader)
+
+
+class ParentLeaseRecoveryTest(unittest.TestCase):
+    def test_fixed_lease_id_can_recover_after_acquire(self):
+        with tempfile.TemporaryDirectory() as temporary, patch('ub_execute.parent_leases.tempfile.gettempdir', return_value=temporary):
+            leases = ParentLeases()
+            resources = [('database:old', 'exclusive'), ('database:new', 'exclusive')]
+            owner = {'workspace_id': 'workspace-one', 'operation': 'database_rebind'}
+            lease_id = leases.acquire(resources, owner, lease_id='rebind-one')
+            self.assertEqual(leases.acquire(resources, owner, lease_id='rebind-one'), lease_id)
+            self.assertEqual(len(leases.active(['database:old', 'database:new'])), 2)
+
+    def test_fixed_lease_id_rejects_wrong_owner_or_resources(self):
+        with tempfile.TemporaryDirectory() as temporary, patch('ub_execute.parent_leases.tempfile.gettempdir', return_value=temporary):
+            leases = ParentLeases()
+            leases.acquire([('database:old', 'exclusive')], {'operation': 'database_rebind'}, lease_id='rebind-one')
+            with self.assertRaisesRegex(WorkflowError, 'another operation'):
+                leases.acquire([('database:old', 'exclusive')], {'operation': 'other'}, lease_id='rebind-one')
+            with self.assertRaisesRegex(WorkflowError, 'another operation'):
+                leases.acquire([('database:new', 'exclusive')], {'operation': 'database_rebind'}, lease_id='rebind-one')
+
+    def test_data_epoch_rebind_retry_advances_only_once(self):
+        with tempfile.TemporaryDirectory() as temporary, patch('ub_execute.parent_leases.tempfile.gettempdir', return_value=temporary):
+            leases = ParentLeases()
+            self.assertEqual(leases.advance_data_generation_once('database:target', 'intent-one'), 1)
+            self.assertEqual(leases.advance_data_generation_once('database:target', 'intent-one'), 1)
+            self.assertEqual(leases.data_generation('database:target'), 1)
+            with self.assertRaisesRegex(WorkflowError, 'another resource'):
+                leases.advance_data_generation_once('database:other', 'intent-one')
+
+
+if __name__ == '__main__':
+    unittest.main()
