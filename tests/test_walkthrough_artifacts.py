@@ -1,0 +1,203 @@
+"""Integration checks for host-captured dashboard walkthrough evidence."""
+
+from dataclasses import replace
+import hashlib
+import importlib.util
+import sqlite3
+import tempfile
+from pathlib import Path
+import threading
+import unittest
+
+import test_bundle_core as _context_test_bootstrap  # noqa: F401
+
+from ub_execute.context_bundle.acceptance import (
+    WalkthroughProfileV1, app_completion_blockers, finish_walkthrough,
+    make_walkthrough_start,
+)
+from ub_execute.context_bundle.errors import ValidationError
+from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+from ub_execute.context_bundle.walkthrough_artifacts import TaskDashboardObservationAdapter
+
+
+FIXTURE = Path(__file__).parent / "fixtures/context_app/task_status_dashboard"
+SERVER_SPEC = importlib.util.spec_from_file_location("task_status_dashboard_fixture", FIXTURE / "server.py")
+SERVER = importlib.util.module_from_spec(SERVER_SPEC)
+SERVER_SPEC.loader.exec_module(SERVER)
+
+
+def _sha(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="p5-walk-", dir="/private/tmp")
+        self.root = Path(self.temp.name)
+        self.db_path = self.root / "tasks.sqlite"
+        self.server = SERVER.create_server("127.0.0.1", 0, database_path=self.db_path)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.artifact_dir = self.root / "artifacts"
+        self.adapter = TaskDashboardObservationAdapter(
+            artifact_directory=self.artifact_dir,
+            fixture_directory=self.root, database_path=self.db_path,
+            base_url=f"http://127.0.0.1:{self.server.server_address[1]}",
+        )
+        self.profile = self._profile()
+        self.start = self._start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+        self.temp.cleanup()
+
+    def _profile(self, sources=("http", "database")):
+        raw = {
+            "profile_id": "owned-dashboard-observation-v1",
+            "criterion_ids": ["CRIT-1A"],
+            "scenarios": [{
+                "scenario_id": "SC-01", "criterion_ids": ["CRIT-1A"],
+                "fixture_id": "fixture-dashboard-v1", "role": "editor",
+                **SERVER.build_info(),
+                "environment_sha256": _sha(b"owned fixture environment"),
+                "starting_state_sha256": self._starting_state_sha(),
+                "steps": [{"step_id": "create-task", "required_sources": list(sources),
+                           "expected": {"title": "Create integration task", "status": "open"}}],
+            }],
+        }
+        raw["profile_sha256"] = sha256_bytes(canonical_json(raw))
+        return WalkthroughProfileV1.from_value(raw)
+
+    def _starting_state_sha(self):
+        with sqlite3.connect(self.db_path) as db:
+            db.row_factory = sqlite3.Row
+            rows = [dict(row) for row in db.execute(
+                "SELECT id,title,status,created_at,updated_at FROM tasks ORDER BY id",
+            )]
+        return sha256_bytes(canonical_json(rows))
+
+    def _start(self):
+        scenario = self.profile.scenario("SC-01")
+        return make_walkthrough_start(
+            run_id="run-p5-disposable", walkthrough_id="walk-p5-disposable",
+            profile=self.profile, scenario_id="SC-01", candidate_commit="candidate-p5",
+            source_fingerprint=_sha(b"candidate source"), runtime_sha256=_sha(b"runtime"),
+            environment_sha256=scenario.environment_sha256, fixture_id=scenario.fixture_id,
+            role=scenario.role, starting_state_sha256=scenario.starting_state_sha256,
+            build_ids={key: getattr(scenario, key) for key in (
+                "frontend_build_id", "backend_build_id", "fixture_build_id",
+            )},
+        )
+
+    def _capture(self):
+        http_observation = self.adapter.capture_http(
+            profile=self.profile, start=self.start, step_id="create-task",
+            method="POST", path="/api/tasks", payload={"title": "Create integration task"},
+        )
+        task_id = http_observation.actual["id"]
+        database_observation = self.adapter.capture_database(
+            profile=self.profile, start=self.start, step_id="create-task", task_id=task_id,
+        )
+        proofs = tuple(self.adapter.verify_observation(
+            run_id=self.start["run_id"], walkthrough_id=self.start["walkthrough_id"],
+            profile=self.profile, start=self.start, observation=item,
+        ) for item in (http_observation, database_observation))
+        return (http_observation, database_observation), proofs
+
+    def test_live_http_and_read_only_database_artifacts_allow_one_p5_scenario(self):
+        observations, proofs = self._capture()
+        result = finish_walkthrough(
+            self.profile, self.start, observations,
+            candidate_commit=self.start["candidate_commit"],
+            source_fingerprint=self.start["source_fingerprint"],
+            runtime_sha256=self.start["runtime_sha256"],
+            environment_sha256=self.start["environment_sha256"],
+            fixture_id=self.start["fixture_id"], role=self.start["role"],
+            build_ids=self.start["build_ids"], verified_evidence=proofs,
+        )
+        self.assertEqual("passed", result["status"])
+        self.assertEqual((), app_completion_blockers(
+            self.profile, (result,), candidate_commit=self.start["candidate_commit"],
+            source_fingerprint=self.start["source_fingerprint"],
+            runtime_sha256=self.start["runtime_sha256"],
+        ))
+        self.assertEqual(0o700, self.artifact_dir.stat().st_mode & 0o777)
+        for observation in observations:
+            self.assertEqual(0o600, (self.artifact_dir / (observation.artifact_sha256 + ".json")).stat().st_mode & 0o777)
+
+    def test_caller_changes_and_artifact_changes_fail_verification(self):
+        observations, _ = self._capture()
+        original = observations[0]
+        forged = replace(original, actual={**dict(original.actual), "title": "Caller claim"})
+        with self.assertRaises(ValidationError):
+            self.adapter.verify_observation(
+                run_id=self.start["run_id"], walkthrough_id=self.start["walkthrough_id"],
+                profile=self.profile, start=self.start, observation=forged,
+            )
+
+        artifact_path = self.artifact_dir / (original.artifact_sha256 + ".json")
+        artifact_path.write_bytes(b"{}")
+        with self.assertRaises(ValidationError):
+            self.adapter.verify_observation(
+                run_id=self.start["run_id"], walkthrough_id=self.start["walkthrough_id"],
+                profile=self.profile, start=self.start, observation=original,
+            )
+
+    def test_database_change_after_capture_blocks_stale_evidence(self):
+        observations, _ = self._capture()
+        database_observation = observations[1]
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE tasks SET status='done' WHERE id=?", (database_observation.actual["id"],))
+        with self.assertRaisesRegex(ValidationError, "database changed"):
+            self.adapter.verify_observation(
+                run_id=self.start["run_id"], walkthrough_id=self.start["walkthrough_id"],
+                profile=self.profile, start=self.start, observation=database_observation,
+            )
+
+    def test_browser_source_is_not_claimed_without_browser_capture(self):
+        profile = self._profile(sources=("http", "database", "browser"))
+        start = self._start_for(profile)
+        observations, proofs = self._capture_for(profile, start)
+        result = finish_walkthrough(
+            profile, start, observations,
+            candidate_commit=start["candidate_commit"],
+            source_fingerprint=start["source_fingerprint"], runtime_sha256=start["runtime_sha256"],
+            environment_sha256=start["environment_sha256"], fixture_id=start["fixture_id"],
+            role=start["role"], build_ids=start["build_ids"], verified_evidence=proofs,
+        )
+        self.assertEqual("blocked", result["status"])
+        self.assertIn("create-task:missing_sources:browser", result["blockers"])
+
+    def _start_for(self, profile):
+        scenario = profile.scenario("SC-01")
+        return make_walkthrough_start(
+            run_id="run-p5-disposable", walkthrough_id="walk-p5-disposable",
+            profile=profile, scenario_id="SC-01", candidate_commit="candidate-p5",
+            source_fingerprint=_sha(b"candidate source"), runtime_sha256=_sha(b"runtime"),
+            environment_sha256=scenario.environment_sha256, fixture_id=scenario.fixture_id,
+            role=scenario.role, starting_state_sha256=scenario.starting_state_sha256,
+            build_ids={key: getattr(scenario, key) for key in (
+                "frontend_build_id", "backend_build_id", "fixture_build_id",
+            )},
+        )
+
+    def _capture_for(self, profile, start):
+        http_observation = self.adapter.capture_http(
+            profile=profile, start=start, step_id="create-task", method="POST",
+            path="/api/tasks", payload={"title": "Create integration task"},
+        )
+        database_observation = self.adapter.capture_database(
+            profile=profile, start=start, step_id="create-task", task_id=http_observation.actual["id"],
+        )
+        observations = (http_observation, database_observation)
+        proofs = tuple(self.adapter.verify_observation(
+            run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+            profile=profile, start=start, observation=item,
+        ) for item in observations)
+        return observations, proofs
+
+
+if __name__ == "__main__":
+    unittest.main()
