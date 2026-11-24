@@ -1,6 +1,7 @@
 """Behavior tests for app walkthrough evidence and completion gates."""
 
 import hashlib
+import json
 import unittest
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
@@ -72,6 +73,15 @@ def finish_identity(began):
 
 
 class WalkthroughEvidenceTests(unittest.TestCase):
+    def test_nested_observation_is_plain_json_after_freezing(self):
+        item = observation("browser")
+        value = item.to_mapping()
+        value["actual"] = {"rows": [{"title": "New task", "tags": ["ready"]}]}
+        nested = WalkthroughObservationV1(**value)
+        encoded = json.dumps(nested.to_mapping())
+        self.assertEqual(json.loads(encoded)["actual"], value["actual"])
+        self.assertEqual(nested.to_mapping()["actual"], value["actual"])
+
     def test_caller_asserted_observations_cannot_pass_without_host_verification(self):
         profile_value = profile()
         began = start(profile_value)

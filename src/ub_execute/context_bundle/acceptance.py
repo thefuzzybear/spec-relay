@@ -8,7 +8,7 @@ import hashlib
 import re
 
 from .errors import ValidationError
-from .identity import canonical_json, freeze_json, sha256_bytes
+from .identity import canonical_json, freeze_json, json_value, sha256_bytes
 
 
 _SOURCE_TYPES = {"browser", "http", "database", "host_receipt", "manual"}
@@ -156,7 +156,7 @@ class WalkthroughObservationV1:
     def to_mapping(self):
         return {
             "step_id": self.step_id, "source_type": self.source_type,
-            "actual": dict(self.actual), "correlation_id": self.correlation_id,
+            "actual": json_value(self.actual), "correlation_id": self.correlation_id,
             "artifact_sha256": self.artifact_sha256, "observed_at": self.observed_at,
             "frontend_build_id": self.frontend_build_id,
             "backend_build_id": self.backend_build_id,
