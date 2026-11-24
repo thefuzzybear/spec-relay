@@ -1100,6 +1100,9 @@ class PlanningEventStore:
                            idempotency_key: str, receipt, target):
         state = self.state()
         _require_current_snapshot(state, snapshot)
+        if self._stored_event(idempotency_key) is not None:
+            return self._commit("finding_disposition_recorded", {"disposition": _disposition_mapping(disposition)}, snapshot,
+                                expected_revision, idempotency_key, receipt, target)
         actor = self.authority_verifier.verify(receipt, target, idempotency_key=idempotency_key)
         current = _validate_disposition_admission(state, snapshot, finding, disposition, actor, target)
         _validate_evidence_references(self.authority_verifier._store, snapshot, disposition.evidence)
@@ -1112,6 +1115,9 @@ class PlanningEventStore:
                          expected_revision: int, idempotency_key: str, receipt, target):
         state = self.state()
         _require_current_snapshot(state, snapshot)
+        if self._stored_event(idempotency_key) is not None:
+            return self._commit("finding_reopened", {"reopening": _reopening_mapping(reopening)}, snapshot,
+                                expected_revision, idempotency_key, receipt, target)
         current = next((item for item in state.findings if item.finding.finding_id == reopening.finding_id), None)
         if (current is None or current.state != "resolved"
                 or current.prior_disposition_sha256 != reopening.prior_disposition_sha256

@@ -5,7 +5,9 @@ from .errors import ValidationError
 from .identity import ClassificationContext, RawSourceIdentity, RecordRef, json_value
 from .planning import (
     PlanningEventStore, _checkpoint_from_mapping, _checkpoint_mapping, _planning_event_payload,
-    _report_from_mapping, _report_mapping, commit_planning_freeze,
+    _report_from_mapping, _report_mapping, _conflict_from_mapping, _conflict_mapping,
+    _disposition_from_mapping, _disposition_mapping, _reopening_from_mapping, _reopening_mapping,
+    commit_planning_freeze,
     prepare_freeze_approval, reconstruct_planning_snapshot,
 )
 
@@ -50,7 +52,8 @@ def _transition_result(result):
 
 def transition(verifier, validation_inputs, kind, request):
     common = {"target", "operation_id", "receipt"}
-    field = {"revision": "snapshot", "checkpoint": "checkpoint", "report": "report"}[kind]
+    field = {"revision": "snapshot", "checkpoint": "checkpoint", "report": "report",
+             "conflict": "conflict", "disposition": "disposition", "reopening": "reopening"}[kind]
     _closed(request, common | {field})
     target = _target(request["target"])
     provider = verifier._host_verifier
@@ -74,11 +77,30 @@ def transition(verifier, validation_inputs, kind, request):
         if _checkpoint_mapping(checkpoint) != json_value(request[field]):
             raise ValidationError("Checkpoint must use the exact typed fields.")
         result = planning.start_checkpoint(snapshot, checkpoint, **arguments)
-    else:
+    elif kind == "report":
         report = _report_from_mapping(request[field])
         if _report_mapping(report) != json_value(request[field]):
             raise ValidationError("Report must use the exact typed fields.")
         result = planning.record_report(snapshot, report, **arguments)
+    else:
+        parser, encoder = {
+            "conflict": (_conflict_from_mapping, _conflict_mapping),
+            "disposition": (_disposition_from_mapping, _disposition_mapping),
+            "reopening": (_reopening_from_mapping, _reopening_mapping),
+        }[kind]
+        value = parser(request[field])
+        if encoder(value) != json_value(request[field]):
+            raise ValidationError("Finding operation must use the exact typed fields.")
+        if kind == "conflict":
+            result = planning.record_conflict(snapshot, value, **arguments)
+        elif kind == "disposition":
+            finding = next((item.finding for item in planning.state().findings
+                            if item.finding.finding_id == value.finding_id), None)
+            if finding is None:
+                raise ValidationError("Disposition must bind a retained finding.")
+            result = planning.record_disposition(snapshot, finding, value, **arguments)
+        else:
+            result = planning.record_reopening(snapshot, value, **arguments)
     return _transition_result(result)
 
 
@@ -122,3 +144,14 @@ def freeze(verifier, validation_inputs, request):
         authority_verifier=verifier, target=target, operation_id=request["operation_id"],
         validated=validated, prepared_approval=prepared, payload=payload,
     ))
+
+
+def recover(verifier, request):
+    _closed(request, {"target", "operation_id", "receipt", "event_type", "payload"})
+    target = _target(request["target"])
+    if target.action != "planning_update" or request["event_type"] not in PlanningEventStore.EVENT_TYPES:
+        raise ValidationError("Recovery needs a supported planning update.")
+    return verifier.recover_operation_transition(
+        request["receipt"], target, idempotency_key=request["operation_id"],
+        event_type=request["event_type"], payload=request["payload"],
+    )

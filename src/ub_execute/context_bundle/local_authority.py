@@ -1036,6 +1036,17 @@ class UnixSocketPlanningFreezeProvider:
         return self._call("operation.release", {"lease": json_value(lease), "status": status,
                                                  "event_sha256": event_sha256})
 
+    def verify_operation_recovery_receipt(self, receipt, lease):
+        # Recovery checks the saved signed fence after normal admission expires.
+        _verify_signed_object(self.verifier, receipt)
+        _verify_signed_object(self.verifier, lease)
+        if (receipt.get("receipt_id") != lease.get("receipt_id")
+                or receipt.get("operation_id") != lease.get("operation_id")
+                or receipt.get("operation_sha256") != lease.get("operation_sha256")
+                or _target_sha(receipt.get("target")) != lease.get("target_sha256")):
+            raise AuthorityError("Recovery receipt does not match the signed operation lease.")
+        return VerifiedPrincipal(lease["principal_id"], lease["issuer"])
+
     def recover_operation_lease(self, operation_id):
         result = self._call("operation.recover", {"operation_id": operation_id})
         if result.get("lease") is not None:

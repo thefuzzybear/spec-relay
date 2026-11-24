@@ -1395,7 +1395,35 @@ class PlanningCompilationTests(unittest.TestCase):
 
         fixture.host.verify_receipt = verify
         fixture.host.admit_current = admit
+        # This fixture models a trusted lease provider for public adapter tests.
+        # The separate reviewer authentication is exercised by other fixtures.
+        leases = {}
+        def acquire(receipt, expected, *, operation_id):
+            lease = {"operation_id": operation_id, "receipt_id": receipt["receipt_id"],
+                     "operation_sha256": receipt["operation_sha256"],
+                     "target_sha256": context_identity_sha256("authority_target", {
+                         key: value for key, value in expected.items() if key != "operation_sha256"}),
+                     "lease_id": "test:" + operation_id, "expires_at": 10**12,
+                     "principal_id": principal_by_receipt.get(receipt["receipt_id"], "host:user-42"),
+                     "issuer": "test-host"}
+            leases[operation_id] = {"status": "held", "lease": lease}
+            return lease
+        def release(lease, *, status, event_sha256):
+            leases[lease["operation_id"]].update(status=status, event_sha256=event_sha256)
+        fixture.host.acquire_operation_lease = acquire
+        fixture.host.check_operation_lease = lambda lease: leases[lease["operation_id"]]["status"] == "held"
+        fixture.host.release_operation_lease = release
+        fixture.host.recover_operation_lease = lambda operation_id: leases.get(operation_id, {"status": "not_admitted"})
+        historical = fixture.host.admit_historical_read
+        def admitted_history(expected, *, operation_id, historical_result):
+            admission = historical(expected, operation_id=operation_id, historical_result=historical_result)
+            return replace_value(admission, principal_id=historical_result["principal_id"])
+        fixture.host.admit_historical_read = admitted_history
         catalog = CheckCatalog(())
+        from ub_execute.runtime import Runtime
+        runtime = Runtime(fixture.store.path.parent, context_authority_provider=fixture.host,
+                          context_planning_validation_inputs={"check_catalog": catalog})
+        runtime._context_authority_verifier = fixture.authority
         concept = _concept("CONCEPT@PART")
         current_component = CanonicalRecord("COMP-CURRENT", 1, "component", 1, {
             "responsibility": "current", "inputs": [], "outputs": [],
@@ -1792,9 +1820,14 @@ class PlanningCompilationTests(unittest.TestCase):
         conflict_body = {"conflict": _conflict_mapping(conflict)}
         bind_event_receipt(conflict_receipt, conflict_target, "review_conflict_recorded",
                            conflict_body, "conflict")
-        planning.record_conflict(snapshot, conflict, expected_revision=head.revision,
-                                 idempotency_key="conflict", receipt=conflict_receipt,
-                                 target=conflict_target)
+        conflict_request = {"target": conflict_target.to_claim(), "operation_id": "conflict",
+                            "receipt": conflict_receipt, "conflict": _conflict_mapping(conflict)}
+        self.assertFalse(runtime.context_planning_conflict(conflict_request)["replayed"])
+        self.assertTrue(runtime.context_planning_conflict(conflict_request)["replayed"])
+        with self.assertRaisesRegex(ValidationError, "exact typed fields"):
+            runtime.context_planning_conflict({**conflict_request, "conflict": {
+                **conflict_request["conflict"], "extra": True,
+            }})
         conflict_state = planning.state()
         self.assertEqual((conflict,), conflict_state.conflicts)
 
@@ -1860,11 +1893,10 @@ class PlanningCompilationTests(unittest.TestCase):
         bind_event_receipt(actor_receipt, actor_target, "finding_disposition_recorded",
                            actor_body, "actor-mismatch")
         with self.assertRaisesRegex(ValidationError, "authenticated admission"):
-            planning.record_disposition(
-                snapshot, finding, mismatched_actor,
-                expected_revision=before_head.revision, idempotency_key="actor-mismatch",
-                receipt=actor_receipt, target=actor_target,
-            )
+            runtime.context_planning_disposition({
+                "target": actor_target.to_claim(), "operation_id": "actor-mismatch",
+                "receipt": actor_receipt, "disposition": _disposition_mapping(mismatched_actor),
+            })
         self.assertEqual(before_head, store.read_head(planning.stream))
 
         candidate_author_repair = FindingDisposition.create(
@@ -1906,8 +1938,10 @@ class PlanningCompilationTests(unittest.TestCase):
         principal_by_receipt[receipt["receipt_id"]] = "host:adjudicator"
         disposition_body = {"disposition": _disposition_mapping(disposition)}
         bind_event_receipt(receipt, target, "finding_disposition_recorded", disposition_body, "resolve")
-        planning.record_disposition(snapshot, finding, disposition, expected_revision=head.revision,
-                                    idempotency_key="resolve", receipt=receipt, target=target)
+        disposition_request = {"target": target.to_claim(), "operation_id": "resolve", "receipt": receipt,
+                               "disposition": _disposition_mapping(disposition)}
+        self.assertFalse(runtime.context_planning_disposition(disposition_request)["replayed"])
+        self.assertTrue(runtime.context_planning_disposition(disposition_request)["replayed"])
         state = planning.state()
         self.assertFalse(state.unresolved_material_findings)
         self.assertTrue(readiness_for(snapshot, planning_state=state).ready)
@@ -1926,8 +1960,10 @@ class PlanningCompilationTests(unittest.TestCase):
         principal_by_receipt[receipt["receipt_id"]] = "host:reviewer-reopener"
         reopening_body = {"reopening": _reopening_mapping(reopening)}
         bind_event_receipt(receipt, target, "finding_reopened", reopening_body, "reopen")
-        planning.record_reopening(snapshot, reopening, expected_revision=head.revision,
-                                  idempotency_key="reopen", receipt=receipt, target=target)
+        reopening_request = {"target": target.to_claim(), "operation_id": "reopen", "receipt": receipt,
+                             "reopening": _reopening_mapping(reopening)}
+        self.assertFalse(runtime.context_planning_reopening(reopening_request)["replayed"])
+        self.assertTrue(runtime.context_planning_reopening(reopening_request)["replayed"])
         reopened_state = planning.state()
         reopened_finding = next(item for item in reopened_state.findings if item.finding_id == finding.finding_id)
         self.assertEqual("reopened", reopened_finding.state)

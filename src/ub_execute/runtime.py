@@ -247,6 +247,22 @@ class Runtime(AgentPolicy, Lifecycle):
         from .context_bundle.public_planning import transition
         return transition(self._context_planning_store(), self.context_planning_validation_inputs, "report", request)
 
+    def context_planning_conflict(self, request):
+        from .context_bundle.public_planning import transition
+        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "conflict", request)
+
+    def context_planning_disposition(self, request):
+        from .context_bundle.public_planning import transition
+        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "disposition", request)
+
+    def context_planning_reopening(self, request):
+        from .context_bundle.public_planning import transition
+        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "reopening", request)
+
+    def context_planning_recover(self, request):
+        from .context_bundle.public_planning import recover
+        return recover(self._context_planning_store(), request)
+
     def context_planning_freeze(self, request):
         from .context_bundle.public_planning import freeze
         return freeze(self._context_planning_store(), self.context_planning_validation_inputs, request)

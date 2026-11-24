@@ -183,6 +183,45 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             runtime.context_planning_report({"target": target3.to_claim(), "operation_id": "public-report",
                 "receipt": report_receipt, "report": _report_mapping(report)})
         self.assertEqual(2, runtime.context_planning_state(target.workflow_stream)["event_revision"])
+        lease = self.provider.acquire_operation_lease(report_receipt,
+            {**target3.to_claim(), "operation_sha256": report_sha}, operation_id="public-report")
+        recovered = runtime.context_planning_recover({"target": target3.to_claim(),
+            "operation_id": "public-report", "receipt": report_receipt,
+            "event_type": "review_report_recorded", "payload": report_payload})
+        self.assertEqual({"status": "aborted", "event_sha256": None}, recovered)
+        self.assertFalse(self.provider.check_operation_lease(lease))
+
+    def test_recover_precommit_operation_releases_only_exact_lease(self):
+        from dataclasses import replace
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+
+        target = AtomicAuthorityTransitionTests()._target("task_review")
+        classification = classification_target_sha256_for(
+            target.target_record_ref, target.source_record_refs, target.graph_binding_sha256,
+            self.policy.policy_sha256, target.prior_manifest_sha256, target.classification_context)
+        target = replace(target, policy_sha256=self.policy.policy_sha256,
+                         delegation_id=self.policy.delegation_id, delegation_version=self.policy.delegation_version,
+                         classification_target_sha256=classification)
+        verifier = AuthorityVerifier(self.provider, BundleStore(self.root / "recovery-bundles.sqlite"))
+        payload = {"ok": True}
+        op = "precommit-recovery"
+        sha = authority_operation_sha256(target, "reviewed", payload, ())
+        receipt = self.provider.issue_authority_receipt(target.to_claim(), operation_id=op, operation_sha256=sha)
+        lease = self.provider.acquire_operation_lease(receipt, {**target.to_claim(), "operation_sha256": sha}, operation_id=op)
+        with self.assertRaises(AuthorityError):
+            verifier.recover_operation_transition(receipt, target, idempotency_key=op,
+                                                   event_type="reviewed", payload={"ok": False})
+        self.assertTrue(self.provider.check_operation_lease(lease))
+        from unittest.mock import patch
+        with patch("ub_execute.context_bundle.local_authority.time.time", return_value=10**12):
+            self.assertEqual({"status": "aborted", "event_sha256": None},
+                verifier.recover_operation_transition(receipt, target, idempotency_key=op,
+                                                      event_type="reviewed", payload=payload))
+        self.assertFalse(self.provider.check_operation_lease(lease))
+        self.assertEqual([], verifier._store.events(target.workflow_stream))
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-recovered")
 
     def test_generic_transition_recovers_after_commit_before_release(self):
         from dataclasses import replace

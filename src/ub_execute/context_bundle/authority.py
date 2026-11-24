@@ -707,6 +707,45 @@ class AuthorityVerifier:
             raise AuthorityError("The host did not return a durable audit for exact receipt revocation.")
         self._store.revoke_authority_receipt(receipt_id)
 
+    def recover_operation_transition(self, receipt, target, *, idempotency_key, event_type,
+                                     payload, state_writes=()):
+        """Reconcile one exact held operation without replaying its writes."""
+        if not isinstance(target, AuthorityTarget) or target.action == "planning_freeze":
+            raise AuthorityError("Generic recovery needs an exact non-freeze target.")
+        expected, frozen_receipt, frozen_payload, receipt_id, writes, admission_target = _transition_intent(
+            receipt, target, idempotency_key, event_type, payload, state_writes,
+        )
+        provider = self._host_verifier
+        recover = getattr(provider, "recover_operation_lease", None)
+        release = getattr(provider, "release_operation_lease", None)
+        if not callable(recover) or not callable(release):
+            raise AuthorityError("The host cannot recover an operation lease.")
+        result = recover(idempotency_key)
+        if not isinstance(result, Mapping) or result.get("status") != "held":
+            raise AuthorityError("The host has no exact held operation lease to recover.")
+        attempt = _AuthorityTransitionAttempt(self, target, idempotency_key, event_type, frozen_payload,
+            frozen_receipt, expected, admission_target, receipt_id, writes, None, None)
+        lease = result.get("lease")
+        attempt._validate_operation_lease(lease)
+        verify_recovery = getattr(provider, "verify_operation_recovery_receipt", None)
+        principal = (verify_recovery(frozen_receipt, lease) if callable(verify_recovery)
+                     else provider.verify_receipt(frozen_receipt))
+        if (not isinstance(principal, VerifiedPrincipal) or
+                (principal.principal_id, principal.issuer) != (lease.get("principal_id"), lease.get("issuer"))):
+            raise AuthorityError("The recovered operation actor differs from the signed receipt.")
+        attempt.operation_lease = lease
+        local = self._store.reconcile_authority_transition(
+            idempotency_key=idempotency_key, stream=target.workflow_stream,
+            receipt_payload=json_value(frozen_receipt), target_payload=json_value(expected),
+            event_type=event_type, payload=frozen_payload,
+            state_writes=tuple(item.to_tuple() for item in writes),
+            operation_intent=attempt.operation_intent(), absence_is_safe=True,
+        )
+        attempt._release(local)
+        if local["status"] == "aborted":
+            return {"status": "aborted", "event_sha256": None}
+        return {"status": "committed", "event_sha256": local["event"]["event_sha256"]}
+
     def recover_planning_freeze(self, receipt: Mapping[str, Any], target: AuthorityTarget, *,
                                 idempotency_key: str, event_type: str, payload: Any,
                                 validated_freeze: ValidatedPlanningFreeze,
