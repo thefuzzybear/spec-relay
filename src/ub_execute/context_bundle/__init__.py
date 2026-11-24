@@ -102,7 +102,8 @@ from .execution import (
     WorkerAttemptOutcomeV1, WorkerResultV1, run_bounded_worker,
 )
 from .retrieval import (
-    HybridContextRetriever, IndexGenerationWriter, IndexInputAuthority, IndexInputV1, ProfileAdmission,
+    AuthorizedIndexBuilder, HybridContextRetriever, IndexBuildRequestV1, IndexGenerationWriter,
+    IndexInputAuthority, IndexInputV1, ProfileAdmission,
     MlxAdapterStatusV1, MlxEmbeddingAdapter, RetrievalAuthorizer, RetrievalHitV1, RetrievalIndex,
     RetrievalGraphRelationV1, RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1, RetrievalRecordV1,
     RetrievalRequestV1, RetrievalResultV1, RetrievalSnapshotV1, SQLiteRetrievalIndex,
@@ -118,8 +119,18 @@ from .local_authority import (
     DelegationPolicyV1, OpenSSLEd25519Key, SignatureProvider,
     UnixAuthorityService, UnixSocketPlanningFreezeProvider,
 )
+from .rapid_mlx import RapidMlxEmbeddingClient, RapidMlxHostAttestation, RapidMlxHostAttestor
+from .index_sources import (IndexSourceBudget, RepositoryIndexSourceLoader, baseline_file_record,
+                            compose_repository_index, history_event_record)
+from .local_retrieval_authority import (LocalIndexBuildAuthority, LocalProfileAdmission, LocalSourceReadPolicy,
+    capability_scope, index_build_digest, index_dependency_digest, index_source_digest, source_view_digest)
 
 __all__ = [
+    "AuthorizedIndexBuilder", "IndexBuildRequestV1", "RapidMlxEmbeddingClient", "RapidMlxHostAttestation",
+    "RapidMlxHostAttestor", "IndexSourceBudget", "RepositoryIndexSourceLoader", "baseline_file_record",
+    "compose_repository_index", "history_event_record", "LocalIndexBuildAuthority", "LocalProfileAdmission",
+    "LocalSourceReadPolicy", "capability_scope", "index_build_digest", "index_dependency_digest",
+    "index_source_digest", "source_view_digest",
     "DelegationPolicyV1", "OpenSSLEd25519Key", "SignatureProvider",
     "UnixAuthorityService", "UnixSocketPlanningFreezeProvider",
     "WalkthroughEvidenceVerificationV1",

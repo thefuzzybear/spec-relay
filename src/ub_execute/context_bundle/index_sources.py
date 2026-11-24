@@ -1,6 +1,7 @@
 """Host composition for baseline, frozen-plan, and runtime-history indexing."""
 
 from dataclasses import dataclass
+from pathlib import Path
 import uuid
 
 from .authority import AuthorityVerifier
@@ -155,6 +156,10 @@ class RepositoryIndexSourceLoader:
         if (plan.revision, plan.review_content_sha256) != (state.planning_revision, state.review_content_sha256):
             raise AuthorityError("The stored source does not match the frozen plan identity.")
         freeze = by_event.get(state.event_head_sha256)
+        if callable(getattr(self.source_policy, "require_plan_dependencies", None)):
+            if freeze is None:
+                raise AuthorityError("Frozen plan approval evidence is unavailable.")
+            self.source_policy.require_plan_dependencies(freeze)
         target = freeze.get("target", {}) if freeze else {}
         bundle = target.get("target_record_ref", {})
         if (target.get("action") != "planning_freeze" or bundle.get("id") != namespace.bundle_id
@@ -250,7 +255,7 @@ def compose_repository_index(*, state_directory, namespace, store, baseline, art
                              artifact_budget, planning_verifier, planning_stream,
                              planning_validation_inputs, runtime_history, source_budget,
                              source_policy, build_authorizer, profile, embedder,
-                             profile_admission, retrieval_authorizer):
+                             profile_admission, retrieval_authorizer, index=None):
     """Compose concrete repository source adapters with host-provided authority."""
     if not isinstance(profile, RetrievalProfileV1):
         raise ValidationError("Repository indexing needs a typed retrieval profile.")
@@ -258,7 +263,10 @@ def compose_repository_index(*, state_directory, namespace, store, baseline, art
         artifact_reader=artifact_reader, artifact_budget=artifact_budget, planning_verifier=planning_verifier,
         planning_stream=planning_stream, planning_validation_inputs=planning_validation_inputs,
         runtime_history=runtime_history, source_budget=source_budget, source_policy=source_policy)
-    index = SQLiteRetrievalIndex(state_directory)
+    if index is None:
+        index = SQLiteRetrievalIndex(state_directory)
+    elif not isinstance(index, SQLiteRetrievalIndex) or index.path.resolve() != Path(state_directory).resolve():
+        raise ValidationError("The supplied index must match the configured index path.")
     builder = AuthorizedIndexBuilder(profile=profile, embedder=embedder, admission=profile_admission,
         input_authority=loader, writer=index, source_loader=loader, build_authorizer=build_authorizer)
     retriever = HybridContextRetriever(profile=profile, authorizer=retrieval_authorizer, index=index,

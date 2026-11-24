@@ -317,6 +317,11 @@ class SQLiteRetrievalIndex:
                     total_records INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS retrieval_fenced_operations (
+                    operation_id TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL,
+                    generation_id TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
+                    outcome_sha256 TEXT
+                );
                 CREATE TABLE IF NOT EXISTS retrieval_active_generation (
                     namespace_sha256 TEXT PRIMARY KEY,
                     generation_id TEXT NOT NULL REFERENCES retrieval_generations(generation_id)
@@ -349,6 +354,14 @@ class SQLiteRetrievalIndex:
 
     def begin(self, namespace: RetrievalNamespaceV1, profile_sha256: str,
               expected_active_generation: str | None) -> str:
+        return self._begin(namespace, profile_sha256, expected_active_generation)
+
+    def begin_fenced(self, namespace, profile_sha256, expected_active_generation, *, operation_id, request_sha256):
+        if not isinstance(operation_id, str) or not operation_id.strip() or not _digest(request_sha256):
+            raise ValidationError("Fenced index builds need exact operation and request identities.")
+        return self._begin(namespace, profile_sha256, expected_active_generation, operation_id, request_sha256)
+
+    def _begin(self, namespace, profile_sha256, expected_active_generation, operation_id=None, request_sha256=None):
         if not _digest(profile_sha256):
             raise ValidationError("Index generation needs an exact profile digest.")
         namespace_sha, namespace_json = _namespace_identity(namespace)
@@ -368,6 +381,9 @@ class SQLiteRetrievalIndex:
                 (generation_id, namespace_sha, namespace_json, profile_sha256,
                  "sqlite-fts5-bm25-v1", time.time()),
             )
+            if operation_id is not None:
+                db.execute("INSERT INTO retrieval_fenced_operations VALUES (?,?,?,'building',NULL)",
+                           (operation_id, request_sha256, generation_id))
             db.commit()
         return generation_id
 
@@ -433,6 +449,15 @@ class SQLiteRetrievalIndex:
                 "WHERE generation_id=?",
                 (state, counts["total"], generation_id),
             )
+            operation = db.execute("SELECT operation_id,request_sha256 FROM retrieval_fenced_operations "
+                                   "WHERE generation_id=?", (generation_id,)).fetchone()
+            if operation is not None:
+                outcome = sha256_bytes(b"spec-relay/index-published/v1\0" + canonical_json({
+                    "operation_id": operation["operation_id"], "request_sha256": operation["request_sha256"],
+                    "generation_id": generation_id, "namespace_sha256": namespace_sha,
+                }))
+                db.execute("UPDATE retrieval_fenced_operations SET status='published',outcome_sha256=? "
+                           "WHERE generation_id=? AND status='building'", (outcome, generation_id))
             db.execute(
                 "INSERT INTO retrieval_active_generation(namespace_sha256,generation_id) VALUES (?,?) "
                 "ON CONFLICT(namespace_sha256) DO UPDATE SET generation_id=excluded.generation_id",
@@ -451,7 +476,43 @@ class SQLiteRetrievalIndex:
                 db.execute("DELETE FROM retrieval_exact_terms WHERE generation_id=?", (generation_id,))
                 db.execute("DELETE FROM retrieval_records WHERE generation_id=?", (generation_id,))
                 db.execute("UPDATE retrieval_generations SET status='aborted' WHERE generation_id=?", (generation_id,))
+                db.execute("UPDATE retrieval_fenced_operations SET status='aborted' WHERE generation_id=?",
+                           (generation_id,))
             db.commit()
+
+    def reconcile_fenced_operation(self, operation_id, request_sha256):
+        """Reconcile an operation after its exclusive process lock is held."""
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT request_sha256,generation_id,status,outcome_sha256 "
+                             "FROM retrieval_fenced_operations WHERE operation_id=?", (operation_id,)).fetchone()
+            if row is None:
+                db.commit()
+                return {"status": "aborted", "event_sha256": None}
+            if row["request_sha256"] != request_sha256:
+                raise AuthorityError("Index recovery found a different operation request.")
+            if row["status"] == "building":
+                db.execute("UPDATE retrieval_generations SET status='aborted' WHERE generation_id=? AND status='building'",
+                           (row["generation_id"],))
+                db.execute("UPDATE retrieval_fenced_operations SET status='aborted' WHERE operation_id=?", (operation_id,))
+                db.commit()
+                return {"status": "aborted", "event_sha256": None}
+            if row["status"] == "aborted" and row["outcome_sha256"] is None:
+                db.commit()
+                return {"status": "aborted", "event_sha256": None}
+            if row["status"] == "published" and _digest(row["outcome_sha256"]):
+                generation = db.execute("SELECT status,namespace_sha256 FROM retrieval_generations WHERE generation_id=?",
+                                        (row["generation_id"],)).fetchone()
+                if generation is not None and generation["status"] == "published":
+                    expected_outcome = sha256_bytes(b"spec-relay/index-published/v1\0" + canonical_json({
+                        "operation_id": operation_id, "request_sha256": request_sha256,
+                        "generation_id": row["generation_id"], "namespace_sha256": generation["namespace_sha256"],
+                    }))
+                    if expected_outcome != row["outcome_sha256"]:
+                        raise AuthorityError("Index recovery found a corrupted publication outcome.")
+                    db.commit()
+                    return {"status": "committed", "event_sha256": expected_outcome}
+            raise AuthorityError("Index recovery cannot prove the exact operation outcome.")
 
     def search_snapshot(self, request: RetrievalRequestV1, allowed_modes: frozenset[str],
                         max_records: int) -> RetrievalSnapshotV1:
@@ -663,6 +724,9 @@ class AuthorizedIndexBuilder:
         if not isinstance(profile, RetrievalProfileV1) or any(
                 not callable(getattr(item, method, None)) for item, method in required):
             raise ValidationError("Index builder needs trusted source, authority, and admission adapters.")
+        validate_composition = getattr(build_authorizer, "validate_composition", None)
+        if callable(validate_composition):
+            validate_composition(writer, input_authority, source_loader, admission)
         self.profile, self.embedder, self.admission = profile, embedder, admission
         self.input_authority, self.writer = input_authority, writer
         self.source_loader, self.build_authorizer = source_loader, build_authorizer
@@ -705,6 +769,14 @@ class _LeasedIndexWriter:
 
     def begin(self, namespace, profile_sha256, expected_active_generation):
         self._check()
+        binding = getattr(self.lease, "operation_binding", None)
+        if binding is not None:
+            if namespace != self.request.namespace or profile_sha256 != self.profile.sha256:
+                raise AuthorityError("The index writer request differs from the held lease.")
+            if not callable(getattr(self.writer, "begin_fenced", None)):
+                raise AuthorityError("The index writer cannot persist a fenced operation.")
+            return self.writer.begin_fenced(namespace, profile_sha256, expected_active_generation,
+                operation_id=binding[0], request_sha256=binding[1])
         return self.writer.begin(namespace, profile_sha256, expected_active_generation)
 
     def add_batch(self, generation_id, records):

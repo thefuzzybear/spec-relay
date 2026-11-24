@@ -250,6 +250,11 @@ class UnixAuthorityService:
                     lease_json TEXT NOT NULL, status TEXT NOT NULL,
                     event_sha256 TEXT, updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS local_authority_operation_dependencies (
+                    operation_id TEXT NOT NULL REFERENCES local_authority_operations(operation_id),
+                    receipt_id TEXT NOT NULL REFERENCES local_authority_receipts(receipt_id),
+                    PRIMARY KEY (operation_id, receipt_id)
+                );
                 CREATE TABLE IF NOT EXISTS local_authority_admissions (
                     lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
                     operation_id TEXT NOT NULL, request_sha256 TEXT NOT NULL,
@@ -371,6 +376,7 @@ class UnixAuthorityService:
             "freeze.check": self._check_freeze_lease,
             "freeze.release": self._release_freeze_lease,
             "freeze.recover": self._recover_freeze,
+            "freeze.dependencies": self._freeze_dependencies,
             "receipt.revoke": self._revoke_receipt,
             "delegation.revoke": self._revoke_delegation,
         }
@@ -455,14 +461,39 @@ class UnixAuthorityService:
             raise AuthorityError("The planning-freeze lease does not bind the exact final operation.")
 
     def _acquire_operation(self, peer_uid, payload):
-        if set(payload) != {"receipt", "expected", "operation_id"}:
+        if set(payload) not in ({"receipt", "expected", "operation_id"},
+                                {"receipt", "expected", "operation_id", "dependencies"}):
             raise AuthorityError("Operation lease request has invalid fields.")
         receipt, expected, operation_id = payload["receipt"], payload["expected"], payload["operation_id"]
+        dependencies = payload.get("dependencies", [])
+        if not isinstance(dependencies, list) or len(dependencies) > 4097:
+            raise AuthorityError("Operation dependencies exceed the host limit.")
         if not isinstance(expected, Mapping) or expected.get("action") == "planning_freeze":
             raise AuthorityError("Operation lease needs a non-freeze authority target.")
+        if expected.get("action") == "retrieval_index_build":
+            if not dependencies or any(not isinstance(item, Mapping) for item in dependencies):
+                raise AuthorityError("Index publication needs its exact source receipt dependencies.")
+            dependency_ids = [item.get("receipt_id") for item in dependencies]
+            if (any(not _text(item) for item in dependency_ids)
+                    or dependency_ids != sorted(set(dependency_ids))):
+                raise AuthorityError("Index dependencies must use unique sorted receipt IDs.")
+            dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
+            if expected.get("dependency_receipts_sha256") != dependency_sha:
+                raise AuthorityError("Index receipt does not bind its exact source dependencies.")
+        elif dependencies:
+            raise AuthorityError("Only an index build may request source dependencies.")
+        else:
+            dependency_ids, dependency_sha = [], None
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             principal = self._verified_receipt(db, peer_uid, receipt, expected, "write", operation_id)
+            for dependency in dependencies:
+                if dependency.get("action") not in {"source_approval", "planning_freeze", "retrieval_source_read",
+                                                    "retrieval_profile_admission"}:
+                    raise AuthorityError("Index dependency has an unsupported authority action.")
+                self._verified_receipt(db, peer_uid, dependency,
+                    {**dependency["target"], "operation_sha256": dependency["operation_sha256"]},
+                    "read", dependency["operation_id"])
             target_sha = _target_sha(receipt["target"])
             row = db.execute("SELECT * FROM local_authority_operations WHERE operation_id=?", (operation_id,)).fetchone()
             if row is not None:
@@ -470,6 +501,11 @@ class UnixAuthorityService:
                         or row["operation_sha256"] != receipt["operation_sha256"] or row["target_sha256"] != target_sha):
                     raise AuthorityError("Operation ID already binds another lease or outcome.")
                 lease = json.loads(row["lease_json"])
+                saved_dependencies = [item["receipt_id"] for item in db.execute(
+                    "SELECT receipt_id FROM local_authority_operation_dependencies WHERE operation_id=? ORDER BY receipt_id",
+                    (operation_id,))]
+                if saved_dependencies != dependency_ids:
+                    raise AuthorityError("Operation lease binds a different dependency set.")
                 if not _signed_object_valid(self.signer, lease):
                     raise AuthorityError("Saved operation lease signature is invalid.")
             else:
@@ -477,10 +513,14 @@ class UnixAuthorityService:
                          "receipt_id": receipt["receipt_id"], "operation_sha256": receipt["operation_sha256"],
                          "target_sha256": target_sha, "principal_id": principal["principal_id"],
                          "issuer": principal["issuer"], "expires_at": time.time() + self.freeze_lease_ttl_seconds}
+                if dependency_sha is not None:
+                    lease["dependency_receipts_sha256"] = dependency_sha
                 _sign_object(self.signer, lease)
                 db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
                            (operation_id, receipt["receipt_id"], receipt["operation_sha256"], target_sha,
                             canonical_json(lease).decode(), time.time()))
+                db.executemany("INSERT INTO local_authority_operation_dependencies VALUES (?,?)",
+                               ((operation_id, receipt_id) for receipt_id in dependency_ids))
             db.commit()
         return lease
 
@@ -874,6 +914,28 @@ class UnixAuthorityService:
                 "committed_event_sha256": row["event_sha256"] if status == "committed" else None,
                 "outcome_sha256": row["outcome_sha256"]}
 
+    def _freeze_dependencies(self, peer_uid, payload):
+        if set(payload) != {"operation_id", "receipt_id"} or not _text(payload["operation_id"]) or not _text(payload["receipt_id"]):
+            raise AuthorityError("Freeze dependency read needs the exact operation and receipt.")
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM local_authority_freezes WHERE operation_id=?",
+                             (payload["operation_id"],)).fetchone()
+        if row is None or row["status"] != "committed" or row["receipt_id"] != payload["receipt_id"]:
+            raise AuthorityError("The host has no matching committed freeze lease.")
+        lease = json.loads(row["lease_json"])
+        dependencies = json.loads(row["dependencies_json"])
+        if (not _signed_object_valid(self.signer, lease)
+                or lease.get("operation_id") != payload["operation_id"]
+                or not any(isinstance(ref, list) and len(ref) == 4
+                           and ref[0] == row["receipt_id"] and ref[1] == payload["operation_id"]
+                           for ref in lease.get("delegation_refs", ()))
+                or lease.get("dependency_set_sha256") != row["dependency_set_sha256"]
+                or context_identity_sha256("freeze_dependencies", {"dependencies": dependencies})
+                   != row["dependency_set_sha256"]):
+            raise AuthorityError("The saved freeze dependency proof is invalid.")
+        return {"operation_id": payload["operation_id"], "receipt_id": row["receipt_id"],
+                "dependency_set_sha256": row["dependency_set_sha256"], "dependencies": dependencies}
+
     def _revoke_receipt(self, peer_uid, payload):
         receipt_id, operation_id = payload.get("receipt_id"), payload.get("operation_id")
         if not _text(receipt_id) or not _text(operation_id):
@@ -908,7 +970,10 @@ class UnixAuthorityService:
                 ):
                     raise AuthorityError("A held whole-operation lease prevents receipt revocation.")
             if db.execute("SELECT 1 FROM local_authority_operations WHERE status='held' AND receipt_id=?",
-                          (receipt_id,)).fetchone() is not None:
+                          (receipt_id,)).fetchone() is not None or db.execute(
+                    "SELECT 1 FROM local_authority_operation_dependencies d JOIN local_authority_operations o "
+                    "ON o.operation_id=d.operation_id WHERE o.status='held' AND d.receipt_id=? LIMIT 1",
+                    (receipt_id,)).fetchone() is not None:
                 raise AuthorityError("A held whole-operation lease prevents receipt revocation.")
             if receipt["revoked_at"] is None:
                 db.execute("UPDATE local_authority_receipts SET revoked_at=? WHERE receipt_id=?",
@@ -1027,6 +1092,13 @@ class UnixSocketPlanningFreezeProvider:
         _verify_signed_object(self.verifier, lease)
         return lease
 
+    def acquire_index_lease(self, receipt, expected, *, operation_id, dependencies):
+        lease = self._call("operation.acquire", {"receipt": json_value(receipt),
+            "expected": json_value(expected), "operation_id": operation_id,
+            "dependencies": json_value(dependencies)})
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
     def check_operation_lease(self, lease):
         _verify_signed_object(self.verifier, lease)
         return self._call("operation.check", {"lease": json_value(lease)}) is True
@@ -1084,6 +1156,9 @@ class UnixSocketPlanningFreezeProvider:
         _verify_signed_mapping(self.verifier, result, proof)
         result["scope"] = tuple(result["scope"])
         return CurrentAdmission(**result)
+
+    def planning_freeze_dependencies(self, operation_id, receipt_id):
+        return self._call("freeze.dependencies", {"operation_id": operation_id, "receipt_id": receipt_id})
 
     def approve_planning_freeze(self, request):
         result = self._call("freeze.approve", {"request": request.to_mapping()})

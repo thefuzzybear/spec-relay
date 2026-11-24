@@ -458,6 +458,11 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         outcome = PlanningFreezeOutcome("committed", operation_id,
                                         request.request_sha256, "7" * 64)
         self.assertTrue(provider.release_planning_freeze_lease(lease, outcome))
+        host_dependencies = provider.planning_freeze_dependencies(operation_id, receipt["receipt_id"])
+        self.assertEqual([], host_dependencies["dependencies"])
+        self.assertEqual(request.dependencies_sha256, host_dependencies["dependency_set_sha256"])
+        with self.assertRaises(AuthorityError):
+            provider.planning_freeze_dependencies(operation_id, "wrong-receipt")
         with self.assertRaises(AuthorityError):
             provider.admit_current(
                 receipt, {**target, "operation_sha256": operation_sha},
