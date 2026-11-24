@@ -191,6 +191,40 @@ class Runtime(AgentPolicy, Lifecycle):
             } for item in state.conflicts],
         }
 
+    def context_planning_snapshot(self, stream):
+        """Rebuild a frozen plan only when its source reproduces the exact identity."""
+        from .context_bundle.planning import PlanningEventStore, reconstruct_planning_snapshot
+        planning = PlanningEventStore(self._context_planning_store(), stream)
+        state = planning.state()
+        if not state.frozen:
+            raise WorkflowError("Planning snapshot requires an authenticated frozen stream.")
+        return reconstruct_planning_snapshot(planning.source_snapshot_payload())
+
+    def context_task_briefing(self, stream, task_id, revision_sha256):
+        """Build a task briefing from the exact authenticated frozen plan."""
+        from .context_bundle.context import build_task_briefing
+        snapshot = self.context_planning_snapshot(stream)
+        packet = build_task_briefing(snapshot, task_id, revision_sha256=revision_sha256)
+        return {
+            "task_id": packet.task_id, "plan_revision": packet.plan_revision,
+            "plan_sha256": packet.plan_sha256, "packet_sha256": packet.packet_sha256,
+            "record_refs": [item.to_mapping() for item in packet.record_refs],
+            "required_record_ids": list(packet.required_record_ids),
+            "part_names": list(packet.part_names),
+            "pages": [{"index": page.index, "content": dict(page.content),
+                       "content_sha256": page.content_sha256,
+                       "continuation_token": page.continuation_token,
+                       "byte_length": page.byte_length} for page in packet.pages],
+            "total_pages": packet.total_pages,
+            "page_commitments": [{"content_sha256": digest,
+                                  "record_refs": [ref.to_mapping() for ref in refs]}
+                                 for digest, refs in packet.page_commitments],
+            "retrieval_mode": packet.retrieval_mode, "overflow": packet.overflow,
+            "continuation_refs": [item.to_mapping() for item in packet.continuation_refs],
+            "coverage_gaps": list(packet.coverage_gaps),
+            "required_complete": packet.required_complete,
+        }
+
     def context_retrieve(self, request):
         """Run a typed query only through an explicitly injected authorized retriever."""
         need(isinstance(request, dict), "Provide a typed context retrieval request object.")

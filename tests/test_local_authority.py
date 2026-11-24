@@ -219,6 +219,9 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             "graph_binding_sha256": "4" * 64,
             "prior_manifest_sha256": "5" * 64,
             "report_set_sha256": "3" * 64,
+            # The live freeze head advances after its independent preparatory review.
+            "expected_parent_revision": 3,
+            "expected_state_head_sha256": "9" * 64,
         })
         request = PlanningFreezeApprovalRequest(
             "freeze-operation-1", "1" * 64,
@@ -290,7 +293,9 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         target.update({"target_record_ref": target_ref.to_mapping(),
                        "graph_binding_sha256": "4" * 64,
                        "prior_manifest_sha256": "5" * 64,
-                       "report_set_sha256": "3" * 64})
+                       "report_set_sha256": "3" * 64,
+                       "expected_parent_revision": 3,
+                       "expected_state_head_sha256": "9" * 64})
         request = PlanningFreezeApprovalRequest(
             "freeze-expiring-operation", "1" * 64, target_ref,
             context_identity_sha256("authority_target", target),

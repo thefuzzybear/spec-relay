@@ -583,6 +583,54 @@ def compile_planning_snapshot(records: Sequence[CanonicalRecord], legacy_edges: 
     )
 
 
+def reconstruct_planning_snapshot(source_payload: Mapping[str, Any]) -> PlanningSnapshot:
+    """Recompile a persisted source payload and require its exact review identity."""
+    if (not isinstance(source_payload, Mapping)
+            or not isinstance(source_payload.get("records"), list)
+            or not isinstance(source_payload.get("legacy_edges"), list)
+            or not isinstance(source_payload.get("semantic_edges"), list)
+            or not isinstance(source_payload.get("target_inputs"), Mapping)):
+        raise ValidationError("Planning source reconstruction needs the closed persisted snapshot fields.")
+    records = []
+    for item in source_payload["records"]:
+        if not isinstance(item, Mapping) or set(item) != {
+            "id", "revision", "kind", "schema_version", "body", "content_sha256",
+        }:
+            raise ValidationError("Planning source records use an invalid persisted identity.")
+        record = CanonicalRecord(item["id"], item["revision"], item["kind"],
+                                 item["schema_version"], item["body"])
+        if record.content_sha256 != item["content_sha256"]:
+            raise ValidationError("Planning source record digest does not match its persisted identity.")
+        records.append(record)
+
+    def edge_from_mapping(item):
+        if not isinstance(item, Mapping) or set(item) != {
+            "relation_schema_id", "source", "target", "properties", "edge_sha256",
+        }:
+            raise ValidationError("Planning source edges use an invalid persisted identity.")
+        edge = GraphEdge(item["relation_schema_id"], RecordRef.from_value(item["source"]),
+                         RecordRef.from_value(item["target"]), item["properties"])
+        if edge.edge_sha256 != item["edge_sha256"]:
+            raise ValidationError("Planning source edge digest does not match its persisted identity.")
+        return edge
+
+    snapshot = compile_planning_snapshot(
+        tuple(records), tuple(edge_from_mapping(item) for item in source_payload["legacy_edges"]),
+        revision=source_payload.get("revision"),
+        semantic_edges=tuple(edge_from_mapping(item) for item in source_payload["semantic_edges"]),
+        target_inputs=source_payload["target_inputs"],
+    )
+    if (snapshot.review_content_sha256 != source_payload.get("review_content_sha256")
+            or _review_content_body(snapshot.records, snapshot.legacy_edges, snapshot.semantic_edges,
+                                    snapshot.target_inputs, snapshot.foundation,
+                                    snapshot.inherited_applicability, snapshot.manifest)
+            != source_payload.get("review_content_body")):
+        raise ValidationError(
+            "Available compiler inputs do not reproduce the exact authenticated planning review identity."
+        )
+    return snapshot
+
+
 def _review_content_body(records, legacy_edges, semantic_edges, target_inputs, foundation, inherited, manifest):
     return {
         "schema_version": "context-planning-v1",
@@ -940,6 +988,24 @@ class PlanningEventStore:
             tuple(replay.findings.values()), tuple(replay.conflicts),
             context_identity_sha256("review_content", {"events": replay.event_ids}), replay.frozen,
         )
+
+    def source_snapshot_payload(self, *, require_frozen: bool = True) -> Mapping[str, Any]:
+        """Return the exact source snapshot from authenticated replayed history."""
+        state = self.state()
+        if require_frozen and not state.frozen:
+            raise ValidationError("Task context requires an authenticated frozen planning stream.")
+        event = next((item for item in reversed(self.authority_verifier._store.events(self.stream))
+                      if item.get("event_type") == "planning_revision"), None)
+        if event is None or not isinstance(event.get("payload"), Mapping):
+            raise ValidationError("The authenticated planning stream has no source snapshot.")
+        payload = event["payload"]
+        if (payload.get("event_schema") != "planning-event-v1"
+                or payload.get("event_type") != "planning_revision"
+                or payload.get("planning_revision") != state.planning_revision
+                or payload.get("review_content_sha256") != state.review_content_sha256
+                or not isinstance(payload.get("body"), Mapping)):
+            raise ValidationError("The durable planning source does not match authenticated replay state.")
+        return freeze_json(payload["body"])
 
     def append(self, snapshot: PlanningSnapshot, *, expected_revision: int, idempotency_key: str,
                receipt: Mapping[str, Any], target):

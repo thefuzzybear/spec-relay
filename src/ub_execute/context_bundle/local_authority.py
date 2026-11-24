@@ -605,8 +605,6 @@ class UnixAuthorityService:
                 or expected.get("report_set_sha256") != approval_request["report_set_sha256"]
                 or expected.get("graph_binding_sha256") != approval_request["graph_sha256"]
                 or expected.get("prior_manifest_sha256") != approval_request["manifest_sha256"]
-                or expected.get("expected_parent_revision") != approval_request["preparatory_parent_revision"]
-                or expected.get("expected_state_head_sha256") != approval_request["preparatory_state_head_sha256"]
                 or expected.get("delegation_id") != approval_request["final_delegation_id"]
                 or expected.get("delegation_version") != approval_request["final_delegation_version"]
                 or tuple(expected.get("scope", ())) != tuple(approval_request["scope"])):
