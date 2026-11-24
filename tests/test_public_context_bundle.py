@@ -31,7 +31,8 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_task_briefing", "context_retrieve", "context_planning_revision",
             "context_planning_checkpoint", "context_planning_report", "context_planning_freeze",
             "context_planning_conflict", "context_planning_disposition", "context_planning_reopening",
-            "context_planning_recover", "context_index_build",
+            "context_planning_recover", "context_index_build", "context_task_page",
+            "context_task_delivery", "context_task_readiness",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):
@@ -234,7 +235,7 @@ class PublicContextBundleTest(unittest.TestCase):
             output = io.StringIO()
             serve(Runtime(temporary), io.StringIO("\n".join(map(json.dumps, requests)) + "\n"), output)
         responses = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(responses[1]["result"]["tools"][-15]["name"], "context_bundle_capabilities")
+        self.assertEqual(responses[1]["result"]["tools"][53]["name"], "context_bundle_capabilities")
         self.assertEqual(responses[2]["result"]["structuredContent"]["runtime"]["semantic_retrieval"],
                          "adapter_gated_no_admitted_mlx_backend")
 
@@ -243,7 +244,7 @@ class PublicContextBundleTest(unittest.TestCase):
         from unittest.mock import patch
         with patch("sys.argv", ["ub-execute", "tools"]), redirect_stdout(stdout):
             main()
-        self.assertEqual(json.loads(stdout.getvalue())["tools"][-15]["name"], "context_bundle_capabilities")
+        self.assertEqual(json.loads(stdout.getvalue())["tools"][53]["name"], "context_bundle_capabilities")
 
         stdout = io.StringIO()
         args = json.dumps({"bundle": {"records": [{

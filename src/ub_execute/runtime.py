@@ -86,12 +86,14 @@ class Runtime(AgentPolicy, Lifecycle):
                  context_retrieval_profile=None, context_retrieval_authorizer=None,
                  context_retrieval_embedder=None, context_retrieval_admission=None,
                  context_retrieval_source_is_current=None,
-                 context_planning_validation_inputs=None, context_index_builder=None):
+                 context_planning_validation_inputs=None, context_index_builder=None,
+                 context_delivery_verifier=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
         self.context_authority_provider = context_authority_provider
+        self.context_delivery_verifier = context_delivery_verifier
         self.context_index_builder = context_index_builder
         self.context_planning_validation_inputs = dict(context_planning_validation_inputs or {})
         self.context_retrieval_profile = context_retrieval_profile
@@ -132,6 +134,8 @@ class Runtime(AgentPolicy, Lifecycle):
             "runtime": {
                 "legacy_run_workflow": "available",
                 "legacy_task_context_and_readiness": "available_existing_run_scope",
+                "context_delivery": ("host_witness_verifier_required_for_delivery"
+                                     if self.context_delivery_verifier else "unavailable_no_host_delivery_witness"),
                 "walkthrough_evidence": ("available_with_injected_host_verifier"
                                          if self.walkthrough_evidence_verifier else "unavailable_no_host_evidence_verifier"),
                 "planning_state": "available_with_injected_host_authority_provider",
@@ -237,6 +241,57 @@ class Runtime(AgentPolicy, Lifecycle):
             "coverage_gaps": list(packet.coverage_gaps),
             "required_complete": packet.required_complete,
         }
+
+    def context_task_page(self, request):
+        """Read one exact frozen-plan page with a current signed host receipt."""
+        from .context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing, continue_task_briefing
+        from .context_bundle.authority import authority_operation_sha256
+        from .context_bundle.identity import canonical_json, json_value, sha256_bytes
+        from .context_bundle.public_planning import _closed, _target
+
+        _closed(request, {"stream", "task_id", "revision_sha256", "packet_sha256", "page_index",
+                          "page_bytes", "target", "operation_id", "receipt"})
+        page_bytes = request["page_bytes"]
+        if type(page_bytes) is not int or not 1024 <= page_bytes <= 65536:
+            raise WorkflowError("Context page size must be between 1024 and 65536 bytes.")
+        state = self.context_planning_state(request["stream"])
+        if not state["frozen"] or request["revision_sha256"] != state["event_head_sha256"]:
+            raise WorkflowError("Context page needs the exact current frozen plan event.")
+        snapshot = self._context_planning_snapshot(request["stream"])
+        policy = ContextDeliveryPolicyV1(page_bytes=page_bytes, max_pages=1024)
+        packet = build_task_briefing(snapshot, request["task_id"],
+                                     revision_sha256=request["revision_sha256"], policy=policy)
+        page = continue_task_briefing(snapshot, request["task_id"],
+            revision_sha256=request["revision_sha256"], packet_sha256=request["packet_sha256"],
+            page_index=request["page_index"], policy=policy)
+        identity = {"stream": request["stream"], "task_id": packet.task_id,
+                    "revision_sha256": packet.plan_sha256, "packet_sha256": packet.packet_sha256,
+                    "page_index": page.index, "page_bytes": page_bytes,
+                    "page_sha256": page.content_sha256}
+        scope = "context:page:" + sha256_bytes(canonical_json(identity))
+        target = _target(request["target"])
+        task = next(record for record in snapshot.records if record.id == packet.task_id)
+        if (target.action != "context_page_read" or target.workflow_stream != request["stream"]
+                or target.target_record_ref != task.reference() or target.scope != (scope,)
+                or target.graph_binding_sha256 != snapshot.foundation.strict_graph_sha256
+                or target.expected_parent_revision != state["event_revision"]
+                or target.expected_state_head_sha256 != state["event_head_sha256"]):
+            raise WorkflowError("Host receipt target does not bind the exact frozen task page.")
+        receipt = request["receipt"]
+        if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
+                != authority_operation_sha256(target, "context_page_read", identity)):
+            raise WorkflowError("Host receipt does not bind the exact page request.")
+        self._context_planning_store().verify(receipt, target, idempotency_key=request["operation_id"])
+        return {**identity, "total_pages": packet.total_pages, "content": json_value(page.content),
+                "continuation_token": page.continuation_token, "byte_length": page.byte_length}
+
+    def context_task_delivery(self, request):
+        from .context_bundle.public_delivery import deliver
+        return deliver(self, request)
+
+    def context_task_readiness(self, request):
+        from .context_bundle.public_delivery import readiness
+        return readiness(self, request)
 
     def context_planning_revision(self, request):
         from .context_bundle.public_planning import transition

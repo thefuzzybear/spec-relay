@@ -240,6 +240,114 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         self.assertTrue(briefing["required_complete"])
         self.assertIn(source.id, briefing["required_record_ids"])
 
+        from ub_execute.context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing
+        from ub_execute.tools import call
+        state = runtime.context_planning_state(stream)
+        frozen_sha = state["event_head_sha256"]
+        packet = build_task_briefing(snapshot, task.id, revision_sha256=frozen_sha,
+            policy=ContextDeliveryPolicyV1(page_bytes=1024, max_pages=1024))
+        self.assertGreater(packet.total_pages, 1)
+        for page in packet.pages:
+            identity = {"stream": stream, "task_id": task.id, "revision_sha256": frozen_sha,
+                        "packet_sha256": packet.packet_sha256, "page_index": page.index,
+                        "page_bytes": 1024, "page_sha256": page.content_sha256}
+            context = ClassificationContext((raw_identity,), target_snapshot_sha256({}), catalog.content_sha256, {},
+                                            state["event_revision"], frozen_sha)
+            scope = "context:page:" + hashlib.sha256(canonical_json(identity)).hexdigest()
+            target_page = AuthorityTarget("context_page_read", stream, task.reference(), (source.reference(),), review,
+                classification_target_sha256_for(task.reference(), (source.reference(),), graph, policy, prior, context),
+                graph, prior, checkpoint.report_set_sha256, policy, (scope,), state["event_revision"], frozen_sha,
+                "delegation-1", 7, context)
+            op = f"page-{page.index}"
+            op_sha = authority_operation_sha256(target_page, "context_page_read", identity)
+            receipt = provider.sign(fixture._receipt(target_page, op + "-receipt"), "host:user-42", op, op_sha)
+            request = {key: identity[key] for key in ("stream", "task_id", "revision_sha256", "packet_sha256", "page_index", "page_bytes")}
+            request.update({"target": target_page.to_claim(), "operation_id": op, "receipt": receipt})
+            result = call(runtime, "context_task_page", {"request": request})
+            self.assertEqual(page.content_sha256, json.loads(json.dumps(result))["page_sha256"])
+            with self.assertRaises(Exception):
+                runtime.context_task_page({**request, "packet_sha256": "0" * 64})
+            with self.assertRaises(Exception):
+                runtime.context_task_page({**request, "revision_sha256": "0" * 64})
+            bad = {**receipt, "host_signature": "invalid"}
+            with self.assertRaises(Exception):
+                runtime.context_task_page({**request, "receipt": bad})
+        import io
+        from ub_execute.mcp import serve
+        output = io.StringIO()
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "context_task_page", "arguments": {"request": request}}}
+        initialize = {"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                      "params": {"protocolVersion": "2025-11-25"}}
+        serve(runtime, io.StringIO(json.dumps(initialize) + "\n" + json.dumps(rpc) + "\n"), output)
+        self.assertEqual(page.content_sha256,
+                         json.loads(output.getvalue().splitlines()[-1])["result"]["structuredContent"]["page_sha256"])
+
+        from ub_execute.context_bundle.context import _page_refs
+        from ub_execute.context_bundle.public_delivery import _hash
+        witness_key = b"fixture-only-independent-delivery-key"
+
+        class WitnessVerifier:
+            def verify_delivery(self, witness, identity):
+                signature = hmac.new(witness_key, canonical_json(identity), hashlib.sha256).hexdigest()
+                if not isinstance(witness, dict) or not hmac.compare_digest(witness.get("signature", ""), signature):
+                    raise ValueError("Invalid delivery witness.")
+                return VerifiedPrincipal("host:user-42", "test-host")
+
+        runtime.context_delivery_verifier = WitnessVerifier()
+        base = {"run_id": "run-public", "stream": stream, "task_id": task.id,
+                "revision_sha256": frozen_sha, "packet_sha256": packet.packet_sha256,
+                "page_bytes": 1024, "principal_id": "host:user-42", "issuer": "test-host"}
+        history_stream = "context-delivery:" + _hash(base)
+        common = {key: base[key] for key in ("run_id", "stream", "task_id", "revision_sha256", "packet_sha256", "page_bytes")}
+
+        def delivery_target(action, scope):
+            head = fixture.store.read_head(history_stream)
+            revision, digest = (0, None) if head is None else (head.revision, head.event_sha256)
+            context = ClassificationContext((raw_identity,), target_snapshot_sha256({}), catalog.content_sha256, {}, revision, digest)
+            return AuthorityTarget(action, history_stream, task.reference(), (source.reference(),), review,
+                classification_target_sha256_for(task.reference(), (source.reference(),), graph, policy, prior, context),
+                graph, prior, checkpoint.report_set_sha256, policy, (scope,), revision, digest, "delegation-1", 7, context)
+
+        def readiness(op):
+            target_read = delivery_target("context_readiness", "context:readiness:" + _hash(base))
+            digest = authority_operation_sha256(target_read, "context_readiness", base)
+            receipt = provider.sign(fixture._receipt(target_read, op + "-receipt"), "host:user-42", op, digest)
+            return runtime.context_task_readiness({**common, "target": target_read.to_claim(), "operation_id": op, "receipt": receipt})
+
+        self.assertFalse(readiness("ready-before")["ready"])
+        for delivered in packet.pages:
+            identity = {**base, "page_index": delivered.index, "page_sha256": delivered.content_sha256}
+            witness = {"signature": hmac.new(witness_key, canonical_json(identity), hashlib.sha256).hexdigest()}
+            target_delivery = delivery_target("context_delivery", "context:delivery:" + _hash(identity))
+            payload = {"schema": "task-context-supplied-v1", "task_id": task.id,
+                "plan_revision": packet.plan_revision, "plan_sha256": packet.plan_sha256,
+                "packet_sha256": packet.packet_sha256, "page_index": delivered.index,
+                "page_sha256": delivered.content_sha256, "record_refs": [ref.to_mapping() for ref in _page_refs(delivered)],
+                "delivery_identity": identity, "witness": witness}
+            op = f"delivery-{delivered.index}"
+            digest = authority_operation_sha256(target_delivery, "context_packet_supplied", payload)
+            receipt = provider.sign(fixture._receipt(target_delivery, op + "-receipt"), "host:user-42", op, digest)
+            delivery = {**common, "page_index": delivered.index, "target": target_delivery.to_claim(),
+                        "operation_id": op, "receipt": receipt, "witness": witness}
+            with self.assertRaises(Exception):
+                runtime.context_task_delivery({**delivery, "witness": {"signature": "0" * 64}})
+            runtime.context_task_delivery(delivery)
+            if delivered.index < packet.total_pages - 1:
+                self.assertFalse(readiness(f"ready-{delivered.index}")["ready"])
+        self.assertTrue(readiness("ready-after")["ready"])
+        runtime.context_delivery_verifier = None
+        with self.assertRaises(Exception):
+            readiness("ready-without-host-witness")
+        runtime.context_delivery_verifier = WitnessVerifier()
+        from ub_execute.context_bundle.history import RuntimeHistory
+        history = RuntimeHistory(fixture.store, history_stream)
+        head = fixture.store.read_head(history_stream)
+        history.append("context_packet_supplied", {"schema": "task-context-supplied-v1"},
+                       expected_revision=head.revision, idempotency_key="unsigned-delivery")
+        with self.assertRaisesRegex(Exception, "unauthenticated"):
+            readiness("ready-with-unsigned-history")
+
         # Exercise the repository adapters with a captured Git baseline and
         # exact runtime lineage, then query the generation through Runtime.
         from test_bundle_baseline import TestCapturePolicy, TestProfileArtifactWriter

@@ -77,8 +77,11 @@ DESCRIPTIONS = {
     "context_planning_reopening": "Reopen a resolved finding with an exact host-signed receipt.",
     "context_planning_recover": "Reconcile one exact held planning operation.",
     "context_index_build": "Build an index from host-authorized source records.",
+    "context_task_page": "Read one exact frozen task page with a current host-signed receipt.",
+    "context_task_delivery": "Record one host-witnessed task page delivery.",
+    "context_task_readiness": "Check authenticated delivery of every required task page.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_planning_snapshot", "context_task_briefing", "context_retrieve"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_planning_snapshot", "context_task_briefing", "context_retrieve", "context_task_page", "context_task_readiness"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -114,6 +117,19 @@ def _definition_json(name):
 def _build_definition(name):
     parameters = {key: value for key, value in inspect.signature(getattr(Runtime, name)).parameters.items() if key != "self"}
     properties = {key: _parameter_schema(key, value) for key, value in parameters.items()}
+    if name in {"context_task_page", "context_task_delivery", "context_task_readiness"}:
+        fields = {key: {"type": "string"} for key in (
+            "stream", "task_id", "revision_sha256", "packet_sha256", "operation_id")}
+        fields.update({"page_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536},
+                       "target": {"type": "object"}, "receipt": {"type": "object"}})
+        if name != "context_task_page":
+            fields["run_id"] = {"type": "string"}
+        if name != "context_task_readiness":
+            fields["page_index"] = {"type": "integer", "minimum": 0}
+        if name == "context_task_delivery":
+            fields["witness"] = {"type": "object"}
+        properties["request"] = {"type": "object", "properties": fields,
+                                 "required": list(fields), "additionalProperties": False}
     if name in {"context_planning_revision", "context_planning_checkpoint", "context_planning_report", "context_planning_freeze", "context_planning_conflict", "context_planning_disposition", "context_planning_reopening"}:
         field = {"context_planning_revision": "snapshot", "context_planning_checkpoint": "checkpoint",
                  "context_planning_report": "report", "context_planning_freeze": "source_inventory",
