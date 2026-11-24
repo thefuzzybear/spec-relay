@@ -155,6 +155,15 @@ class LifecycleTest(unittest.TestCase):
                 run['id'], verified_start['walkthrough_id'], observation,
                 'Record evidence through the injected verifier.',
             )
+        verifier = self.runtime.walkthrough_evidence_verifier
+        self.runtime.walkthrough_evidence_verifier = None
+        with self.assertRaisesRegex(WorkflowError, 'current host verifier'):
+            self.runtime.run_walkthrough_finish(
+                run['id'], verified_start['walkthrough_id'], scenario['frontend_build_id'],
+                scenario['backend_build_id'], scenario['fixture_build_id'], scenario['environment_sha256'],
+                scenario['fixture_id'], scenario['role'], 'Check unavailable browser verification.',
+            )
+        self.runtime.walkthrough_evidence_verifier = verifier
         outcome = self.runtime.run_walkthrough_finish(
             run['id'], verified_start['walkthrough_id'], scenario['frontend_build_id'],
             scenario['backend_build_id'], scenario['fixture_build_id'],

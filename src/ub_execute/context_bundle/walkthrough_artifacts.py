@@ -1,8 +1,7 @@
 """Host-captured evidence for the disposable task dashboard walkthrough.
 
-This adapter only accepts loopback HTTP and read-only SQLite observations from
-the owned dashboard fixture. It does not provide browser evidence. A trusted
-browser capture service must supply that source before a profile can require it.
+This adapter captures loopback HTTP and read-only SQLite observations. Browser
+evidence requires a separately composed trusted host capture service.
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from typing import Mapping
+from typing import Mapping, Protocol
 from urllib.parse import urlsplit
 
 from .acceptance import (
@@ -26,12 +25,24 @@ from .acceptance import (
     WalkthroughProfileV1, validate_observation,
 )
 from .errors import ValidationError
-from .identity import canonical_json, sha256_bytes
+from .identity import canonical_json, json_value, sha256_bytes
 
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_ARTIFACT_BYTES = 1024 * 1024
 _BUILD_KEYS = ("frontend_build_id", "backend_build_id", "fixture_build_id")
+
+
+class DashboardBrowserHost(Protocol):
+    """Trusted host that executes an approved step and verifies its capture.
+
+    The host must bind its attestation to the supplied context and independently
+    capture the browser URL, screenshot, DOM, actions, observations, and builds.
+    It must reject caller-supplied claims and stale or revoked captures.
+    """
+
+    def capture_step(self, *, context: Mapping, timeout: float) -> Mapping: ...
+    def verify_capture(self, *, evidence: Mapping, context: Mapping) -> bool: ...
 
 
 class TaskDashboardObservationAdapter:
@@ -45,7 +56,8 @@ class TaskDashboardObservationAdapter:
     adapter_id = "p5-task-dashboard-local-v1"
 
     def __init__(self, *, artifact_directory: str | Path, fixture_directory: str | Path,
-                 database_path: str | Path, base_url: str, timeout: float = 3.0):
+                 database_path: str | Path, base_url: str, timeout: float = 3.0,
+                 browser_host: DashboardBrowserHost | None = None):
         fixture_path = Path(fixture_directory)
         database_file = Path(database_path)
         artifact_path = Path(artifact_directory)
@@ -56,6 +68,7 @@ class TaskDashboardObservationAdapter:
         self.artifact_directory = artifact_path.resolve()
         self.base = urlsplit(base_url)
         self.timeout = timeout
+        self.browser_host = browser_host
         if (self.base.scheme != "http" or self.base.username is not None
                 or self.base.password is not None or self.base.path not in {"", "/"}
                 or self.base.query or self.base.fragment or not self.base.hostname
@@ -194,6 +207,62 @@ class TaskDashboardObservationAdapter:
             str(self.database_path), source_revision, evidence,
         )
 
+    def capture_browser(self, *, profile: WalkthroughProfileV1, start: Mapping,
+                        step_id: str) -> WalkthroughObservationV1:
+        """Ask the trusted browser host to execute its approved scenario step."""
+        scenario = self._validate_capture(profile, start, step_id, "browser")
+        context = self._context(profile, start, step_id, "browser")
+        host = self._browser_host()
+        if self._read_build_info() != dict(start["build_ids"]):
+            raise ValidationError("The dashboard build IDs differ from the walkthrough start.")
+        evidence = host.capture_step(context=context, timeout=self.timeout)
+        reference, revision, actual = self._verify_browser_artifact(evidence, context)
+        if self._read_build_info() != dict(start["build_ids"]):
+            raise ValidationError("The dashboard build IDs changed during browser capture.")
+        return self._write_observation(profile, start, scenario, step_id, "browser", actual,
+            None, _now(), reference, revision, evidence)
+
+    def _browser_host(self):
+        host = self.browser_host
+        if (host is None or not callable(getattr(host, "capture_step", None))
+                or not callable(getattr(host, "verify_capture", None))):
+            raise ValidationError("Browser evidence needs a trusted host capture verifier.")
+        return host
+
+    def _verify_browser_artifact(self, evidence, context):
+        fields = {"version", "context", "url", "screenshot_base64", "dom", "actions", "actual",
+                  "served_build_ids", "host_attestation"}
+        if not isinstance(evidence, Mapping) or set(evidence) != fields or evidence.get("version") != 1:
+            raise ValidationError("Browser evidence must use the exact host capture schema.")
+        url = evidence.get("url")
+        parsed = urlsplit(url) if isinstance(url, str) and len(url) <= 4096 else None
+        if (parsed is None or parsed.scheme != self.base.scheme or parsed.hostname != self.base.hostname
+                or parsed.port != self.base.port or parsed.username is not None or parsed.password is not None):
+            raise ValidationError("Browser capture must use the exact fixture origin.")
+        dom, actions, actual = evidence.get("dom"), evidence.get("actions"), evidence.get("actual")
+        if (evidence.get("context") != context or evidence.get("served_build_ids") != context["build_ids"]
+                or not isinstance(dom, str) or not dom or len(dom.encode("utf-8")) > 128 * 1024
+                or not isinstance(actions, list) or not 1 <= len(actions) <= 64
+                or any(not isinstance(item, dict) or set(item) != {"kind", "target", "observed"}
+                       or any(not isinstance(item[key], str) or not item[key].strip() or len(item[key]) > 4096
+                              for key in item) for item in actions)
+                or not isinstance(actual, Mapping) or not actual
+                or not isinstance(evidence.get("host_attestation"), Mapping)):
+            raise ValidationError("Browser capture has incomplete action, context, or build evidence.")
+        try:
+            screenshot = base64.b64decode(evidence["screenshot_base64"], validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ValidationError("Browser screenshot evidence is invalid.") from exc
+        if not screenshot.startswith(b"\x89PNG\r\n\x1a\n") or len(screenshot) > 512 * 1024:
+            raise ValidationError("Browser screenshot must be a bounded PNG image.")
+        host = self._browser_host()
+        if host.verify_capture(evidence=evidence, context=context) is not True:
+            raise ValidationError("The browser host did not verify this exact capture.")
+        if self._read_build_info() != context["build_ids"]:
+            raise ValidationError("The dashboard build IDs changed after browser capture.")
+        revision = sha256_bytes(canonical_json(evidence))
+        return url, revision, json_value(actual)
+
     def verify_observation(self, *, run_id: str, walkthrough_id: str,
                            profile: WalkthroughProfileV1, start: Mapping,
                            observation: WalkthroughObservationV1
@@ -243,6 +312,8 @@ class TaskDashboardObservationAdapter:
             source_reference, source_revision, actual = self._verify_database_artifact(
                 evidence, observation,
             )
+        elif observation.source_type == "browser":
+            source_reference, source_revision, actual = self._verify_browser_artifact(evidence, expected_context)
         else:
             raise ValidationError("This adapter does not provide browser or manual observation proof.")
         if (artifact["source_reference"] != source_reference
@@ -463,7 +534,7 @@ class TaskDashboardObservationAdapter:
 def _observation_claim(observation):
     return {
         "step_id": observation.step_id, "source_type": observation.source_type,
-        "actual": dict(observation.actual), "correlation_id": observation.correlation_id,
+        "actual": json_value(observation.actual), "correlation_id": observation.correlation_id,
         "observed_at": observation.observed_at,
         "frontend_build_id": observation.frontend_build_id,
         "backend_build_id": observation.backend_build_id,

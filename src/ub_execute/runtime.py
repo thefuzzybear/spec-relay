@@ -1225,6 +1225,17 @@ class Runtime(AgentPolicy, Lifecycle):
                  "Walkthrough completion needs verified artifact provenance for every observation.")
             verifications = [WalkthroughEvidenceVerificationV1.from_value(row["evidence_verification"])
                              for row in rows]
+            for observation, saved in zip(observations, verifications, strict=True):
+                if observation.source_type != "browser":
+                    continue
+                verifier = self.walkthrough_evidence_verifier
+                need(verifier is not None and callable(getattr(verifier, "verify_observation", None)),
+                     "Browser walkthrough completion needs the current host verifier.")
+                current = verifier.verify_observation(run_id=run_id, walkthrough_id=walkthrough_id,
+                    profile=profile, start=dict(start), observation=observation)
+                need(isinstance(current, WalkthroughEvidenceVerificationV1)
+                     and current.binds(observation, start) and current.to_mapping() == saved.to_mapping(),
+                     "Browser walkthrough evidence is no longer verified by the host.")
             outcome = finish_walkthrough(
                 profile, start, observations,
                 candidate_commit=git(run["worktree"], "rev-parse", "HEAD"),

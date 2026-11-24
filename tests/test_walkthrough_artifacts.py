@@ -1,7 +1,9 @@
 """Integration checks for host-captured dashboard walkthrough evidence."""
 
 from dataclasses import replace
+import base64
 import hashlib
+import hmac
 import importlib.util
 import sqlite3
 import tempfile
@@ -169,6 +171,60 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
         )
         self.assertEqual("blocked", result["status"])
         self.assertIn("create-task:missing_sources:browser", result["blockers"])
+
+    def test_browser_capture_requires_verified_host_actions_and_exact_context(self):
+        key = b"disposable-test-browser-host-key"
+        origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+        class TestBrowserHost:
+            """Test-only host; its evidence is not a real browser capture."""
+            def capture_step(inner, *, context, timeout):
+                body = {"version": 1, "context": context, "url": origin + "/",
+                    "screenshot_base64": base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode(),
+                    "dom": "<main>Created integration task</main>",
+                    "actions": [{"kind": "click", "target": "Create", "observed": "Task appeared"}],
+                    "actual": {"title": "Create integration task", "status": "open"},
+                    "served_build_ids": dict(context["build_ids"])}
+                body["host_attestation"] = {"signature": hmac.new(key, canonical_json(body), hashlib.sha256).hexdigest()}
+                return body
+
+            def verify_capture(inner, *, evidence, context):
+                body = {name: value for name, value in evidence.items() if name != "host_attestation"}
+                signature = evidence["host_attestation"].get("signature", "")
+                return (body.get("context") == context and hmac.compare_digest(
+                    signature, hmac.new(key, canonical_json(body), hashlib.sha256).hexdigest()))
+
+        profile = self._profile(sources=("browser",))
+        start = self._start_for(profile)
+        with self.assertRaisesRegex(ValidationError, "trusted host"):
+            self.adapter.capture_browser(profile=profile, start=start, step_id="create-task")
+        self.adapter.browser_host = TestBrowserHost()
+        observation = self.adapter.capture_browser(profile=profile, start=start, step_id="create-task")
+        proof = self.adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+                                                 profile=profile, start=start, observation=observation)
+        result = finish_walkthrough(profile, start, (observation,), candidate_commit=start["candidate_commit"],
+            source_fingerprint=start["source_fingerprint"], runtime_sha256=start["runtime_sha256"],
+            environment_sha256=start["environment_sha256"], fixture_id=start["fixture_id"], role=start["role"],
+            build_ids=start["build_ids"], verified_evidence=(proof,))
+        self.assertEqual("passed", result["status"])
+        context = self.adapter._context(profile, start, "create-task", "browser")
+        evidence = self.adapter.browser_host.capture_step(context=context, timeout=3)
+        evidence["actions"][0]["observed"] = "Forged result"
+        with self.assertRaisesRegex(ValidationError, "did not verify"):
+            self.adapter._verify_browser_artifact(evidence, context)
+        evidence = self.adapter.browser_host.capture_step(context=context, timeout=3)
+        evidence["url"] = "http://127.0.0.1:1/"
+        with self.assertRaisesRegex(ValidationError, "fixture origin"):
+            self.adapter._verify_browser_artifact(evidence, context)
+        from unittest.mock import patch
+        with patch.object(self.adapter, "_read_build_info", return_value={key: "0" * 64 for key in start["build_ids"]}):
+            with self.assertRaisesRegex(ValidationError, "build IDs changed"):
+                self.adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+                                                profile=profile, start=start, observation=observation)
+        self.adapter.browser_host = None
+        with self.assertRaisesRegex(ValidationError, "trusted host"):
+            self.adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+                                            profile=profile, start=start, observation=observation)
 
     def _start_for(self, profile):
         scenario = profile.scenario("SC-01")
