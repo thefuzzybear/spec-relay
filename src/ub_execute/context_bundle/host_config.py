@@ -14,7 +14,7 @@ import tempfile
 from .contracts import CheckCatalog, CheckDefinition
 from .errors import AuthorityError, ValidationError
 from .identity import parse_json_strict
-from .local_authority import UnixSocketPlanningFreezeProvider
+from .local_authority import OpenSSLEd25519Key, UnixSocketPlanningFreezeProvider
 
 
 def _read_file(path, *, maximum, private=False):
@@ -84,7 +84,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
@@ -107,8 +107,26 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
         raise AuthorityError("The local authority socket must be owner-restricted.")
     verifier = _PinnedHostVerifier(key, config["openssl_path"], config["openssl_sha256"])
+    principal_grant = principal_signer = None
+    principal = config.get("principal")
+    if principal is not None:
+        from .principal import PrincipalKeyGrantV1
+        if (not isinstance(principal, dict) or set(principal) != {"grant", "public_key_path", "private_key_path"}
+                or not isinstance(principal["grant"], dict)):
+            raise ValidationError("Principal configuration needs an exact grant and key paths.")
+        grant = dict(principal["grant"])
+        if (not isinstance(grant.get("allowed_actions"), list) or not isinstance(grant.get("allowed_scopes"), list)):
+            raise ValidationError("Principal grant actions and scopes must use arrays.")
+        grant["allowed_actions"], grant["allowed_scopes"] = tuple(grant["allowed_actions"]), tuple(grant["allowed_scopes"])
+        try:
+            principal_grant = PrincipalKeyGrantV1(**grant)
+            principal_signer = OpenSSLEd25519Key(public_key_path=principal["public_key_path"],
+                private_key_path=principal["private_key_path"], openssl=config["openssl_path"])
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Principal grant or key configuration is invalid.") from exc
     provider = UnixSocketPlanningFreezeProvider(socket_path, verifier,
-        profile_artifact_receipts=config.get("profile_artifact_receipts"))
+        profile_artifact_receipts=config.get("profile_artifact_receipts"),
+        principal_grant=principal_grant, principal_signer=principal_signer)
     query = config.get("retrieval_query")
     authorizer = profile = None
     if query is not None:

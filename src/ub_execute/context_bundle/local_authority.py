@@ -56,6 +56,17 @@ class _ClosingSQLiteConnection(sqlite3.Connection):
             self.close()
 
 
+class _KeyPeer(int):
+    def __new__(cls, uid, grant):
+        value = super().__new__(cls, uid)
+        value.grant = grant
+        return value
+
+
+def _principal_id(peer_uid):
+    return peer_uid.grant.principal_id if isinstance(peer_uid, _KeyPeer) else f"local-uid:{peer_uid}"
+
+
 def profile_artifact_access_sha256(request):
     """Identify an exact bounded artifact read, independent of its operation ID."""
     from .storage import ProfileArtifactAccessRequestV1
@@ -125,6 +136,33 @@ class OpenSSLEd25519Key:
             return result.returncode == 0
 
 
+class _PinnedPrincipalVerifier:
+    """Keep the admitted public key bytes instead of reopening the provisioned path."""
+
+    def __init__(self, grant, verifier):
+        from .principal import principal_public_key_sha256
+        with verifier.public_key_path.open("rb") as stream:
+            self.key = stream.read(4097)
+        if len(self.key) > 4096:
+            raise AuthorityError("The principal public key exceeds its size limit.")
+        self.openssl = verifier.openssl
+        with tempfile.TemporaryDirectory(prefix="ub-principal-pin-") as directory:
+            os.chmod(directory, 0o700)
+            path = Path(directory) / "public.pem"
+            path.write_bytes(self.key)
+            os.chmod(path, 0o600)
+            if principal_public_key_sha256(path) != grant.key_sha256:
+                raise AuthorityError("The admitted principal public key changed during provisioning.")
+
+    def verify(self, message, signature):
+        with tempfile.TemporaryDirectory(prefix="ub-principal-key-") as directory:
+            os.chmod(directory, 0o700)
+            path = Path(directory) / "public.pem"
+            path.write_bytes(self.key)
+            os.chmod(path, 0o600)
+            return OpenSSLEd25519Key(public_key_path=path, openssl=self.openssl).verify(message, signature)
+
+
 @dataclass(frozen=True)
 class DelegationPolicyV1:
     """Immutable host policy with an external bootstrap signature."""
@@ -191,6 +229,7 @@ class UnixAuthorityService:
                  signer: SignatureProvider | None,
                  bootstrap_verifier: SignatureProvider | None,
                  bootstrap_policy: DelegationPolicyV1 | None,
+                 principal_grants=(),
                  freeze_lease_ttl_seconds: float = 31536000.0):
         if signer is None or bootstrap_verifier is None or bootstrap_policy is None:
             raise AuthorityError("Host signer and externally verified delegation bootstrap are required.")
@@ -211,6 +250,19 @@ class UnixAuthorityService:
             raise AuthorityError("The delegation bootstrap signature is invalid.") from exc
         if not bootstrap_verifier.verify(canonical_json(claims), signature):
             raise AuthorityError("The delegation bootstrap signature is not trusted.")
+        from .principal import PrincipalKeyGrantV1
+        if not isinstance(principal_grants, (list, tuple)) or len(principal_grants) > 256:
+            raise AuthorityError("Principal grants must use a bounded collection.")
+        self.principal_grants = {}
+        for pair in principal_grants:
+            if (not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[0], PrincipalKeyGrantV1)
+                    or not isinstance(pair[1], OpenSSLEd25519Key) or pair[1].private_key_path is not None):
+                raise AuthorityError("Each principal needs a signed grant and public-key verifier.")
+            grant, verifier = pair
+            grant.verify(verifier.public_key_path, bootstrap_verifier, bootstrap_policy)
+            if grant.key_sha256 in self.principal_grants:
+                raise AuthorityError("Principal public keys must be unique.")
+            self.principal_grants[grant.key_sha256] = (grant, _PinnedPrincipalVerifier(grant, verifier))
         self._server = None
         self._thread = None
         self._initialize_ledger()
@@ -291,10 +343,28 @@ class UnixAuthorityService:
                     actor_uid INTEGER NOT NULL, action TEXT NOT NULL, target_sha256 TEXT NOT NULL,
                     result_sha256 TEXT NOT NULL, signed_audit_json TEXT NOT NULL, created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS local_authority_principal_nonces (
+                    key_sha256 TEXT NOT NULL, request_id TEXT NOT NULL, received_at REAL NOT NULL,
+                    PRIMARY KEY (key_sha256, request_id)
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_principal_configuration (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), config_sha256 TEXT NOT NULL
+                );
             """)
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS local_authority_one_receipt_per_operation "
                        "ON local_authority_receipts(operation_id)")
             db.execute("BEGIN IMMEDIATE")
+            principal_config = {"mode": "keys" if self.principal_grants else "uid", "grants": [
+                {**grant.claims(), "signature": grant.signature}
+                for grant, _ in (self.principal_grants[key] for key in sorted(self.principal_grants))]}
+            principal_sha = sha256_bytes(canonical_json(principal_config))
+            configured = db.execute("SELECT config_sha256 FROM local_authority_principal_configuration WHERE singleton=1").fetchone()
+            if configured is None:
+                if self.principal_grants and db.execute("SELECT 1 FROM local_authority_receipts LIMIT 1").fetchone():
+                    raise AuthorityError("A key-principal host needs a separate authority ledger.")
+                db.execute("INSERT INTO local_authority_principal_configuration VALUES (1,?)", (principal_sha,))
+            elif configured["config_sha256"] != principal_sha:
+                raise AuthorityError("The authority ledger is bound to a different principal configuration.")
             prior = db.execute("SELECT policy_json,policy_sha256 FROM local_authority_policy WHERE singleton=1").fetchone()
             current = canonical_json({**self.policy.claims(), "policy_sha256": self.policy.policy_sha256,
                                       "bootstrap_signature": self.policy.bootstrap_signature}).decode()
@@ -340,6 +410,7 @@ class UnixAuthorityService:
                         raise AuthorityError("Local peer UID is not delegated by the host policy.")
                     raw = inner.rfile.readline(_MAX_FRAME + 1)
                     request = _decode_frame(raw)
+                    peer_uid = service._authenticate_request(peer_uid, request)
                     result = service._dispatch(peer_uid, request["command"], request["payload"])
                     response = {"version": _PROTOCOL_VERSION, "request_id": request["request_id"],
                                 "result": result}
@@ -358,6 +429,38 @@ class UnixAuthorityService:
         self._thread = threading.Thread(target=self._server.serve_forever, name="ub-local-authority", daemon=True)
         self._thread.start()
         return self
+
+    def _authenticate_request(self, peer_uid, request):
+        if not self.principal_grants:
+            if "principal_proof" in request:
+                raise AuthorityError("This authority does not admit key principals.")
+            return peer_uid
+        proof = request.get("principal_proof")
+        if not isinstance(proof, Mapping) or set(proof) != {"key_sha256", "issued_at", "signature"}:
+            raise AuthorityError("A signed principal request is required.")
+        entry = self.principal_grants.get(proof.get("key_sha256"))
+        issued = proof.get("issued_at")
+        if (entry is None or type(issued) not in {int, float} or not math.isfinite(issued)
+                or abs(time.time() - issued) > 30):
+            raise AuthorityError("The principal proof is unknown or outside its time limit.")
+        grant, verifier = entry
+        if time.time() >= grant.expires_at or peer_uid != grant.principal_uid:
+            raise AuthorityError("The principal key grant is not current.")
+        try:
+            signature = base64.b64decode(proof["signature"], validate=True)
+        except Exception as exc:
+            raise AuthorityError("The principal request signature is invalid.") from exc
+        body = {key: value for key, value in request.items() if key != "principal_proof"}
+        signed = {**body, "key_sha256": grant.key_sha256, "issued_at": issued}
+        if not verifier.verify(canonical_json(signed), signature):
+            raise AuthorityError("The principal request signature is invalid.")
+        with self._connect() as db:
+            try:
+                db.execute("INSERT INTO local_authority_principal_nonces VALUES (?,?,?)",
+                           (grant.key_sha256, request["request_id"], time.time()))
+            except sqlite3.IntegrityError as exc:
+                raise AuthorityError("The principal request nonce was already used.") from exc
+        return _KeyPeer(peer_uid, grant)
 
     def close(self):
         if self._server is not None:
@@ -408,6 +511,9 @@ class UnixAuthorityService:
                 or action not in policy["allowed_actions"]
                 or not set(scope).issubset(policy["allowed_scopes"])):
             raise AuthorityError("The current host delegation does not permit this exact operation.")
+        if isinstance(peer_uid, _KeyPeer) and (time.time() >= peer_uid.grant.expires_at
+                or action not in peer_uid.grant.allowed_actions or not set(scope) <= set(peer_uid.grant.allowed_scopes)):
+            raise AuthorityError("The principal key grant does not permit this exact operation.")
         return policy
 
     def _issue_receipt(self, peer_uid, payload):
@@ -436,9 +542,14 @@ class UnixAuthorityService:
                     raise AuthorityError("The idempotent authority receipt was revoked.")
                 saved = json.loads(prior["receipt_json"])
                 _verify_receipt(self.signer, saved)
+                if self._receipt_principal(saved, policy) != _principal_id(peer_uid):
+                    raise AuthorityError("The operation receipt belongs to another principal.")
                 db.commit()
                 return saved
             receipt = _make_receipt(policy, expected, operation_id, operation_sha)
+            if isinstance(peer_uid, _KeyPeer):
+                receipt["principal_key_sha256"] = peer_uid.grant.key_sha256
+                receipt["expires_at"] = min(receipt["expires_at"], peer_uid.grant.expires_at)
             _sign_object(self.signer, receipt)
             _store_receipt(db, receipt)
             self._append_audit(db, operation_id, peer_uid, "receipt_issue",
@@ -457,7 +568,17 @@ class UnixAuthorityService:
             policy = self._read_active_policy(db, peer_uid, receipt["action"], tuple(receipt["scope"]))
             if not _receipt_matches_policy(receipt, policy):
                 raise AuthorityError("The signed receipt does not match current host delegation.")
-        return {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"]}
+        return {"principal_id": self._receipt_principal(receipt, policy), "issuer": policy["issuer"]}
+
+    def _receipt_principal(self, receipt, policy):
+        key = receipt.get("principal_key_sha256")
+        if self.principal_grants:
+            if key not in self.principal_grants:
+                raise AuthorityError("The receipt principal key is not pinned by this host.")
+            return self.principal_grants[key][0].principal_id
+        if key is not None:
+            raise AuthorityError("This authority does not admit key-principal receipts.")
+        return f"local-uid:{policy['principal_uid']}"
 
     def _require_held_freeze(self, db, receipt, operation_id):
         freeze = db.execute("SELECT status,receipt_id,operation_sha256,lease_json "
@@ -578,6 +699,8 @@ class UnixAuthorityService:
         if row is None or row["status"] != "held":
             return False
         saved = json.loads(row["lease_json"])
+        if isinstance(peer_uid, _KeyPeer) and saved.get("principal_id") != _principal_id(peer_uid):
+            raise AuthorityError("The operation lease belongs to another principal.")
         return (saved == dict(lease) and _signed_object_valid(self.signer, saved)
                 and time.time() < saved["expires_at"])
 
@@ -596,6 +719,8 @@ class UnixAuthorityService:
                              (lease.get("operation_id"),)).fetchone()
             if row is None or json.loads(row["lease_json"]) != dict(lease) or not _signed_object_valid(self.signer, lease):
                 raise AuthorityError("Operation release does not name the saved lease.")
+            if isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid):
+                raise AuthorityError("The operation lease belongs to another principal.")
             if row["status"] != "held" and (row["status"], row["event_sha256"]) != (status, event_sha):
                 raise AuthorityError("Operation lease already has another outcome.")
             db.execute("UPDATE local_authority_operations SET status=?,event_sha256=?,updated_at=? WHERE operation_id=?",
@@ -614,6 +739,8 @@ class UnixAuthorityService:
         lease = json.loads(row["lease_json"])
         if not _signed_object_valid(self.signer, lease):
             raise AuthorityError("Saved operation lease signature is invalid.")
+        if isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid):
+            raise AuthorityError("The operation lease belongs to another principal.")
         return {"status": row["status"], "lease": lease, "event_sha256": row["event_sha256"]}
 
     def _admit_current(self, peer_uid, payload):
@@ -681,7 +808,10 @@ class UnixAuthorityService:
         _require_policy_target(policy, expected)
         if not _receipt_matches_policy(receipt, policy):
             raise AuthorityError("The signed receipt does not match current host delegation.")
-        return {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"],
+        actor = self._receipt_principal(receipt, policy)
+        if permission == "write" and actor != _principal_id(peer_uid):
+            raise AuthorityError("A principal cannot write with another principal's receipt.")
+        return {"principal_id": actor, "issuer": policy["issuer"],
                 "policy": policy}
 
     def _admit_historical_read(self, peer_uid, payload):
@@ -712,7 +842,19 @@ class UnixAuthorityService:
                 _verify_signed_object(self.signer, saved)
                 db.commit()
                 return saved
-            principal = {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"]}
+            actor = _principal_id(peer_uid)
+            if self.principal_grants:
+                original = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE operation_id=?", (operation_id,)).fetchone()
+                if original is None:
+                    raise AuthorityError("The historical receipt is unavailable.")
+                saved_receipt = json.loads(original["receipt_json"])
+                _verify_receipt(self.signer, saved_receipt)
+                actor = self._receipt_principal(saved_receipt, policy)
+                historical = payload.get("historical_result")
+                if (not isinstance(historical, Mapping) or historical.get("principal_id") != actor
+                        or historical.get("receipt_id") != saved_receipt.get("receipt_id")):
+                    raise AuthorityError("Historical evidence names another principal or receipt.")
+            principal = {"principal_id": actor, "issuer": policy["issuer"]}
             admission = _make_current_admission(
                 {"receipt_id": "historical-read:" + operation_id,
                  "delegation_id": policy["delegation_id"],
@@ -746,8 +888,11 @@ class UnixAuthorityService:
             if prior is not None:
                 if prior["request_sha256"] != request.request_sha256:
                     raise AuthorityError("Operation ID already binds another planning freeze request.")
-                return json.loads(prior["approval_json"])
-            actor = f"local-uid:{peer_uid}"
+                saved = json.loads(prior["approval_json"])
+                if isinstance(peer_uid, _KeyPeer) and saved.get("authenticated_actor_id") != _principal_id(peer_uid):
+                    raise AuthorityError("The freeze approval belongs to another principal.")
+                return saved
+            actor = _principal_id(peer_uid)
             record = CanonicalRecord(
                 "freeze-approval-content:" + request.operation_id, 1,
                 "freeze_approval_content", 1,
@@ -795,6 +940,8 @@ class UnixAuthorityService:
                                                   payload.get("operation_sha256"))
         if not self._verify_approval_rpc(peer_uid, {"prepared": prepared}):
             raise AuthorityError("Final freeze receipt needs the exact saved host approval.")
+        if isinstance(peer_uid, _KeyPeer) and prepared.get("authenticated_actor_id") != _principal_id(peer_uid):
+            raise AuthorityError("The freeze approval belongs to another principal.")
         approval_request = prepared["approval_content_record"]["body"]["approval_request"]
         if (not isinstance(expected, Mapping) or operation_id != approval_request["operation_id"]
                 or not _is_sha(operation_sha) or expected.get("action") != "planning_freeze"
@@ -897,6 +1044,8 @@ class UnixAuthorityService:
             if row is None or row["status"] != "held":
                 return False
             saved = json.loads(row["lease_json"])
+        if isinstance(peer_uid, _KeyPeer) and saved.get("principal_id") != _principal_id(peer_uid):
+            raise AuthorityError("The freeze lease belongs to another principal.")
         return (saved.get("lease_id") == lease_id
                 and {key: value for key, value in saved.items() if key != "signature"} == dict(lease)
                 and _signed_object_valid(self.signer, saved)
@@ -924,6 +1073,8 @@ class UnixAuthorityService:
             if (row is None or not isinstance(saved_lease, Mapping)
                     or any(saved_lease.get(key) != value for key, value in lease.items())):
                 raise AuthorityError("Freeze release does not name the saved lease.")
+            if isinstance(peer_uid, _KeyPeer) and saved_lease.get("principal_id") != _principal_id(peer_uid):
+                raise AuthorityError("The freeze lease belongs to another principal.")
             if row["status"] != "held":
                 if (row["status"] != outcome["status"] or row["event_sha256"] != outcome.get("event_sha256")
                         or row["outcome_sha256"] != outcome_sha):
@@ -949,6 +1100,8 @@ class UnixAuthorityService:
             return {"status": "not_admitted_aborted", "operation_id": operation_id,
                     "request_sha256": request_sha, "lease": None,
                     "committed_event_sha256": None, "outcome_sha256": None}
+        if isinstance(peer_uid, _KeyPeer) and json.loads(row["lease_json"]).get("principal_id") != _principal_id(peer_uid):
+            raise AuthorityError("The freeze lease belongs to another principal.")
         if row["request_sha256"] != request_sha:
             return {"status": "conflict", "operation_id": operation_id,
                     "request_sha256": row["request_sha256"], "lease": json.loads(row["lease_json"]),
@@ -967,6 +1120,8 @@ class UnixAuthorityService:
                              (payload["operation_id"],)).fetchone()
         if row is None or row["status"] != "committed" or row["receipt_id"] != payload["receipt_id"]:
             raise AuthorityError("The host has no matching committed freeze lease.")
+        with self._connect() as db:
+            self._read_active_policy(db, peer_uid, "planning_freeze", ("planning:freeze",))
         lease = json.loads(row["lease_json"])
         dependencies = json.loads(row["dependencies_json"])
         if (not _signed_object_valid(self.signer, lease)
@@ -1085,6 +1240,8 @@ class UnixAuthorityService:
                 "action": action, "target_sha256": target_sha,
                 "result_sha256": sha256_bytes(canonical_json(result)),
                 "result": json_value(result), "created_at": time.time()}
+        if isinstance(actor_uid, _KeyPeer):
+            body["actor_principal_id"] = _principal_id(actor_uid)
         _sign_object(self.signer, body)
         encoded = canonical_json(body).decode()
         audit_id = action + ":" + operation_id
@@ -1098,7 +1255,8 @@ class UnixAuthorityService:
         saved = json.loads(row["signed_audit_json"])
         if (saved.get("actor_uid") != actor_uid or saved.get("action") != action
                 or saved.get("target_sha256") != target_sha
-                or saved.get("result_sha256") != body["result_sha256"]):
+                or saved.get("result_sha256") != body["result_sha256"]
+                or saved.get("actor_principal_id") != body.get("actor_principal_id")):
             raise AuthorityError("Audit operation ID already binds another exact action or result.")
         return saved
 
@@ -1107,11 +1265,19 @@ class UnixSocketPlanningFreezeProvider:
     """P0 provider client. It sends no identity claim through the socket."""
 
     def __init__(self, socket_path: str | Path, verifier: SignatureProvider, *, timeout: float = 5.0,
-                 profile_artifact_receipts: Mapping | None = None):
+                 profile_artifact_receipts: Mapping | None = None, principal_grant=None, principal_signer=None):
         self.socket_path = Path(socket_path)
         self.verifier = verifier
         self.timeout = timeout
         self._verified_recoveries: set[int] = set()
+        from .principal import PrincipalKeyGrantV1, principal_public_key_sha256
+        if ((principal_grant is None) != (principal_signer is None)
+                or (principal_grant is not None and (not isinstance(principal_grant, PrincipalKeyGrantV1)
+                    or not isinstance(principal_signer, OpenSSLEd25519Key)
+                    or principal_signer.private_key_path is None
+                    or principal_public_key_sha256(principal_signer.public_key_path) != principal_grant.key_sha256))):
+            raise AuthorityError("The principal client needs its exact pinned signing key and grant.")
+        self.principal_grant, self.principal_signer = principal_grant, principal_signer
         receipts = {} if profile_artifact_receipts is None else profile_artifact_receipts
         if not isinstance(receipts, Mapping) or len(receipts) > 4096:
             raise ValidationError("Artifact capabilities need a bounded receipt mapping.")
@@ -1162,8 +1328,15 @@ class UnixSocketPlanningFreezeProvider:
         if mode & 0o077 or self.socket_path.stat().st_uid != os.geteuid():
             raise AuthorityError("The local authority socket is not owner-restricted.")
         request_id = uuid.uuid4().hex
-        request = canonical_json({"version": _PROTOCOL_VERSION, "request_id": request_id,
-                                  "command": command, "payload": payload}) + b"\n"
+        request_body = {"version": _PROTOCOL_VERSION, "request_id": request_id,
+                        "command": command, "payload": payload}
+        if self.principal_grant is not None:
+            issued = time.time()
+            signed = {**request_body, "key_sha256": self.principal_grant.key_sha256, "issued_at": issued}
+            signature = base64.b64encode(self.principal_signer.sign(canonical_json(signed))).decode("ascii")
+            request_body["principal_proof"] = {"key_sha256": self.principal_grant.key_sha256,
+                                               "issued_at": issued, "signature": signature}
+        request = canonical_json(request_body) + b"\n"
         if len(request) > _MAX_FRAME:
             raise AuthorityError("Authority request exceeds the frame limit.")
         try:
@@ -1381,9 +1554,10 @@ def _decode_frame(raw: bytes) -> dict:
         value = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AuthorityError("Local authority frame is not valid JSON.") from exc
-    request_schema = (isinstance(value, dict) and set(value) == {
+    request_schema = (isinstance(value, dict) and set(value) in ({
         "version", "request_id", "command", "payload",
-    } and _text(value.get("command")) and isinstance(value.get("payload"), dict))
+    }, {"version", "request_id", "command", "payload", "principal_proof"})
+        and _text(value.get("command")) and isinstance(value.get("payload"), dict))
     response_schema = (isinstance(value, dict) and set(value) in ({
         "version", "request_id", "result", "signature",
     }, {"version", "request_id", "error", "signature"}))

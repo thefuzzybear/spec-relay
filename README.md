@@ -90,6 +90,8 @@ The PostgreSQL adapter uses optional `.[postgres]` dependencies. Native agents s
 
 An operator can connect MCP to an existing local authority service. Start the service with `UnixAuthorityService`, a separately provisioned host signing key, and an independently signed `DelegationPolicyV1`. Keep its socket and database in an owner-only directory. The service verifies the bootstrap signature at startup. A local UID identifies the service principal; it does not distinguish agents that share that UID.
 
+For separate local credentials, an independent bootstrap authority can issue `PrincipalKeyGrantV1` records for pre-provisioned Ed25519 public keys. Pass each grant and its public-key verifier to the service as `principal_grants`. The service checks each grant against its parent policy and requires a signed request for every operation. It records request nonces to reject replay across restarts. Each principal ID derives from the canonical public-key digest. The host configuration can include `principal` with the signed `grant`, `public_key_path`, and private `private_key_path` for that client. The private key must be owner-only. A separate authority ledger is required for key-principal mode. These credentials identify keys; they do not prove which Codex agent or person used a key. Processes with the same UID can read one another's keys unless the host supplies separate isolation.
+
 Create an owner-only JSON file with these exact fields. Use absolute paths and the SHA-256 of the actual file bytes for each file pin. Set `check_catalog_sha256` to the `CheckCatalog.content_sha256` for the supplied typed definitions. The empty example is valid only when the approved check catalog is empty.
 
 ```json
