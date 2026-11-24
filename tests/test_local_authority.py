@@ -9,6 +9,8 @@ import sqlite3
 import time
 import sys
 import unittest
+import select
+from dataclasses import asdict
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
 
@@ -96,6 +98,47 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             "delegation_version": self.policy.delegation_version,
         }
 
+    def test_explicit_service_cli_prepares_starts_and_restarts(self):
+        self.service.close()
+        self.service = None
+        executable = Path(self.openssl).resolve(strict=True)
+        digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        config = {"version": 1, "socket_path": str(self.socket_path),
+            "database_path": str(self.database_path), "openssl_path": str(executable),
+            "openssl_sha256": digest(executable), "host_public_key_path": str(self.host.public_key_path),
+            "host_public_key_sha256": digest(self.host.public_key_path),
+            "host_private_key_path": str(self.host.private_key_path),
+            "bootstrap_public_key_path": str(self.bootstrap.public_key_path),
+            "bootstrap_public_key_sha256": digest(self.bootstrap.public_key_path),
+            "policy": asdict(self.policy), "identity_mode": "uid", "principal_grants": []}
+        path = self.root / "authority-config.json"
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).resolve().parents[1] / "src"), env["UB_P0_CONTEXT_DEPS"]))
+        base = [sys.executable, "-m", "ub_execute.cli"]
+        options = ["--config", str(path), "--config-sha256", digest(path)]
+        prepared = subprocess.run(base + ["authority-prepare"] + options, env=env,
+            text=True, capture_output=True, timeout=15, check=True)
+        self.assertEqual("prepared", json.loads(prepared.stdout)["status"])
+        rejected = subprocess.run(base + ["authority-prepare"] + options[:-1] + ["0" * 64],
+            env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(0, rejected.returncode)
+        for number in range(2):
+            process = subprocess.Popen(base + ["authority-serve"] + options, env=env,
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 15)[0], "Authority startup timed out")
+                self.assertEqual("listening", json.loads(process.stdout.readline())["status"])
+                provider = UnixSocketPlanningFreezeProvider(self.socket_path, self.host)
+                receipt = provider.issue_authority_receipt(self._target(), operation_id=f"cli-{number}",
+                    operation_sha256="f" * 64)
+                self.assertTrue(receipt)
+            finally:
+                process.terminate()
+                process.communicate(timeout=15)
+            self.assertEqual(0, process.returncode)
+
     def test_public_revision_commits_with_host_signed_operation(self):
         from ub_execute.context_bundle.authority import AuthorityTarget, authority_operation_sha256
         from ub_execute.context_bundle.contracts import CheckCatalog, target_snapshot_sha256
@@ -132,6 +175,11 @@ class LocalAuthoritySocketTests(unittest.TestCase):
                   "openssl_path": str(executable),
                   "openssl_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
                   "check_catalog": [], "check_catalog_sha256": catalog.content_sha256}
+        fixture_db = self.root / "walkthrough.sqlite"
+        sqlite3.connect(fixture_db).close()
+        config["walkthrough"] = {"artifact_directory": str(self.root / "evidence"),
+            "fixture_directory": str(self.root), "database_path": str(fixture_db),
+            "base_url": "http://127.0.0.1:19001", "timeout": 3, "browser": None}
         config_path = self.root / "host-config.json"
         config_path.write_text(json.dumps(config))
         config_path.chmod(0o600)

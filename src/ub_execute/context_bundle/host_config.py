@@ -84,7 +84,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal", "walkthrough"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
@@ -144,10 +144,45 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
             authorizer.authorize(RetrievalRequestV1(namespace, query["generation_id"], "startup", "document"))
         except (TypeError, KeyError) as exc:
             raise ValidationError("Host query configuration is invalid.") from exc
+    walkthrough = _compose_walkthrough(config.get("walkthrough"), config["openssl_path"])
     runtime = Runtime(state, performance_details, context_authority_provider=provider,
                    context_planning_validation_inputs={"check_catalog": catalog},
-                   context_retrieval_profile=profile, context_retrieval_authorizer=authorizer)
+                   context_retrieval_profile=profile, context_retrieval_authorizer=authorizer,
+                   walkthrough_evidence_verifier=walkthrough)
     if config.get("source_retrieval") is not None:
         from .host_index import compose_source_retrieval
         compose_source_retrieval(runtime, config["source_retrieval"])
     return runtime
+
+
+def _compose_walkthrough(config, openssl):
+    if config is None:
+        return None
+    from .walkthrough_artifacts import TaskDashboardObservationAdapter
+    fields = {"artifact_directory", "fixture_directory", "database_path", "base_url", "timeout", "browser"}
+    if not isinstance(config, dict) or set(config) != fields:
+        raise ValidationError("Walkthrough configuration must use the exact required fields.")
+    browser = config["browser"]
+    host = None
+    if browser is not None:
+        from .dashboard_browser_host import IsolatedDashboardBrowserHost
+        fields = {"executable_path", "executable_sha256", "step_titles", "signing_public_key_path",
+                  "signing_public_key_sha256", "signing_private_key_path", "timeout"}
+        if not isinstance(browser, dict) or set(browser) != fields:
+            raise ValidationError("Browser configuration must use the exact required fields.")
+        if not isinstance(browser["executable_path"], str) or not Path(browser["executable_path"]).is_absolute():
+            raise ValidationError("The browser executable path must be absolute.")
+        _pinned(browser["signing_public_key_path"], browser["signing_public_key_sha256"], 16384)
+        _read_file(browser["signing_private_key_path"], maximum=16384, private=True)
+        signer = OpenSSLEd25519Key(public_key_path=browser["signing_public_key_path"],
+            private_key_path=browser["signing_private_key_path"], openssl=openssl)
+        check = b"spec-relay/browser-key-match/v1"
+        if not signer.verify(check, signer.sign(check)):
+            raise AuthorityError("The browser private key does not match its pinned public key.")
+        host = IsolatedDashboardBrowserHost(executable=browser["executable_path"],
+            executable_sha256=browser["executable_sha256"], fixture_directory=config["fixture_directory"],
+            base_url=config["base_url"], step_titles=browser["step_titles"], signer=signer,
+            timeout=browser["timeout"])
+    return TaskDashboardObservationAdapter(artifact_directory=config["artifact_directory"],
+        fixture_directory=config["fixture_directory"], database_path=config["database_path"],
+        base_url=config["base_url"], timeout=config["timeout"], browser_host=host)

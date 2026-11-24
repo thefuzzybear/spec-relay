@@ -20,6 +20,10 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
     sub.add_parser("tools")
+    for name in ("authority-prepare", "authority-serve"):
+        authority = sub.add_parser(name)
+        authority.add_argument("--config", required=True)
+        authority.add_argument("--config-sha256", required=True)
     invoke = sub.add_parser("call")
     invoke.add_argument("name")
     group = invoke.add_mutually_exclusive_group(required=True)
@@ -91,7 +95,15 @@ def execute(args):
         return {"tools": catalog()}
     if args.command == "call":
         raw = args.args if args.args is not None else Path(args.args_file).read_text()
-        return call(_runtime(args), args.name, json.loads(raw))
+        runtime = _runtime(args)
+        try:
+            return call(runtime, args.name, json.loads(raw))
+        finally:
+            _close_runtime(runtime)
+    if args.command == "authority-prepare":
+        from .context_bundle.host_service_config import compose_authority_service
+        compose_authority_service(config_path=args.config, config_sha256=args.config_sha256)
+        return {"status": "prepared"}
     if args.command == 'coordinator':
         return _coordinator(args)
     if args.command == "quality":
@@ -140,6 +152,33 @@ def _runtime(args):
     return Runtime(args.state, args.performance_details)
 
 
+def _close_runtime(runtime):
+    adapter = getattr(runtime, "walkthrough_evidence_verifier", None)
+    host = getattr(adapter, "browser_host", None)
+    if host is not None:
+        host.close()
+
+
+def _serve_authority(args):
+    import signal
+    import threading
+    from .context_bundle.host_service_config import compose_authority_service
+    service = compose_authority_service(config_path=args.config, config_sha256=args.config_sha256)
+    stopped = threading.Event()
+    previous = {sig: signal.signal(sig, lambda *_: stopped.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    started = False
+    try:
+        service.start()
+        started = True
+        print(json.dumps({"status": "listening"}), flush=True)
+        stopped.wait()
+    finally:
+        if started:
+            service.close()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def _capability(filename):
     path = Path(filename)
     need(not path.is_symlink(), 'Use a private coordinator capability file.')
@@ -159,7 +198,14 @@ def main():
     try:
         if args.command == "serve":
             from .mcp import serve
-            serve(_runtime(args))
+            runtime = _runtime(args)
+            try:
+                serve(runtime)
+            finally:
+                _close_runtime(runtime)
+            return
+        if args.command == "authority-serve":
+            _serve_authority(args)
             return
         result = execute(args)
         print(json.dumps(result, indent=2, ensure_ascii=False))

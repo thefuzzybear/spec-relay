@@ -44,6 +44,38 @@ class KeyPrincipalSocketTests(unittest.TestCase):
             bootstrap_verifier=self.bootstrap, bootstrap_policy=self.policy,
             principal_grants=self.pairs if grants is None else grants)
 
+    def test_service_config_requires_signed_pinned_key_grants(self):
+        import hashlib
+        from dataclasses import asdict
+        from pathlib import Path
+        from ub_execute.context_bundle.host_service_config import compose_authority_service
+        self.service.close()
+        self.service = None
+        executable = Path(self.openssl).resolve()
+        digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        config = {"version": 1, "socket_path": str(self.socket_path), "database_path": str(self.key_db),
+            "openssl_path": str(executable), "openssl_sha256": digest(executable),
+            "host_public_key_path": str(self.host.public_key_path), "host_public_key_sha256": digest(self.host.public_key_path),
+            "host_private_key_path": str(self.host.private_key_path),
+            "bootstrap_public_key_path": str(self.bootstrap.public_key_path),
+            "bootstrap_public_key_sha256": digest(self.bootstrap.public_key_path), "policy": asdict(self.policy),
+            "identity_mode": "keys", "principal_grants": [
+                {"grant": asdict(grant), "public_key_path": str(key.public_key_path),
+                 "public_key_sha256": digest(key.public_key_path)} for grant, key in zip(self.grants, self.keys)]}
+        path = self.root / "service-config.json"
+        def write():
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            return digest(path)
+        self.service = compose_authority_service(config_path=path, config_sha256=write()).start()
+        receipt = self.providers[0].issue_authority_receipt(self._target(), operation_id="configured-key", operation_sha256="a" * 64)
+        self.assertEqual(self.grants[0].principal_id, self.providers[0].verify_receipt(receipt).principal_id)
+        self.service.close()
+        self.service = None
+        config["principal_grants"][0]["grant"]["signature"] = "invalid"
+        with self.assertRaises(AuthorityError):
+            compose_authority_service(config_path=path, config_sha256=write())
+
     def test_distinct_signed_receipts_cross_principal_denial_and_no_uid_downgrade(self):
         self.assertEqual(6, len({grant.principal_id for grant in self.grants}))
         target = self._target()

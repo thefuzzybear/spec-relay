@@ -63,6 +63,19 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
         self.thread.join(timeout=3)
         self.temp.cleanup()
 
+    def test_explicit_host_composition_captures_real_http_and_database(self):
+        from ub_execute.context_bundle.host_config import _compose_walkthrough
+        config = {"artifact_directory": str(self.artifact_dir), "fixture_directory": str(self.root),
+                  "database_path": str(self.db_path), "base_url": self.adapter.base.geturl(),
+                  "timeout": 3, "browser": None}
+        self.adapter = _compose_walkthrough(config, "/unused/openssl")
+        observations, proofs = self._capture()
+        self.assertEqual(2, len(observations))
+        self.assertEqual(2, len(proofs))
+        self.assertIsNone(self.adapter.browser_host)
+        with self.assertRaises(ValidationError):
+            _compose_walkthrough({**config, "extra": True}, "/unused/openssl")
+
     def _profile(self, sources=("http", "database")):
         raw = {
             "profile_id": "owned-dashboard-observation-v1",
@@ -239,8 +252,7 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "The isolated browser host requires macOS.")
     def test_real_isolated_chrome_captures_actions_response_dom_and_screenshot(self):
-        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
-        from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
+        from ub_execute.context_bundle.host_config import _compose_walkthrough
         chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
         openssl = shutil.which("openssl")
         if not chrome.is_file() or not openssl:
@@ -253,14 +265,16 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
         private.chmod(0o600)
         subprocess.run([openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)],
                        check=True, capture_output=True)
-        signer = OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
-        host = IsolatedDashboardBrowserHost(executable=chrome, executable_sha256=_sha(chrome.read_bytes()),
-            fixture_directory=owned, base_url=f"http://127.0.0.1:{self.server.server_address[1]}",
-            step_titles={"create-task": "Create integration task"}, signer=signer, timeout=20)
+        adapter = _compose_walkthrough({"artifact_directory": str(owned / "artifacts"),
+            "fixture_directory": str(self.root), "database_path": str(self.db_path),
+            "base_url": f"http://127.0.0.1:{self.server.server_address[1]}", "timeout": 10,
+            "browser": {"executable_path": str(chrome), "executable_sha256": _sha(chrome.read_bytes()),
+                "step_titles": {"create-task": "Create integration task"}, "signing_public_key_path": str(public),
+                "signing_public_key_sha256": _sha(public.read_bytes()), "signing_private_key_path": str(private),
+                "timeout": 20}}, openssl)
+        host = adapter.browser_host
+        self.assertIsNone(host.process)
         self.addCleanup(host.close)
-        adapter = TaskDashboardObservationAdapter(artifact_directory=owned / "artifacts",
-            fixture_directory=self.root, database_path=self.db_path,
-            base_url=f"http://127.0.0.1:{self.server.server_address[1]}", timeout=10, browser_host=host)
         profile = self._profile(sources=("browser",))
         start = self._start_for(profile)
         try:
