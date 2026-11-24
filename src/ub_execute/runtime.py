@@ -169,7 +169,7 @@ class Runtime(AgentPolicy, Lifecycle):
             )
         return self._context_authority_verifier
 
-    def context_planning_state(self, stream):
+    def _context_planning_state(self, stream):
         """Read authenticated planning history through the composed verifier."""
         text(stream, "a planning stream ID")
         from .context_bundle.planning import PlanningEventStore
@@ -211,12 +211,32 @@ class Runtime(AgentPolicy, Lifecycle):
             planning.source_snapshot_payload(), **self.context_planning_validation_inputs,
         )
 
-    def context_planning_snapshot(self, stream):
-        """Return the authenticated frozen plan as JSON data."""
-        from .context_bundle.planning import _planning_event_payload
-        return _planning_event_payload(self._context_planning_snapshot(stream))
+    def context_planning_state(self, request):
+        """Read one exact planning state with a current host-signed receipt."""
+        from .context_bundle.authority import authority_operation_sha256
+        from .context_bundle.identity import canonical_json, sha256_bytes
+        from .context_bundle.public_planning import _closed, _target
 
-    def context_task_briefing(self, stream, task_id, revision_sha256):
+        _closed(request, {"stream", "state_sha256", "target", "operation_id", "receipt"})
+        state = self._context_planning_state(request["stream"])
+        state_sha = sha256_bytes(canonical_json(state))
+        if request["state_sha256"] != state_sha:
+            raise WorkflowError("Planning state does not match the exact current identity.")
+        identity = {"stream": request["stream"], "state_sha256": state_sha}
+        target = _target(request["target"])
+        if (target.action != "context_planning_state_read" or target.workflow_stream != request["stream"]
+                or target.scope != ("context:planning-state:" + state_sha,)
+                or target.expected_parent_revision != state["event_revision"]
+                or target.expected_state_head_sha256 != state["event_head_sha256"]):
+            raise WorkflowError("Host receipt target does not bind the exact planning state.")
+        receipt = request["receipt"]
+        if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
+                != authority_operation_sha256(target, "context_planning_state_read", identity)):
+            raise WorkflowError("Host receipt does not bind the exact planning state request.")
+        self._context_planning_store().verify(receipt, target, idempotency_key=request["operation_id"])
+        return state
+
+    def _context_task_briefing(self, stream, task_id, revision_sha256):
         """Build a task briefing from the exact authenticated frozen plan."""
         from .context_bundle.context import build_task_briefing
         from .context_bundle.identity import json_value
@@ -254,7 +274,7 @@ class Runtime(AgentPolicy, Lifecycle):
         page_bytes = request["page_bytes"]
         if type(page_bytes) is not int or not 1024 <= page_bytes <= 65536:
             raise WorkflowError("Context page size must be between 1024 and 65536 bytes.")
-        state = self.context_planning_state(request["stream"])
+        state = self._context_planning_state(request["stream"])
         if not state["frozen"] or request["revision_sha256"] != state["event_head_sha256"]:
             raise WorkflowError("Context page needs the exact current frozen plan event.")
         snapshot = self._context_planning_snapshot(request["stream"])

@@ -126,7 +126,7 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         result = runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",
                                                      "receipt": receipt, "snapshot": body})
         self.assertEqual(1, result["revision"])
-        self.assertEqual(snapshot.review_content_sha256, runtime.context_planning_state(target.workflow_stream)["review_content_sha256"])
+        self.assertEqual(snapshot.review_content_sha256, runtime._context_planning_state(target.workflow_stream)["review_content_sha256"])
         self.assertEqual("committed", self.provider.recover_operation_lease("public-plan")["status"])
         retry = runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",
                                                     "receipt": receipt, "snapshot": body})
@@ -138,7 +138,7 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         from dataclasses import replace
         from ub_execute.context_bundle.planning import _checkpoint_mapping, _report_mapping
         from ub_execute.context_bundle.reviews import REVIEW_ROLES, ReviewAssignment, ReviewCheckpoint, ReviewReport
-        state = runtime.context_planning_state(target.workflow_stream)
+        state = runtime._context_planning_state(target.workflow_stream)
         assignments = tuple(ReviewAssignment(role, f"reviewer-{i}", f"assignment-{i}")
                             for i, role in enumerate(REVIEW_ROLES))
         checkpoint = ReviewCheckpoint.start(checkpoint_id="cp", kind="planning_freeze", revision=1,
@@ -165,7 +165,7 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         report = ReviewReport.create(assignments[0], revision=1,
             review_content_sha256=snapshot.review_content_sha256, rubric_complete=False,
             interpretation="Partial review.")
-        state = runtime.context_planning_state(target.workflow_stream)
+        state = runtime._context_planning_state(target.workflow_stream)
         context3 = replace(context, preparatory_parent_revision=state["event_revision"],
                            preparatory_state_head_sha256=state["event_head_sha256"])
         target3 = replace(target, expected_parent_revision=state["event_revision"],
@@ -182,7 +182,7 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "admitted reviewer"):
             runtime.context_planning_report({"target": target3.to_claim(), "operation_id": "public-report",
                 "receipt": report_receipt, "report": _report_mapping(report)})
-        self.assertEqual(2, runtime.context_planning_state(target.workflow_stream)["event_revision"])
+        self.assertEqual(2, runtime._context_planning_state(target.workflow_stream)["event_revision"])
         lease = self.provider.acquire_operation_lease(report_receipt,
             {**target3.to_claim(), "operation_sha256": report_sha}, operation_id="public-report")
         recovered = runtime.context_planning_recover({"target": target3.to_claim(),

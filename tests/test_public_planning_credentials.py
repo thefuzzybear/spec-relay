@@ -175,7 +175,7 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         stream = "workflow:keyed-public"
 
         def target(action, report_sha):
-            state = runtime.context_planning_state(stream)
+            state = runtime._context_planning_state(stream)
             context = ClassificationContext((raw_identity,), target_snapshot_sha256({}), catalog.content_sha256, {},
                                             state["event_revision"], state["event_head_sha256"])
             return AuthorityTarget(action, stream, ref, (source.reference(),), review,
@@ -227,22 +227,40 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         self.assertEqual(8, result["revision"])
         self.assertTrue(runtime.context_planning_freeze(freeze_request)["replayed"])
         self.assertEqual(snapshot.review_content_sha256,
-                         runtime.context_planning_snapshot(stream)["review_content_sha256"])
-        self.assertTrue(runtime.context_planning_state(stream)["frozen"])
+                         runtime._context_planning_snapshot(stream).review_content_sha256)
+        self.assertTrue(runtime._context_planning_state(stream)["frozen"])
+        state_value = runtime._context_planning_state(stream)
+        state_sha = hashlib.sha256(canonical_json(state_value)).hexdigest()
+        state_target = replace(target("planning_update", checkpoint.report_set_sha256),
+                               action="context_planning_state_read",
+                               scope=("context:planning-state:" + state_sha,))
+        state_identity = {"stream": stream, "state_sha256": state_sha}
+        state_op = "read-frozen-state"
+        state_digest = authority_operation_sha256(state_target, "context_planning_state_read", state_identity)
+        state_receipt = provider.sign(fixture._receipt(state_target, "state-read-receipt"),
+                                      "host:user-42", state_op, state_digest)
+        state_request = {**state_identity, "target": state_target.to_claim(),
+                         "operation_id": state_op, "receipt": state_receipt}
+        self.assertEqual(state_value, runtime.context_planning_state(state_request))
+        from ub_execute.tools import call
+        self.assertEqual(state_value, json.loads(json.dumps(call(runtime, "context_planning_state", {"request": state_request}))))
+        with self.assertRaises(Exception):
+            runtime.context_planning_state({**state_request, "state_sha256": "0" * 64})
+        with self.assertRaises(Exception):
+            runtime.context_planning_state({**state_request, "receipt": {**state_receipt, "host_signature": "invalid"}})
         self.assertEqual(8, len(fixture.store.bounded_authority_transitions(
             stream, max_rows=8, max_bytes=8 * 1024 * 1024)))
         with self.assertRaisesRegex(Exception, "traversal limits"):
             fixture.store.bounded_authority_transitions(stream, max_rows=7, max_bytes=8 * 1024 * 1024)
         with self.assertRaisesRegex(Exception, "traversal limits"):
             fixture.store.bounded_authority_transitions(stream, max_rows=8, max_bytes=10)
-        briefing = runtime.context_task_briefing(stream, task.id, "b" * 64)
+        briefing = runtime._context_task_briefing(stream, task.id, "b" * 64)
         self.assertEqual(task.id, json.loads(json.dumps(briefing))["task_id"])
         self.assertTrue(briefing["required_complete"])
         self.assertIn(source.id, briefing["required_record_ids"])
 
         from ub_execute.context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing
-        from ub_execute.tools import call
-        state = runtime.context_planning_state(stream)
+        state = runtime._context_planning_state(stream)
         frozen_sha = state["event_head_sha256"]
         packet = build_task_briefing(snapshot, task.id, revision_sha256=frozen_sha,
             policy=ContextDeliveryPolicyV1(page_bytes=1024, max_pages=1024))

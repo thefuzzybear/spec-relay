@@ -27,8 +27,7 @@ class PublicContextBundleTest(unittest.TestCase):
         ])
         self.assertEqual([item["name"] for item in actual[53:]], [
             "context_bundle_capabilities", "context_bundle_validate",
-            "context_planning_state", "context_planning_snapshot",
-            "context_task_briefing", "context_retrieve", "context_planning_revision",
+            "context_planning_state", "context_retrieve", "context_planning_revision",
             "context_planning_checkpoint", "context_planning_report", "context_planning_freeze",
             "context_planning_conflict", "context_planning_disposition", "context_planning_reopening",
             "context_planning_recover", "context_index_build", "context_task_page",
@@ -69,8 +68,8 @@ class PublicContextBundleTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(WorkflowError, "injected host authority provider"):
-                Runtime(temporary).context_planning_state("workflow:example")
-            state = Runtime(temporary, context_authority_provider=HostProvider()).context_planning_state(
+                Runtime(temporary)._context_planning_state("workflow:example")
+            state = Runtime(temporary, context_authority_provider=HostProvider())._context_planning_state(
                 "workflow:example",
             )
             self.assertEqual(state["event_revision"], 0)
@@ -78,7 +77,7 @@ class PublicContextBundleTest(unittest.TestCase):
             self.assertFalse(state["frozen"])
             self.assertTrue((Path(temporary) / "context-bundles.sqlite3").is_file())
 
-    def test_briefing_nested_content_is_json_serializable_through_mcp(self):
+    def test_untrusted_briefing_read_is_not_a_public_tool(self):
         from types import MappingProxyType, SimpleNamespace
         from unittest.mock import patch
 
@@ -105,8 +104,10 @@ class PublicContextBundleTest(unittest.TestCase):
                               "params": {"protocolVersion": "2025-11-25"}}
                 serve(runtime, io.StringIO(json.dumps(initialize) + "\n" + json.dumps(request) + "\n"), output)
         response = json.loads(output.getvalue().splitlines()[-1])
-        content = response["result"]["structuredContent"]["pages"][0]["content"]
-        self.assertEqual(content["records"][0]["body"]["items"], ["one"])
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("Unknown execution tool", response["result"]["content"][0]["text"])
+        with self.assertRaises(ValueError):
+            runtime.context_planning_state({"stream": "workflow:test"})
 
     def test_retrieval_interface_fails_closed_without_injected_service(self):
         from hashlib import sha256

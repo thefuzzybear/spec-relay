@@ -32,7 +32,7 @@ def _base(runtime, request):
     size = request["page_bytes"]
     if type(size) is not int or not 1024 <= size <= 65536:
         raise ValidationError("Context page size must be between 1024 and 65536 bytes.")
-    state = runtime.context_planning_state(request["stream"])
+    state = runtime._context_planning_state(request["stream"])
     if not state["frozen"] or state["event_head_sha256"] != request["revision_sha256"]:
         raise ValidationError("Context delivery needs the exact current frozen plan event.")
     snapshot = runtime._context_planning_snapshot(request["stream"])

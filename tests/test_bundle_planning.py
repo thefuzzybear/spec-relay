@@ -2084,7 +2084,7 @@ class PlanningCompilationTests(unittest.TestCase):
                           context_planning_validation_inputs={"check_catalog": catalog})
         runtime._context_authority_verifier = fixture.authority
         self.assertEqual(snapshot.review_content_sha256,
-                         runtime.context_planning_snapshot(planning.stream)["review_content_sha256"])
+                         runtime._context_planning_snapshot(planning.stream).review_content_sha256)
         import io
         import json
         from ub_execute.mcp import serve
@@ -2097,9 +2097,8 @@ class PlanningCompilationTests(unittest.TestCase):
         output = io.StringIO()
         serve(runtime, io.StringIO("\n".join(json.dumps(item) for item in requests) + "\n"), output)
         reply = json.loads(output.getvalue().splitlines()[-1])["result"]
-        self.assertFalse(reply["isError"])
-        self.assertEqual(snapshot.review_content_sha256,
-                         reply["structuredContent"]["review_content_sha256"])
+        self.assertTrue(reply["isError"])
+        self.assertIn("Unknown execution tool", reply["content"][0]["text"])
 
         # Producer-failure fixtures exercise P1 replay after a real P0-authorized freeze.
         # The modified adapter views are not evidence of persisted malformed history.

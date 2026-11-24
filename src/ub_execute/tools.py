@@ -64,9 +64,7 @@ DESCRIPTIONS = {
     "run_walkthrough_finish": "Finish a walkthrough and derive its criterion status from current observations.",
     "context_bundle_capabilities": "Report which context bundle components are integrated and which remain unavailable.",
     "context_bundle_validate": "Inspect a draft context bundle for structural and obligation findings. Draft source authority remains unverified.",
-    "context_planning_state": "Read a durable planning stream after authenticated history replay through the configured host provider.",
-    "context_planning_snapshot": "Read a frozen planning snapshot after exact identity reconstruction.",
-    "context_task_briefing": "Build a task briefing from an authenticated frozen planning snapshot.",
+    "context_planning_state": "Read an exact planning state with a current host-signed receipt.",
     "context_retrieve": "Search an authorized, versioned context index through the configured retrieval adapter.",
     "context_planning_revision": "Commit a plan revision with an exact host-signed receipt.",
     "context_planning_checkpoint": "Start a planning review checkpoint with an exact host-signed receipt.",
@@ -81,7 +79,7 @@ DESCRIPTIONS = {
     "context_task_delivery": "Record one host-witnessed task page delivery.",
     "context_task_readiness": "Check authenticated delivery of every required task page.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_planning_snapshot", "context_task_briefing", "context_retrieve", "context_task_page", "context_task_readiness"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_retrieve", "context_task_page", "context_task_readiness"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -117,6 +115,12 @@ def _definition_json(name):
 def _build_definition(name):
     parameters = {key: value for key, value in inspect.signature(getattr(Runtime, name)).parameters.items() if key != "self"}
     properties = {key: _parameter_schema(key, value) for key, value in parameters.items()}
+    if name == "context_planning_state":
+        fields = {"stream": {"type": "string"}, "state_sha256": {"type": "string"},
+                  "target": {"type": "object"}, "operation_id": {"type": "string"},
+                  "receipt": {"type": "object"}}
+        properties["request"] = {"type": "object", "properties": fields,
+                                 "required": list(fields), "additionalProperties": False}
     if name in {"context_task_page", "context_task_delivery", "context_task_readiness"}:
         fields = {key: {"type": "string"} for key in (
             "stream", "task_id", "revision_sha256", "packet_sha256", "operation_id")}
