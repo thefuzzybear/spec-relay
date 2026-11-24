@@ -1,0 +1,331 @@
+//! D-17A process lifecycle primitives. This module does not admit MLX.
+//!
+//! Production cannot construct `VerifiedLaunchPermit` in this checkout. A
+//! future trusted Rust authority must verify signed qualification evidence,
+//! enforce the file/process lifetime boundary, and construct that permit.
+//! TCP peer ownership is not established here, so this module never returns
+//! a connection or claims semantic readiness.
+
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const CANDIDATE_MODEL: &str = "mlx-community/embeddinggemma-2-bf16";
+pub const CANDIDATE_REVISION: &str = "1a4ffddb7905d3f63486748deabe091a01fb6201";
+pub const SOURCE_REVISION: &str = "914f7f89142e33e77833254d9c9b90c3cef7303b";
+pub const WEIGHTS_SHA256: &str = "ffaf2604b011ad0634022529bac930a4f6a2feba22687d8d5890434d186b459c";
+pub const TOKENIZER_SHA256: &str = "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4";
+pub const ENGINE_SOURCE_REVISION: &str = "472e4ec854dde3a8126862bba250a3316e4c7e8a";
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+const HASH_EXEC: &str = "/usr/bin/shasum";
+
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn geteuid() -> u32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ArtifactPin {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub max_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EngineCandidate {
+    pub executable: ArtifactPin,
+    pub sandbox_profile: ArtifactPin,
+    pub runtime_manifest: ArtifactPin,
+    pub weights: ArtifactPin,
+    pub tokenizer: ArtifactPin,
+    pub model_directory: PathBuf,
+    pub scratch_directory: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub max_batch: u16,
+    pub startup_deadline: Duration,
+    pub hash_deadline: Duration,
+    pub stop_deadline: Duration,
+    pub restart_limit: u8,
+}
+
+/// This capability has no production constructor until host qualification
+/// and process-bound endpoint identity are implemented and reviewed.
+pub struct VerifiedLaunchPermit {
+    candidate: EngineCandidate,
+    endpoint_secret: String,
+}
+
+pub struct D18ASupervisor {
+    candidate: EngineCandidate,
+    child: Arc<Mutex<Option<Child>>>,
+    starts: u8,
+}
+
+fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
+fn denied(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, message) }
+
+impl EngineCandidate {
+    fn validate(&self) -> io::Result<()> {
+        if self.host != "127.0.0.1" || self.port == 0 || self.max_batch == 0 || self.max_batch > 64
+            || self.restart_limit == 0 || self.restart_limit > 8
+            || self.startup_deadline.is_zero() || self.startup_deadline > Duration::from_secs(120)
+            || self.hash_deadline.is_zero() || self.hash_deadline > Duration::from_secs(120)
+            || self.stop_deadline.is_zero() || self.stop_deadline > Duration::from_secs(30) {
+            return Err(invalid("Candidate limits or endpoint are invalid."));
+        }
+        if !self.model_directory.is_absolute() || !self.scratch_directory.is_absolute()
+            || self.weights.path != self.model_directory.join("model.safetensors")
+            || self.tokenizer.path != self.model_directory.join("tokenizer.json") {
+            return Err(invalid("Candidate paths must bind the exact local model files."));
+        }
+        let scratch = fs::symlink_metadata(&self.scratch_directory)?;
+        if !scratch.is_dir() || scratch.file_type().is_symlink() || scratch.mode() & 0o077 != 0
+            || scratch.uid() != unsafe { geteuid() } {
+            return Err(denied("The scratch directory must be private."));
+        }
+        #[cfg(not(test))]
+        if self.weights.sha256 != WEIGHTS_SHA256 || self.tokenizer.sha256 != TOKENIZER_SHA256 {
+            return Err(denied("The selected model artifact pins do not match."));
+        }
+        Ok(())
+    }
+}
+
+fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
+    if !pin.path.is_absolute() || pin.max_bytes == 0 || pin.sha256.len() != 64
+        || !pin.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(invalid("Artifact pin is invalid."));
+    }
+    let path_metadata = fs::symlink_metadata(&pin.path)?;
+    if path_metadata.file_type().is_symlink() || !path_metadata.is_file() || path_metadata.len() > pin.max_bytes {
+        return Err(denied("Artifact is not a bounded regular file."));
+    }
+    let file = File::open(&pin.path)?;
+    let before = file.metadata()?;
+    if (before.dev(), before.ino()) != (path_metadata.dev(), path_metadata.ino()) {
+        return Err(denied("Artifact identity changed before hashing."));
+    }
+    let mut hash = Command::new(HASH_EXEC).args(["-a", "256"]).env_clear()
+        .stdin(Stdio::from(file.try_clone()?)).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    loop {
+        if let Some(status) = hash.try_wait()? {
+            if !status.success() { return Err(denied("Artifact hashing failed.")); }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = hash.kill();
+            let _ = hash.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Artifact hashing exceeded its limit."));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    use std::io::Read;
+    let mut output = Vec::new();
+    hash.stdout.take().ok_or_else(|| denied("Artifact hash output is unavailable."))?
+        .take(128).read_to_end(&mut output)?;
+    let digest = std::str::from_utf8(&output).ok().and_then(|s| s.split_whitespace().next());
+    let after = file.metadata()?;
+    let current = fs::symlink_metadata(&pin.path)?;
+    if digest != Some(pin.sha256.as_str()) || (before.dev(), before.ino(), before.len(), before.mtime(), before.mtime_nsec(), before.ctime(), before.ctime_nsec())
+        != (after.dev(), after.ino(), after.len(), after.mtime(), after.mtime_nsec(), after.ctime(), after.ctime_nsec())
+        || (before.dev(), before.ino()) != (current.dev(), current.ino()) {
+        return Err(denied("Artifact digest or identity changed."));
+    }
+    Ok(())
+}
+
+impl D18ASupervisor {
+    pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
+        candidate.validate()?;
+        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), starts: 0 })
+    }
+
+    /// Start only from a host-verified, exact candidate permit. This method
+    /// does not establish readiness or authorize embedding input.
+    pub fn start(&mut self, permit: &VerifiedLaunchPermit) -> io::Result<()> {
+        if permit.candidate != self.candidate || permit.endpoint_secret.len() < 32 || permit.endpoint_secret.len() > 256 {
+            return Err(denied("The exact host launch permit is required."));
+        }
+        if self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?.is_some()
+            || self.starts >= self.candidate.restart_limit {
+            return Err(denied("The candidate is active or its restart limit is exhausted."));
+        }
+        self.candidate.validate()?;
+        check_inheritable_descriptors()?;
+        let deadline = Instant::now() + self.candidate.hash_deadline;
+        for pin in [&self.candidate.executable, &self.candidate.sandbox_profile, &self.candidate.runtime_manifest,
+                    &self.candidate.weights, &self.candidate.tokenizer] {
+            artifact_hash(pin, deadline)?;
+        }
+        check_inheritable_descriptors()?;
+        self.starts += 1;
+        let mut child = Command::new(SANDBOX_EXEC)
+            .arg("-f").arg(&self.candidate.sandbox_profile.path).arg(&self.candidate.executable.path)
+            .arg("serve").arg("--host").arg(&self.candidate.host).arg("--port").arg(self.candidate.port.to_string())
+            .arg("--embedding-model").arg(&self.candidate.model_directory)
+            .arg("--embedding-max-length").arg("1600").arg("--embedding-overflow-policy").arg("error")
+            .arg("--embedding-max-inputs").arg(self.candidate.max_batch.to_string())
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1").env("RAPID_MLX_API_KEY", &permit.endpoint_secret)
+            .current_dir(&self.candidate.scratch_directory)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        match self.child.lock() {
+            Ok(mut state) => *state = Some(child),
+            Err(_) => {
+                let _ = terminate_group(&mut child, self.candidate.stop_deadline);
+                return Err(denied("The supervisor state is unavailable."));
+            }
+        }
+        // No qualified endpoint handshake exists yet. Stop the candidate at
+        // the startup deadline rather than leave an unauthenticated listener.
+        let process = Arc::downgrade(&self.child);
+        let startup_deadline = self.candidate.startup_deadline;
+        let stop_deadline = self.candidate.stop_deadline;
+        thread::spawn(move || {
+            thread::sleep(startup_deadline);
+            if let Some(process) = process.upgrade() {
+                if let Ok(mut state) = process.lock() {
+                    if let Some(child) = state.as_mut() { let _ = terminate_group(child, stop_deadline); }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+        let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
+        match state.as_mut() { None => Ok(None), Some(child) => child.try_wait() }
+    }
+
+    /// Stop the live process group. Completed results and run state are untouched.
+    pub fn stop(&mut self) -> io::Result<()> {
+        let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
+        let Some(child) = state.as_mut() else { return Ok(()); };
+        terminate_group(child, self.candidate.stop_deadline)?;
+        *state = None;
+        Ok(())
+    }
+
+}
+
+fn check_inheritable_descriptors() -> io::Result<()> {
+    // Enumerate the actual descriptor table. A numeric cap could miss an
+    // inheritable descriptor when the host's open-file limit is larger.
+    for item in fs::read_dir("/dev/fd")? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(fd) = name.to_str().and_then(|value| value.parse::<i32>().ok()) else { continue; };
+        if fd < 3 { continue; }
+        let flags = unsafe { fcntl(fd, 1) }; // F_GETFD
+        if flags >= 0 && flags & 1 == 0 { // FD_CLOEXEC
+            return Err(denied("An inheritable host descriptor is present."));
+        }
+    }
+    Ok(())
+}
+
+fn terminate_group(child: &mut Child, limit: Duration) -> io::Result<()> {
+    if child.try_wait()?.is_some() { return Ok(()); }
+    let group = i32::try_from(child.id()).map_err(|_| invalid("Candidate PID is invalid."))?;
+    if unsafe { kill(-group, 15) } != 0 { child.kill()?; }
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.try_wait()?.is_some() { return Ok(()); }
+        if Instant::now() >= deadline { break; }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if unsafe { kill(-group, 9) } != 0 { child.kill()?; }
+    let reap_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < reap_deadline {
+        if child.try_wait()?.is_some() { return Ok(()); }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "The candidate process did not exit."))
+}
+
+impl Drop for D18ASupervisor {
+    fn drop(&mut self) { let _ = self.stop(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn pin(path: &Path, max: u64) -> ArtifactPin {
+        let file = File::open(path).unwrap();
+        let output = Command::new(HASH_EXEC).args(["-a", "256"]).stdin(Stdio::from(file)).output().unwrap();
+        let sha = String::from_utf8(output.stdout).unwrap().split_whitespace().next().unwrap().to_string();
+        ArtifactPin { path: path.to_path_buf(), sha256: sha, max_bytes: max }
+    }
+
+    #[test]
+    fn starts_and_stops_only_a_pinned_sandboxed_disposable_worker() {
+        let root = PathBuf::from(std::env::var("UB_NATIVE_TEST_ROOT").unwrap()).join(format!("worker-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let scratch = root.join("scratch"); let model = root.join("model");
+        fs::create_dir(&scratch).unwrap(); fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&model).unwrap();
+        let executable = root.join("worker.sh");
+        fs::write(&executable, "#!/bin/sh\nwhile :; do /bin/sleep 1; done\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let sandbox = root.join("profile.sb");
+        fs::write(&sandbox, "(version 1)(deny default)(allow process-exec)(allow process-fork)(allow file-read*)").unwrap();
+        let manifest = root.join("runtime.lock"); fs::write(&manifest, "fixture runtime").unwrap();
+        let weights = model.join("model.safetensors"); fs::write(&weights, "fixture weights").unwrap();
+        let tokenizer = model.join("tokenizer.json"); fs::write(&tokenizer, "fixture tokenizer").unwrap();
+        let candidate = EngineCandidate { executable: pin(&executable, 4096), sandbox_profile: pin(&sandbox, 4096),
+            runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
+            model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port: 12345,
+            max_batch: 2, startup_deadline: Duration::from_millis(300), hash_deadline: Duration::from_secs(5),
+            stop_deadline: Duration::from_secs(2), restart_limit: 1 };
+        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32) };
+        let mut supervisor = D18ASupervisor::new(candidate).unwrap();
+        supervisor.start(&permit).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(supervisor.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(400));
+        assert!(supervisor.poll().unwrap().is_some());
+        supervisor.stop().unwrap();
+        assert!(supervisor.start(&permit).is_err());
+    }
+
+    #[test]
+    fn rejects_inheritable_host_descriptors() {
+        use std::os::fd::AsRawFd;
+        let file = File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        let original = unsafe { fcntl(fd, 1) };
+        assert!(original >= 0);
+        assert_eq!(unsafe { fcntl(fd, 2, original & !1) }, 0); // F_SETFD
+        let result = check_inheritable_descriptors();
+        assert_eq!(unsafe { fcntl(fd, 2, original) }, 0);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_changed_and_oversized_artifacts() {
+        let root = PathBuf::from(std::env::var("UB_NATIVE_TEST_ROOT").unwrap()).join(format!("hash-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("artifact"); fs::write(&path, "original").unwrap();
+        let expected = pin(&path, 16);
+        artifact_hash(&expected, Instant::now() + Duration::from_secs(5)).unwrap();
+        fs::write(&path, "changed").unwrap();
+        assert!(artifact_hash(&expected, Instant::now() + Duration::from_secs(5)).is_err());
+        let mut small = expected.clone(); small.max_bytes = 1;
+        assert!(artifact_hash(&small, Instant::now() + Duration::from_secs(5)).is_err());
+        let link = root.join("artifact-link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let mut linked = expected; linked.path = link;
+        assert!(artifact_hash(&linked, Instant::now() + Duration::from_secs(5)).is_err());
+    }
+}

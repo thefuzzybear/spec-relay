@@ -124,8 +124,10 @@ from .index_sources import (IndexSourceBudget, RepositoryIndexSourceLoader, base
                             compose_repository_index, history_event_record)
 from .local_retrieval_authority import (LocalIndexBuildAuthority, LocalProfileAdmission, LocalSourceReadPolicy,
     capability_scope, index_build_digest, index_dependency_digest, index_source_digest, source_view_digest)
+from .local_engine_authority import EngineLaunchSpec, VerifiedEngineLaunch, verify_engine_launch
 
 __all__ = [
+    "EngineLaunchSpec", "VerifiedEngineLaunch", "verify_engine_launch",
     "AuthorizedIndexBuilder", "IndexBuildRequestV1", "RapidMlxEmbeddingClient", "RapidMlxHostAttestation",
     "RapidMlxHostAttestor", "IndexSourceBudget", "RepositoryIndexSourceLoader", "baseline_file_record",
     "compose_repository_index", "history_event_record", "LocalIndexBuildAuthority", "LocalProfileAdmission",

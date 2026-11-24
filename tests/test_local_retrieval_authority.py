@@ -6,6 +6,8 @@ import sqlite3
 import threading
 from pathlib import Path
 import shutil
+import platform
+import sys
 import subprocess
 import tempfile
 import time
@@ -19,6 +21,7 @@ from ub_execute.context_bundle.local_authority import (DelegationPolicyV1, OpenS
 from ub_execute.context_bundle.local_retrieval_authority import (LocalSourceReadPolicy, capability_scope,
     index_source_digest, source_view_digest, index_build_digest, index_dependency_digest,
     LocalIndexBuildAuthority, LocalProfileAdmission)
+from ub_execute.context_bundle.local_engine_authority import EngineLaunchSpec, verify_engine_launch
 from ub_execute.context_bundle.retrieval import (IndexBuildRequestV1, IndexInputV1, RetrievalNamespaceV1,
     RetrievalProfileV1, RetrievalRecordV1, SQLiteRetrievalIndex)
 
@@ -57,13 +60,21 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.request = IndexBuildRequestV1(self.namespace, (ref,))
         self.index_digest = index_build_digest(self.request, self.profile)
         self.index_scope = "retrieval:index:" + self.index_digest
+        self.engine_spec = EngineLaunchSpec("/fixture/rapid-mlx", sha("cli"), 4096,
+            "/fixture/runtime.lock", sha("runtime"), 4096, "/fixture/model", "/fixture/scratch",
+            "/fixture/policy.sb", sha("policy"), 4096, 4096, 4096, sha("report"),
+            (subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
+             if sys.platform == "darwin" else "fixture-build"), "arm64", 12345, 2, 1000, 5000, 2000, 1)
+        self.engine_scope = "retrieval:engine:" + self.engine_spec.sha256
+        self.qualification_scope = "retrieval:qualification:" + self.engine_spec.sha256
         self.policy = DelegationPolicyV1.approved(principal_uid=os.geteuid(), issuer="test-host",
             delegation_id="test-delegation", delegation_version=1,
             allowed_actions=("authority_receipt_revoke", "retrieval_source_read", "retrieval_index_build",
-                             "planning_freeze", "source_approval", "retrieval_profile_admission"),
+                             "planning_freeze", "source_approval", "retrieval_profile_admission",
+                             "retrieval_engine_launch", "retrieval_engine_qualification"),
             allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope,
-                            "retrieval:profile:" + self.profile.sha256,
-                            self.view_scope, self.source_scope),
+                            "retrieval:profile:" + self.profile.sha256, self.engine_scope,
+                            self.qualification_scope, self.view_scope, self.source_scope),
             expires_at=time.time() + 3600, bootstrap_signer=bootstrap)
         self.service = UnixAuthorityService(root / "host.sock", root / "host.sqlite", signer=host,
             bootstrap_verifier=bootstrap, bootstrap_policy=self.policy).start()
@@ -105,6 +116,30 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         locks = Path(self.temp.name) / (label + "-locks")
         locks.mkdir(mode=0o700)
         return LocalIndexBuildAuthority(self.provider, index, source_policy, receipt, locks), index, source, approved, profile_receipt
+
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "The candidate requires macOS arm64.")
+    def test_engine_launch_evidence_requires_two_current_exact_host_receipts(self):
+        def issue_engine(action, scope, op, qualification_id):
+            target = {"action": action, "workflow_stream": "host:engine", "policy_sha256": self.policy.policy_sha256,
+                "scope": [scope], "expected_parent_revision": 0, "expected_state_head_sha256": None,
+                "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+                "engine_spec_sha256": self.engine_spec.sha256,
+                "qualification_report_sha256": self.engine_spec.qualification_report_sha256,
+                "qualification_receipt_id": qualification_id, "qualification_status": "passed"}
+            return self.provider.issue_authority_receipt(target, operation_id=op, operation_sha256=sha(op))
+        qualification = issue_engine("retrieval_engine_qualification", self.qualification_scope, "qualification", None)
+        launch = issue_engine("retrieval_engine_launch", self.engine_scope, "launch", qualification["receipt_id"])
+        result = verify_engine_launch(self.provider, self.engine_spec, qualification, launch)
+        self.assertEqual(self.engine_spec.sha256, result.spec_sha256)
+        from dataclasses import replace
+        with self.assertRaises(AuthorityError):
+            verify_engine_launch(self.provider, replace(self.engine_spec, port=12346), qualification, launch)
+        altered = {**qualification, "target": {**qualification["target"], "qualification_status": "pending"}}
+        with self.assertRaises(AuthorityError):
+            verify_engine_launch(self.provider, self.engine_spec, altered, launch)
+        self.provider.revoke_receipt(qualification["receipt_id"], operation_id="revoke-qualification")
+        with self.assertRaises(AuthorityError):
+            verify_engine_launch(self.provider, self.engine_spec, qualification, launch)
 
     def test_index_lease_fences_receipt_revocation_during_publication(self):
         authority, index, source, approved, profile_receipt = self._build_fence("publish")
@@ -163,8 +198,11 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         authority, index, source, _, _ = self._build_fence("crash")
         lease = authority.authorize_index(self.request, self.profile)
         lease.__enter__()
-        index.begin_fenced(self.namespace, self.profile.sha256, None,
+        generation = index.begin_fenced(self.namespace, self.profile.sha256, None,
                            operation_id=lease.operation_binding[0], request_sha256=lease.operation_binding[1])
+        index.add_batch(generation, (RetrievalRecordV1(self.namespace, generation, self.profile.sha256,
+            self.item.ref, self.item.source_revision, self.item.source_state, self.item.authority,
+            self.item.source_anchor, sha(self.item.text), self.item.text, vector=(1.0, 0.0, 0.0)),))
         with self.assertRaisesRegex(AuthorityError, "active or its lock"):
             authority.recover(self.request, self.profile)
         with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
@@ -180,6 +218,10 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.assertEqual("held", self.provider.recover_operation_lease("crash-build")["status"])
         index.reconcile_fenced_operation = reconcile
         self.assertEqual({"status": "aborted", "event_sha256": None}, authority.recover(self.request, self.profile))
+        with index._connect() as db:
+            for table in ("retrieval_records", "retrieval_exact_terms", "retrieval_fts"):
+                self.assertEqual(0, db.execute(f"SELECT COUNT(*) FROM {table} WHERE generation_id=?", (generation,)).fetchone()[0])
+            self.assertEqual("aborted", db.execute("SELECT status FROM retrieval_fenced_operations WHERE generation_id=?", (generation,)).fetchone()[0])
         self.provider.revoke_receipt(source["receipt_id"], operation_id="crash-recovered")
 
     def test_published_crash_recovers_exact_committed_generation(self):

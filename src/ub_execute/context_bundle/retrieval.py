@@ -492,6 +492,9 @@ class SQLiteRetrievalIndex:
             if row["request_sha256"] != request_sha256:
                 raise AuthorityError("Index recovery found a different operation request.")
             if row["status"] == "building":
+                db.execute("DELETE FROM retrieval_fts WHERE generation_id=?", (row["generation_id"],))
+                db.execute("DELETE FROM retrieval_exact_terms WHERE generation_id=?", (row["generation_id"],))
+                db.execute("DELETE FROM retrieval_records WHERE generation_id=?", (row["generation_id"],))
                 db.execute("UPDATE retrieval_generations SET status='aborted' WHERE generation_id=? AND status='building'",
                            (row["generation_id"],))
                 db.execute("UPDATE retrieval_fenced_operations SET status='aborted' WHERE operation_id=?", (operation_id,))
