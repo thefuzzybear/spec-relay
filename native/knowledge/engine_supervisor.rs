@@ -13,6 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,7 @@ pub struct VerifiedLaunchPermit {
 pub struct D18ASupervisor {
     candidate: EngineCandidate,
     child: Arc<Mutex<Option<Child>>>,
+    generation: Arc<AtomicU64>,
     starts: u8,
 }
 
@@ -145,7 +147,7 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
 impl D18ASupervisor {
     pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
         candidate.validate()?;
-        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), starts: 0 })
+        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), starts: 0 })
     }
 
     /// Start only from a host-verified, exact candidate permit. This method
@@ -177,8 +179,12 @@ impl D18ASupervisor {
             .env("TRANSFORMERS_OFFLINE", "1").env("RAPID_MLX_API_KEY", &permit.endpoint_secret)
             .current_dir(&self.candidate.scratch_directory)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        let generation = u64::from(self.starts);
         match self.child.lock() {
-            Ok(mut state) => *state = Some(child),
+            Ok(mut state) => {
+                self.generation.store(generation, Ordering::SeqCst);
+                *state = Some(child);
+            },
             Err(_) => {
                 let _ = terminate_group(&mut child, self.candidate.stop_deadline);
                 return Err(denied("The supervisor state is unavailable."));
@@ -187,13 +193,16 @@ impl D18ASupervisor {
         // No qualified endpoint handshake exists yet. Stop the candidate at
         // the startup deadline rather than leave an unauthenticated listener.
         let process = Arc::downgrade(&self.child);
+        let current_generation = Arc::clone(&self.generation);
         let startup_deadline = self.candidate.startup_deadline;
         let stop_deadline = self.candidate.stop_deadline;
         thread::spawn(move || {
             thread::sleep(startup_deadline);
             if let Some(process) = process.upgrade() {
                 if let Ok(mut state) = process.lock() {
-                    if let Some(child) = state.as_mut() { let _ = terminate_group(child, stop_deadline); }
+                    if current_generation.load(Ordering::SeqCst) == generation {
+                        if let Some(child) = state.as_mut() { let _ = terminate_group(child, stop_deadline); }
+                    }
                 }
             }
         });
@@ -208,9 +217,13 @@ impl D18ASupervisor {
     /// Stop the live process group. Completed results and run state are untouched.
     pub fn stop(&mut self) -> io::Result<()> {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
-        let Some(child) = state.as_mut() else { return Ok(()); };
+        let Some(child) = state.as_mut() else {
+            self.generation.store(0, Ordering::SeqCst);
+            return Ok(());
+        };
         terminate_group(child, self.candidate.stop_deadline)?;
         *state = None;
+        self.generation.store(0, Ordering::SeqCst);
         Ok(())
     }
 
@@ -286,12 +299,17 @@ mod tests {
         let candidate = EngineCandidate { executable: pin(&executable, 4096), sandbox_profile: pin(&sandbox, 4096),
             runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
             model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port: 12345,
-            max_batch: 2, startup_deadline: Duration::from_millis(300), hash_deadline: Duration::from_secs(5),
-            stop_deadline: Duration::from_secs(2), restart_limit: 1 };
+            max_batch: 2, startup_deadline: Duration::from_millis(1000), hash_deadline: Duration::from_secs(5),
+            stop_deadline: Duration::from_secs(2), restart_limit: 2 };
         let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32) };
         let mut supervisor = D18ASupervisor::new(candidate).unwrap();
         supervisor.start(&permit).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(400));
+        assert!(supervisor.poll().unwrap().is_none());
+        supervisor.stop().unwrap();
+        supervisor.start(&permit).unwrap();
+        // The first start's watchdog must not stop the second process.
+        thread::sleep(Duration::from_millis(700));
         assert!(supervisor.poll().unwrap().is_none());
         thread::sleep(Duration::from_millis(400));
         assert!(supervisor.poll().unwrap().is_some());
