@@ -1,0 +1,205 @@
+"""Loopback transport and host-authorized indexing tests."""
+
+import hashlib
+import json
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import test_bundle_core  # noqa: F401
+from ub_execute.context_bundle.errors import AuthorityError, ValidationError
+from ub_execute.context_bundle.identity import RecordRef
+from ub_execute.context_bundle.rapid_mlx import RapidMlxEmbeddingClient, RapidMlxHostAttestation
+from ub_execute.context_bundle.retrieval import (AuthorizedIndexBuilder, IndexBuildRequestV1, IndexInputV1,
+    MlxAdapterStatusV1, RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1, SQLiteRetrievalIndex)
+from ub_execute.runtime import Runtime
+
+
+def sha(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class Handler(BaseHTTPRequestHandler):
+    requests = []
+    model_override = None
+    vector_override = None
+    delay = 0
+
+    def do_POST(self):
+        value = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.requests.append((self.path, value))
+        if self.delay:
+            time.sleep(self.delay)
+        payload = json.dumps({"object": "list", "model": self.model_override or value["model"],
+            "data": [{"object": "embedding", "index": i, "embedding": self.vector_override or [1.0, 0.0, 0.0]}
+                     for i in reversed(range(len(value["input"])))],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}}).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+class Attestor:
+    def __init__(self, profile, port):
+        self.profile, self.port, self.enabled = profile, port, True
+
+    def attest(self, profile):
+        return RapidMlxHostAttestation(MlxAdapterStatusV1(
+            "ready" if self.enabled else "unavailable", profile.sha256, profile.model_id,
+            profile.dimension, profile.max_batch), "127.0.0.1", self.port,
+            profile.max_query_tokens, "error", True)
+
+
+class RapidMlxClientTest(unittest.TestCase):
+    def setUp(self):
+        Handler.requests, Handler.model_override, Handler.vector_override, Handler.delay = [], None, None, 0
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.profile = RetrievalProfileV1("test", "pinned-local-model", sha("weights"), sha("tokenizer"),
+            sha("inference"), "l2_unit_v1", 3, "title: none | text: ", "task: code | query: ",
+            "task: search | query: ", sha("chunker"), max_batch=2, timeout_ms=1000)
+        self.attestor = Attestor(self.profile, self.server.server_port)
+        self.client = RapidMlxEmbeddingClient(self.profile, host="127.0.0.1", port=self.server.server_port,
+                                               attestor=self.attestor)
+
+    def test_real_http_request_uses_documented_endpoint_and_exact_profile(self):
+        result = self.client.embed_batch(["one", "two"], prefix=self.profile.document_prefix,
+            max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.assertEqual(((1.0, 0.0, 0.0), (1.0, 0.0, 0.0)), result)
+        path, request = Handler.requests[0]
+        self.assertEqual("/v1/embeddings", path)
+        self.assertEqual([self.profile.document_prefix + "one", self.profile.document_prefix + "two"], request["input"])
+        self.assertEqual(self.profile.model_id, request["model"])
+        self.assertEqual(3, request["dimensions"])
+        Handler.model_override = "other-model"
+        with self.assertRaises(AuthorityError):
+            self.client.embed_batch(["one"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        Handler.model_override = None
+        Handler.vector_override = [0.0, 0.0, 0.0]
+        with self.assertRaises(AuthorityError):
+            self.client.embed_batch(["one"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.attestor.enabled = False
+        with self.assertRaises(AuthorityError):
+            self.client.status()
+
+    def test_host_attestation_must_remain_current_during_request(self):
+        Handler.delay = 0.1
+        timer = threading.Timer(0.02, lambda: setattr(self.attestor, "enabled", False))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with self.assertRaises(AuthorityError):
+            self.client.embed_batch(["one"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+
+    def test_timeout_retains_single_worker_slot_until_request_finishes(self):
+        Handler.delay = 0.2
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self.client.embed_batch(["one"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000,
+                cancellation=lambda: time.monotonic() - started > 0.04)
+        with self.assertRaises(AuthorityError):
+            self.client.embed_batch(["two"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+
+    def test_authorized_source_build_publishes_searchable_index(self):
+        namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))
+        ref = RecordRef("REC-1", 1, "domain_concept", 1, sha("record"))
+        item = IndexInputV1(namespace, ref, "revision-1", "accepted", "approved", "spec:1", "source text")
+        class Loader:
+            calls = 0
+            def load_index_inputs(inner, request):
+                inner.calls += 1
+                return (item,)
+        class BuildLease:
+            lease_guarantee = "through_publish"
+            def __init__(inner, request, profile):
+                inner.request, inner.profile = request, profile
+            def __enter__(inner):
+                return inner
+            def __exit__(inner, *args):
+                pass
+            def check(inner, request, profile):
+                return authority.allowed and request == inner.request and profile == inner.profile
+        class BuildAuthority:
+            allowed = True
+            def authorize_index(inner, request, profile):
+                return BuildLease(request, profile) if inner.allowed else None
+        class SourceAuthority:
+            def require_indexable(inner, value):
+                if value != item:
+                    raise AuthorityError("Source is not authorized.")
+        class Admission:
+            def require_admitted(inner, profile, generation):
+                if profile != self.profile:
+                    raise AuthorityError("Profile is not admitted.")
+        loader, authority = Loader(), BuildAuthority()
+        with tempfile.TemporaryDirectory() as temporary:
+            index = SQLiteRetrievalIndex(Path(temporary) / "index.sqlite3")
+            builder = AuthorizedIndexBuilder(profile=self.profile, embedder=self.client, admission=Admission(),
+                input_authority=SourceAuthority(), writer=index, source_loader=loader, build_authorizer=authority)
+            request = IndexBuildRequestV1(namespace, (ref,))
+            authority.allowed = False
+            with self.assertRaises(AuthorityError):
+                builder.build(request)
+            self.assertEqual(0, loader.calls)
+            authority.allowed = True
+            runtime = Runtime(temporary, context_index_builder=builder)
+            result = runtime.context_index_build({"namespace": namespace.__dict__, "source_refs": [ref.to_mapping()],
+                                                   "expected_active_generation": None})
+            generation = result["generation_id"]
+            from ub_execute.context_bundle.retrieval import RetrievalRequestV1
+            snapshot = index.search_snapshot(RetrievalRequestV1(namespace, generation, "source", "document"),
+                                             frozenset({"exact", "fts5", "dense"}), 10)
+            self.assertEqual("ready", snapshot.semantic_state)
+            self.assertEqual(ref, snapshot.records[0].ref)
+            self.assertEqual((1.0, 0.0, 0.0), snapshot.records[0].vector)
+            from ub_execute.context_bundle.retrieval import HybridContextRetriever
+            class SearchAuthority:
+                def authorize(inner, request):
+                    return RetrievalPermitV1(namespace, generation, frozenset({"exact", "fts5", "dense"}),
+                                             10, time.monotonic() + 60)
+            retriever = HybridContextRetriever(profile=self.profile, authorizer=SearchAuthority(), index=index,
+                embedder=self.client, admission=Admission(), source_is_current=lambda record: record.ref == ref)
+            result = retriever.search(RetrievalRequestV1(namespace, generation, "source", "document",
+                                                         require_semantic=True))
+            self.assertEqual("hybrid", result.retrieval_mode)
+            self.assertEqual(ref, result.hits[0].record.ref)
+            self.assertEqual(self.profile.document_query_prefix + "source", Handler.requests[-1][1]["input"][0])
+            with self.assertRaises(AuthorityError):
+                runtime.context_index_build({"namespace": namespace.__dict__, "source_refs": [ref.to_mapping()],
+                                             "expected_active_generation": None})
+            class RevokedSource:
+                calls = 0
+                def require_indexable(inner, value):
+                    inner.calls += 1
+                    if inner.calls == 3:
+                        raise AuthorityError("Source approval was revoked.")
+            revoked = AuthorizedIndexBuilder(profile=self.profile, embedder=self.client, admission=Admission(),
+                input_authority=RevokedSource(), writer=index, source_loader=loader, build_authorizer=authority)
+            with self.assertRaisesRegex(AuthorityError, "revoked"):
+                revoked.build(IndexBuildRequestV1(namespace, (ref,), generation))
+            self.assertEqual(ref, index.search_snapshot(
+                RetrievalRequestV1(namespace, generation, "source", "document"),
+                frozenset({"fts5"}), 10).records[0].ref)
+
+
+if __name__ == "__main__":
+    unittest.main()

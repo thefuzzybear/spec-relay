@@ -76,6 +76,7 @@ DESCRIPTIONS = {
     "context_planning_disposition": "Record a finding disposition with an exact host-signed receipt.",
     "context_planning_reopening": "Reopen a resolved finding with an exact host-signed receipt.",
     "context_planning_recover": "Reconcile one exact held planning operation.",
+    "context_index_build": "Build an index from host-authorized source records.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_planning_snapshot", "context_task_briefing", "context_retrieve"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}

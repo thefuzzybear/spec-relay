@@ -1,0 +1,149 @@
+"""Bounded client for the pinned Rapid-MLX embeddings endpoint.
+
+Host attestation supplies properties that the endpoint does not report. This
+client does not start the server or qualify the model.
+"""
+
+from dataclasses import dataclass
+import http.client
+import json
+import math
+import threading
+import time
+from typing import Callable, Protocol, Sequence
+
+from .errors import AuthorityError, ValidationError
+from .retrieval import MlxAdapterStatusV1, RetrievalProfileV1, _unit_vector
+
+
+@dataclass(frozen=True)
+class RapidMlxHostAttestation:
+    status: MlxAdapterStatusV1
+    host: str
+    port: int
+    max_tokens: int
+    overflow_policy: str
+    single_worker: bool
+
+
+class RapidMlxHostAttestor(Protocol):
+    """Check live worker identity, artifact pins, limits, and host admission.
+
+    The Rapid-MLX HTTP API cannot attest these properties. The host must
+    bind them to the loopback endpoint and recheck them for every call.
+    """
+
+    def attest(self, profile: RetrievalProfileV1) -> RapidMlxHostAttestation: ...
+
+
+class RapidMlxEmbeddingClient:
+    """Use one bounded in-flight request to an attested local worker.
+
+    Cancellation returns promptly. The client retains its slot until the
+    in-flight HTTP request ends. The host must bound work across processes.
+    """
+
+    def __init__(self, profile: RetrievalProfileV1, *, host: str, port: int,
+                 attestor: RapidMlxHostAttestor):
+        if (not isinstance(profile, RetrievalProfileV1) or host != "127.0.0.1"
+                or type(port) is not int or not 1 <= port <= 65535
+                or not callable(getattr(attestor, "attest", None))):
+            raise ValidationError("Rapid-MLX needs a pinned profile and an attested IPv4 loopback endpoint.")
+        self.profile, self.host, self.port, self.attestor = profile, host, port, attestor
+        self._slot = threading.BoundedSemaphore(1)
+
+    def _attestation(self):
+        proof = self.attestor.attest(self.profile)
+        if (not isinstance(proof, RapidMlxHostAttestation) or proof.host != self.host
+                or type(proof.port) is not int or proof.port != self.port
+                or type(proof.max_tokens) is not int or proof.max_tokens != self.profile.max_query_tokens
+                or proof.overflow_policy != "error" or proof.single_worker is not True
+                or not isinstance(proof.status, MlxAdapterStatusV1)
+                or proof.status.semantic_state != "ready" or proof.status.profile_sha256 != self.profile.sha256
+                or proof.status.model_id != self.profile.model_id or proof.status.dimension != self.profile.dimension
+                or not 1 <= proof.status.max_batch <= self.profile.max_batch):
+            raise AuthorityError("The host has not attested this exact Rapid-MLX profile and endpoint.")
+        return proof
+
+    def status(self):
+        return self._attestation().status
+
+    def embed_batch(self, texts: Sequence[str], *, prefix: str, max_tokens: int,
+                    timeout_ms: int, cancellation: Callable[[], bool]):
+        proof = self._attestation()
+        if (not isinstance(texts, (tuple, list)) or not 1 <= len(texts) <= proof.status.max_batch
+                or prefix not in {self.profile.document_prefix, self.profile.code_query_prefix,
+                                  self.profile.document_query_prefix}
+                or max_tokens != proof.max_tokens or type(timeout_ms) is not int
+                or not 1 <= timeout_ms <= self.profile.timeout_ms or not callable(cancellation)):
+            raise ValidationError("Embedding request differs from the attested profile limits.")
+        max_chars = (self.profile.max_document_chars if prefix == self.profile.document_prefix
+                     else self.profile.max_query_chars)
+        if any(not isinstance(item, str) or not item or len(item) > max_chars for item in texts):
+            raise ValidationError("Embedding text exceeds the profile bounds.")
+        if cancellation():
+            raise TimeoutError("Embedding request was cancelled.")
+        if not self._slot.acquire(blocking=False):
+            raise AuthorityError("The local embedding worker already has a pending request.")
+        finished = threading.Event()
+        result = {}
+        payload = json.dumps({"model": self.profile.model_id, "input": [prefix + text for text in texts],
+                              "encoding_format": "float", "dimensions": self.profile.dimension},
+                             ensure_ascii=False, allow_nan=False).encode("utf-8")
+        response_limit = min(16 * 1024 * 1024, 4096 + len(texts) * self.profile.dimension * 32)
+
+        def send():
+            connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout_ms / 1000)
+            try:
+                connection.request("POST", "/v1/embeddings", body=payload,
+                                   headers={"Content-Type": "application/json", "Accept": "application/json"})
+                response = connection.getresponse()
+                raw = response.read(response_limit + 1)
+                if response.status != 200 or len(raw) > response_limit:
+                    raise AuthorityError("The local embedding endpoint rejected the request or exceeded its response limit.")
+                result["value"] = self._parse_response(raw, len(texts))
+            except Exception as exc:
+                result["error"] = exc
+            finally:
+                connection.close()
+                self._slot.release()
+                finished.set()
+
+        threading.Thread(target=send, name="rapid-mlx-embedding", daemon=True).start()
+        deadline = time.monotonic() + timeout_ms / 1000
+        while not finished.wait(min(0.02, max(0, deadline - time.monotonic()))):
+            if cancellation():
+                raise TimeoutError("Embedding request was cancelled.")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Embedding request exceeded its time limit.")
+        if cancellation() or time.monotonic() >= deadline:
+            raise TimeoutError("Embedding request was cancelled or exceeded its time limit.")
+        if "error" in result:
+            raise AuthorityError("The local embedding request failed.") from result["error"]
+        # A revoked attestation cannot authorize vectors received during the request.
+        self._attestation()
+        return result["value"]
+
+    def _parse_response(self, raw, count):
+        def reject_constant(value):
+            raise ValueError("Non-finite JSON number.")
+        try:
+            response = json.loads(raw, parse_constant=reject_constant)
+            data = response["data"]
+            if (not isinstance(response, dict) or response.get("object") != "list"
+                    or response.get("model") != self.profile.model_id
+                    or not isinstance(data, list) or len(data) != count):
+                raise ValueError("Embedding response identity differs.")
+            vectors = [None] * count
+            for item in data:
+                if not isinstance(item, dict) or item.get("object") != "embedding":
+                    raise ValueError("Embedding response item is invalid.")
+                index, vector = item.get("index"), item.get("embedding")
+                if (type(index) is not int or not 0 <= index < count or vectors[index] is not None
+                        or not isinstance(vector, list)
+                        or any(type(value) not in {int, float} or not math.isfinite(value) for value in vector)):
+                    raise ValueError("Embedding response index or vector is invalid.")
+                vectors[index] = _unit_vector(vector, self.profile.dimension)
+            return tuple(vectors)
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise ValidationError("The local embedding response is invalid.") from exc

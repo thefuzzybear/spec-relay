@@ -86,12 +86,13 @@ class Runtime(AgentPolicy, Lifecycle):
                  context_retrieval_profile=None, context_retrieval_authorizer=None,
                  context_retrieval_embedder=None, context_retrieval_admission=None,
                  context_retrieval_source_is_current=None,
-                 context_planning_validation_inputs=None):
+                 context_planning_validation_inputs=None, context_index_builder=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
         self.context_authority_provider = context_authority_provider
+        self.context_index_builder = context_index_builder
         self.context_planning_validation_inputs = dict(context_planning_validation_inputs or {})
         self.context_retrieval_profile = context_retrieval_profile
         self.context_retrieval_authorizer = context_retrieval_authorizer
@@ -143,8 +144,10 @@ class Runtime(AgentPolicy, Lifecycle):
                     "injected_retriever_admission_checked_per_query" if self.context_retriever else
                     "unavailable_no_admitted_service_adapter"
                 ),
-                "retrieval_index_build": "unavailable_no_admitted_source_index_builder",
-                "semantic_retrieval": "adapter_gated_no_admitted_mlx_backend",
+                "retrieval_index_build": ("injected_source_index_builder_requires_host_admission"
+                                          if self.context_index_builder else "unavailable_no_admitted_source_index_builder"),
+                "semantic_retrieval": ("injected_adapter_requires_host_admission"
+                                       if self.context_retrieval_embedder else "adapter_gated_no_admitted_mlx_backend"),
                 "host_authority": "available_with_injected_provider" if self.context_authority_provider else "unavailable",
             },
             "release_qualification": "not_claimed",
@@ -266,6 +269,26 @@ class Runtime(AgentPolicy, Lifecycle):
     def context_planning_freeze(self, request):
         from .context_bundle.public_planning import freeze
         return freeze(self._context_planning_store(), self.context_planning_validation_inputs, request)
+
+    def context_index_build(self, request):
+        """Build an index only from sources loaded and authorized by the host."""
+        from .context_bundle.identity import RecordRef
+        from .context_bundle.retrieval import AuthorizedIndexBuilder, IndexBuildRequestV1, RetrievalNamespaceV1
+        need(isinstance(self.context_index_builder, AuthorizedIndexBuilder),
+             "Index builds need an injected authorized source builder.")
+        need(isinstance(request, dict) and set(request) == {"namespace", "source_refs", "expected_active_generation"},
+             "Index build request must use the exact required fields.")
+        namespace = request["namespace"]
+        need(isinstance(namespace, dict) and set(namespace) == {
+            "project_id", "bundle_id", "run_id", "baseline_sha256", "overlay_sha256",
+        }, "Index namespace must use the exact versioned fields.")
+        need(isinstance(request["source_refs"], list), "Index source references must be an array.")
+        need(len(request["source_refs"]) <= self.context_index_builder.profile.max_candidate_records,
+             "Index source count exceeds the profile limit.")
+        typed_request = IndexBuildRequestV1(RetrievalNamespaceV1(**namespace),
+            tuple(RecordRef.from_value(ref) for ref in request["source_refs"]), request["expected_active_generation"])
+        generation = self.context_index_builder.build(typed_request)
+        return {"generation_id": generation, "profile_sha256": self.context_index_builder.profile.sha256}
 
     def context_retrieve(self, request):
         """Run a typed query only through an explicitly injected authorized retriever."""

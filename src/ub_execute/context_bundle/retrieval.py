@@ -597,6 +597,8 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
             if cancellation():
                 raise TimeoutError("Index generation build was cancelled.")
             batch = inputs[offset:offset + batch_size]
+            for item in batch:
+                input_authority.require_indexable(item)
             vectors = embedder.embed_batch(
                 [item.text for item in batch], prefix=profile.document_prefix,
                 max_tokens=profile.max_query_tokens, timeout_ms=profile.timeout_ms,
@@ -618,11 +620,103 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
             writer.add_batch(generation_id, records)
         if cancellation():
             raise TimeoutError("Index generation build was cancelled before publication.")
+        for item in inputs:
+            input_authority.require_indexable(item)
+        admission.require_admitted(profile, generation_id)
+        if cancellation():
+            raise TimeoutError("Index generation build was cancelled before publication.")
         writer.publish(generation_id, expected_active_generation=expected_active_generation)
         return generation_id
-    except Exception:
+    except BaseException:
         writer.abort(generation_id)
         raise
+
+
+@dataclass(frozen=True)
+class IndexBuildRequestV1:
+    namespace: RetrievalNamespaceV1
+    source_refs: tuple[RecordRef, ...]
+    expected_active_generation: str | None = None
+
+    def __post_init__(self):
+        if (not isinstance(self.namespace, RetrievalNamespaceV1)
+                or not isinstance(self.source_refs, tuple) or not self.source_refs
+                or any(not isinstance(ref, RecordRef) for ref in self.source_refs)
+                or len(set(self.source_refs)) != len(self.source_refs)
+                or (self.expected_active_generation is not None
+                    and (not isinstance(self.expected_active_generation, str)
+                         or not self.expected_active_generation.strip()))):
+            raise ValidationError("Index build needs exact unique source references and namespace.")
+
+
+class AuthorizedIndexBuilder:
+    """Load exact sources under a host lease and publish an index generation.
+
+    The host lease must fence authorization changes through publication.
+    The source loader supplies content for the exact requested references.
+    """
+
+    def __init__(self, *, profile, embedder, admission, input_authority, writer,
+                 source_loader, build_authorizer):
+        required = ((source_loader, "load_index_inputs"), (build_authorizer, "authorize_index"),
+                    (input_authority, "require_indexable"), (admission, "require_admitted"))
+        if not isinstance(profile, RetrievalProfileV1) or any(
+                not callable(getattr(item, method, None)) for item, method in required):
+            raise ValidationError("Index builder needs trusted source, authority, and admission adapters.")
+        self.profile, self.embedder, self.admission = profile, embedder, admission
+        self.input_authority, self.writer = input_authority, writer
+        self.source_loader, self.build_authorizer = source_loader, build_authorizer
+
+    def build(self, request: IndexBuildRequestV1, *, cancellation=lambda: False):
+        if not isinstance(request, IndexBuildRequestV1):
+            raise ValidationError("Index build needs a typed request.")
+        if len(request.source_refs) > self.profile.max_candidate_records:
+            raise ValidationError("Index source count exceeds the profile limit.")
+        lease = self.build_authorizer.authorize_index(request, self.profile)
+        if (getattr(lease, "lease_guarantee", None) != "through_publish"
+                or not callable(getattr(lease, "check", None))
+                or not callable(getattr(lease, "__enter__", None))
+                or not callable(getattr(lease, "__exit__", None))):
+            raise AuthorityError("The host did not provide an index lease through publication.")
+        with lease as held:
+            if held is not lease or lease.check(request, self.profile) is not True:
+                raise AuthorityError("The exact index build lease is not current.")
+            if cancellation():
+                raise TimeoutError("Index generation build was cancelled.")
+            inputs = self.source_loader.load_index_inputs(request)
+            if (not isinstance(inputs, (tuple, list)) or len(inputs) != len(request.source_refs)
+                    or any(not isinstance(item, IndexInputV1) for item in inputs)
+                    or tuple(item.ref for item in inputs) != request.source_refs):
+                raise AuthorityError("The source loader did not return the exact requested source identities.")
+            writer = _LeasedIndexWriter(self.writer, lease, request, self.profile)
+            return build_index_generation(namespace=request.namespace, inputs=tuple(inputs), profile=self.profile,
+                embedder=self.embedder, admission=self.admission, input_authority=self.input_authority,
+                writer=writer, expected_active_generation=request.expected_active_generation,
+                cancellation=cancellation)
+
+
+class _LeasedIndexWriter:
+    def __init__(self, writer, lease, request, profile):
+        self.writer, self.lease, self.request, self.profile = writer, lease, request, profile
+
+    def _check(self):
+        if self.lease.check(self.request, self.profile) is not True:
+            raise AuthorityError("The exact index build lease is not current.")
+
+    def begin(self, namespace, profile_sha256, expected_active_generation):
+        self._check()
+        return self.writer.begin(namespace, profile_sha256, expected_active_generation)
+
+    def add_batch(self, generation_id, records):
+        self._check()
+        return self.writer.add_batch(generation_id, records)
+
+    def publish(self, generation_id, *, expected_active_generation):
+        self._check()
+        return self.writer.publish(generation_id, expected_active_generation=expected_active_generation)
+
+    def abort(self, generation_id):
+        return self.writer.abort(generation_id)
 
 
 @dataclass(frozen=True)
