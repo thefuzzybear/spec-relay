@@ -244,11 +244,27 @@ class UnixAuthorityService:
                     lease_json TEXT NOT NULL, status TEXT NOT NULL,
                     event_sha256 TEXT, outcome_sha256 TEXT, updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS local_authority_operations (
+                    operation_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
+                    operation_sha256 TEXT NOT NULL, target_sha256 TEXT NOT NULL,
+                    lease_json TEXT NOT NULL, status TEXT NOT NULL,
+                    event_sha256 TEXT, updated_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS local_authority_admissions (
                     lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
                     operation_id TEXT NOT NULL, request_sha256 TEXT NOT NULL,
                     expires_at REAL NOT NULL, admission_json TEXT NOT NULL,
                     UNIQUE(operation_id)
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_read_admissions (
+                    lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL UNIQUE, request_sha256 TEXT NOT NULL,
+                    expires_at REAL NOT NULL, admission_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_authority_historical_admissions (
+                    lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL UNIQUE, request_sha256 TEXT NOT NULL,
+                    expires_at REAL NOT NULL, admission_json TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS local_authority_audit (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, audit_id TEXT NOT NULL UNIQUE,
@@ -344,6 +360,10 @@ class UnixAuthorityService:
             "receipt.verify": self._verify_receipt_rpc,
             "authority.admit": self._admit_current,
             "authority.historical_read": self._admit_historical_read,
+            "operation.acquire": self._acquire_operation,
+            "operation.check": self._check_operation,
+            "operation.release": self._release_operation,
+            "operation.recover": self._recover_operation,
             "freeze.approve": self._approve_freeze,
             "freeze.verify_approval": self._verify_approval_rpc,
             "freeze.issue_receipt": self._issue_freeze_receipt,
@@ -419,6 +439,98 @@ class UnixAuthorityService:
                 raise AuthorityError("The signed receipt does not match current host delegation.")
         return {"principal_id": f"local-uid:{policy['principal_uid']}", "issuer": policy["issuer"]}
 
+    def _require_held_freeze(self, db, receipt, operation_id):
+        freeze = db.execute("SELECT status,receipt_id,operation_sha256,lease_json "
+                            "FROM local_authority_freezes WHERE operation_id=?", (operation_id,)).fetchone()
+        if (freeze is None or freeze["status"] != "held"
+                or freeze["receipt_id"] != receipt["receipt_id"]
+                or freeze["operation_sha256"] != receipt["operation_sha256"]):
+            raise AuthorityError("A planning-freeze write needs its exact held whole-operation lease.")
+        lease = json.loads(freeze["lease_json"])
+        if (not _signed_object_valid(self.signer, lease)
+                or lease.get("operation_id") != operation_id
+                or lease.get("final_operation_sha256") != receipt["operation_sha256"]
+                or not _finite_number(lease.get("expires_at"))
+                or time.time() >= lease["expires_at"]):
+            raise AuthorityError("The planning-freeze lease does not bind the exact final operation.")
+
+    def _acquire_operation(self, peer_uid, payload):
+        if set(payload) != {"receipt", "expected", "operation_id"}:
+            raise AuthorityError("Operation lease request has invalid fields.")
+        receipt, expected, operation_id = payload["receipt"], payload["expected"], payload["operation_id"]
+        if not isinstance(expected, Mapping) or expected.get("action") == "planning_freeze":
+            raise AuthorityError("Operation lease needs a non-freeze authority target.")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            principal = self._verified_receipt(db, peer_uid, receipt, expected, "write", operation_id)
+            target_sha = _target_sha(receipt["target"])
+            row = db.execute("SELECT * FROM local_authority_operations WHERE operation_id=?", (operation_id,)).fetchone()
+            if row is not None:
+                if (row["status"] != "held" or row["receipt_id"] != receipt["receipt_id"]
+                        or row["operation_sha256"] != receipt["operation_sha256"] or row["target_sha256"] != target_sha):
+                    raise AuthorityError("Operation ID already binds another lease or outcome.")
+                lease = json.loads(row["lease_json"])
+                if not _signed_object_valid(self.signer, lease):
+                    raise AuthorityError("Saved operation lease signature is invalid.")
+            else:
+                lease = {"version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
+                         "receipt_id": receipt["receipt_id"], "operation_sha256": receipt["operation_sha256"],
+                         "target_sha256": target_sha, "principal_id": principal["principal_id"],
+                         "issuer": principal["issuer"], "expires_at": time.time() + self.freeze_lease_ttl_seconds}
+                _sign_object(self.signer, lease)
+                db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
+                           (operation_id, receipt["receipt_id"], receipt["operation_sha256"], target_sha,
+                            canonical_json(lease).decode(), time.time()))
+            db.commit()
+        return lease
+
+    def _check_operation(self, peer_uid, payload):
+        lease = payload.get("lease")
+        if set(payload) != {"lease"} or not isinstance(lease, Mapping):
+            raise AuthorityError("Operation check needs one exact lease.")
+        with self._connect() as db:
+            row = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
+                             (lease.get("operation_id"),)).fetchone()
+        if row is None or row["status"] != "held":
+            return False
+        saved = json.loads(row["lease_json"])
+        return (saved == dict(lease) and _signed_object_valid(self.signer, saved)
+                and time.time() < saved["expires_at"])
+
+    def _release_operation(self, peer_uid, payload):
+        if set(payload) != {"lease", "status", "event_sha256"}:
+            raise AuthorityError("Operation release has invalid fields.")
+        lease, status, event_sha = payload["lease"], payload["status"], payload["event_sha256"]
+        if (not isinstance(lease, Mapping) or status not in {"committed", "aborted"}
+                or (status == "committed" and not _is_sha(event_sha))
+                or (status == "aborted" and event_sha is not None)):
+            raise AuthorityError("Operation release needs an exact durable outcome.")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM local_authority_operations WHERE operation_id=?",
+                             (lease.get("operation_id"),)).fetchone()
+            if row is None or json.loads(row["lease_json"]) != dict(lease) or not _signed_object_valid(self.signer, lease):
+                raise AuthorityError("Operation release does not name the saved lease.")
+            if row["status"] != "held" and (row["status"], row["event_sha256"]) != (status, event_sha):
+                raise AuthorityError("Operation lease already has another outcome.")
+            db.execute("UPDATE local_authority_operations SET status=?,event_sha256=?,updated_at=? WHERE operation_id=?",
+                       (status, event_sha, time.time(), lease["operation_id"]))
+            db.commit()
+        return {"released": True}
+
+    def _recover_operation(self, peer_uid, payload):
+        if set(payload) != {"operation_id"} or not _text(payload["operation_id"]):
+            raise AuthorityError("Operation recovery needs one operation ID.")
+        with self._connect() as db:
+            row = db.execute("SELECT lease_json,status,event_sha256 FROM local_authority_operations WHERE operation_id=?",
+                             (payload["operation_id"],)).fetchone()
+        if row is None:
+            return {"status": "not_admitted", "lease": None, "event_sha256": None}
+        lease = json.loads(row["lease_json"])
+        if not _signed_object_valid(self.signer, lease):
+            raise AuthorityError("Saved operation lease signature is invalid.")
+        return {"status": row["status"], "lease": lease, "event_sha256": row["event_sha256"]}
+
     def _admit_current(self, peer_uid, payload):
         receipt, expected = payload.get("receipt"), payload.get("expected")
         permission, operation_id = payload.get("permission"), payload.get("operation_id")
@@ -427,25 +539,23 @@ class UnixAuthorityService:
             principal = self._verified_receipt(db, peer_uid, receipt, expected, permission, operation_id)
             if permission == "write":
                 if expected.get("action") != "planning_freeze":
-                    raise AuthorityError("This provider has no whole-operation lease for non-freeze writes.")
-                freeze = db.execute("SELECT status,receipt_id,operation_sha256,lease_json "
-                                    "FROM local_authority_freezes WHERE operation_id=?",
-                                    (operation_id,)).fetchone()
-                if (freeze is None or freeze["status"] != "held"
-                        or freeze["receipt_id"] != receipt["receipt_id"]
-                        or freeze["operation_sha256"] != receipt["operation_sha256"]):
-                    raise AuthorityError("A planning-freeze write needs its exact held whole-operation lease.")
-                saved_lease = json.loads(freeze["lease_json"])
-                if (not _signed_object_valid(self.signer, saved_lease)
-                        or saved_lease.get("operation_id") != operation_id
-                        or saved_lease.get("final_operation_sha256") != receipt["operation_sha256"]
-                        or not _finite_number(saved_lease.get("expires_at"))
-                        or time.time() >= saved_lease["expires_at"]):
-                    raise AuthorityError("The planning-freeze lease does not bind the exact final operation.")
+                    lease_row = db.execute(
+                        "SELECT * FROM local_authority_operations WHERE operation_id=?", (operation_id,),
+                    ).fetchone()
+                    if (lease_row is None or lease_row["status"] != "held"
+                            or lease_row["receipt_id"] != receipt["receipt_id"]
+                            or lease_row["operation_sha256"] != receipt["operation_sha256"]
+                            or lease_row["target_sha256"] != _target_sha(receipt["target"])):
+                        raise AuthorityError("A write needs its exact held whole-operation lease.")
+                    lease = json.loads(lease_row["lease_json"])
+                    if not _signed_object_valid(self.signer, lease) or time.time() >= lease["expires_at"]:
+                        raise AuthorityError("The operation lease is invalid or expired.")
+                else:
+                    self._require_held_freeze(db, receipt, operation_id)
             target_sha = _target_sha(expected)
+            table = "local_authority_admissions" if permission == "write" else "local_authority_read_admissions"
             prior = db.execute("SELECT admission_json,request_sha256,receipt_id,expires_at "
-                               "FROM local_authority_admissions WHERE operation_id=?",
-                               (operation_id,)).fetchone()
+                               f"FROM {table} WHERE operation_id=?", (operation_id,)).fetchone()
             if prior is not None:
                 if (prior["receipt_id"] != receipt["receipt_id"]
                         or prior["request_sha256"] != target_sha):
@@ -458,11 +568,12 @@ class UnixAuthorityService:
                 return admission
             admission = _make_current_admission(receipt, expected, permission, operation_id, principal)
             _sign_object(self.signer, admission)
-            db.execute("INSERT INTO local_authority_admissions VALUES (?,?,?,?,?,?)",
+            db.execute(f"INSERT INTO {table} VALUES (?,?,?,?,?,?)",
                        (admission["lease_id"], receipt["receipt_id"], operation_id,
                         admission["exact_target_sha256"], admission["expires_at"],
                         canonical_json(admission).decode()))
-            self._append_audit(db, operation_id, peer_uid, "authority_admit",
+            self._append_audit(db, operation_id, peer_uid,
+                               "authority_admit" if permission == "write" else "authority_read_admit",
                                admission["exact_target_sha256"], {"lease_id": admission["lease_id"]})
             db.commit()
         return admission
@@ -473,7 +584,8 @@ class UnixAuthorityService:
                            if isinstance(expected, Mapping) else None)
         if (not isinstance(expected, Mapping) or receipt.get("target") != expected_target
                 or receipt.get("operation_id") != operation_id
-                or receipt.get("operation_sha256") != expected.get("operation_sha256")
+                or (permission == "write" and receipt.get("operation_sha256") != expected.get("operation_sha256"))
+                or ("operation_sha256" in expected and receipt.get("operation_sha256") != expected["operation_sha256"])
                 or permission not in {"read", "write"}):
             raise AuthorityError("The signed receipt does not bind this exact target and operation.")
         row = db.execute("SELECT receipt_json,operation_id,operation_sha256,target_sha256,revoked_at "
@@ -497,8 +609,11 @@ class UnixAuthorityService:
             db.execute("BEGIN IMMEDIATE")
             policy = self._read_active_policy(db, peer_uid, expected.get("action"), tuple(expected.get("scope", ())))
             _require_policy_target(policy, expected)
-            prior = db.execute("SELECT * FROM local_authority_admissions WHERE operation_id=?",
+            prior = db.execute("SELECT * FROM local_authority_historical_admissions WHERE operation_id=?",
                                (operation_id,)).fetchone()
+            if prior is None:
+                prior = db.execute("SELECT * FROM local_authority_admissions WHERE operation_id=? AND receipt_id=?",
+                                   (operation_id, "historical-read:" + operation_id)).fetchone()
             if prior is not None:
                 saved = json.loads(prior["admission_json"])
                 audit_row = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
@@ -520,7 +635,7 @@ class UnixAuthorityService:
                 expected, "read", operation_id, principal,
             )
             _sign_object(self.signer, admission)
-            db.execute("INSERT INTO local_authority_admissions VALUES (?,?,?,?,?,?)",
+            db.execute("INSERT INTO local_authority_historical_admissions VALUES (?,?,?,?,?,?)",
                        (admission["lease_id"], admission["receipt_id"], operation_id,
                         target_sha, admission["expires_at"], canonical_json(admission).decode()))
             self._append_audit(db, operation_id, peer_uid, "authority_historical_read",
@@ -792,6 +907,9 @@ class UnixAuthorityService:
                     item.get("receipt_id") == receipt_id for item in json.loads(active["dependencies_json"])
                 ):
                     raise AuthorityError("A held whole-operation lease prevents receipt revocation.")
+            if db.execute("SELECT 1 FROM local_authority_operations WHERE status='held' AND receipt_id=?",
+                          (receipt_id,)).fetchone() is not None:
+                raise AuthorityError("A held whole-operation lease prevents receipt revocation.")
             if receipt["revoked_at"] is None:
                 db.execute("UPDATE local_authority_receipts SET revoked_at=? WHERE receipt_id=?",
                            (time.time(), receipt_id))
@@ -831,7 +949,8 @@ class UnixAuthorityService:
                     or policy["delegation_version"] != delegation_version):
                 raise AuthorityError("Delegation revocation differs from the exact active policy.")
             held = db.execute("SELECT 1 FROM local_authority_freezes WHERE status='held' LIMIT 1").fetchone()
-            if held is not None:
+            if held is not None or db.execute(
+                    "SELECT 1 FROM local_authority_operations WHERE status='held' LIMIT 1").fetchone() is not None:
                 raise AuthorityError("A held whole-operation lease prevents delegation revocation.")
             db.execute("UPDATE local_authority_policy SET active=0,revoked_at=?,revoked_by_uid=? "
                        "WHERE singleton=1 AND active=1", (time.time(), peer_uid))
@@ -901,6 +1020,27 @@ class UnixSocketPlanningFreezeProvider:
         if set(response) != {"version", "request_id", "result"}:
             raise AuthorityError("The local authority response has an invalid schema.")
         return response["result"]
+
+    def acquire_operation_lease(self, receipt, expected, *, operation_id):
+        lease = self._call("operation.acquire", {"receipt": json_value(receipt),
+                           "expected": json_value(expected), "operation_id": operation_id})
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def check_operation_lease(self, lease):
+        _verify_signed_object(self.verifier, lease)
+        return self._call("operation.check", {"lease": json_value(lease)}) is True
+
+    def release_operation_lease(self, lease, *, status, event_sha256):
+        _verify_signed_object(self.verifier, lease)
+        return self._call("operation.release", {"lease": json_value(lease), "status": status,
+                                                 "event_sha256": event_sha256})
+
+    def recover_operation_lease(self, operation_id):
+        result = self._call("operation.recover", {"operation_id": operation_id})
+        if result.get("lease") is not None:
+            _verify_signed_object(self.verifier, result["lease"])
+        return result
 
     def issue_authority_receipt(self, expected, *, operation_id, operation_sha256):
         return self._call("receipt.issue", {"expected": json_value(expected),

@@ -908,6 +908,9 @@ def _validate_freeze_authority_target(snapshot, target, planning_state, policy, 
         raise ValidationError("Planning freeze needs a compiled snapshot and verified durable state.")
     if not isinstance(target, AuthorityTarget) or target.action != "planning_freeze":
         raise ValidationError("Planning freeze needs a typed planning-freeze authority target.")
+    source_refs = {record.reference() for record in snapshot.records if record.kind == "source"}
+    if set(target.source_record_refs) != source_refs:
+        raise ValidationError("The freeze target must include every exact source record.")
     prior_v1 = snapshot.foundation.generic_validation.obligations.digest
     exact_claims = (
         (target.prior_manifest_sha256, prior_v1, "prior V1 manifest identity"),
@@ -990,6 +993,29 @@ class PlanningEventStore:
             context_identity_sha256("review_content", {"events": replay.event_ids}), replay.frozen,
         )
 
+    def state_before_freeze(self) -> PlanningState:
+        """Reconstruct the authenticated predecessor of a frozen stream."""
+        state = self.state()
+        if not state.frozen:
+            raise ValidationError("A freeze predecessor needs an authenticated frozen stream.")
+        events = self.authority_verifier._store.events(self.stream)
+        if not events or events[-1]["event_type"] != "planning_freeze":
+            raise ValidationError("The authenticated freeze must be the final event.")
+        replay = _PlanningReplayState(self.stream)
+        transitions = {item["event_sha256"]: item for item in self.authority_verifier._store.authority_transitions()}
+        for event in events[:-1]:
+            transition = _planning_replay_transition(event, transitions, self.stream)
+            replay.event_ids.append(_replay_planning_update(
+                replay, event, transition, self.EVENT_TYPES, self.authority_verifier._store,
+            ))
+        freeze_event = events[-1]
+        return _make_planning_state(
+            self.stream, freeze_event["revision"] - 1, freeze_event["parent_sha256"],
+            replay.planning_revision, replay.review_content_sha256, replay.checkpoint,
+            tuple(replay.findings.values()), tuple(replay.conflicts),
+            context_identity_sha256("review_content", {"events": replay.event_ids}), False,
+        )
+
     def source_snapshot_payload(self, *, require_frozen: bool = True) -> Mapping[str, Any]:
         """Return the exact source snapshot from authenticated replayed history."""
         state = self.state()
@@ -1022,6 +1048,9 @@ class PlanningEventStore:
                          expected_revision: int, idempotency_key: str, receipt, target):
         state = self.state()
         _require_current_snapshot(state, snapshot)
+        if self._stored_event(idempotency_key) is not None:
+            return self._commit("review_checkpoint_started", {"checkpoint": _checkpoint_mapping(checkpoint)},
+                                snapshot, expected_revision, idempotency_key, receipt, target)
         if state.checkpoint is not None:
             raise ValidationError("A current planning checkpoint already exists for this revision.")
         actor = self.authority_verifier.verify(receipt, target, idempotency_key=idempotency_key)

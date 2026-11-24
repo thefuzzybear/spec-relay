@@ -2032,6 +2032,10 @@ class PlanningCompilationTests(unittest.TestCase):
         frozen_state = planning.state()
         self.assertTrue(frozen_state.frozen)
         self.assertEqual(committed.event.event_sha256, frozen_state.event_head_sha256)
+        predecessor = planning.state_before_freeze()
+        self.assertEqual(state.event_head_sha256, predecessor.event_head_sha256)
+        self.assertEqual(state.event_set_sha256, predecessor.event_set_sha256)
+        self.assertFalse(predecessor.frozen)
         # Rebuild from the authenticated persisted event, including frozen JSON arrays.
         from ub_execute.context_bundle.planning import reconstruct_planning_snapshot
         from ub_execute.runtime import Runtime

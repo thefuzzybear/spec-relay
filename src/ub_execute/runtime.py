@@ -134,7 +134,7 @@ class Runtime(AgentPolicy, Lifecycle):
                 "walkthrough_evidence": ("available_with_injected_host_verifier"
                                          if self.walkthrough_evidence_verifier else "unavailable_no_host_evidence_verifier"),
                 "planning_state": "available_with_injected_host_authority_provider",
-                "planning_freeze_and_transitions": "typed_planning_api_requires_verified_receipt_and_target",
+                "planning_freeze_and_transitions": "public_with_injected_host_receipts_and_operation_leases",
                 "baseline_capture": "contract_available_no_runtime_profile_adapter",
                 "task_map_and_execution_adjustments": "contract_available_no_runtime_profile_adapter",
                 "retrieval": (
@@ -234,6 +234,22 @@ class Runtime(AgentPolicy, Lifecycle):
             "coverage_gaps": list(packet.coverage_gaps),
             "required_complete": packet.required_complete,
         }
+
+    def context_planning_revision(self, request):
+        from .context_bundle.public_planning import transition
+        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "revision", request)
+
+    def context_planning_checkpoint(self, request):
+        from .context_bundle.public_planning import transition
+        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "checkpoint", request)
+
+    def context_planning_report(self, request):
+        from .context_bundle.public_planning import transition
+        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "report", request)
+
+    def context_planning_freeze(self, request):
+        from .context_bundle.public_planning import freeze
+        return freeze(self._context_planning_store(), self.context_planning_validation_inputs, request)
 
     def context_retrieve(self, request):
         """Run a typed query only through an explicitly injected authorized retriever."""

@@ -68,6 +68,10 @@ DESCRIPTIONS = {
     "context_planning_snapshot": "Read a frozen planning snapshot after exact identity reconstruction.",
     "context_task_briefing": "Build a task briefing from an authenticated frozen planning snapshot.",
     "context_retrieve": "Search an authorized, versioned context index through the configured retrieval adapter.",
+    "context_planning_revision": "Commit a plan revision with an exact host-signed receipt.",
+    "context_planning_checkpoint": "Start a planning review checkpoint with an exact host-signed receipt.",
+    "context_planning_report": "Record an independent planning review with an exact host-signed receipt.",
+    "context_planning_freeze": "Freeze a reviewed plan with an exact host approval and lease.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_planning_snapshot", "context_task_briefing", "context_retrieve"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
@@ -105,6 +109,17 @@ def _definition_json(name):
 def _build_definition(name):
     parameters = {key: value for key, value in inspect.signature(getattr(Runtime, name)).parameters.items() if key != "self"}
     properties = {key: _parameter_schema(key, value) for key, value in parameters.items()}
+    if name in {"context_planning_revision", "context_planning_checkpoint", "context_planning_report", "context_planning_freeze"}:
+        field = {"context_planning_revision": "snapshot", "context_planning_checkpoint": "checkpoint",
+                 "context_planning_report": "report", "context_planning_freeze": "source_inventory"}[name]
+        fields = {"target": {"type": "object"}, "operation_id": {"type": "string"}}
+        if name == "context_planning_freeze":
+            fields.update({field: {"type": "array", "items": {"type": "object"}},
+                           "validator_version": {"type": "string"}})
+        else:
+            fields.update({field: {"type": "object"}, "receipt": {"type": "object"}})
+        properties["request"] = {"type": "object", "properties": fields,
+                                 "required": list(fields), "additionalProperties": False}
     required = [key for key, value in parameters.items() if value.default is inspect.Parameter.empty]
     return {"name": name, "description": DESCRIPTIONS[name],
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},

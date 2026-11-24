@@ -34,8 +34,8 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.bootstrap = self._key("bootstrap")
         self.host = self._key("host")
         actions = ("authority_delegation_revoke", "authority_receipt_revoke",
-                   "planning_freeze", "source_approval")
-        scopes = ("authority:revoke", "planning:freeze", "source:approve")
+                   "planning_freeze", "planning_update", "source_approval", "task_review")
+        scopes = ("authority:revoke", "feature:example", "planning:freeze", "planning:update", "source:approve")
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="test-host-authority",
             delegation_id="fixture-delegation", delegation_version=3,
@@ -92,6 +92,151 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             "delegation_id": self.policy.delegation_id,
             "delegation_version": self.policy.delegation_version,
         }
+
+    def test_public_revision_commits_with_host_signed_operation(self):
+        from ub_execute.context_bundle.authority import AuthorityTarget, authority_operation_sha256
+        from ub_execute.context_bundle.contracts import CheckCatalog, target_snapshot_sha256
+        from ub_execute.context_bundle.identity import ClassificationContext, classification_target_sha256_for
+        from ub_execute.context_bundle.planning import compile_planning_snapshot, _planning_event_payload, _planning_typed_event
+        from ub_execute.runtime import Runtime
+        from test_bundle_planning import _concept
+
+        catalog = CheckCatalog(())
+        snapshot = compile_planning_snapshot((_concept(),), (), revision=1, check_catalog=catalog)
+        ref = RecordRef("BUNDLE-PUBLIC", 1, "bundle", 1, snapshot.review_content_sha256)
+        context = ClassificationContext((), target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None)
+        prior = snapshot.foundation.generic_validation.obligations.digest
+        graph = snapshot.foundation.strict_graph_sha256
+        target = AuthorityTarget(
+            action="planning_update", workflow_stream="workflow:public", target_record_ref=ref,
+            source_record_refs=(), independent_intent_review_ref=RecordRef("REVIEW-PUBLIC", 1, "review", 1, "b" * 64),
+            classification_target_sha256=classification_target_sha256_for(
+                ref, (), graph, self.policy.policy_sha256, prior, context),
+            graph_binding_sha256=graph, prior_manifest_sha256=prior, report_set_sha256="e" * 64,
+            policy_sha256=self.policy.policy_sha256, scope=("planning:update",), expected_parent_revision=0,
+            expected_state_head_sha256=None, delegation_id=self.policy.delegation_id,
+            delegation_version=self.policy.delegation_version, classification_context=context,
+        )
+        body = _planning_event_payload(snapshot)
+        payload = _planning_typed_event("planning_revision", snapshot, body)
+        digest = authority_operation_sha256(target, "planning_revision", payload, ())
+        receipt = self.provider.issue_authority_receipt(target.to_claim(), operation_id="public-plan", operation_sha256=digest)
+        runtime = Runtime(self.root / "runtime", context_authority_provider=self.provider,
+                          context_planning_validation_inputs={"check_catalog": catalog})
+        result = runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",
+                                                     "receipt": receipt, "snapshot": body})
+        self.assertEqual(1, result["revision"])
+        self.assertEqual(snapshot.review_content_sha256, runtime.context_planning_state(target.workflow_stream)["review_content_sha256"])
+        self.assertEqual("committed", self.provider.recover_operation_lease("public-plan")["status"])
+        retry = runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",
+                                                    "receipt": receipt, "snapshot": body})
+        self.assertTrue(retry["replayed"])
+        with self.assertRaisesRegex(Exception, "exact typed fields"):
+            runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",
+                "receipt": receipt, "snapshot": {**body, "unexpected": True}})
+
+        from dataclasses import replace
+        from ub_execute.context_bundle.planning import _checkpoint_mapping, _report_mapping
+        from ub_execute.context_bundle.reviews import REVIEW_ROLES, ReviewAssignment, ReviewCheckpoint, ReviewReport
+        state = runtime.context_planning_state(target.workflow_stream)
+        assignments = tuple(ReviewAssignment(role, f"reviewer-{i}", f"assignment-{i}")
+                            for i, role in enumerate(REVIEW_ROLES))
+        checkpoint = ReviewCheckpoint.start(checkpoint_id="cp", kind="planning_freeze", revision=1,
+            review_content_sha256=snapshot.review_content_sha256,
+            candidate_author=f"local-uid:{os.geteuid()}", assignments=assignments)
+        context2 = replace(context, preparatory_parent_revision=state["event_revision"],
+                           preparatory_state_head_sha256=state["event_head_sha256"])
+        target2 = replace(target, expected_parent_revision=state["event_revision"],
+                          expected_state_head_sha256=state["event_head_sha256"],
+                          classification_context=context2,
+                          classification_target_sha256=classification_target_sha256_for(
+                              ref, (), graph, self.policy.policy_sha256, prior, context2),
+                          report_set_sha256=checkpoint.report_set_sha256)
+        cp_payload = _planning_typed_event("review_checkpoint_started", snapshot,
+                                           {"checkpoint": _checkpoint_mapping(checkpoint)})
+        cp_sha = authority_operation_sha256(target2, "review_checkpoint_started", cp_payload, ())
+        cp_receipt = self.provider.issue_authority_receipt(target2.to_claim(), operation_id="public-checkpoint",
+                                                           operation_sha256=cp_sha)
+        cp_request = {"target": target2.to_claim(), "operation_id": "public-checkpoint",
+                      "receipt": cp_receipt, "checkpoint": _checkpoint_mapping(checkpoint)}
+        self.assertEqual(2, runtime.context_planning_checkpoint(cp_request)["revision"])
+        self.assertTrue(runtime.context_planning_checkpoint(cp_request)["replayed"])
+
+        report = ReviewReport.create(assignments[0], revision=1,
+            review_content_sha256=snapshot.review_content_sha256, rubric_complete=False,
+            interpretation="Partial review.")
+        state = runtime.context_planning_state(target.workflow_stream)
+        context3 = replace(context, preparatory_parent_revision=state["event_revision"],
+                           preparatory_state_head_sha256=state["event_head_sha256"])
+        target3 = replace(target, expected_parent_revision=state["event_revision"],
+                          expected_state_head_sha256=state["event_head_sha256"],
+                          classification_context=context3,
+                          classification_target_sha256=classification_target_sha256_for(
+                              ref, (), graph, self.policy.policy_sha256, prior, context3),
+                          report_set_sha256=checkpoint.record(report).report_set_sha256)
+        report_payload = _planning_typed_event("review_report_recorded", snapshot,
+                            {"checkpoint_id": "cp", "report": _report_mapping(report)})
+        report_sha = authority_operation_sha256(target3, "review_report_recorded", report_payload, ())
+        report_receipt = self.provider.issue_authority_receipt(target3.to_claim(), operation_id="public-report",
+                                                               operation_sha256=report_sha)
+        with self.assertRaisesRegex(Exception, "admitted reviewer"):
+            runtime.context_planning_report({"target": target3.to_claim(), "operation_id": "public-report",
+                "receipt": report_receipt, "report": _report_mapping(report)})
+        self.assertEqual(2, runtime.context_planning_state(target.workflow_stream)["event_revision"])
+
+    def test_generic_transition_recovers_after_commit_before_release(self):
+        from dataclasses import replace
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+
+        target = AtomicAuthorityTransitionTests()._target("task_review")
+        classification = classification_target_sha256_for(
+            target.target_record_ref, target.source_record_refs, target.graph_binding_sha256,
+            self.policy.policy_sha256, target.prior_manifest_sha256, target.classification_context,
+        )
+        target = replace(target, policy_sha256=self.policy.policy_sha256,
+                         delegation_id=self.policy.delegation_id,
+                         delegation_version=self.policy.delegation_version,
+                         classification_target_sha256=classification)
+        verifier = AuthorityVerifier(self.provider, BundleStore(self.root / "bundles.sqlite"))
+        payload = {"ok": True}
+        operation = "generic-commit"
+        digest = authority_operation_sha256(target, "reviewed", payload, ())
+        receipt = self.provider.issue_authority_receipt(target.to_claim(), operation_id=operation,
+                                                         operation_sha256=digest)
+        release = self.provider.release_operation_lease
+        def interrupted_release(*args, **kwargs):
+            raise RuntimeError("simulated crash before release")
+        self.provider.release_operation_lease = interrupted_release
+        with self.assertRaisesRegex(RuntimeError, "simulated crash") as interrupted:
+            verifier.commit_transition(receipt, target, idempotency_key=operation,
+                                       event_type="reviewed", payload=payload)
+        self.assertIsNone(interrupted.exception.__context__, str(interrupted.exception.__context__))
+        self.assertEqual("held", self.provider.recover_operation_lease(operation)["status"])
+        self.provider.release_operation_lease = release
+        retry = verifier.commit_transition(receipt, target, idempotency_key=operation,
+                                            event_type="reviewed", payload=payload)
+        self.assertTrue(retry.replayed)
+        self.assertEqual("committed", self.provider.recover_operation_lease(operation)["status"])
+        self.assertEqual(1, len(verifier._store.events(target.workflow_stream)))
+
+    def test_generic_operation_lease_fences_revocation_until_release(self):
+        target = self._target()
+        operation_id = "generic-lease"
+        operation_sha = "d" * 64
+        receipt = self.provider.issue_authority_receipt(target, operation_id=operation_id,
+                                                         operation_sha256=operation_sha)
+        expected = {**target, "operation_sha256": operation_sha}
+        lease = self.provider.acquire_operation_lease(receipt, expected, operation_id=operation_id)
+        self.assertTrue(self.provider.check_operation_lease(lease))
+        self.assertEqual("held", self.provider.recover_operation_lease(operation_id)["status"])
+        with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
+            self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-held")
+        self.provider.release_operation_lease(lease, status="aborted", event_sha256=None)
+        self.assertFalse(self.provider.check_operation_lease(lease))
+        self.assertEqual("aborted", self.provider.recover_operation_lease(operation_id)["status"])
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-after")
 
     def test_exact_receipts_are_signed_idempotent_and_revocation_is_audited(self):
         target = self._target()

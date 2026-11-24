@@ -29,6 +29,15 @@ class ReceiptVerifier(Protocol):
     def admit_historical_read(self, expected: Mapping[str, Any], *, operation_id: str, historical_result: Mapping[str, Any]) -> "CurrentAdmission": ...
 
 
+class OperationLeaseHostProvider(ReceiptVerifier, Protocol):
+    """Host fence for one exact non-freeze operation."""
+
+    def acquire_operation_lease(self, receipt, expected, *, operation_id): ...
+    def check_operation_lease(self, lease): ...
+    def release_operation_lease(self, lease, *, status, event_sha256): ...
+    def recover_operation_lease(self, operation_id): ...
+
+
 class PlanningFreezeHostProvider(ReceiptVerifier, Protocol):
     """Typed boundary for an admitted host authority service.
 
@@ -813,6 +822,7 @@ class _AuthorityTransitionAttempt:
         self.validated_freeze = validated_freeze
         self.prepared_approval = prepared_approval
         self.freeze_lease = None
+        self.operation_lease = None
         self.dependencies = validated_freeze.source_inventory if self._is_planning_freeze(target) and self._has_validated_freeze(validated_freeze) else ()
 
     @staticmethod
@@ -832,10 +842,53 @@ class _AuthorityTransitionAttempt:
 
     def fresh_admission(self, permission, prior=None):
         if prior is not None:
+            self._recover_operation_lease(prior)
             return self._historical_admission(prior)
         if self.target.action == "planning_freeze":
             self._admit_planning_freeze()
+        else:
+            self._admit_operation_lease()
         return self._current_write_admission()
+
+    def _validate_operation_lease(self, lease):
+        if (not isinstance(lease, Mapping) or lease.get("operation_id") != self.operation_id
+                or lease.get("receipt_id") != self.receipt_id
+                or lease.get("operation_sha256") != self.receipt.get("operation_sha256")
+                or lease.get("target_sha256") != context_identity_sha256("authority_target", self.expected)
+                or not _is_sha256(lease.get("operation_sha256"))
+                or not _nonempty_text(lease.get("lease_id"))
+                or type(lease.get("expires_at")) not in {int, float}
+                or not math.isfinite(lease["expires_at"])):
+            raise AuthorityError("The host lease does not bind the exact operation.")
+
+    def _admit_operation_lease(self):
+        provider = self.verifier._host_verifier
+        acquire = getattr(provider, "acquire_operation_lease", None)
+        if not callable(acquire):
+            return
+        lease = acquire(self.receipt, self.admission_target, operation_id=self.operation_id)
+        self.operation_lease = lease
+        self._validate_operation_lease(lease)
+        if not provider.check_operation_lease(lease):
+            raise AuthorityError("The exact operation lease is not current.")
+
+    def _recover_operation_lease(self, prior):
+        if self.target.action == "planning_freeze":
+            return
+        provider = self.verifier._host_verifier
+        recover = getattr(provider, "recover_operation_lease", None)
+        if not callable(recover):
+            return
+        result = recover(self.operation_id)
+        if result.get("status") == "held":
+            self._validate_operation_lease(result.get("lease"))
+            self.operation_lease = result["lease"]
+        elif result.get("status") == "committed":
+            self._validate_operation_lease(result.get("lease"))
+            if result.get("event_sha256") != prior.get("event_sha256"):
+                raise AuthorityError("The saved lease outcome differs from the completed transition.")
+        elif result.get("status") != "not_admitted":
+            raise AuthorityError("The saved operation lease conflicts with the completed transition.")
 
     def _historical_admission(self, prior):
         current = _historical_read_admission(
@@ -899,6 +952,11 @@ class _AuthorityTransitionAttempt:
             self.verifier._host_verifier, self.receipt, self.admission_target,
             "write", self.operation_id,
         )
+        if self.operation_lease is not None:
+            if ((self.operation_lease.get("principal_id"), self.operation_lease.get("issuer"))
+                    != (current.principal_id, current.issuer)
+                    or not self.verifier._host_verifier.check_operation_lease(self.operation_lease)):
+                raise AuthorityError("The operation lease differs from current admission.")
         if self.freeze_lease is not None:
             _require_freeze_lease_current(
                 self.verifier._host_verifier, self.freeze_lease,
@@ -915,6 +973,8 @@ class _AuthorityTransitionAttempt:
         }
 
     def validate_dependencies(self, db):
+        if self.operation_lease is not None and not self.verifier._host_verifier.check_operation_lease(self.operation_lease):
+            raise AuthorityError("The exact operation lease is not current.")
         if not self.dependencies:
             return
         proofs = self.verifier._store.validate_freeze_dependencies(db, self.dependencies)
@@ -932,7 +992,7 @@ class _AuthorityTransitionAttempt:
             raise AuthorityError("A source receipt identity differs from its persisted grant.")
 
     def reconcile_failure(self, exc, operation_intent):
-        if self.freeze_lease is None:
+        if self.freeze_lease is None and self.operation_lease is None:
             raise AuthorityError("The current authority or state parent rejected this transition.") from exc
         try:
             local = self._reconcile_after_failure(operation_intent)
@@ -956,10 +1016,15 @@ class _AuthorityTransitionAttempt:
     def _release(self, local):
         status = local.get("status", "committed")
         event_sha = local["event"]["event_sha256"] if status == "committed" else None
-        _release_freeze_lease(self.verifier._host_verifier, self.freeze_lease, status, event_sha)
+        if self.freeze_lease is not None:
+            _release_freeze_lease(self.verifier._host_verifier, self.freeze_lease, status, event_sha)
+        if self.operation_lease is not None:
+            self.verifier._host_verifier.release_operation_lease(
+                self.operation_lease, status=status, event_sha256=event_sha,
+            )
 
     def finish_success(self, outcome):
-        if self.freeze_lease is not None:
+        if self.freeze_lease is not None or self.operation_lease is not None:
             self._release(outcome)
         permission = "read" if outcome["replayed"] else "write"
         return self._result(outcome, replayed=outcome["replayed"], permission=permission)
