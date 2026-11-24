@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from .errors import ValidationError
 from .identity import canonical_json, sha256_bytes
+from .dashboard_browser_network import FixtureOnlyProxy
 
 _MAX_CDP_BYTES = 2 * 1024 * 1024
 
@@ -46,7 +47,7 @@ class IsolatedDashboardBrowserHost:
             raise ValidationError("The browser fixture directory must be owner-only.")
         self.fixture_directory = directory.resolve(strict=True)
         self.base = urlsplit(base_url)
-        if (self.base.scheme != "http" or self.base.hostname not in {"127.0.0.1", "::1"}
+        if (self.base.scheme != "http" or self.base.hostname != "127.0.0.1"
                 or not self.base.port or self.base.path not in {"", "/"} or self.base.query or self.base.fragment
                 or self.base.username is not None or self.base.password is not None):
             raise ValidationError("The browser host needs an exact numeric loopback fixture origin.")
@@ -61,6 +62,7 @@ class IsolatedDashboardBrowserHost:
         self.instance_id = uuid.uuid4().hex
         self.profile_directory = None
         self.process = None
+        self.network_proxy = None
         self._input = self._output = None
         self._buffer = bytearray()
         self._events = []
@@ -87,12 +89,20 @@ class IsolatedDashboardBrowserHost:
             raise ValidationError("The pinned browser executable changed.")
 
     def start(self):
+        try:
+            return self._start()
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self):
         with self._lock:
             if self.process is not None:
                 self._require_process()
                 return self
             if self._executable_hash() != self.executable_sha256:
                 raise ValidationError("The pinned browser executable changed before launch.")
+            self.network_proxy = FixtureOnlyProxy(self.base.hostname, self.base.port).start()
             self.profile_directory = Path(tempfile.mkdtemp(prefix="dashboard-browser-", dir=self.fixture_directory))
             os.chmod(self.profile_directory, 0o700)
             child_read, parent_write = os.pipe()
@@ -104,15 +114,27 @@ class IsolatedDashboardBrowserHost:
             broker = ("import os,sys; r=int(sys.argv[1]); w=int(sys.argv[2]); "
                       "os.dup2(r,3,inheritable=True); os.dup2(w,4,inheritable=True); "
                       "os.execv(sys.argv[3],sys.argv[3:])")
-            args = [str(self.executable), "--headless=new", "--remote-debugging-pipe",
+            network_profile = ("(version 1)(allow default)(deny network-outbound)"
+                               f"(allow network-outbound (remote ip \"localhost:{self.network_proxy.port}\"))"
+                               f"(allow network-outbound (remote unix-socket (subpath {json.dumps(str(self.profile_directory))})))")
+            args = ["/usr/bin/sandbox-exec", "-p", network_profile, str(self.executable),
+                    "--headless=new", "--remote-debugging-pipe",
                     "--user-data-dir=" + str(self.profile_directory), "--use-mock-keychain",
                     "--disable-background-networking", "--disable-component-update", "--disable-extensions",
-                    "--disable-sync", "--no-first-run", "--no-default-browser-check", "--no-proxy-server", "about:blank"]
+                    "--disable-sync", "--no-first-run", "--no-default-browser-check",
+                    "--proxy-server=http://127.0.0.1:" + str(self.network_proxy.port),
+                    "--proxy-bypass-list=<-loopback>", "about:blank"]
             try:
-                self.process = subprocess.Popen([sys.executable, "-c", broker, str(high_read), str(high_write), *args],
-                    pass_fds=(high_read, high_write), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, start_new_session=True,
-                    env={"PATH": "/usr/bin:/bin", "HOME": str(self.fixture_directory), "LANG": "C"})
+                log_path = self.profile_directory / "browser.stderr"
+                log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    self.process = subprocess.Popen([sys.executable, "-c", broker, str(high_read), str(high_write), *args],
+                        pass_fds=(high_read, high_write), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=log_fd, start_new_session=True,
+                        env={"PATH": "/usr/bin:/bin", "HOME": str(self.fixture_directory),
+                             "TMPDIR": str(self.profile_directory), "LANG": "C"})
+                finally:
+                    os.close(log_fd)
                 self._input, self._output = parent_write, parent_read
             except BaseException:
                 os.close(parent_write)
@@ -145,6 +167,9 @@ class IsolatedDashboardBrowserHost:
                     try: os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError: pass
                     process.wait(timeout=3)
+            if self.network_proxy is not None:
+                self.network_proxy.close()
+                self.network_proxy = None
 
     def __enter__(self):
         return self.start()

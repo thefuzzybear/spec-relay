@@ -4,11 +4,14 @@ from dataclasses import replace
 import base64
 import hashlib
 import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import sqlite3
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -260,7 +263,15 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
             base_url=f"http://127.0.0.1:{self.server.server_address[1]}", timeout=10, browser_host=host)
         profile = self._profile(sources=("browser",))
         start = self._start_for(profile)
-        observation = adapter.capture_browser(profile=profile, start=start, step_id="create-task")
+        try:
+            observation = adapter.capture_browser(profile=profile, start=start, step_id="create-task")
+        except ValidationError:
+            log = host.profile_directory / "browser.stderr" if host.profile_directory else None
+            if log is not None and log.exists() and "sandbox initialization failed: Operation not permitted" in log.read_text(errors="replace"):
+                self.assertIsNone(host.process)
+                self.assertIsNone(host.network_proxy)
+                self.skipTest("Chrome cannot initialize its renderer sandbox under the required network sandbox.")
+            raise
         proof = adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
                                                  profile=profile, start=start, observation=observation)
         self.assertEqual("Create integration task", observation.actual["title"])
@@ -286,6 +297,67 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "not running"):
             adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
                                             profile=profile, start=start, observation=observation)
+
+    @unittest.skipUnless(sys.platform == "darwin", "The network fence requires macOS.")
+    def test_fixture_proxy_and_os_sandbox_block_other_local_services(self):
+        from ub_execute.context_bundle.dashboard_browser_network import FixtureOnlyProxy
+        received = []
+        class OtherService(BaseHTTPRequestHandler):
+            def do_GET(inner):
+                received.append(inner.path)
+                inner.send_response(200)
+                inner.end_headers()
+            def log_message(inner, *args): pass
+        other = ThreadingHTTPServer(("127.0.0.1", 0), OtherService)
+        thread = threading.Thread(target=other.serve_forever, daemon=True)
+        thread.start()
+        proxy = FixtureOnlyProxy("127.0.0.1", self.server.server_address[1]).start()
+        try:
+            for family, address in ((socket.AF_INET, "127.0.0.2"), (socket.AF_INET6, "::1")):
+                with socket.socket(family, socket.SOCK_STREAM) as contender:
+                    with self.assertRaises(OSError):
+                        contender.bind((address, proxy.port))
+            interface = subprocess.run(["/usr/sbin/ipconfig", "getifaddr", "en0"],
+                                       capture_output=True, text=True, timeout=3).stdout.strip()
+            if interface and not interface.startswith("127."):
+                outsider = http.client.HTTPConnection(interface, proxy.port, timeout=2)
+                try:
+                    outsider.request("GET", f"http://127.0.0.1:{self.server.server_address[1]}/api/build-info")
+                    self.assertEqual(403, outsider.getresponse().status)
+                except OSError:
+                    pass
+                finally:
+                    outsider.close()
+            connection = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3)
+            connection.request("GET", f"http://127.0.0.1:{self.server.server_address[1]}/api/build-info")
+            self.assertEqual(200, connection.getresponse().status)
+            connection.close()
+            connection = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3)
+            connection.request("GET", f"http://127.0.0.1:{other.server_address[1]}/private")
+            self.assertEqual(403, connection.getresponse().status)
+            connection.close()
+            connection = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=3)
+            connection.request("CONNECT", f"127.0.0.1:{other.server_address[1]}")
+            self.assertEqual(403, connection.getresponse().status)
+            connection.close()
+            policy = ("(version 1)(allow default)(deny network-outbound)"
+                      f"(allow network-outbound (remote ip \"localhost:{proxy.port}\"))")
+            code = ("import http.client,socket,sys\n"
+                    "for port in map(int,sys.argv[1:]):\n"
+                    " try:\n  s=socket.create_connection(('127.0.0.1',port),timeout=2);s.close();print('allowed')\n"
+                    " except OSError: print('denied')\n"
+                    "c=http.client.HTTPConnection('127.0.0.1',int(sys.argv[1]),timeout=2)\n"
+                    "c.request('GET','http://127.0.0.1:'+sys.argv[2]+'/private')\n"
+                    "print('proxy='+str(c.getresponse().status));c.close()\n")
+            result = subprocess.run(["/usr/bin/sandbox-exec", "-p", policy, sys.executable, "-c", code,
+                str(proxy.port), str(other.server_address[1])], text=True, capture_output=True, timeout=10, check=True)
+            self.assertEqual(["allowed", "denied", "proxy=403"], result.stdout.splitlines())
+            self.assertEqual([], received)
+        finally:
+            proxy.close()
+            other.shutdown()
+            other.server_close()
+            thread.join(timeout=3)
 
     def _start_for(self, profile):
         scenario = profile.scenario("SC-01")
