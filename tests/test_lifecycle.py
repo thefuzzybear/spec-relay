@@ -115,6 +115,12 @@ class LifecycleTest(unittest.TestCase):
         )
 
         class BoundFixtureVerifier:
+            def capture_browser(inner_self, *, profile, start, step_id):
+                return WalkthroughObservationV1(step_id=step_id, source_type='browser',
+                    actual={'status': 201, 'title': 'New task'}, correlation_id=None,
+                    artifact_sha256=sha('verified-artifact-browser'), observed_at='2026-11-18T00:00:00Z',
+                    **start['build_ids'])
+
             def verify_observation(inner_self, *, run_id, walkthrough_id, profile,
                                    start, observation):
                 return WalkthroughEvidenceVerificationV1(
@@ -141,6 +147,11 @@ class LifecycleTest(unittest.TestCase):
             scenario['role'], scenario['starting_state_sha256'], 'Start the injected verifier case.',
         )
         for source in ('browser', 'http', 'database'):
+            if source == 'browser':
+                captured = self.runtime.run_walkthrough_capture_browser(
+                    run['id'], verified_start['walkthrough_id'], 'create', 'Capture through the trusted host.')
+                self.assertEqual(captured['observation']['source_type'], 'browser')
+                continue
             observation = {
                 'step_id': 'create', 'source_type': source,
                 'actual': {'status': 201, 'title': 'New task'},
@@ -172,7 +183,11 @@ class LifecycleTest(unittest.TestCase):
         )
         self.assertEqual(outcome['status'], 'passed')
         self.assertEqual(len(outcome['evidence_verifications']), 3)
-        self.assertEqual(self.complete(run)['status'], 'complete')
+        self.runtime.walkthrough_evidence_verifier = None
+        with self.assertRaisesRegex(WorkflowError, 'current host verifier'):
+            self.complete(run)
+        self.runtime.walkthrough_evidence_verifier = verifier
+        self.assertEqual(self.runtime.run_complete(run['id'], 'Complete with current browser evidence.')['status'], 'complete')
 
     def test_attached_run_uses_prepared_parent_and_child_source(self):
         fixture = self.fixture

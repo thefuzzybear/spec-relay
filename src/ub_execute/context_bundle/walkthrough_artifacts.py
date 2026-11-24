@@ -230,7 +230,7 @@ class TaskDashboardObservationAdapter:
         return host
 
     def _verify_browser_artifact(self, evidence, context):
-        fields = {"version", "context", "url", "screenshot_base64", "dom", "actions", "actual",
+        fields = {"version", "context", "url", "screenshot_base64", "dom", "actions", "responses", "actual",
                   "served_build_ids", "host_attestation"}
         if not isinstance(evidence, Mapping) or set(evidence) != fields or evidence.get("version") != 1:
             raise ValidationError("Browser evidence must use the exact host capture schema.")
@@ -239,16 +239,34 @@ class TaskDashboardObservationAdapter:
         if (parsed is None or parsed.scheme != self.base.scheme or parsed.hostname != self.base.hostname
                 or parsed.port != self.base.port or parsed.username is not None or parsed.password is not None):
             raise ValidationError("Browser capture must use the exact fixture origin.")
-        dom, actions, actual = evidence.get("dom"), evidence.get("actions"), evidence.get("actual")
+        dom, actions, responses, actual = evidence.get("dom"), evidence.get("actions"), evidence.get("responses"), evidence.get("actual")
         if (evidence.get("context") != context or evidence.get("served_build_ids") != context["build_ids"]
                 or not isinstance(dom, str) or not dom or len(dom.encode("utf-8")) > 128 * 1024
                 or not isinstance(actions, list) or not 1 <= len(actions) <= 64
                 or any(not isinstance(item, dict) or set(item) != {"kind", "target", "observed"}
                        or any(not isinstance(item[key], str) or not item[key].strip() or len(item[key]) > 4096
                               for key in item) for item in actions)
+                or not isinstance(responses, list) or not 1 <= len(responses) <= 32
                 or not isinstance(actual, Mapping) or not actual
                 or not isinstance(evidence.get("host_attestation"), Mapping)):
             raise ValidationError("Browser capture has incomplete action, context, or build evidence.")
+        for response in responses:
+            if (not isinstance(response, dict) or set(response) != {"method", "url", "status", "correlation_id", "body_base64", "body_sha256"}
+                    or response.get("method") not in {"GET", "POST", "PATCH"}
+                    or type(response.get("status")) is not int or not 100 <= response["status"] <= 599
+                    or not isinstance(response.get("correlation_id"), str) or not response["correlation_id"].strip()):
+                raise ValidationError("Browser response evidence has invalid fields.")
+            response_url = urlsplit(response.get("url", ""))
+            if (response_url.scheme != self.base.scheme or response_url.hostname != self.base.hostname
+                    or response_url.port != self.base.port or response_url.username is not None
+                    or response_url.password is not None):
+                raise ValidationError("Browser response evidence names another origin.")
+            try:
+                response_bytes = base64.b64decode(response["body_base64"], validate=True)
+            except (ValueError, TypeError) as exc:
+                raise ValidationError("Browser response evidence has invalid bytes.") from exc
+            if len(response_bytes) > 128 * 1024 or sha256_bytes(response_bytes) != response["body_sha256"]:
+                raise ValidationError("Browser response bytes do not match their digest.")
         try:
             screenshot = base64.b64decode(evidence["screenshot_base64"], validate=True)
         except (ValueError, TypeError) as exc:

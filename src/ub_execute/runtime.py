@@ -1105,6 +1105,15 @@ class Runtime(AgentPolicy, Lifecycle):
                     source_fingerprint=digest, runtime_sha256=runner,
                 )
                 need(not blockers, "App walkthrough evidence blocks completion: " + ", ".join(blockers))
+                latest = {value["scenario_id"]: value for value in walkthroughs
+                          if value.get("scenario_id") in {item.scenario_id for item in profile.scenarios}}
+                for finished in latest.values():
+                    start = self.store.get(db, "walkthrough", finished["walkthrough_id"])
+                    rows = [value for value in self.store.list(db, "walkthrough_observation", run_id)
+                            if value["walkthrough_id"] == finished["walkthrough_id"]]
+                    need([row.get("evidence_verification") for row in rows] == finished.get("evidence_verifications"),
+                         "Walkthrough observations do not match their completed evidence.")
+                    self._revalidate_browser_evidence(run_id, finished["walkthrough_id"], profile, start, rows)
             run["status"] = "complete"
             self.store.put(db, "run", run)
             self.store.event(db, run_id, "run_completed", reason, {"commit": run["integration_commit"]})
@@ -1196,6 +1205,31 @@ class Runtime(AgentPolicy, Lifecycle):
         return {"run_id": run_id, "walkthrough_id": walkthrough_id,
                 "step_id": item.step_id, "recorded": True}
 
+    def run_walkthrough_capture_browser(self, run_id, walkthrough_id, step_id, reason):
+        """Capture and record one approved step through the configured browser host."""
+        text(reason, "a browser capture reason")
+        from .context_bundle.acceptance import WalkthroughObservationV1, WalkthroughProfileV1
+        host = self.walkthrough_evidence_verifier
+        need(host is not None and callable(getattr(host, "capture_browser", None)),
+             "Browser capture needs a configured trusted host adapter.")
+        with self.store.transaction() as db:
+            run = self._run(db, run_id, active=True)
+            profile = WalkthroughProfileV1.from_value(run["bundle"].get("app_acceptance"))
+            start = self.store.get(db, "walkthrough", walkthrough_id)
+            need(start["run_id"] == run_id, "Walkthrough belongs to another run.")
+            need(not any(value["walkthrough_id"] == walkthrough_id
+                         for value in self.store.list(db, "walkthrough_finish", run_id)),
+                 "This walkthrough already finished.")
+            need(git(run["worktree"], "rev-parse", "HEAD") == start["candidate_commit"]
+                 and fingerprint(run["worktree"]) == start["source_fingerprint"]
+                 and runner_fingerprint() == start["runtime_sha256"],
+                 "Browser capture is stale against the current candidate or runtime.")
+        observation = host.capture_browser(profile=profile, start=dict(start), step_id=step_id)
+        need(isinstance(observation, WalkthroughObservationV1) and observation.source_type == "browser",
+             "The browser host returned no typed browser observation.")
+        result = self.run_walkthrough_record(run_id, walkthrough_id, observation.to_mapping(), reason)
+        return {**result, "observation": observation.to_mapping()}
+
     def run_walkthrough_finish(self, run_id, walkthrough_id, frontend_build_id,
                                backend_build_id, fixture_build_id, environment_sha256,
                                fixture_id, role, reason):
@@ -1225,17 +1259,7 @@ class Runtime(AgentPolicy, Lifecycle):
                  "Walkthrough completion needs verified artifact provenance for every observation.")
             verifications = [WalkthroughEvidenceVerificationV1.from_value(row["evidence_verification"])
                              for row in rows]
-            for observation, saved in zip(observations, verifications, strict=True):
-                if observation.source_type != "browser":
-                    continue
-                verifier = self.walkthrough_evidence_verifier
-                need(verifier is not None and callable(getattr(verifier, "verify_observation", None)),
-                     "Browser walkthrough completion needs the current host verifier.")
-                current = verifier.verify_observation(run_id=run_id, walkthrough_id=walkthrough_id,
-                    profile=profile, start=dict(start), observation=observation)
-                need(isinstance(current, WalkthroughEvidenceVerificationV1)
-                     and current.binds(observation, start) and current.to_mapping() == saved.to_mapping(),
-                     "Browser walkthrough evidence is no longer verified by the host.")
+            self._revalidate_browser_evidence(run_id, walkthrough_id, profile, start, rows)
             outcome = finish_walkthrough(
                 profile, start, observations,
                 candidate_commit=git(run["worktree"], "rev-parse", "HEAD"),
@@ -1254,6 +1278,24 @@ class Runtime(AgentPolicy, Lifecycle):
                 "status": outcome["status"], "blockers": outcome["blockers"],
             })
         return outcome
+
+    def _revalidate_browser_evidence(self, run_id, walkthrough_id, profile, start, rows):
+        from .context_bundle.acceptance import WalkthroughEvidenceVerificationV1, WalkthroughObservationV1
+        for row in rows:
+            if row.get("source_type") != "browser":
+                continue
+            verifier = self.walkthrough_evidence_verifier
+            need(verifier is not None and callable(getattr(verifier, "verify_observation", None)),
+                 "Browser walkthrough completion needs the current host verifier.")
+            observation = WalkthroughObservationV1(**{key: row[key] for key in (
+                "step_id", "source_type", "actual", "correlation_id", "artifact_sha256", "observed_at",
+                "frontend_build_id", "backend_build_id", "fixture_build_id")})
+            saved = WalkthroughEvidenceVerificationV1.from_value(row["evidence_verification"])
+            current = verifier.verify_observation(run_id=run_id, walkthrough_id=walkthrough_id,
+                profile=profile, start=dict(start), observation=observation)
+            need(isinstance(current, WalkthroughEvidenceVerificationV1)
+                 and current.binds(observation, start) and current.to_mapping() == saved.to_mapping(),
+                 "Browser walkthrough evidence is no longer verified by the host.")
 
     @staticmethod
     def _current_final_check(job, check_id, digest, runner):

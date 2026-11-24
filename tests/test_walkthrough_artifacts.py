@@ -5,7 +5,12 @@ import base64
 import hashlib
 import hmac
 import importlib.util
+import json
 import sqlite3
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import threading
@@ -183,6 +188,9 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
                     "screenshot_base64": base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode(),
                     "dom": "<main>Created integration task</main>",
                     "actions": [{"kind": "click", "target": "Create", "observed": "Task appeared"}],
+                    "responses": [{"method": "POST", "url": origin + "/api/tasks", "status": 201,
+                        "correlation_id": "fixture-correlation", "body_base64": base64.b64encode(b"{}").decode(),
+                        "body_sha256": sha256_bytes(b"{}") }],
                     "actual": {"title": "Create integration task", "status": "open"},
                     "served_build_ids": dict(context["build_ids"])}
                 body["host_attestation"] = {"signature": hmac.new(key, canonical_json(body), hashlib.sha256).hexdigest()}
@@ -224,6 +232,59 @@ class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
         self.adapter.browser_host = None
         with self.assertRaisesRegex(ValidationError, "trusted host"):
             self.adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+                                            profile=profile, start=start, observation=observation)
+
+    @unittest.skipUnless(sys.platform == "darwin", "The isolated browser host requires macOS.")
+    def test_real_isolated_chrome_captures_actions_response_dom_and_screenshot(self):
+        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
+        from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
+        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        openssl = shutil.which("openssl")
+        if not chrome.is_file() or not openssl:
+            self.skipTest("The disposable browser test needs local Chrome and OpenSSL.")
+        owned = Path(tempfile.mkdtemp(prefix="dashboard-browser-test-", dir="/private/tmp"))
+        owned.chmod(0o700)
+        private, public = owned / "test-key.pem", owned / "test-key.pub"
+        subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+                       check=True, capture_output=True)
+        private.chmod(0o600)
+        subprocess.run([openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+                       check=True, capture_output=True)
+        signer = OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
+        host = IsolatedDashboardBrowserHost(executable=chrome, executable_sha256=_sha(chrome.read_bytes()),
+            fixture_directory=owned, base_url=f"http://127.0.0.1:{self.server.server_address[1]}",
+            step_titles={"create-task": "Create integration task"}, signer=signer, timeout=20)
+        self.addCleanup(host.close)
+        adapter = TaskDashboardObservationAdapter(artifact_directory=owned / "artifacts",
+            fixture_directory=self.root, database_path=self.db_path,
+            base_url=f"http://127.0.0.1:{self.server.server_address[1]}", timeout=10, browser_host=host)
+        profile = self._profile(sources=("browser",))
+        start = self._start_for(profile)
+        observation = adapter.capture_browser(profile=profile, start=start, step_id="create-task")
+        proof = adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+                                                 profile=profile, start=start, observation=observation)
+        self.assertEqual("Create integration task", observation.actual["title"])
+        self.assertEqual("open", observation.actual["status"])
+        self.assertTrue(proof.binds(observation, start))
+        artifact = json.loads((owned / "artifacts" / (observation.artifact_sha256 + ".json")).read_text())
+        evidence = artifact["source_evidence"]
+        self.assertIn("Create integration task", evidence["dom"])
+        self.assertEqual(201, evidence["responses"][0]["status"])
+        self.assertTrue(base64.b64decode(evidence["screenshot_base64"]).startswith(b"\x89PNG"))
+        evidence["actions"][0]["observed"] = "forged"
+        self.assertFalse(host.verify_capture(evidence=evidence, context=evidence["context"]))
+        session = next(iter(host._issued.values()))
+        host._evaluate(session, "(document.querySelector('#tasks').replaceChildren(), true)")
+        with self.assertRaisesRegex(ValidationError, "did not verify"):
+            adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
+                                            profile=profile, start=start, observation=observation)
+        browser_pid = host.process.pid
+        host.close()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(browser_pid, 0)
+        self.assertTrue(host.profile_directory.is_dir())
+        with self.assertRaisesRegex(ValidationError, "not running"):
+            adapter.verify_observation(run_id=start["run_id"], walkthrough_id=start["walkthrough_id"],
                                             profile=profile, start=start, observation=observation)
 
     def _start_for(self, profile):
