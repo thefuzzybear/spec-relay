@@ -2032,6 +2032,34 @@ class PlanningCompilationTests(unittest.TestCase):
         frozen_state = planning.state()
         self.assertTrue(frozen_state.frozen)
         self.assertEqual(committed.event.event_sha256, frozen_state.event_head_sha256)
+        # Rebuild from the authenticated persisted event, including frozen JSON arrays.
+        from ub_execute.context_bundle.planning import reconstruct_planning_snapshot
+        from ub_execute.runtime import Runtime
+        persisted = planning.source_snapshot_payload()
+        with self.assertRaisesRegex(ValidationError, "compiler inputs"):
+            reconstruct_planning_snapshot(persisted)
+        rebuilt = reconstruct_planning_snapshot(persisted, check_catalog=catalog)
+        self.assertEqual(snapshot.review_content_sha256, rebuilt.review_content_sha256)
+        runtime = Runtime(fixture.store.path.parent, context_authority_provider=fixture.host,
+                          context_planning_validation_inputs={"check_catalog": catalog})
+        runtime._context_authority_verifier = fixture.authority
+        self.assertEqual(snapshot.review_content_sha256,
+                         runtime.context_planning_snapshot(planning.stream)["review_content_sha256"])
+        import io
+        import json
+        from ub_execute.mcp import serve
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "context_planning_snapshot", "arguments": {"stream": planning.stream},
+            }},
+        ]
+        output = io.StringIO()
+        serve(runtime, io.StringIO("\n".join(json.dumps(item) for item in requests) + "\n"), output)
+        reply = json.loads(output.getvalue().splitlines()[-1])["result"]
+        self.assertFalse(reply["isError"])
+        self.assertEqual(snapshot.review_content_sha256,
+                         reply["structuredContent"]["review_content_sha256"])
 
         # Producer-failure fixtures exercise P1 replay after a real P0-authorized freeze.
         # The modified adapter views are not evidence of persisted malformed history.

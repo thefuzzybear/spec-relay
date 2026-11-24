@@ -27,7 +27,8 @@ class PublicContextBundleTest(unittest.TestCase):
         ])
         self.assertEqual([item["name"] for item in actual[53:]], [
             "context_bundle_capabilities", "context_bundle_validate",
-            "context_planning_state", "context_retrieve",
+            "context_planning_state", "context_planning_snapshot",
+            "context_task_briefing", "context_retrieve",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):
@@ -72,6 +73,36 @@ class PublicContextBundleTest(unittest.TestCase):
             self.assertIsNone(state["planning_revision"])
             self.assertFalse(state["frozen"])
             self.assertTrue((Path(temporary) / "context-bundles.sqlite3").is_file())
+
+    def test_briefing_nested_content_is_json_serializable_through_mcp(self):
+        from types import MappingProxyType, SimpleNamespace
+        from unittest.mock import patch
+
+        page = SimpleNamespace(index=0, content=MappingProxyType({
+            "records": (MappingProxyType({"body": MappingProxyType({"items": ("one",)})}),),
+        }), content_sha256="a" * 64, continuation_token=None, byte_length=10)
+        packet = SimpleNamespace(
+            task_id="task", plan_revision=1, plan_sha256="b" * 64,
+            packet_sha256="c" * 64, record_refs=(), required_record_ids=(), part_names=(),
+            pages=(page,), total_pages=1, page_commitments=(), retrieval_mode="exact",
+            overflow=False, continuation_refs=(), coverage_gaps=(), required_complete=True,
+        )
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "context_task_briefing", "arguments": {
+                "stream": "workflow:test", "task_id": "task", "revision_sha256": "b" * 64,
+            },
+        }}
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(temporary)
+            with patch.object(runtime, "_context_planning_snapshot", return_value=object()), patch(
+                    "ub_execute.context_bundle.context.build_task_briefing", return_value=packet):
+                output = io.StringIO()
+                initialize = {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                              "params": {"protocolVersion": "2025-11-25"}}
+                serve(runtime, io.StringIO(json.dumps(initialize) + "\n" + json.dumps(request) + "\n"), output)
+        response = json.loads(output.getvalue().splitlines()[-1])
+        content = response["result"]["structuredContent"]["pages"][0]["content"]
+        self.assertEqual(content["records"][0]["body"]["items"], ["one"])
 
     def test_retrieval_interface_fails_closed_without_injected_service(self):
         from hashlib import sha256
@@ -200,7 +231,7 @@ class PublicContextBundleTest(unittest.TestCase):
             output = io.StringIO()
             serve(Runtime(temporary), io.StringIO("\n".join(map(json.dumps, requests)) + "\n"), output)
         responses = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(responses[1]["result"]["tools"][-4]["name"], "context_bundle_capabilities")
+        self.assertEqual(responses[1]["result"]["tools"][-6]["name"], "context_bundle_capabilities")
         self.assertEqual(responses[2]["result"]["structuredContent"]["runtime"]["semantic_retrieval"],
                          "adapter_gated_no_admitted_mlx_backend")
 
@@ -209,7 +240,7 @@ class PublicContextBundleTest(unittest.TestCase):
         from unittest.mock import patch
         with patch("sys.argv", ["ub-execute", "tools"]), redirect_stdout(stdout):
             main()
-        self.assertEqual(json.loads(stdout.getvalue())["tools"][-4]["name"], "context_bundle_capabilities")
+        self.assertEqual(json.loads(stdout.getvalue())["tools"][-6]["name"], "context_bundle_capabilities")
 
         stdout = io.StringIO()
         args = json.dumps({"bundle": {"records": [{

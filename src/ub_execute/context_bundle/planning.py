@@ -583,8 +583,9 @@ def compile_planning_snapshot(records: Sequence[CanonicalRecord], legacy_edges: 
     )
 
 
-def reconstruct_planning_snapshot(source_payload: Mapping[str, Any]) -> PlanningSnapshot:
+def reconstruct_planning_snapshot(source_payload: Mapping[str, Any], **validation_inputs) -> PlanningSnapshot:
     """Recompile a persisted source payload and require its exact review identity."""
+    source_payload = json_value(source_payload)
     if (not isinstance(source_payload, Mapping)
             or not isinstance(source_payload.get("records"), list)
             or not isinstance(source_payload.get("legacy_edges"), list)
@@ -618,7 +619,7 @@ def reconstruct_planning_snapshot(source_payload: Mapping[str, Any]) -> Planning
         tuple(records), tuple(edge_from_mapping(item) for item in source_payload["legacy_edges"]),
         revision=source_payload.get("revision"),
         semantic_edges=tuple(edge_from_mapping(item) for item in source_payload["semantic_edges"]),
-        target_inputs=source_payload["target_inputs"],
+        target_inputs=source_payload["target_inputs"], **validation_inputs,
     )
     if (snapshot.review_content_sha256 != source_payload.get("review_content_sha256")
             or _review_content_body(snapshot.records, snapshot.legacy_edges, snapshot.semantic_edges,

@@ -85,12 +85,14 @@ class Runtime(AgentPolicy, Lifecycle):
                  context_retriever=None, walkthrough_evidence_verifier=None,
                  context_retrieval_profile=None, context_retrieval_authorizer=None,
                  context_retrieval_embedder=None, context_retrieval_admission=None,
-                 context_retrieval_source_is_current=None):
+                 context_retrieval_source_is_current=None,
+                 context_planning_validation_inputs=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
         self.context_authority_provider = context_authority_provider
+        self.context_planning_validation_inputs = dict(context_planning_validation_inputs or {})
         self.context_retrieval_profile = context_retrieval_profile
         self.context_retrieval_authorizer = context_retrieval_authorizer
         self.context_retrieval_embedder = context_retrieval_embedder
@@ -191,19 +193,27 @@ class Runtime(AgentPolicy, Lifecycle):
             } for item in state.conflicts],
         }
 
-    def context_planning_snapshot(self, stream):
+    def _context_planning_snapshot(self, stream):
         """Rebuild a frozen plan only when its source reproduces the exact identity."""
         from .context_bundle.planning import PlanningEventStore, reconstruct_planning_snapshot
         planning = PlanningEventStore(self._context_planning_store(), stream)
         state = planning.state()
         if not state.frozen:
             raise WorkflowError("Planning snapshot requires an authenticated frozen stream.")
-        return reconstruct_planning_snapshot(planning.source_snapshot_payload())
+        return reconstruct_planning_snapshot(
+            planning.source_snapshot_payload(), **self.context_planning_validation_inputs,
+        )
+
+    def context_planning_snapshot(self, stream):
+        """Return the authenticated frozen plan as JSON data."""
+        from .context_bundle.planning import _planning_event_payload
+        return _planning_event_payload(self._context_planning_snapshot(stream))
 
     def context_task_briefing(self, stream, task_id, revision_sha256):
         """Build a task briefing from the exact authenticated frozen plan."""
         from .context_bundle.context import build_task_briefing
-        snapshot = self.context_planning_snapshot(stream)
+        from .context_bundle.identity import json_value
+        snapshot = self._context_planning_snapshot(stream)
         packet = build_task_briefing(snapshot, task_id, revision_sha256=revision_sha256)
         return {
             "task_id": packet.task_id, "plan_revision": packet.plan_revision,
@@ -211,7 +221,7 @@ class Runtime(AgentPolicy, Lifecycle):
             "record_refs": [item.to_mapping() for item in packet.record_refs],
             "required_record_ids": list(packet.required_record_ids),
             "part_names": list(packet.part_names),
-            "pages": [{"index": page.index, "content": dict(page.content),
+            "pages": [{"index": page.index, "content": json_value(page.content),
                        "content_sha256": page.content_sha256,
                        "continuation_token": page.continuation_token,
                        "byte_length": page.byte_length} for page in packet.pages],
