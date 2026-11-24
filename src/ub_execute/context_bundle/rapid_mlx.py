@@ -35,6 +35,10 @@ class RapidMlxHostAttestor(Protocol):
 
     def attest(self, profile: RetrievalProfileV1) -> RapidMlxHostAttestation: ...
 
+    def open_connection(self, profile: RetrievalProfileV1, host: str, port: int, deadline: float):
+        """Return a lease over a connected and process-pinned HTTP socket."""
+        ...
+
 
 class RapidMlxEmbeddingClient:
     """Use one bounded in-flight request to an attested local worker.
@@ -47,7 +51,8 @@ class RapidMlxEmbeddingClient:
                  attestor: RapidMlxHostAttestor):
         if (not isinstance(profile, RetrievalProfileV1) or host != "127.0.0.1"
                 or type(port) is not int or not 1 <= port <= 65535
-                or not callable(getattr(attestor, "attest", None))):
+                or not callable(getattr(attestor, "attest", None))
+                or not callable(getattr(attestor, "open_connection", None))):
             raise ValidationError("Rapid-MLX needs a pinned profile and an attested IPv4 loopback endpoint.")
         self.profile, self.host, self.port, self.attestor = profile, host, port, attestor
         self._slot = threading.BoundedSemaphore(1)
@@ -92,31 +97,71 @@ class RapidMlxEmbeddingClient:
                              ensure_ascii=False, allow_nan=False).encode("utf-8")
         response_limit = min(16 * 1024 * 1024, 4096 + len(texts) * self.profile.dimension * 32)
 
+        deadline = time.monotonic() + timeout_ms / 1000
+        stopped = threading.Event()
+        active = {}
+        active_lock = threading.Lock()
+
+        def abort_active():
+            stopped.set()
+            with active_lock:
+                lease = active.get("lease")
+            if lease is not None:
+                try:
+                    lease.abort()
+                except Exception:
+                    pass
+
         def send():
-            connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout_ms / 1000)
             try:
-                connection.request("POST", "/v1/embeddings", body=payload,
-                                   headers={"Content-Type": "application/json", "Accept": "application/json"})
-                response = connection.getresponse()
-                raw = response.read(response_limit + 1)
-                if response.status != 200 or len(raw) > response_limit:
-                    raise AuthorityError("The local embedding endpoint rejected the request or exceeded its response limit.")
-                result["value"] = self._parse_response(raw, len(texts))
+                lease = self.attestor.open_connection(self.profile, self.host, self.port, deadline)
+                if (getattr(lease, "lease_guarantee", None) != "through_response"
+                        or not callable(getattr(lease, "check", None))
+                        or not callable(getattr(lease, "abort", None))
+                        or not callable(getattr(lease, "__enter__", None))
+                        or not callable(getattr(lease, "__exit__", None))):
+                    raise AuthorityError("The host did not provide a pinned connection lease.")
+                with lease as held:
+                    if held is not lease:
+                        raise AuthorityError("The pinned connection lease is invalid.")
+                    with active_lock:
+                        active["lease"] = lease
+                    connection = getattr(lease, "connection", None)
+                    if (stopped.is_set() or time.monotonic() >= deadline):
+                        lease.abort()
+                        raise TimeoutError("Embedding request was cancelled before sending.")
+                    if (not isinstance(connection, http.client.HTTPConnection) or connection.sock is None
+                            or connection.sock.getpeername()[:2] != (self.host, self.port)
+                            or lease.check(self.profile, self.host, self.port) is not True):
+                        raise AuthorityError("The host did not pin the exact connected worker.")
+                    connection.request("POST", "/v1/embeddings", body=payload,
+                                       headers={"Content-Type": "application/json", "Accept": "application/json"})
+                    response = connection.getresponse()
+                    raw = response.read(response_limit + 1)
+                    if (stopped.is_set() or time.monotonic() >= deadline
+                            or lease.check(self.profile, self.host, self.port) is not True):
+                        raise AuthorityError("The pinned worker lease ended during the request.")
+                    if response.status != 200 or len(raw) > response_limit:
+                        raise AuthorityError("The local embedding endpoint rejected the request or exceeded its response limit.")
+                    result["value"] = self._parse_response(raw, len(texts))
             except Exception as exc:
                 result["error"] = exc
             finally:
-                connection.close()
+                with active_lock:
+                    active.pop("lease", None)
                 self._slot.release()
                 finished.set()
 
         threading.Thread(target=send, name="rapid-mlx-embedding", daemon=True).start()
-        deadline = time.monotonic() + timeout_ms / 1000
         while not finished.wait(min(0.02, max(0, deadline - time.monotonic()))):
             if cancellation():
+                abort_active()
                 raise TimeoutError("Embedding request was cancelled.")
             if time.monotonic() >= deadline:
+                abort_active()
                 raise TimeoutError("Embedding request exceeded its time limit.")
         if cancellation() or time.monotonic() >= deadline:
+            abort_active()
             raise TimeoutError("Embedding request was cancelled or exceeded its time limit.")
         if "error" in result:
             raise AuthorityError("The local embedding request failed.") from result["error"]

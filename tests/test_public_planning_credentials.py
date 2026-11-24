@@ -3,6 +3,11 @@
 import hashlib
 import hmac
 import json
+import subprocess
+import threading
+import time
+from pathlib import Path
+from http.server import ThreadingHTTPServer
 import unittest
 from dataclasses import replace
 
@@ -224,10 +229,148 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         self.assertEqual(snapshot.review_content_sha256,
                          runtime.context_planning_snapshot(stream)["review_content_sha256"])
         self.assertTrue(runtime.context_planning_state(stream)["frozen"])
+        self.assertEqual(8, len(fixture.store.bounded_authority_transitions(
+            stream, max_rows=8, max_bytes=8 * 1024 * 1024)))
+        with self.assertRaisesRegex(Exception, "traversal limits"):
+            fixture.store.bounded_authority_transitions(stream, max_rows=7, max_bytes=8 * 1024 * 1024)
+        with self.assertRaisesRegex(Exception, "traversal limits"):
+            fixture.store.bounded_authority_transitions(stream, max_rows=8, max_bytes=10)
         briefing = runtime.context_task_briefing(stream, task.id, "b" * 64)
         self.assertEqual(task.id, json.loads(json.dumps(briefing))["task_id"])
         self.assertTrue(briefing["required_complete"])
         self.assertIn(source.id, briefing["required_record_ids"])
+
+        # Exercise the repository adapters with a captured Git baseline and
+        # exact runtime lineage, then query the generation through Runtime.
+        from test_bundle_baseline import TestCapturePolicy, TestProfileArtifactWriter
+        import test_rapid_mlx_client as mock_mlx
+        from ub_execute.context_bundle.baseline import capture_repository_baseline, read_repository_baseline
+        from ub_execute.context_bundle.history import RuntimeHistory
+        from ub_execute.context_bundle.index_sources import (IndexSourceBudget, baseline_file_record,
+            compose_repository_index, history_event_record)
+        from ub_execute.context_bundle.rapid_mlx import RapidMlxEmbeddingClient
+        from ub_execute.context_bundle.retrieval import RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+        repo = Path(fixture._temporary.name) / "repo"
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        git("init", "-q")
+        git("config", "user.email", "fixture@example.invalid")
+        git("config", "user.name", "Fixture")
+        (repo / "module.txt").write_text("Frozen repository source for search.\n")
+        git("add", "module.txt")
+        git("commit", "-qm", "fixture")
+        artifact_access = TestProfileArtifactWriter(fixture.store)
+        budget = ProfileArtifactBudgetV1("index-budget", "b" * 64, 1024 * 1024, "test")
+        baseline = capture_repository_baseline(repo, fixture.store, artifact_access, budget, TestCapturePolicy(),
+            baseline_id="baseline-public", operation_id="capture", idempotency_key="capture")
+        captured = read_repository_baseline(fixture.store, artifact_access, baseline.manifest, budget, operation_id="read")
+        history = RuntimeHistory(fixture.store, "runtime:public")
+        history.initialize(expected_revision=0, idempotency_key="init", baseline_sha256=baseline.baseline_sha256,
+            approved_bundle_sha256=snapshot.review_content_sha256, starting_tree_sha256=baseline.tree_sha256,
+            payload={"project_id": "project-public", "run_id": "run-public"})
+        history.append("diagnosis_recorded", {"note": "Historical search evidence."},
+                       expected_revision=1, idempotency_key="diagnosis")
+        history_view = history.traverse(target_revision=2)
+        namespace = RetrievalNamespaceV1("project-public", ref.id, "run-public", baseline.baseline_sha256,
+                                          history_view.head.digest)
+        file_ref = baseline_file_record(baseline.baseline_sha256, captured.entries["module.txt"]).reference()
+        history_ref = history_event_record(history_view.events[-1]).reference()
+        profile = RetrievalProfileV1("test", "pinned-local-model", hashlib.sha256(b"weights").hexdigest(),
+            hashlib.sha256(b"tokenizer").hexdigest(), hashlib.sha256(b"inference").hexdigest(),
+            "l2_unit_v1", 3, "title: none | text: ", "task: code | query: ", "task: search | query: ",
+            hashlib.sha256(b"chunker").hexdigest(), max_batch=2, timeout_ms=1000)
+        mock_mlx.Handler.requests, mock_mlx.Handler.delay = [], 0
+        mock_mlx.Handler.model_override, mock_mlx.Handler.vector_override, mock_mlx.Handler.trickle = None, None, False
+        server = ThreadingHTTPServer(("127.0.0.1", 0), mock_mlx.Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        embedder = RapidMlxEmbeddingClient(profile, host="127.0.0.1", port=server.server_port,
+                                           attestor=mock_mlx.Attestor(profile, server))
+        class Policy:
+            allowed = True
+            def require_source_view(inner, requested_namespace, baseline_ref, plan_stream, history_stream):
+                if not inner.allowed or requested_namespace != namespace:
+                    raise ValueError("Source view denied.")
+                return True
+            def require_indexable(inner, item):
+                if not inner.allowed:
+                    raise ValueError("Source policy denied access.")
+        class Lease:
+            lease_guarantee = "through_publish"
+            def __init__(inner, req, selected_profile):
+                inner.request, inner.profile = req, selected_profile
+            def __enter__(inner): return inner
+            def __exit__(inner, *args): pass
+            def check(inner, req, selected_profile):
+                return inner.request == req and inner.profile == selected_profile and policy_gate.allowed
+        class BuildAuthority:
+            def authorize_index(inner, req, selected_profile):
+                if req.namespace != namespace: return None
+                return Lease(req, selected_profile)
+        class Admission:
+            def require_admitted(inner, selected_profile, generation):
+                if selected_profile != profile: raise ValueError("Profile denied.")
+        class SearchAuthority:
+            def authorize(inner, req):
+                if req.namespace != namespace: raise ValueError("Namespace denied.")
+                return RetrievalPermitV1(namespace, req.generation_id,
+                    frozenset({"exact", "fts5", "dense"}), 100, time.monotonic() + 60)
+        policy_gate = Policy()
+        builder, retriever, loader = compose_repository_index(
+            state_directory=Path(fixture._temporary.name) / "index.sqlite", namespace=namespace,
+            store=fixture.store, baseline=baseline, artifact_reader=artifact_access, artifact_budget=budget,
+            planning_verifier=verifier, planning_stream=stream, planning_validation_inputs=validation,
+            runtime_history=history, source_budget=IndexSourceBudget(), source_policy=policy_gate,
+            build_authorizer=BuildAuthority(), profile=profile, embedder=embedder,
+            profile_admission=Admission(), retrieval_authorizer=SearchAuthority())
+        runtime.context_index_builder, runtime.context_retriever = builder, retriever
+        request = {"namespace": namespace.__dict__, "source_refs": [
+            file_ref.to_mapping(), task.reference().to_mapping(), history_ref.to_mapping()],
+            "expected_active_generation": None}
+        built = runtime.context_index_build(request)
+        query = {"namespace": namespace.__dict__, "generation_id": built["generation_id"],
+                 "query": "repository source", "query_kind": "document", "require_semantic": True}
+        found = runtime.context_retrieve(query)
+        self.assertEqual("hybrid", found["retrieval_mode"])
+        self.assertEqual({file_ref.id, task.id, history_ref.id}, {hit["record_id"] for hit in found["hits"]})
+        from ub_execute.context_bundle.retrieval import IndexBuildRequestV1
+        requests_before = len(mock_mlx.Handler.requests)
+        tight_builder, _, _ = compose_repository_index(
+            state_directory=Path(fixture._temporary.name) / "tight-index.sqlite", namespace=namespace,
+            store=fixture.store, baseline=baseline, artifact_reader=artifact_access, artifact_budget=budget,
+            planning_verifier=verifier, planning_stream=stream, planning_validation_inputs=validation,
+            runtime_history=history, source_budget=IndexSourceBudget(max_history_records=1), source_policy=policy_gate,
+            build_authorizer=BuildAuthority(), profile=profile, embedder=embedder,
+            profile_admission=Admission(), retrieval_authorizer=SearchAuthority())
+        with self.assertRaisesRegex(Exception, "record or byte traversal bound"):
+            tight_builder.build(IndexBuildRequestV1(namespace, (file_ref,)))
+        self.assertEqual(requests_before, len(mock_mlx.Handler.requests))
+        wrong_ref = replace(file_ref, content_sha256="f" * 64)
+        with self.assertRaisesRegex(Exception, "absent or differs"):
+            runtime.context_index_build({"namespace": namespace.__dict__,
+                "source_refs": [wrong_ref.to_mapping()], "expected_active_generation": built["generation_id"]})
+        self.assertEqual(requests_before, len(mock_mlx.Handler.requests))
+        wrong_namespace = {**namespace.__dict__, "project_id": "other-project"}
+        with self.assertRaises(Exception):
+            runtime.context_index_build({"namespace": wrong_namespace,
+                "source_refs": [file_ref.to_mapping()], "expected_active_generation": None})
+        self.assertEqual(requests_before, len(mock_mlx.Handler.requests))
+        policy_gate.allowed = False
+        read_count = len(artifact_access.operations)
+        with self.assertRaisesRegex(ValueError, "Source view denied"):
+            loader.load_index_inputs(IndexBuildRequestV1(namespace, (file_ref,)))
+        self.assertEqual(read_count, len(artifact_access.operations))
+        with self.assertRaisesRegex(Exception, "stale source"):
+            runtime.context_retrieve(query)
+        policy_gate.allowed = True
+        # A later runtime event invalidates the pinned overlay before search.
+        history.append("diagnosis_recorded", {"note": "Later evidence."}, expected_revision=2, idempotency_key="later")
+        with self.assertRaisesRegex(Exception, "stale source"):
+            runtime.context_retrieve(query)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Loopback transport and host-authorized indexing tests."""
 
 import hashlib
+import http.client
+import socket
 import json
 import tempfile
 import threading
@@ -27,6 +29,7 @@ class Handler(BaseHTTPRequestHandler):
     model_override = None
     vector_override = None
     delay = 0
+    trickle = False
 
     def do_POST(self):
         value = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -42,7 +45,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            if self.trickle:
+                for byte in payload:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(0.01)
+            else:
+                self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -51,8 +60,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Attestor:
-    def __init__(self, profile, port):
-        self.profile, self.port, self.enabled = profile, port, True
+    def __init__(self, profile, server):
+        self.profile, self.server, self.port, self.enabled = profile, server, server.server_port, True
+        self.connection_allowed = True
 
     def attest(self, profile):
         return RapidMlxHostAttestation(MlxAdapterStatusV1(
@@ -60,10 +70,33 @@ class Attestor:
             profile.dimension, profile.max_batch), "127.0.0.1", self.port,
             profile.max_query_tokens, "error", True)
 
+    def open_connection(self, profile, host, port, deadline):
+        owner = self
+        class Lease:
+            lease_guarantee = "through_response"
+            def __enter__(inner):
+                inner.connection = http.client.HTTPConnection(host, port, timeout=max(0.01, deadline - time.monotonic()))
+                inner.connection.connect()
+                inner.socket = inner.connection.sock
+                return inner
+            def check(inner, requested, address, requested_port):
+                return (owner.enabled and owner.connection_allowed and requested == owner.profile
+                        and address == "127.0.0.1" and requested_port == owner.port
+                        and owner.server.socket.fileno() >= 0)
+            def abort(inner):
+                try:
+                    inner.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                inner.connection.close()
+            def __exit__(inner, *args):
+                inner.connection.close()
+        return Lease()
+
 
 class RapidMlxClientTest(unittest.TestCase):
     def setUp(self):
-        Handler.requests, Handler.model_override, Handler.vector_override, Handler.delay = [], None, None, 0
+        Handler.requests, Handler.model_override, Handler.vector_override, Handler.delay, Handler.trickle = [], None, None, 0, False
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -73,7 +106,7 @@ class RapidMlxClientTest(unittest.TestCase):
         self.profile = RetrievalProfileV1("test", "pinned-local-model", sha("weights"), sha("tokenizer"),
             sha("inference"), "l2_unit_v1", 3, "title: none | text: ", "task: code | query: ",
             "task: search | query: ", sha("chunker"), max_batch=2, timeout_ms=1000)
-        self.attestor = Attestor(self.profile, self.server.server_port)
+        self.attestor = Attestor(self.profile, self.server)
         self.client = RapidMlxEmbeddingClient(self.profile, host="127.0.0.1", port=self.server.server_port,
                                                attestor=self.attestor)
 
@@ -108,16 +141,42 @@ class RapidMlxClientTest(unittest.TestCase):
             self.client.embed_batch(["one"], prefix=self.profile.document_prefix,
                 max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
 
-    def test_timeout_retains_single_worker_slot_until_request_finishes(self):
-        Handler.delay = 0.2
+    def test_connection_lease_rejection_sends_no_text(self):
+        self.attestor.connection_allowed = False
+        with self.assertRaises(AuthorityError):
+            self.client.embed_batch(["private"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.assertEqual([], Handler.requests)
+
+    def test_replaced_listener_is_rejected_before_sending_text(self):
+        outer = self
+        class ReplacedAttestor(Attestor):
+            def open_connection(inner, profile, host, port, deadline):
+                inner.server.shutdown()
+                inner.server.server_close()
+                replacement = ThreadingHTTPServer((host, port), Handler)
+                replacement.daemon_threads = True
+                threading.Thread(target=replacement.serve_forever, daemon=True).start()
+                outer.addCleanup(replacement.server_close)
+                outer.addCleanup(replacement.shutdown)
+                return super().open_connection(profile, host, port, deadline)
+        attestor = ReplacedAttestor(self.profile, self.server)
+        client = RapidMlxEmbeddingClient(self.profile, host="127.0.0.1", port=self.server.server_port,
+                                         attestor=attestor)
+        with self.assertRaises(AuthorityError):
+            client.embed_batch(["private"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.assertEqual([], Handler.requests)
+
+    def test_absolute_deadline_interrupts_trickle_response_and_releases_slot(self):
+        Handler.trickle = True
         started = time.monotonic()
         with self.assertRaises(TimeoutError):
             self.client.embed_batch(["one"], prefix=self.profile.document_prefix,
-                max_tokens=self.profile.max_query_tokens, timeout_ms=1000,
-                cancellation=lambda: time.monotonic() - started > 0.04)
-        with self.assertRaises(AuthorityError):
-            self.client.embed_batch(["two"], prefix=self.profile.document_prefix,
-                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+                max_tokens=self.profile.max_query_tokens, timeout_ms=120, cancellation=lambda: False)
+        self.assertLess(time.monotonic() - started, 0.7)
+        self.assertTrue(self.client._slot.acquire(timeout=0.5))
+        self.client._slot.release()
 
     def test_authorized_source_build_publishes_searchable_index(self):
         namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))

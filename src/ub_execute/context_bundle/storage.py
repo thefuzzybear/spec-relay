@@ -531,6 +531,39 @@ class BundleStore:
             })
         return result
 
+    def bounded_authority_transitions(self, stream, *, max_rows, max_bytes):
+        """Read bounded transition evidence for one exact stream."""
+        if (not isinstance(stream, str) or not stream.strip() or type(max_rows) is not int
+                or type(max_bytes) is not int or max_rows < 1 or max_bytes < 1):
+            raise ValidationError("Authority transition traversal needs positive host limits.")
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            fields = ("idempotency_key", "stream", "request_digest", "receipt_id", "principal_id",
+                      "issuer", "event_sha256", "receipt_json", "target_json")
+            byte_sum = " + ".join(f"COALESCE(length(CAST({field} AS BLOB)),0)" for field in fields)
+            columns = ",".join(fields)
+            count, total_bytes = db.execute(
+                f"SELECT COUNT(*), COALESCE(SUM({byte_sum} + 8),0) FROM (SELECT {columns} "
+                "FROM bundle_authority_transitions WHERE stream=? ORDER BY event_revision LIMIT ?)",
+                (stream, max_rows + 1),
+            ).fetchone()
+            if count > max_rows or total_bytes > max_bytes:
+                raise ValidationError("Authority transitions exceed the admitted traversal limits.")
+            rows = db.execute(
+                "SELECT idempotency_key,stream,request_digest,receipt_id,principal_id,issuer,"
+                "event_revision,event_sha256,receipt_json,target_json FROM bundle_authority_transitions "
+                "WHERE stream=? ORDER BY event_revision LIMIT ?", (stream, max_rows),
+            ).fetchall()
+            db.commit()
+        result = []
+        for row in rows:
+            target, operation_intent = _split_transition_payload(parse_json_strict(row[9]))
+            result.append({"idempotency_key": row[0], "stream": row[1], "request_digest": row[2],
+                "receipt_id": row[3], "principal_id": row[4], "issuer": row[5], "event_revision": row[6],
+                "event_sha256": row[7], "receipt": parse_json_strict(row[8]), "target": target,
+                "operation_intent": operation_intent})
+        return result
+
     def resolve_authority_grant(self, idempotency_key: str, receipt_id: str, *, fresh_admission) -> dict[str, str]:
         """Atomically check revocation and reuse or append one exact grant."""
         db = self._connect()
