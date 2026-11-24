@@ -1,6 +1,7 @@
 """Disposable signed-host tests for exact retrieval source capabilities."""
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
@@ -17,13 +18,13 @@ import test_bundle_core  # noqa: F401
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.identity import RecordRef
 from ub_execute.context_bundle.local_authority import (DelegationPolicyV1, OpenSSLEd25519Key,
-    UnixAuthorityService, UnixSocketPlanningFreezeProvider)
+    UnixAuthorityService, UnixSocketPlanningFreezeProvider, profile_artifact_access_sha256)
 from ub_execute.context_bundle.local_retrieval_authority import (LocalSourceReadPolicy, capability_scope,
     index_source_digest, source_view_digest, index_build_digest, index_dependency_digest,
-    LocalIndexBuildAuthority, LocalProfileAdmission)
+    LocalIndexBuildAuthority, LocalProfileAdmission, LocalRetrievalAuthorizer, retrieval_query_digest)
 from ub_execute.context_bundle.local_engine_authority import EngineLaunchSpec, verify_engine_launch
 from ub_execute.context_bundle.retrieval import (IndexBuildRequestV1, IndexInputV1, RetrievalNamespaceV1,
-    RetrievalProfileV1, RetrievalRecordV1, SQLiteRetrievalIndex)
+    RetrievalProfileV1, RetrievalRecordV1, RetrievalRequestV1, SQLiteRetrievalIndex, fenced_generation_id)
 
 
 def sha(value):
@@ -47,6 +48,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                            check=True, capture_output=True)
             return OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
         bootstrap, host = key("bootstrap"), key("host")
+        self.host, self.openssl = host, Path(openssl).resolve()
         self.namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"), sha("history"))
         self.baseline = RecordRef("baseline", 1, "repository_baseline", 1, self.namespace.baseline_sha256)
         ref = RecordRef("source", 1, "source", 1, sha("record"))
@@ -57,9 +59,23 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.source_scope = capability_scope("source", self.source_digest)
         self.profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
             "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"))
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.storage import ProfileArtifactAccessRequestV1
+        self.artifact_bytes = b"profile artifact fixture"
+        self.artifact_ref = ArtifactReference(hashlib.sha256(self.artifact_bytes).hexdigest(), "text/plain", len(self.artifact_bytes))
+        self.artifact_digest = profile_artifact_access_sha256(ProfileArtifactAccessRequestV1(
+            "read", self.artifact_ref, "fixture-budget", sha("placeholder"), 1024,
+            "fixture-profile", "profile_artifact", "fixture-operation"))
+        self.artifact_scope = "profile:artifact:" + self.artifact_digest
         self.request = IndexBuildRequestV1(self.namespace, (ref,))
         self.index_digest = index_build_digest(self.request, self.profile)
         self.index_scope = "retrieval:index:" + self.index_digest
+        self.lexical_index_digest = index_build_digest(self.request, self.profile, lexical_only=True)
+        self.lexical_index_scope = "retrieval:index:" + self.lexical_index_digest
+        self.generation_id = fenced_generation_id("lexical-build", self.lexical_index_digest)
+        self.query_digest = retrieval_query_digest(self.namespace, self.generation_id, self.profile.sha256,
+                                                   ("exact", "fts5"), 100)
+        self.query_scope = "retrieval:query:" + self.query_digest
         self.engine_spec = EngineLaunchSpec("/fixture/rapid-mlx", sha("cli"), 4096,
             "/fixture/runtime.lock", sha("runtime"), 4096, "/fixture/model", "/fixture/scratch",
             "/fixture/policy.sb", sha("policy"), 4096, 4096, 4096, sha("report"),
@@ -71,15 +87,174 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             delegation_id="test-delegation", delegation_version=1,
             allowed_actions=("authority_receipt_revoke", "retrieval_source_read", "retrieval_index_build",
                              "planning_freeze", "source_approval", "retrieval_profile_admission",
-                             "retrieval_engine_launch", "retrieval_engine_qualification"),
-            allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope,
+                             "retrieval_engine_launch", "retrieval_engine_qualification", "retrieval_query",
+                             "profile_artifact_grant", "profile_artifact_read", "retrieval_query_read"),
+            allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope,
                             "retrieval:profile:" + self.profile.sha256, self.engine_scope,
-                            self.qualification_scope, self.view_scope, self.source_scope),
+                            self.qualification_scope, self.view_scope, self.source_scope, self.query_scope,
+                            self.artifact_scope),
             expires_at=time.time() + 3600, bootstrap_signer=bootstrap)
         self.service = UnixAuthorityService(root / "host.sock", root / "host.sqlite", signer=host,
             bootstrap_verifier=bootstrap, bootstrap_policy=self.policy).start()
         self.addCleanup(self.service.close)
         self.provider = UnixSocketPlanningFreezeProvider(root / "host.sock", host)
+
+    def test_profile_artifact_read_holds_capability_through_operation(self):
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+        from ub_execute.context_bundle.storage import BundleStore, ProfileArtifactAccessRequestV1, ProfileArtifactBudgetV1
+        target = {"action": "profile_artifact_grant", "workflow_stream": "host:artifact",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.artifact_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "artifact_access_sha256": self.artifact_digest}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="artifact-grant", operation_sha256=sha("grant"))
+        reader = UnixSocketPlanningFreezeProvider(Path(self.temp.name) / "host.sock", self.host,
+                                                 profile_artifact_receipts={self.artifact_digest: receipt})
+        store = BundleStore(Path(self.temp.name) / "artifacts.sqlite")
+        store.put_artifact(self.artifact_bytes, "text/plain")
+        budget = ProfileArtifactBudgetV1("fixture-budget", self.policy.policy_sha256, 1024, "fixture-profile")
+        verifier = AuthorityVerifier(reader, store)
+        self.assertEqual(self.artifact_bytes, verifier.read_profile_artifact(self.artifact_ref, budget, operation_id="read-one"))
+        request = ProfileArtifactAccessRequestV1("read", self.artifact_ref, budget.budget_id, budget.policy_sha256,
+                                                budget.byte_ceiling, budget.profile_scope, "profile_artifact", "held-read")
+        with reader.admit_profile_artifact_access(request):
+            with self.assertRaises(AuthorityError):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-artifact-revoke")
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="artifact-revoke")
+        with self.assertRaises(AuthorityError):
+            verifier.read_profile_artifact(self.artifact_ref, budget, operation_id="read-revoked")
+        replacement = self.provider.issue_authority_receipt(target, operation_id="artifact-grant-two", operation_sha256=sha("grant-two"))
+        reader = UnixSocketPlanningFreezeProvider(Path(self.temp.name) / "host.sock", self.host,
+                                                 profile_artifact_receipts={self.artifact_digest: replacement})
+        request = ProfileArtifactAccessRequestV1("read", self.artifact_ref, budget.budget_id, budget.policy_sha256,
+                                                budget.byte_ceiling, budget.profile_scope, "profile_artifact", "crashed-read")
+        manager = reader.admit_profile_artifact_access(request)
+        manager.__enter__()
+        from unittest.mock import patch
+        with patch("ub_execute.context_bundle.local_authority.time.time", return_value=time.time() + 31):
+            self.provider.revoke_receipt(replacement["receipt_id"], operation_id="expired-artifact-revoke")
+            with self.assertRaises(AuthorityError):
+                manager.__exit__(None, None, None)
+
+    def test_host_fenced_lexical_publication_and_query_with_fixture_source(self):
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.context_bundle.host_index import _FencedRetriever, _ProfiledAuthorizer
+        from ub_execute.context_bundle.retrieval import AuthorizedIndexBuilder, HybridContextRetriever
+        from ub_execute.runtime import Runtime
+        authority, index, _, _, profile_receipt = self._build_fence("lexical")
+        loader = object.__new__(RepositoryIndexSourceLoader)
+        loader.namespace, loader.source_policy = self.namespace, authority.source_policy
+        # This fixture supplies one exact source; the separate source tests cover baseline replay.
+        loader._verified_inputs = lambda: (self.item,)
+        admission = LocalProfileAdmission(self.provider, profile_receipt)
+        builder = AuthorizedIndexBuilder(profile=self.profile, embedder=None, admission=admission,
+            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+        runtime = Runtime(Path(self.temp.name) / "lexical-runtime")
+        runtime.context_index_builder = builder
+        built = runtime.context_index_build({"namespace": self.namespace.__dict__,
+            "source_refs": [self.item.ref.to_mapping()], "expected_active_generation": None})
+        self.assertEqual(self.generation_id, built["generation_id"])
+        target = {"action": "retrieval_query", "workflow_stream": "host:query",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.query_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "query_policy_sha256": self.query_digest}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="lexical-query", operation_sha256=sha("query"))
+        query = LocalRetrievalAuthorizer(self.provider, receipt, namespace=self.namespace,
+            generation_id=self.generation_id, profile=self.profile, modes=("exact", "fts5"), max_candidates=100)
+        inner = HybridContextRetriever(profile=self.profile, authorizer=_ProfiledAuthorizer(query, admission, self.profile),
+            index=index, embedder=None, admission=admission, source_is_current=loader.source_is_current)
+        runtime.context_retriever = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+        request = {"namespace": self.namespace.__dict__, "generation_id": self.generation_id,
+                   "query": "approved", "query_kind": "document"}
+        result = runtime.context_retrieve(request)
+        self.assertEqual("lexical_only", result["retrieval_mode"])
+        self.assertEqual([self.item.ref.id], [row["record_id"] for row in result["hits"]])
+        with self.assertRaises(AuthorityError):
+            runtime.context_retrieve({**request, "require_semantic": True})
+
+    def test_query_authorizer_requires_current_exact_signed_host_policy(self):
+        target = {"action": "retrieval_query", "workflow_stream": "host:query",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.query_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "query_policy_sha256": self.query_digest}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="query-policy", operation_sha256=sha("query"))
+        authorizer = LocalRetrievalAuthorizer(self.provider, receipt, namespace=self.namespace,
+            generation_id=self.generation_id, profile=self.profile, modes=("exact", "fts5"), max_candidates=100)
+        request = RetrievalRequestV1(self.namespace, self.generation_id, "approved", "document")
+        permit = authorizer.authorize(request)
+        self.assertEqual(frozenset({"exact", "fts5"}), permit.allowed_modes)
+        self.assertEqual(100, permit.max_candidates)
+        from ub_execute.context_bundle.contracts import CheckCatalog
+        from ub_execute.context_bundle.host_config import compose_host_runtime
+        root = Path(self.temp.name)
+        config = {"version": 1, "socket_path": str(root / "host.sock"),
+            "host_public_key_path": str(self.host.public_key_path),
+            "host_public_key_sha256": hashlib.sha256(self.host.public_key_path.read_bytes()).hexdigest(),
+            "openssl_path": str(self.openssl), "openssl_sha256": hashlib.sha256(self.openssl.read_bytes()).hexdigest(),
+            "check_catalog": [], "check_catalog_sha256": CheckCatalog(()).content_sha256,
+            "retrieval_query": {"namespace": self.namespace.__dict__, "generation_id": self.generation_id,
+                "profile": self.profile.__dict__, "modes": ["exact", "fts5"], "max_candidates": 100, "receipt": receipt}}
+        config_path = root / "query-host.json"
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        runtime = compose_host_runtime(root / "runtime", False, config_path=config_path,
+                                       config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
+        self.assertEqual(100, runtime.context_retrieval_authorizer.authorize(request).max_candidates)
+        self.assertIsNone(runtime.context_retriever)
+        self.assertIsNone(runtime.context_index_builder)
+        profile_target = {"action": "retrieval_profile_admission", "workflow_stream": "host:profile",
+            "policy_sha256": self.policy.policy_sha256, "scope": ["retrieval:profile:" + self.profile.sha256],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "profile_sha256": self.profile.sha256}
+        profile_receipt = self.provider.issue_authority_receipt(profile_target, operation_id="query-profile", operation_sha256=sha("query-profile"))
+        from ub_execute.context_bundle.identity import CanonicalRecord
+        baseline_record = CanonicalRecord("unretained-baseline", 1, "repository_baseline", 1, {"manifest": {}})
+        config["source_retrieval"] = {"baseline": {"record": {"id": baseline_record.id,
+            "revision": baseline_record.revision, "kind": baseline_record.kind, "schema_version": 1,
+            "body": {}, "content_sha256": baseline_record.content_sha256},
+            "manifest": {"digest": self.artifact_ref.digest, "media_type": self.artifact_ref.media_type,
+                         "byte_length": self.artifact_ref.byte_length},
+            "repository_root": str(root), "object_format": "sha1", "head_commit": "fixture",
+            "tree_sha256": sha("tree"), "entry_count": 0, "excluded": [], "unsupported_capabilities": []},
+            "artifact_budget": {"budget_id": "fixture-budget", "policy_sha256": self.policy.policy_sha256,
+                                "byte_ceiling": 1024, "profile_scope": "fixture-profile"},
+            "source_budget": {}, "planning_stream": "planning:one", "history_stream": "runtime:one",
+            "source_receipts": {}, "approval_receipts": [profile_receipt], "profile_receipt": profile_receipt,
+            "classification_contexts": {}, "policy_sha256": self.policy.policy_sha256}
+        config["source_retrieval"]["baseline"]["record"]["body"] = {"manifest": {}}
+        config_path.write_text(json.dumps(config))
+        runtime = compose_host_runtime(root / "runtime-sources", False, config_path=config_path,
+                                       config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
+        self.assertIsNotNone(runtime.context_retriever)
+        indexed = RetrievalRecordV1(self.namespace, self.generation_id, self.profile.sha256, self.item.ref,
+            self.item.source_revision, self.item.source_state, self.item.authority, self.item.source_anchor,
+            hashlib.sha256(self.item.text.encode()).hexdigest(), self.item.text)
+        self.assertFalse(runtime.context_retrieval_source_is_current(indexed))
+        from ub_execute.context_bundle.host_index import _FencedRetriever
+        provider = self.provider
+        class SourcePolicy:
+            def dependency_receipts(inner): return ()
+        class TestSearch:
+            def search(inner, current, *, cancellation):
+                with self.assertRaises(AuthorityError):
+                    provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-query-revoke")
+                return "fixture result"
+        fenced = _FencedRetriever(TestSearch(), authorizer, SourcePolicy(), self.provider)
+        self.assertEqual("fixture result", fenced.search(request))
+        from dataclasses import replace
+        with self.assertRaises(AuthorityError):
+            authorizer.authorize(replace(request, generation_id="another-generation"))
+        forged = dict(receipt, signature="invalid")
+        with self.assertRaises(AuthorityError):
+            LocalRetrievalAuthorizer(self.provider, forged, namespace=self.namespace,
+                generation_id=self.generation_id, profile=self.profile,
+                modes=("exact", "fts5"), max_candidates=100).authorize(request)
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-query")
+        with self.assertRaises(AuthorityError):
+            authorizer.authorize(request)
 
     def issue(self, kind, digest, operation):
         scope = capability_scope(kind, digest)
@@ -106,16 +281,18 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         source_policy = LocalSourceReadPolicy(self.provider, {self.view_scope: view, self.source_scope: source},
                                              approval_receipts=(frozen, approved, profile_receipt))
         deps = source_policy.dependency_receipts()
+        lexical = label == "lexical"
+        index_digest = self.lexical_index_digest if lexical else self.index_digest
         target = {"action": "retrieval_index_build", "workflow_stream": "host:index",
-            "policy_sha256": self.policy.policy_sha256, "scope": [self.index_scope],
+            "policy_sha256": self.policy.policy_sha256, "scope": ["retrieval:index:" + index_digest],
             "expected_parent_revision": 0, "expected_state_head_sha256": None,
             "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
-            "index_request_sha256": self.index_digest, "dependency_receipts_sha256": index_dependency_digest(deps)}
+            "index_request_sha256": index_digest, "dependency_receipts_sha256": index_dependency_digest(deps)}
         receipt = self.provider.issue_authority_receipt(target, operation_id=label + "-build", operation_sha256=sha(label))
         index = SQLiteRetrievalIndex(Path(self.temp.name) / (label + "-index.sqlite"))
         locks = Path(self.temp.name) / (label + "-locks")
         locks.mkdir(mode=0o700)
-        return LocalIndexBuildAuthority(self.provider, index, source_policy, receipt, locks), index, source, approved, profile_receipt
+        return LocalIndexBuildAuthority(self.provider, index, source_policy, receipt, locks, lexical_only=lexical), index, source, approved, profile_receipt
 
     @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "The candidate requires macOS arm64.")
     def test_engine_launch_evidence_requires_two_current_exact_host_receipts(self):

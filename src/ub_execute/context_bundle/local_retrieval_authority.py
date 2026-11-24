@@ -154,14 +154,19 @@ class LocalProfileAdmission:
         _current_admission(self.provider, self.receipt, expected, "read", self.receipt["operation_id"])
 
 
-def index_build_digest(request, profile):
+def index_build_digest(request, profile, *, lexical_only=False):
     from .retrieval import IndexBuildRequestV1, RetrievalProfileV1
     if not isinstance(request, IndexBuildRequestV1) or not isinstance(profile, RetrievalProfileV1):
         raise ValidationError("Index authority needs an exact request and profile.")
-    return sha256_bytes(b"spec-relay/index-build-request/v1\0" + canonical_json({
+    if type(lexical_only) is not bool:
+        raise ValidationError("Index build mode must be explicit.")
+    body = {
         "namespace": _namespace(request.namespace), "source_refs": [item.to_mapping() for item in request.source_refs],
         "expected_active_generation": request.expected_active_generation, "profile_sha256": profile.sha256,
-    }))
+    }
+    if lexical_only:
+        body["build_mode"] = "lexical_only"
+    return sha256_bytes(b"spec-relay/index-build-request/v1\0" + canonical_json(body))
 
 
 def index_dependency_digest(receipts):
@@ -178,7 +183,7 @@ class LocalIndexBuildAuthority:
     directory. A failed recovery keeps the provider fence held.
     """
 
-    def __init__(self, provider, index, source_policy, build_receipt, lock_directory):
+    def __init__(self, provider, index, source_policy, build_receipt, lock_directory, *, lexical_only=False):
         from pathlib import Path
         from .retrieval import SQLiteRetrievalIndex
         if (not isinstance(provider, UnixSocketPlanningFreezeProvider)
@@ -188,9 +193,12 @@ class LocalIndexBuildAuthority:
             raise ValidationError("Index fencing needs the local provider, index, and source policy.")
         self.provider, self.index, self.source_policy = provider, index, source_policy
         self.receipt, self.lock_directory = freeze_json(build_receipt), Path(lock_directory)
+        if type(lexical_only) is not bool:
+            raise ValidationError("Index build mode must be explicit.")
+        self.lexical_only = lexical_only
 
     def _binding(self, request, profile):
-        digest = index_build_digest(request, profile)
+        digest = index_build_digest(request, profile, lexical_only=self.lexical_only)
         dependencies = self.source_policy.dependency_receipts()
         if (not any(item.get("action") == "planning_freeze" for item in dependencies)
                 or not any(item.get("target", {}).get("source_scope_kind") == "view" for item in dependencies)
@@ -333,3 +341,58 @@ class _LocalIndexLease:
         if exc_type is None and outcome["status"] != "committed":
             raise AuthorityError("Index publication did not produce a committed outcome.")
         return False
+
+
+def retrieval_query_digest(namespace, generation_id, profile_sha256, modes, max_candidates):
+    """Bind a query capability to one generation, profile, and resource limit."""
+    if (not isinstance(generation_id, str) or not generation_id.strip()
+            or not isinstance(profile_sha256, str) or len(profile_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in profile_sha256)
+            or not isinstance(modes, (tuple, list)) or not modes
+            or list(modes) != sorted(set(modes))
+            or not set(modes).issubset({"exact", "fts5", "graph"})
+            or type(max_candidates) is not int or not 1 <= max_candidates <= 100000):
+        raise ValidationError("Query authority needs exact bounded lexical retrieval claims.")
+    return sha256_bytes(b"spec-relay/retrieval-query/v1\0" + canonical_json({
+        "namespace": _namespace(namespace), "generation_id": generation_id,
+        "profile_sha256": profile_sha256, "modes": list(modes), "max_candidates": max_candidates,
+    }))
+
+
+class LocalRetrievalAuthorizer:
+    """Admit lexical queries only under an exact current signed host receipt."""
+
+    def __init__(self, provider, receipt, *, namespace, generation_id, profile, modes, max_candidates):
+        from .retrieval import RetrievalProfileV1
+        if not isinstance(provider, UnixSocketPlanningFreezeProvider) or not isinstance(receipt, Mapping):
+            raise ValidationError("Query authority needs the local host and a signed receipt.")
+        if not isinstance(profile, RetrievalProfileV1) or type(max_candidates) is not int or max_candidates > profile.max_candidate_records:
+            raise ValidationError("Query authority needs a matching bounded retrieval profile.")
+        self.provider, self.receipt = provider, freeze_json(receipt)
+        self.namespace, self.generation_id, self.profile = namespace, generation_id, profile
+        self.modes, self.max_candidates = tuple(modes), max_candidates
+        self.digest = retrieval_query_digest(namespace, generation_id, profile.sha256, self.modes, max_candidates)
+
+    def authorize(self, request):
+        import time
+        from .retrieval import RetrievalPermitV1, RetrievalRequestV1
+        if (not isinstance(request, RetrievalRequestV1) or request.namespace != self.namespace
+                or request.generation_id != self.generation_id):
+            raise AuthorityError("Query authority does not cover this namespace and generation.")
+        target = self.receipt.get("target")
+        fields = {"action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
+                  "expected_state_head_sha256", "delegation_id", "delegation_version", "query_policy_sha256"}
+        if (not isinstance(target, Mapping) or set(target) != fields
+                or target.get("action") != "retrieval_query"
+                or tuple(target.get("scope", ())) != ("retrieval:query:" + self.digest,)
+                or target.get("query_policy_sha256") != self.digest
+                or not isinstance(self.receipt.get("operation_id"), str)
+                or not isinstance(self.receipt.get("operation_sha256"), str)):
+            raise AuthorityError("The host receipt does not bind the exact query policy.")
+        admission = _current_admission(self.provider, self.receipt,
+            {**target, "operation_sha256": self.receipt["operation_sha256"]}, "read", self.receipt["operation_id"])
+        remaining = admission.expires_at - time.time()
+        if remaining <= 0:
+            raise AuthorityError("The query authority has expired.")
+        return RetrievalPermitV1(self.namespace, self.generation_id, frozenset(self.modes),
+                                 self.max_candidates, time.monotonic() + remaining)

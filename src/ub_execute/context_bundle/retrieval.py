@@ -293,6 +293,14 @@ class IndexInputAuthority(Protocol):
     def require_indexable(self, item: IndexInputV1) -> None: ...
 
 
+def fenced_generation_id(operation_id: str, request_sha256: str) -> str:
+    if not isinstance(operation_id, str) or not operation_id.strip() or not _digest(request_sha256):
+        raise ValidationError("A fenced generation needs its exact operation and request identities.")
+    return sha256_bytes(b"spec-relay/index-generation/v1\0" + canonical_json({
+        "operation_id": operation_id, "request_sha256": request_sha256,
+    }))
+
+
 class SQLiteRetrievalIndex:
     """Persistent FTS5 index with immutable, compare-and-swap generations.
 
@@ -365,7 +373,8 @@ class SQLiteRetrievalIndex:
         if not _digest(profile_sha256):
             raise ValidationError("Index generation needs an exact profile digest.")
         namespace_sha, namespace_json = _namespace_identity(namespace)
-        generation_id = uuid.uuid4().hex
+        generation_id = (fenced_generation_id(operation_id, request_sha256)
+                         if operation_id is not None else uuid.uuid4().hex)
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             active = db.execute(
@@ -640,8 +649,11 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
                            admission: ProfileAdmission, input_authority: IndexInputAuthority,
                            writer: IndexGenerationWriter,
                            expected_active_generation: str | None = None,
+                           lexical_only: bool = False,
                            cancellation: Callable[[], bool] = lambda: False) -> str:
     """Build a profile-bound generation, then ask the host to publish it atomically."""
+    if type(lexical_only) is not bool or (lexical_only and embedder is not None):
+        raise ValidationError("Lexical-only indexing requires an explicit mode without an embedding adapter.")
     if len(inputs) > profile.max_candidate_records:
         raise ValidationError("Index input count exceeds the profile candidate limit.")
     if expected_active_generation is not None and not expected_active_generation.strip():
@@ -655,15 +667,15 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
     generation_id = writer.begin(namespace, profile.sha256, expected_active_generation)
     try:
         admission.require_admitted(profile, generation_id)
-        status = _require_mlx_ready(embedder, profile)
-        batch_size = min(profile.max_batch, status.max_batch)
+        status = None if lexical_only else _require_mlx_ready(embedder, profile)
+        batch_size = profile.max_batch if lexical_only else min(profile.max_batch, status.max_batch)
         for offset in range(0, len(inputs), batch_size):
             if cancellation():
                 raise TimeoutError("Index generation build was cancelled.")
             batch = inputs[offset:offset + batch_size]
             for item in batch:
                 input_authority.require_indexable(item)
-            vectors = embedder.embed_batch(
+            vectors = [None] * len(batch) if lexical_only else embedder.embed_batch(
                 [item.text for item in batch], prefix=profile.document_prefix,
                 max_tokens=profile.max_query_tokens, timeout_ms=profile.timeout_ms,
                 cancellation=cancellation,
@@ -672,7 +684,7 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
                 raise ValidationError("MLX adapter returned the wrong embedding batch length.")
             records = []
             for item, vector in zip(batch, vectors, strict=True):
-                normalized = _unit_vector(vector, profile.dimension)
+                normalized = None if lexical_only else _unit_vector(vector, profile.dimension)
                 text_sha = sha256_bytes(item.text.encode("utf-8"))
                 records.append(RetrievalRecordV1(
                     namespace=namespace, generation_id=generation_id, profile_sha256=profile.sha256,
@@ -721,7 +733,7 @@ class AuthorizedIndexBuilder:
     """
 
     def __init__(self, *, profile, embedder, admission, input_authority, writer,
-                 source_loader, build_authorizer):
+                 source_loader, build_authorizer, lexical_only=False):
         required = ((source_loader, "load_index_inputs"), (build_authorizer, "authorize_index"),
                     (input_authority, "require_indexable"), (admission, "require_admitted"))
         if not isinstance(profile, RetrievalProfileV1) or any(
@@ -730,7 +742,12 @@ class AuthorizedIndexBuilder:
         validate_composition = getattr(build_authorizer, "validate_composition", None)
         if callable(validate_composition):
             validate_composition(writer, input_authority, source_loader, admission)
+        if type(lexical_only) is not bool or (lexical_only and embedder is not None):
+            raise ValidationError("Lexical-only indexing requires an explicit mode without an embedding adapter.")
+        if getattr(build_authorizer, "lexical_only", lexical_only) != lexical_only:
+            raise AuthorityError("The host index authority does not admit this build mode.")
         self.profile, self.embedder, self.admission = profile, embedder, admission
+        self.lexical_only = lexical_only
         self.input_authority, self.writer = input_authority, writer
         self.source_loader, self.build_authorizer = source_loader, build_authorizer
 
@@ -759,7 +776,7 @@ class AuthorizedIndexBuilder:
             return build_index_generation(namespace=request.namespace, inputs=tuple(inputs), profile=self.profile,
                 embedder=self.embedder, admission=self.admission, input_authority=self.input_authority,
                 writer=writer, expected_active_generation=request.expected_active_generation,
-                cancellation=cancellation)
+                lexical_only=self.lexical_only, cancellation=cancellation)
 
 
 class _LeasedIndexWriter:

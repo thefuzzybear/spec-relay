@@ -88,6 +88,31 @@ Version 0.2 adds [completed run cleanup](docs/cleanup-operations.md). Authorized
 
 The PostgreSQL adapter uses optional `.[postgres]` dependencies. Native agents share operating system access, so parent environments report cooperative capability. Restricted database roles enforce the supplied worker credential's permissions. Hard isolation requires a separate sandbox or broker.
 
+An operator can connect MCP to an existing local authority service. Start the service with `UnixAuthorityService`, a separately provisioned host signing key, and an independently signed `DelegationPolicyV1`. Keep its socket and database in an owner-only directory. The service verifies the bootstrap signature at startup. A local UID identifies the service principal; it does not distinguish agents that share that UID.
+
+Create an owner-only JSON file with these exact fields. Use absolute paths and the SHA-256 of the actual file bytes for each file pin. Set `check_catalog_sha256` to the `CheckCatalog.content_sha256` for the supplied typed definitions. The empty example is valid only when the approved check catalog is empty.
+
+```json
+{
+  "version": 1,
+  "socket_path": "/absolute/private/authority.sock",
+  "host_public_key_path": "/absolute/private/host.public.pem",
+  "host_public_key_sha256": "<64 lowercase hex characters>",
+  "openssl_path": "/absolute/path/to/openssl",
+  "openssl_sha256": "<64 lowercase hex characters>",
+  "check_catalog": [],
+  "check_catalog_sha256": "<exact check catalog SHA-256>"
+}
+```
+
+Pass the configuration path and its file SHA-256 to `ub-execute --state /absolute/state --context-host-config /absolute/private/host.json --context-host-config-sha256 <sha256> serve`. The `call` command accepts the same options. Without them, startup keeps the existing default. This composition supplies the authority client and check catalog; source approvals and classification contexts require host evidence. The service and its keys must already exist. No Keychain access, service installation, or model launch occurs at startup.
+
+The configuration may also include `retrieval_query`, with exact `namespace`, `generation_id`, typed `profile`, `modes`, `max_candidates`, and a pre-issued signed `receipt`. The modes can contain `exact`, `fts5`, and `graph` in sorted order. Startup verifies that receipt against the host. The query capability binds the namespace, generation, profile, modes, and candidate limit.
+
+To compose source retrieval, provide `profile_artifact_receipts` keyed by the exact `profile_artifact_access_sha256` and `source_retrieval` with the retained `baseline`, `artifact_budget`, `source_budget`, `planning_stream`, `history_stream`, `source_receipts`, `approval_receipts`, `profile_receipt`, `classification_contexts`, and `policy_sha256`. Each artifact grant must authorize the exact content and budget. The source loader verifies retained baseline, plan, and history lineage before it returns a result. Query and artifact leases fence their signed dependencies through each operation. The authority policy must admit `profile_artifact_grant`, `profile_artifact_read`, `retrieval_query`, and `retrieval_query_read` with their exact scopes.
+
+For lexical-only publication, add `lexical_index_build` inside `source_retrieval` with the exact signed build `receipt` and private `lock_directory`. Its receipt must bind `index_build_digest(..., lexical_only=True)`. Derive the generation ID with `fenced_generation_id(operation_id, digest)` before obtaining the matching query receipt. Lexical publication records semantic state as unavailable. A request that requires semantic retrieval fails until an admitted embedding adapter is configured.
+
 Integration records its intent before changing Git state. `integration_reconcile` checks completed or aborted cherry-picks after interruption. Unresolved conflicts require inspection. The runtime never discards them automatically.
 
 The optional supervisor resumes a supplied Codex thread through `codex app-server`. Its transport and continuation policy have offline tests. Desktop attachment still requires testing against the user's installed Codex session. The supervisor does not install a daemon or start automatically after machine shutdown.

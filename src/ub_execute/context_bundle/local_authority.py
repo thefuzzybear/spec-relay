@@ -10,6 +10,7 @@ the design. The module installs no service and reads no Keychain data.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 import base64
 import hashlib
 import json
@@ -53,6 +54,19 @@ class _ClosingSQLiteConnection(sqlite3.Connection):
             return super().__exit__(exc_type, exc_value, traceback)
         finally:
             self.close()
+
+
+def profile_artifact_access_sha256(request):
+    """Identify an exact bounded artifact read, independent of its operation ID."""
+    from .storage import ProfileArtifactAccessRequestV1
+    if not isinstance(request, ProfileArtifactAccessRequestV1) or request.action != "read":
+        raise AuthorityError("The local artifact capability supports exact reads only.")
+    ref = request.artifact_reference
+    return sha256_bytes(b"spec-relay/profile-artifact-read/v1\0" + canonical_json({
+        "action": request.action, "artifact": {"digest": ref.digest, "media_type": ref.media_type,
+        "byte_length": ref.byte_length}, "budget_id": request.budget_id,
+        "byte_ceiling": request.byte_ceiling, "profile_scope": request.profile_scope, "scope": request.scope,
+    }))
 
 
 class OpenSSLEd25519Key:
@@ -480,6 +494,28 @@ class UnixAuthorityService:
             dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
             if expected.get("dependency_receipts_sha256") != dependency_sha:
                 raise AuthorityError("Index receipt does not bind its exact source dependencies.")
+        elif expected.get("action") == "profile_artifact_read":
+            if len(dependencies) != 1 or not isinstance(dependencies[0], Mapping):
+                raise AuthorityError("Artifact reads need one exact host capability receipt.")
+            capability = dependencies[0]
+            if (capability.get("action") != "profile_artifact_grant"
+                    or capability.get("target", {}).get("artifact_access_sha256") != expected.get("artifact_access_sha256")
+                    or capability.get("receipt_id") != expected.get("artifact_capability_receipt_id")):
+                raise AuthorityError("Artifact lease does not bind its exact capability.")
+            dependency_ids, dependency_sha = [capability.get("receipt_id")], None
+            if not _text(dependency_ids[0]) or not _is_sha(expected.get("artifact_access_sha256")):
+                raise AuthorityError("Artifact capability identity is invalid.")
+        elif expected.get("action") == "retrieval_query_read":
+            if not dependencies or any(not isinstance(item, Mapping) for item in dependencies):
+                raise AuthorityError("Query reads need exact host receipt dependencies.")
+            dependency_ids = [item.get("receipt_id") for item in dependencies]
+            if any(not _text(item) for item in dependency_ids) or dependency_ids != sorted(set(dependency_ids)):
+                raise AuthorityError("Query dependencies must use unique sorted receipt IDs.")
+            dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
+            query = [item for item in dependencies if item.get("action") == "retrieval_query"]
+            if (len(query) != 1 or query[0].get("target", {}).get("query_policy_sha256") != expected.get("query_policy_sha256")
+                    or expected.get("dependency_receipts_sha256") != dependency_sha):
+                raise AuthorityError("Query lease does not bind its exact host dependencies.")
         elif dependencies:
             raise AuthorityError("Only an index build may request source dependencies.")
         else:
@@ -488,8 +524,12 @@ class UnixAuthorityService:
             db.execute("BEGIN IMMEDIATE")
             principal = self._verified_receipt(db, peer_uid, receipt, expected, "write", operation_id)
             for dependency in dependencies:
-                if dependency.get("action") not in {"source_approval", "planning_freeze", "retrieval_source_read",
-                                                    "retrieval_profile_admission"}:
+                allowed = {"source_approval", "planning_freeze", "retrieval_source_read", "retrieval_profile_admission"}
+                if expected.get("action") == "profile_artifact_read":
+                    allowed = {"profile_artifact_grant"}
+                elif expected.get("action") == "retrieval_query_read":
+                    allowed |= {"profile_artifact_grant", "retrieval_query"}
+                if dependency.get("action") not in allowed:
                     raise AuthorityError("Index dependency has an unsupported authority action.")
                 self._verified_receipt(db, peer_uid, dependency,
                     {**dependency["target"], "operation_sha256": dependency["operation_sha256"]},
@@ -513,6 +553,10 @@ class UnixAuthorityService:
                          "receipt_id": receipt["receipt_id"], "operation_sha256": receipt["operation_sha256"],
                          "target_sha256": target_sha, "principal_id": principal["principal_id"],
                          "issuer": principal["issuer"], "expires_at": time.time() + self.freeze_lease_ttl_seconds}
+                if expected.get("action") in {"profile_artifact_read", "retrieval_query_read"}:
+                    lease["operation_kind"] = expected["action"]
+                    lease["expires_at"] = min(time.time() + 30, receipt["expires_at"],
+                                              *(item["expires_at"] for item in dependencies))
                 if dependency_sha is not None:
                     lease["dependency_receipts_sha256"] = dependency_sha
                 _sign_object(self.signer, lease)
@@ -541,9 +585,10 @@ class UnixAuthorityService:
         if set(payload) != {"lease", "status", "event_sha256"}:
             raise AuthorityError("Operation release has invalid fields.")
         lease, status, event_sha = payload["lease"], payload["status"], payload["event_sha256"]
-        if (not isinstance(lease, Mapping) or status not in {"committed", "aborted"}
+        if (not isinstance(lease, Mapping) or status not in {"committed", "aborted", "released"}
                 or (status == "committed" and not _is_sha(event_sha))
-                or (status == "aborted" and event_sha is not None)):
+                or (status in {"aborted", "released"} and event_sha is not None)
+                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "retrieval_query_read"})):
             raise AuthorityError("Operation release needs an exact durable outcome.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -946,6 +991,7 @@ class UnixAuthorityService:
         target_sha = _target_sha(target)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._expire_profile_artifact_reads(db)
             prior = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
                                ("authority_receipt_revoke:" + operation_id,)).fetchone()
             if prior is not None:
@@ -1001,6 +1047,7 @@ class UnixAuthorityService:
         audit_id = "authority_delegation_revoke:" + operation_id
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._expire_profile_artifact_reads(db)
             prior = db.execute("SELECT signed_audit_json FROM local_authority_audit WHERE audit_id=?",
                                (audit_id,)).fetchone()
             if prior is not None:
@@ -1023,6 +1070,15 @@ class UnixAuthorityService:
                                        target_sha, {"policy_sha256": policy_sha, "idempotent": True})
             db.commit()
         return audit
+
+    def _expire_profile_artifact_reads(self, db):
+        for row in db.execute("SELECT operation_id,lease_json FROM local_authority_operations WHERE status='held'"):
+            lease = json.loads(row["lease_json"])
+            if (lease.get("operation_kind") in {"profile_artifact_read", "retrieval_query_read"}
+                    and _signed_object_valid(self.signer, lease)
+                    and _finite_number(lease.get("expires_at")) and lease["expires_at"] <= time.time()):
+                db.execute("UPDATE local_authority_operations SET status='expired',updated_at=? WHERE operation_id=? AND status='held'",
+                           (time.time(), row["operation_id"]))
 
     def _append_audit(self, db, operation_id, actor_uid, action, target_sha, result):
         body = {"version": 1, "operation_id": operation_id, "actor_uid": actor_uid,
@@ -1050,11 +1106,54 @@ class UnixAuthorityService:
 class UnixSocketPlanningFreezeProvider:
     """P0 provider client. It sends no identity claim through the socket."""
 
-    def __init__(self, socket_path: str | Path, verifier: SignatureProvider, *, timeout: float = 5.0):
+    def __init__(self, socket_path: str | Path, verifier: SignatureProvider, *, timeout: float = 5.0,
+                 profile_artifact_receipts: Mapping | None = None):
         self.socket_path = Path(socket_path)
         self.verifier = verifier
         self.timeout = timeout
         self._verified_recoveries: set[int] = set()
+        receipts = {} if profile_artifact_receipts is None else profile_artifact_receipts
+        if not isinstance(receipts, Mapping) or len(receipts) > 4096:
+            raise ValidationError("Artifact capabilities need a bounded receipt mapping.")
+        self.profile_artifact_receipts = json_value(receipts)
+
+    @contextmanager
+    def admit_profile_artifact_access(self, request):
+        from .storage import ProfileArtifactAdmissionV1
+        digest = profile_artifact_access_sha256(request)
+        capability = self.profile_artifact_receipts.get(digest)
+        target = capability.get("target") if isinstance(capability, Mapping) else None
+        required = {"action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
+                    "expected_state_head_sha256", "delegation_id", "delegation_version", "artifact_access_sha256"}
+        scope = "profile:artifact:" + digest
+        if (not isinstance(target, Mapping) or set(target) != required
+                or target.get("action") != "profile_artifact_grant" or target.get("scope") != [scope]
+                or target.get("artifact_access_sha256") != digest or target.get("policy_sha256") != request.policy_sha256
+                or not _text(capability.get("receipt_id"))):
+            raise AuthorityError("No exact signed host artifact capability is configured.")
+        operation_target = {**target, "action": "profile_artifact_read",
+                            "artifact_capability_receipt_id": capability["receipt_id"]}
+        operation_sha = sha256_bytes(b"spec-relay/profile-artifact-operation/v1\0" + canonical_json({
+            "artifact_access_sha256": digest, "operation_id": request.operation_id,
+            "artifact_capability_receipt_id": capability["receipt_id"],
+        }))
+        receipt = self.issue_authority_receipt(operation_target, operation_id=request.operation_id,
+                                               operation_sha256=operation_sha)
+        lease = self.acquire_index_lease(receipt, {**operation_target, "operation_sha256": operation_sha},
+                                         operation_id=request.operation_id, dependencies=[capability])
+        try:
+            if (lease.get("operation_kind") != "profile_artifact_read"
+                    or lease.get("operation_id") != request.operation_id
+                    or lease.get("receipt_id") != receipt.get("receipt_id")
+                    or lease.get("operation_sha256") != operation_sha
+                    or lease.get("target_sha256") != _target_sha(operation_target)
+                    or not self.check_operation_lease(lease)):
+                raise AuthorityError("The host did not hold the exact artifact read lease.")
+            yield ProfileArtifactAdmissionV1(request, lease["lease_id"], lease["expires_at"], "through_operation")
+            if not self.check_operation_lease(lease):
+                raise AuthorityError("The artifact read lease is no longer current.")
+        finally:
+            self.release_operation_lease(lease, status="released", event_sha256=None)
 
     def _call(self, command, payload):
         if not self.socket_path.exists() or not stat.S_ISSOCK(self.socket_path.stat().st_mode):

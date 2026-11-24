@@ -15,6 +15,8 @@ def build_parser():
     parser = argparse.ArgumentParser(description="Execute reviewed specs with native Codex agents.")
     parser.add_argument("--state", default=os.environ.get("UB_EXECUTE_STATE", str(Path(__file__).resolve().parents[2] / ".state")))
     parser.add_argument("--performance-details", action="store_true", default=False)
+    parser.add_argument("--context-host-config", help="Use an explicitly pinned local authority configuration.")
+    parser.add_argument("--context-host-config-sha256", help="SHA-256 of the exact host configuration file.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
     sub.add_parser("tools")
@@ -67,7 +69,7 @@ def execute(args):
         return {"tools": catalog()}
     if args.command == "call":
         raw = args.args if args.args is not None else Path(args.args_file).read_text()
-        return call(Runtime(args.state, args.performance_details), args.name, json.loads(raw))
+        return call(_runtime(args), args.name, json.loads(raw))
     if args.command == 'coordinator':
         return _coordinator(args)
     if args.command == "quality":
@@ -95,6 +97,16 @@ def _coordinator(args):
     return runtime.coordinator_recover(args.workspace_id, args.reason, args.resolution)
 
 
+def _runtime(args):
+    if bool(args.context_host_config) != bool(args.context_host_config_sha256):
+        raise ValueError("Host configuration and its exact SHA-256 are both required.")
+    if args.context_host_config:
+        from .context_bundle.host_config import compose_host_runtime
+        return compose_host_runtime(args.state, args.performance_details,
+            config_path=args.context_host_config, config_sha256=args.context_host_config_sha256)
+    return Runtime(args.state, args.performance_details)
+
+
 def _capability(filename):
     path = Path(filename)
     need(not path.is_symlink(), 'Use a private coordinator capability file.')
@@ -106,7 +118,7 @@ def main():
     try:
         if args.command == "serve":
             from .mcp import serve
-            serve(Runtime(args.state, args.performance_details))
+            serve(_runtime(args))
             return
         result = execute(args)
         print(json.dumps(result, indent=2, ensure_ascii=False))

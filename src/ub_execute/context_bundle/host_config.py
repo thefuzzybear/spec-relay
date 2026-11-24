@@ -1,0 +1,135 @@
+"""Opt-in composition of a provisioned local authority client.
+
+The configuration is an operator-supplied trust anchor. It does not start an
+authority service, provision credentials, or admit a retrieval engine.
+"""
+
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+
+from .contracts import CheckCatalog, CheckDefinition
+from .errors import AuthorityError, ValidationError
+from .identity import parse_json_strict
+from .local_authority import UnixSocketPlanningFreezeProvider
+
+
+def _read_file(path, *, maximum, private=False):
+    path = Path(path)
+    if not path.is_absolute():
+        raise ValidationError("Host configuration paths must be absolute.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > maximum
+                    or (private and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077))):
+                raise AuthorityError("Host configuration file permissions or size are invalid.")
+            content = stream.read(maximum + 1)
+    except OSError as exc:
+        raise AuthorityError("A configured host file is unavailable.") from exc
+    if len(content) > maximum:
+        raise ValidationError("A configured host file exceeds its byte limit.")
+    return content
+
+
+def _pinned(path, digest, maximum, *, private=False):
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValidationError("Host file pins must use full SHA-256 digests.")
+    content = _read_file(path, maximum=maximum, private=private)
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise AuthorityError("A configured host file does not match its pinned digest.")
+    return content
+
+
+class _PinnedHostVerifier:
+    """Verify with an in-memory pinned public key and an explicitly pinned executable."""
+
+    def __init__(self, public_key, executable, executable_sha256):
+        self.public_key = public_key
+        self.executable = executable
+        self.executable_sha256 = executable_sha256
+
+    def sign(self, message):
+        raise AuthorityError("The local client has no signing key.")
+
+    def verify(self, message, signature):
+        _pinned(self.executable, self.executable_sha256, 64 * 1024 * 1024)
+        with tempfile.TemporaryDirectory(prefix="ub-host-verify-") as directory:
+            os.chmod(directory, 0o700)
+            root = Path(directory)
+            for name, content in (("key.pem", self.public_key), ("message", message), ("signature", signature)):
+                path = root / name
+                path.write_bytes(content)
+                os.chmod(path, 0o600)
+            try:
+                result = subprocess.run([self.executable, "pkeyutl", "-verify", "-pubin", "-inkey", str(root / "key.pem"),
+                    "-rawin", "-in", str(root / "message"), "-sigfile", str(root / "signature")],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=5, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise AuthorityError("The pinned host verifier is unavailable.") from exc
+            return result.returncode == 0
+
+
+def compose_host_runtime(state, performance_details, *, config_path, config_sha256):
+    """Compose an existing local service with exact pinned public trust material."""
+    from ..runtime import Runtime
+    raw = _pinned(config_path, config_sha256, 256 * 1024, private=True)
+    config = parse_json_strict(raw)
+    fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
+              "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
+    if (not isinstance(config, dict) or not fields <= set(config)
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval"}
+            or type(config["version"]) is not int or config["version"] != 1):
+        raise ValidationError("Host configuration must use the exact version 1 fields.")
+    if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
+        raise ValidationError("Host check catalog must use a bounded array.")
+    try:
+        catalog = CheckCatalog(tuple(CheckDefinition(**item) for item in config["check_catalog"]))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Host check catalog contains an invalid definition.") from exc
+    if catalog.content_sha256 != config["check_catalog_sha256"]:
+        raise AuthorityError("Host check catalog does not match its pinned identity.")
+    key = _pinned(config["host_public_key_path"], config["host_public_key_sha256"], 16384)
+    _pinned(config["openssl_path"], config["openssl_sha256"], 64 * 1024 * 1024)
+    socket_path = Path(config["socket_path"])
+    if not socket_path.is_absolute():
+        raise ValidationError("The local authority socket path must be absolute.")
+    try:
+        info = socket_path.lstat()
+    except OSError as exc:
+        raise AuthorityError("The local authority socket is unavailable.") from exc
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise AuthorityError("The local authority socket must be owner-restricted.")
+    verifier = _PinnedHostVerifier(key, config["openssl_path"], config["openssl_sha256"])
+    provider = UnixSocketPlanningFreezeProvider(socket_path, verifier,
+        profile_artifact_receipts=config.get("profile_artifact_receipts"))
+    query = config.get("retrieval_query")
+    authorizer = profile = None
+    if query is not None:
+        from .local_retrieval_authority import LocalRetrievalAuthorizer
+        from .retrieval import RetrievalNamespaceV1, RetrievalProfileV1, RetrievalRequestV1
+        expected = {"namespace", "generation_id", "profile", "modes", "max_candidates", "receipt"}
+        if not isinstance(query, dict) or set(query) != expected:
+            raise ValidationError("Host query configuration must use the exact required fields.")
+        try:
+            namespace = RetrievalNamespaceV1(**query["namespace"])
+            profile = RetrievalProfileV1(**query["profile"])
+            authorizer = LocalRetrievalAuthorizer(provider, query["receipt"], namespace=namespace,
+                generation_id=query["generation_id"], profile=profile, modes=query["modes"],
+                max_candidates=query["max_candidates"])
+            authorizer.authorize(RetrievalRequestV1(namespace, query["generation_id"], "startup", "document"))
+        except (TypeError, KeyError) as exc:
+            raise ValidationError("Host query configuration is invalid.") from exc
+    runtime = Runtime(state, performance_details, context_authority_provider=provider,
+                   context_planning_validation_inputs={"check_catalog": catalog},
+                   context_retrieval_profile=profile, context_retrieval_authorizer=authorizer)
+    if config.get("source_retrieval") is not None:
+        from .host_index import compose_source_retrieval
+        compose_source_retrieval(runtime, config["source_retrieval"])
+    return runtime

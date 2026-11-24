@@ -1,10 +1,13 @@
 import os
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import sqlite3
 import time
+import sys
 import unittest
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
@@ -121,11 +124,42 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         payload = _planning_typed_event("planning_revision", snapshot, body)
         digest = authority_operation_sha256(target, "planning_revision", payload, ())
         receipt = self.provider.issue_authority_receipt(target.to_claim(), operation_id="public-plan", operation_sha256=digest)
+        executable = Path(self.openssl).resolve(strict=True)
+        public_key = self.host.public_key_path
+        config = {"version": 1, "socket_path": str(self.socket_path),
+                  "host_public_key_path": str(public_key),
+                  "host_public_key_sha256": hashlib.sha256(public_key.read_bytes()).hexdigest(),
+                  "openssl_path": str(executable),
+                  "openssl_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                  "check_catalog": [], "check_catalog_sha256": catalog.content_sha256}
+        config_path = self.root / "host-config.json"
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        config_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        rpc = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+               {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                   "name": "context_planning_revision", "arguments": {"request": {
+                       "target": target.to_claim(), "operation_id": "public-plan",
+                       "receipt": receipt, "snapshot": body}}}}]
+        command = [sys.executable, "-m", "ub_execute.cli", "--state", str(self.root / "runtime"),
+                   "--context-host-config", str(config_path), "--context-host-config-sha256", config_sha, "serve"]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).resolve().parents[1] / "src"), env["UB_P0_CONTEXT_DEPS"]))
+        for replay in (False, True):
+            process = subprocess.run(command, input="\n".join(map(json.dumps, rpc)) + "\n", text=True,
+                                     capture_output=True, env=env, timeout=30, check=True)
+            reply = json.loads(process.stdout.splitlines()[-1])["result"]
+            self.assertFalse(reply["isError"], reply)
+            self.assertEqual(replay, reply["structuredContent"]["replayed"])
+        rejected = subprocess.run(command[:-2] + ["0" * 64, "serve"], input="", text=True,
+                                  capture_output=True, env=env, timeout=10)
+        self.assertNotEqual(0, rejected.returncode)
         runtime = Runtime(self.root / "runtime", context_authority_provider=self.provider,
                           context_planning_validation_inputs={"check_catalog": catalog})
         result = runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",
                                                      "receipt": receipt, "snapshot": body})
         self.assertEqual(1, result["revision"])
+        self.assertTrue(result["replayed"])
         self.assertEqual(snapshot.review_content_sha256, runtime._context_planning_state(target.workflow_stream)["review_content_sha256"])
         self.assertEqual("committed", self.provider.recover_operation_lease("public-plan")["status"])
         retry = runtime.context_planning_revision({"target": target.to_claim(), "operation_id": "public-plan",

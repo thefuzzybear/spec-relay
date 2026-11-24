@@ -1,0 +1,148 @@
+"""Compose retrieval from exact host receipts and retained repository sources."""
+
+from pathlib import Path
+import uuid
+
+from .baseline import RepositoryBaseline
+from .contracts import ArtifactReference
+from .errors import AuthorityError, ValidationError
+from .history import RuntimeHistory
+from .identity import (CanonicalRecord, ClassificationContext, RawSourceIdentity, RecordRef,
+                       canonical_json, context_identity_sha256, json_value, sha256_bytes)
+from .index_sources import IndexSourceBudget, RepositoryIndexSourceLoader
+from .local_retrieval_authority import LocalIndexBuildAuthority, LocalProfileAdmission, LocalSourceReadPolicy, index_dependency_digest
+from .retrieval import AuthorizedIndexBuilder, HybridContextRetriever, SQLiteRetrievalIndex
+from .storage import ProfileArtifactBudgetV1
+
+
+class _ProfiledAuthorizer:
+    def __init__(self, query_authorizer, admission, profile):
+        self.query_authorizer, self.admission, self.profile = query_authorizer, admission, profile
+
+    def authorize(self, request):
+        self.admission.require_admitted(self.profile, request.generation_id)
+        return self.query_authorizer.authorize(request)
+
+
+class _FencedRetriever(HybridContextRetriever):
+    def __init__(self, inner, query, source_policy, provider):
+        self.inner, self.query, self.source_policy, self.provider = inner, query, source_policy, provider
+
+    def search(self, request, *, cancellation=lambda: False):
+        dependencies = list(self.source_policy.dependency_receipts())
+        dependencies += [self.query.receipt, *self.provider.profile_artifact_receipts.values()]
+        by_id = {}
+        for receipt in dependencies:
+            receipt_id = receipt.get("receipt_id")
+            if not isinstance(receipt_id, str) or not receipt_id or receipt_id in by_id:
+                raise AuthorityError("Query dependencies need unique host receipt identities.")
+            by_id[receipt_id] = receipt
+        dependencies = [by_id[key] for key in sorted(by_id)]
+        digest = index_dependency_digest(dependencies)
+        target = {**json_value(self.query.receipt["target"]), "action": "retrieval_query_read",
+                  "dependency_receipts_sha256": digest}
+        operation_id = "context-query:" + uuid.uuid4().hex
+        operation_sha = sha256_bytes(b"spec-relay/query-operation/v1\0" + canonical_json({
+            "namespace": request.namespace.__dict__, "generation_id": request.generation_id,
+            "query": request.query, "query_kind": request.query_kind, "exact_terms": list(request.exact_terms),
+            "limit": request.limit, "require_semantic": request.require_semantic,
+            "dependency_receipts_sha256": digest, "operation_id": operation_id,
+        }))
+        receipt = self.provider.issue_authority_receipt(target, operation_id=operation_id, operation_sha256=operation_sha)
+        lease = self.provider.acquire_index_lease(receipt, {**target, "operation_sha256": operation_sha},
+                                                  operation_id=operation_id, dependencies=dependencies)
+        try:
+            if (lease.get("operation_kind") != "retrieval_query_read"
+                    or lease.get("operation_id") != operation_id or lease.get("receipt_id") != receipt.get("receipt_id")
+                    or lease.get("operation_sha256") != operation_sha or lease.get("dependency_receipts_sha256") != digest
+                    or lease.get("target_sha256") != context_identity_sha256("authority_target", target)
+                    or not self.provider.check_operation_lease(lease)):
+                raise AuthorityError("The host did not hold the exact query lease.")
+            result = self.inner.search(request, cancellation=cancellation)
+            if not self.provider.check_operation_lease(lease):
+                raise AuthorityError("The query lease expired before result delivery.")
+            return result
+        finally:
+            self.provider.release_operation_lease(lease, status="released", event_sha256=None)
+
+
+def _closed(value, fields):
+    if not isinstance(value, dict) or set(value) != set(fields):
+        raise ValidationError("Host source configuration must use the exact required fields.")
+    return value
+
+
+def _classification(value):
+    fields = {"raw_source_artifacts", "target_snapshot_sha256", "check_catalog_sha256", "proposed_changes",
+              "preparatory_parent_revision", "preparatory_state_head_sha256"}
+    _closed(value, fields)
+    if not isinstance(value["raw_source_artifacts"], list):
+        raise ValidationError("Host classification sources must use an array.")
+    raw = []
+    for source in value["raw_source_artifacts"]:
+        _closed(source, {"source_ref", "raw_sha256", "media_type", "byte_length"})
+        raw.append(RawSourceIdentity(RecordRef.from_value(source["source_ref"]), source["raw_sha256"],
+                                     source["media_type"], source["byte_length"]))
+    return ClassificationContext(tuple(raw), value["target_snapshot_sha256"], value["check_catalog_sha256"],
+        value["proposed_changes"], value["preparatory_parent_revision"], value["preparatory_state_head_sha256"])
+
+
+def compose_source_retrieval(runtime, config):
+    fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
+              "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build"}:
+        raise ValidationError("Host source configuration must use the exact required fields.")
+    authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
+    if authorizer is None or profile is None:
+        raise AuthorityError("Source retrieval needs an exact signed query capability.")
+    baseline = _closed(config["baseline"], {"record", "manifest", "repository_root", "object_format", "head_commit",
+                         "tree_sha256", "entry_count", "excluded", "unsupported_capabilities"})
+    record = _closed(baseline["record"], {"id", "revision", "kind", "schema_version", "body", "content_sha256"})
+    canonical = CanonicalRecord(record["id"], record["revision"], record["kind"], record["schema_version"], record["body"])
+    if canonical.content_sha256 != record["content_sha256"] or canonical.kind != "repository_baseline":
+        raise AuthorityError("The configured baseline does not match its exact record identity.")
+    manifest = ArtifactReference(**_closed(baseline["manifest"], {"digest", "media_type", "byte_length"}))
+    if (type(baseline["entry_count"]) is not int or baseline["entry_count"] < 0
+            or not isinstance(baseline["excluded"], list) or not isinstance(baseline["unsupported_capabilities"], list)):
+        raise ValidationError("The configured baseline inventory is invalid.")
+    baseline = RepositoryBaseline(canonical, manifest, baseline["repository_root"], baseline["object_format"],
+        baseline["head_commit"], baseline["tree_sha256"], baseline["entry_count"], tuple(baseline["excluded"]),
+        tuple(baseline["unsupported_capabilities"]))
+    budget = ProfileArtifactBudgetV1(**config["artifact_budget"])
+    source_budget = IndexSourceBudget(**config["source_budget"])
+    contexts = config["classification_contexts"]
+    if not isinstance(contexts, dict):
+        raise ValidationError("Host classification contexts must be an object.")
+    verifier = runtime._context_planning_store()
+    runtime.context_planning_validation_inputs.update({
+        "authority_index": verifier.load_verified_authority_index(policy_sha256=config["policy_sha256"]),
+        "classification_contexts": {key: _classification(value) for key, value in contexts.items()},
+        "artifact_store": verifier._store,
+    })
+    source_policy = LocalSourceReadPolicy(runtime.context_authority_provider, config["source_receipts"],
+                                          approval_receipts=config["approval_receipts"])
+    admission = LocalProfileAdmission(runtime.context_authority_provider, config["profile_receipt"])
+    if admission.receipt not in source_policy.approval_receipts:
+        raise AuthorityError("Source retrieval must fence the exact profile admission receipt.")
+    admission.require_admitted(profile, authorizer.generation_id)
+    loader = RepositoryIndexSourceLoader(namespace=authorizer.namespace, store=verifier._store, baseline=baseline,
+        artifact_reader=verifier, artifact_budget=budget, planning_verifier=verifier,
+        planning_stream=config["planning_stream"], planning_validation_inputs=runtime.context_planning_validation_inputs,
+        runtime_history=RuntimeHistory(verifier._store, config["history_stream"]),
+        source_budget=source_budget, source_policy=source_policy)
+    index = SQLiteRetrievalIndex(Path(runtime.store.root) / "context-retrieval.sqlite3")
+    runtime.context_retrieval_admission = admission
+    runtime.context_retrieval_source_is_current = loader.source_is_current
+    retriever = HybridContextRetriever(profile=profile,
+        authorizer=_ProfiledAuthorizer(authorizer, admission, profile), index=index,
+        embedder=None, admission=admission, source_is_current=loader.source_is_current)
+    runtime.context_retriever = _FencedRetriever(retriever, authorizer, source_policy, runtime.context_authority_provider)
+    runtime._context_retriever_composed = True
+    build = config.get("lexical_index_build")
+    if build is not None:
+        _closed(build, {"receipt", "lock_directory"})
+        authority = LocalIndexBuildAuthority(runtime.context_authority_provider, index, source_policy,
+                                             build["receipt"], build["lock_directory"], lexical_only=True)
+        runtime.context_index_builder = AuthorizedIndexBuilder(profile=profile, embedder=None, admission=admission,
+            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+    return runtime
