@@ -21,13 +21,34 @@ class ParentLeases:
             db.execute('CREATE TABLE IF NOT EXISTS leases (id TEXT PRIMARY KEY, resource TEXT, mode TEXT, owner TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS generations (resource TEXT PRIMARY KEY, value INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS completed_writers (lease_id TEXT PRIMARY KEY, resource TEXT NOT NULL, generation INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS generation_changes (operation_id TEXT PRIMARY KEY, resource TEXT NOT NULL, generation INTEGER NOT NULL)')
 
     def transaction(self):
         return sqlite_transaction(self.path)
 
-    def acquire(self, resources, owner):
-        lease_id = 'lease-' + uuid.uuid4().hex
+    def acquire(self, resources, owner, lease_id=None):
+        """Acquire resources, optionally with a caller-owned recovery ID.
+
+        A fixed ID lets a private coordinator intent safely retry acquisition
+        after a crash between intent creation and lease creation.
+        """
+        lease_id = lease_id or 'lease-' + uuid.uuid4().hex
         with self.transaction() as db:
+            existing = db.execute('SELECT resource,mode,owner FROM leases WHERE id LIKE ?', (lease_id + ':%',)).fetchall()
+            if existing:
+                try:
+                    actual = {resource:(mode,json.loads(actor)) for resource,mode,actor in existing}
+                except (ValueError, TypeError):
+                    raise WorkflowError('The recovery lease is invalid.') from None
+                expected = {resource:(mode,owner) for resource,mode in resources}
+                if actual == expected:
+                    for resource, mode in resources:
+                        others = db.execute('SELECT id,mode FROM leases WHERE resource=? AND id NOT LIKE ?',
+                                            (resource, lease_id + ':%')).fetchall()
+                        if others and (mode == 'exclusive' or any(row[1] == 'exclusive' for row in others)):
+                            raise WorkflowError('An active resource lease blocks this operation.')
+                    return lease_id
+                raise WorkflowError('The recovery lease belongs to another operation.')
             for resource, mode in resources:
                 rows = db.execute('SELECT mode FROM leases WHERE resource=?', (resource,)).fetchall()
                 if rows and (mode == 'exclusive' or any(row[0] == 'exclusive' for row in rows)):
@@ -52,6 +73,19 @@ class ParentLeases:
         """Advance the data epoch when a writer loses its ownership proof."""
         with self.transaction() as db:
             return self._advance_data(db, resource)
+
+    def advance_data_generation_once(self, resource, operation_id):
+        """Advance one shared data epoch at most once for a durable operation."""
+        with self.transaction() as db:
+            row = db.execute('SELECT resource,generation FROM generation_changes WHERE operation_id=?',
+                             (operation_id,)).fetchone()
+            if row:
+                if row[0] != resource:
+                    raise WorkflowError('The data generation operation belongs to another resource.')
+                return row[1]
+            generation = self._advance_data(db, resource)
+            db.execute('INSERT INTO generation_changes VALUES (?,?,?)', (operation_id, resource, generation))
+            return generation
 
     @staticmethod
     def _advance_data(db, resource):
