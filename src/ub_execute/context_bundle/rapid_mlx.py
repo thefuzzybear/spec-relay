@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import http.client
 import json
 import math
+from pathlib import PurePath
 import threading
 import time
 from typing import Callable, Protocol, Sequence
@@ -24,6 +25,7 @@ class RapidMlxHostAttestation:
     max_tokens: int
     overflow_policy: str
     single_worker: bool
+    locked_model_directory: str | None = None
 
 
 class RapidMlxHostAttestor(Protocol):
@@ -31,6 +33,7 @@ class RapidMlxHostAttestor(Protocol):
 
     The Rapid-MLX HTTP API cannot attest these properties. The host must
     bind them to the loopback endpoint and recheck them for every call.
+    The host binds any locked model directory to the signed engine spec.
     """
 
     def attest(self, profile: RetrievalProfileV1) -> RapidMlxHostAttestation: ...
@@ -48,13 +51,18 @@ class RapidMlxEmbeddingClient:
     """
 
     def __init__(self, profile: RetrievalProfileV1, *, host: str, port: int,
-                 attestor: RapidMlxHostAttestor):
+                 attestor: RapidMlxHostAttestor, locked_model_directory: str | None = None):
         if (not isinstance(profile, RetrievalProfileV1) or host != "127.0.0.1"
                 or type(port) is not int or not 1 <= port <= 65535
                 or not callable(getattr(attestor, "attest", None))
-                or not callable(getattr(attestor, "open_connection", None))):
+                or not callable(getattr(attestor, "open_connection", None))
+                or (locked_model_directory is not None and (not isinstance(locked_model_directory, str)
+                    or not PurePath(locked_model_directory).is_absolute()
+                    or ".." in PurePath(locked_model_directory).parts
+                    or str(PurePath(locked_model_directory)) != locked_model_directory))):
             raise ValidationError("Rapid-MLX needs a pinned profile and an attested IPv4 loopback endpoint.")
         self.profile, self.host, self.port, self.attestor = profile, host, port, attestor
+        self.locked_model_directory = locked_model_directory
         self._slot = threading.BoundedSemaphore(1)
 
     def _attestation(self):
@@ -63,6 +71,7 @@ class RapidMlxEmbeddingClient:
                 or type(proof.port) is not int or proof.port != self.port
                 or type(proof.max_tokens) is not int or proof.max_tokens != self.profile.max_query_tokens
                 or proof.overflow_policy != "error" or proof.single_worker is not True
+                or proof.locked_model_directory != self.locked_model_directory
                 or not isinstance(proof.status, MlxAdapterStatusV1)
                 or proof.status.semantic_state != "ready" or proof.status.profile_sha256 != self.profile.sha256
                 or proof.status.model_id != self.profile.model_id or proof.status.dimension != self.profile.dimension
@@ -92,7 +101,7 @@ class RapidMlxEmbeddingClient:
             raise AuthorityError("The local embedding worker already has a pending request.")
         finished = threading.Event()
         result = {}
-        payload = json.dumps({"model": self.profile.model_id, "input": [prefix + text for text in texts],
+        payload = json.dumps({"model": "default" if self.locked_model_directory else self.profile.model_id, "input": [prefix + text for text in texts],
                               "encoding_format": "float", "dimensions": self.profile.dimension},
                              ensure_ascii=False, allow_nan=False).encode("utf-8")
         response_limit = min(16 * 1024 * 1024, 4096 + len(texts) * self.profile.dimension * 32)
@@ -143,7 +152,7 @@ class RapidMlxEmbeddingClient:
                         raise AuthorityError("The pinned worker lease ended during the request.")
                     if response.status != 200 or len(raw) > response_limit:
                         raise AuthorityError("The local embedding endpoint rejected the request or exceeded its response limit.")
-                    result["value"] = self._parse_response(raw, len(texts))
+                    result["value"] = self._parse_response(raw, len(texts), self.locked_model_directory or self.profile.model_id)
             except Exception as exc:
                 result["error"] = exc
             finally:
@@ -169,14 +178,14 @@ class RapidMlxEmbeddingClient:
         self._attestation()
         return result["value"]
 
-    def _parse_response(self, raw, count):
+    def _parse_response(self, raw, count, wire_model_id):
         def reject_constant(value):
             raise ValueError("Non-finite JSON number.")
         try:
             response = json.loads(raw, parse_constant=reject_constant)
             data = response["data"]
             if (not isinstance(response, dict) or response.get("object") != "list"
-                    or response.get("model") != self.profile.model_id
+                    or response.get("model") != wire_model_id
                     or not isinstance(data, list) or len(data) != count):
                 raise ValueError("Embedding response identity differs.")
             vectors = [None] * count

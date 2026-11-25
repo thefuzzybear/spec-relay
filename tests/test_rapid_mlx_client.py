@@ -63,12 +63,13 @@ class Attestor:
     def __init__(self, profile, server):
         self.profile, self.server, self.port, self.enabled = profile, server, server.server_port, True
         self.connection_allowed = True
+        self.locked_model_directory = None
 
     def attest(self, profile):
         return RapidMlxHostAttestation(MlxAdapterStatusV1(
             "ready" if self.enabled else "unavailable", profile.sha256, profile.model_id,
             profile.dimension, profile.max_batch), "127.0.0.1", self.port,
-            profile.max_query_tokens, "error", True)
+            profile.max_query_tokens, "error", True, self.locked_model_directory)
 
     def open_connection(self, profile, host, port, deadline):
         owner = self
@@ -131,6 +132,27 @@ class RapidMlxClientTest(unittest.TestCase):
         self.attestor.enabled = False
         with self.assertRaises(AuthorityError):
             self.client.status()
+
+    def test_local_model_wire_identity_matches_attested_directory(self):
+        locked = "/synthetic/model-directory"
+        self.attestor.locked_model_directory = locked
+        Handler.model_override = locked
+        client = RapidMlxEmbeddingClient(self.profile, host="127.0.0.1", port=self.server.server_port,
+            attestor=self.attestor, locked_model_directory=locked)
+        result = client.embed_batch(["one"], prefix=self.profile.document_prefix,
+            max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.assertEqual(((1.0, 0.0, 0.0),), result)
+        self.assertEqual("default", Handler.requests[-1][1]["model"])
+        Handler.model_override = "/synthetic/other-model"
+        with self.assertRaises(AuthorityError):
+            client.embed_batch(["one"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.attestor.locked_model_directory = "/synthetic/other-model"
+        count = len(Handler.requests)
+        with self.assertRaises(AuthorityError):
+            client.embed_batch(["private"], prefix=self.profile.document_prefix,
+                max_tokens=self.profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.assertEqual(count, len(Handler.requests))
 
     def test_host_attestation_must_remain_current_during_request(self):
         Handler.delay = 0.1
