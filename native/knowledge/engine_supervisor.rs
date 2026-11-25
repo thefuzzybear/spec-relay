@@ -69,7 +69,7 @@ pub struct VerifiedLaunchPermit {
 pub struct D18ASupervisor {
     candidate: EngineCandidate,
     child: Arc<Mutex<Option<Child>>>,
-    listener: Option<TcpListener>,
+    listener: Arc<Mutex<Option<TcpListener>>>,
     generation: Arc<AtomicU64>,
     starts: u8,
 }
@@ -150,7 +150,7 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
 impl D18ASupervisor {
     pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
         candidate.validate()?;
-        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: None, generation: Arc::new(AtomicU64::new(0)), starts: 0 })
+        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), starts: 0 })
     }
 
     /// Start only from a host-verified, exact candidate permit. This method
@@ -196,6 +196,13 @@ impl D18ASupervisor {
             });
         }
         let mut child = command.spawn()?;
+        match self.listener.lock() {
+            Ok(mut held) => *held = Some(listener),
+            Err(_) => {
+                let _ = terminate_group(&mut child, self.candidate.stop_deadline);
+                return Err(denied("The listener state is unavailable."));
+            }
+        }
         let generation = u64::from(self.starts);
         match self.child.lock() {
             Ok(mut state) => {
@@ -203,15 +210,17 @@ impl D18ASupervisor {
                 *state = Some(child);
             },
             Err(_) => {
-                let _ = terminate_group(&mut child, self.candidate.stop_deadline);
+                if terminate_group(&mut child, self.candidate.stop_deadline).is_ok() {
+                    if let Ok(mut held) = self.listener.lock() { *held = None; }
+                }
                 return Err(denied("The supervisor state is unavailable."));
             }
         }
-        self.listener = Some(listener);
         // No qualified endpoint handshake exists yet. Stop the candidate at
         // the startup deadline rather than leave an unauthenticated listener.
         let process = Arc::downgrade(&self.child);
         let current_generation = Arc::clone(&self.generation);
+        let listener = Arc::downgrade(&self.listener);
         let startup_deadline = self.candidate.startup_deadline;
         let stop_deadline = self.candidate.stop_deadline;
         thread::spawn(move || {
@@ -219,7 +228,17 @@ impl D18ASupervisor {
             if let Some(process) = process.upgrade() {
                 if let Ok(mut state) = process.lock() {
                     if current_generation.load(Ordering::SeqCst) == generation {
-                        if let Some(child) = state.as_mut() { let _ = terminate_group(child, stop_deadline); }
+                        if let Some(child) = state.as_mut() {
+                            if terminate_group(child, stop_deadline).is_ok() {
+                                if let Some(listener) = listener.upgrade() {
+                                    if let Ok(mut held) = listener.lock() {
+                                        *held = None;
+                                        *state = None;
+                                        current_generation.store(0, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -237,12 +256,12 @@ impl D18ASupervisor {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let Some(child) = state.as_mut() else {
             self.generation.store(0, Ordering::SeqCst);
-            self.listener = None;
+            *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
             return Ok(());
         };
         terminate_group(child, self.candidate.stop_deadline)?;
         *state = None;
-        self.listener = None;
+        *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
         self.generation.store(0, Ordering::SeqCst);
         Ok(())
     }
@@ -340,7 +359,9 @@ mod tests {
         thread::sleep(Duration::from_millis(700));
         assert!(supervisor.poll().unwrap().is_none());
         thread::sleep(Duration::from_millis(400));
-        assert!(supervisor.poll().unwrap().is_some());
+        assert!(supervisor.poll().unwrap().is_none());
+        assert!(supervisor.listener.lock().unwrap().is_none());
+        assert!(TcpListener::bind(("127.0.0.1", 12345)).is_ok());
         supervisor.stop().unwrap();
         assert!(supervisor.start(&permit).is_err());
     }
