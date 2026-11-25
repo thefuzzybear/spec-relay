@@ -164,6 +164,33 @@ def _compose_walkthrough(config, openssl):
         raise ValidationError("Walkthrough configuration must use the exact required fields.")
     browser = config["browser"]
     host = None
+    if isinstance(browser, dict) and browser.get("backend") == "docker-fixture-v1":
+        from .docker_dashboard_browser import DockerDashboardBrowserHost, DockerDashboardObservationAdapter
+        fields = {"backend", "docker_path", "docker_sha256", "docker_host", "seccomp_path", "fixture_source",
+                  "fixture_sha256", "step_titles", "step_statuses", "signing_public_key_path",
+                  "signing_public_key_sha256", "signing_private_key_path", "timeout"}
+        if set(browser) != fields:
+            raise ValidationError("The isolated fixture configuration has invalid fields.")
+        _pinned(browser["signing_public_key_path"], browser["signing_public_key_sha256"], 16384)
+        _read_file(browser["signing_private_key_path"], maximum=16384, private=True)
+        signer = OpenSSLEd25519Key(public_key_path=browser["signing_public_key_path"],
+            private_key_path=browser["signing_private_key_path"], openssl=openssl)
+        check = b"spec-relay/browser-key-match/v1"
+        if not signer.verify(check, signer.sign(check)):
+            raise AuthorityError("The browser private key does not match its pinned public key.")
+        host = DockerDashboardBrowserHost(docker=browser["docker_path"], docker_sha256=browser["docker_sha256"],
+            docker_host=browser["docker_host"], seccomp=browser["seccomp_path"], fixture_source=browser["fixture_source"],
+            fixture_sha256=browser["fixture_sha256"], fixture_directory=config["fixture_directory"],
+            database_path=config["database_path"], base_url=config["base_url"], step_titles=browser["step_titles"],
+            step_statuses=browser["step_statuses"], signer=signer, timeout=browser["timeout"])
+        try:
+            host.start()
+            return DockerDashboardObservationAdapter(artifact_directory=config["artifact_directory"],
+                fixture_directory=config["fixture_directory"], database_path=config["database_path"],
+                base_url=config["base_url"], timeout=config["timeout"], browser_host=host)
+        except BaseException:
+            host.close()
+            raise
     if browser is not None:
         from .dashboard_browser_host import IsolatedDashboardBrowserHost
         fields = {"executable_path", "executable_sha256", "step_titles", "signing_public_key_path",
