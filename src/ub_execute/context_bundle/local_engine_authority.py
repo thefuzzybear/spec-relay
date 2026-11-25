@@ -210,6 +210,20 @@ class EngineRunFence:
     def check(self):
         return self.lease is not None and self.provider.check_operation_lease(self.lease)
 
+    def renew(self):
+        if self.lease is None:
+            raise AuthorityError("The engine lease is not held.")
+        previous = self.lease
+        renewed = self.provider.renew_engine_lease(previous)
+        immutable = set(previous) - {"expires_at", "signature"}
+        if (set(renewed) != set(previous) or any(renewed.get(key) != previous.get(key) for key in immutable)
+                or type(renewed.get("expires_at")) not in {int, float}
+                or renewed["expires_at"] <= previous["expires_at"]
+                or not self.provider.check_operation_lease(renewed)):
+            raise AuthorityError("The renewed engine lease does not match the held operation.")
+        self.lease = renewed
+        return renewed
+
     def __exit__(self, exc_type, exc, traceback):
         try:
             if self.lease is not None:

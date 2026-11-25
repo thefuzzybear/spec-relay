@@ -20,7 +20,7 @@ fn denied(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::Pe
 pub struct HostLeaseVerifier {
     socket: PathBuf,
     key: VerifyingKey,
-    lease: Value,
+    lease: Arc<std::sync::RwLock<Value>>,
     spec_sha256: String,
     report_sha256: String,
     generation: u64,
@@ -45,7 +45,26 @@ impl HostLeaseVerifier {
             return Err(denied("The host lease is not an engine lease."));
         }
         let key = VerifyingKey::from_bytes(&public_key).map_err(|_| denied("The host public key is invalid."))?;
-        Ok(Self { socket, key, lease, spec_sha256, report_sha256, generation, operation_id, lease_id })
+        Ok(Self { socket, key, lease: Arc::new(std::sync::RwLock::new(lease)), spec_sha256, report_sha256, generation, operation_id, lease_id })
+    }
+
+    /// Install a newly signed lease for the same fenced operation.
+    pub fn renew(&self, renewed: Value) -> io::Result<()> {
+        let previous = self.lease.read().map_err(|_| denied("The host lease state is unavailable."))?.clone();
+        let mut old = previous.as_object().ok_or_else(|| denied("The host lease is invalid."))?.clone();
+        let mut new = renewed.as_object().ok_or_else(|| denied("The renewed host lease is invalid."))?.clone();
+        let old_expiry = old.remove("expires_at").and_then(|v| v.as_f64()).ok_or_else(|| denied("The host lease expiry is invalid."))?;
+        let new_expiry = new.remove("expires_at").and_then(|v| v.as_f64()).ok_or_else(|| denied("The renewed host lease expiry is invalid."))?;
+        old.remove("signature"); new.remove("signature");
+        if old != new || !new_expiry.is_finite() || new_expiry <= old_expiry {
+            return Err(denied("The renewed host lease binds another operation."));
+        }
+        let temporary = Self { lease: Arc::new(std::sync::RwLock::new(renewed.clone())), ..self.clone() };
+        temporary.check()?;
+        let mut current = self.lease.write().map_err(|_| denied("The host lease state is unavailable."))?;
+        if *current != previous { return Err(denied("The host lease changed during renewal.")); }
+        *current = renewed;
+        Ok(())
     }
 
     /// Check one nonce-bound response and current host lease state.
@@ -58,8 +77,9 @@ impl HostLeaseVerifier {
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let challenge: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let request_id = &challenge[..32];
+        let lease = self.lease.read().map_err(|_| denied("The host lease state is unavailable."))?.clone();
         let request = json!({"version":1,"request_id":request_id,"command":"engine.native_check",
-                             "payload":{"lease":self.lease,"challenge":challenge}});
+                             "payload":{"lease":lease,"challenge":challenge}});
         let mut socket = UnixStream::connect(&self.socket)?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;

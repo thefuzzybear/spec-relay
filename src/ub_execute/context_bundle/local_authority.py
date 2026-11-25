@@ -316,6 +316,11 @@ class UnixAuthorityService:
                     lease_json TEXT NOT NULL, status TEXT NOT NULL,
                     event_sha256 TEXT, updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS local_authority_engine_lease_versions (
+                    operation_id TEXT NOT NULL REFERENCES local_authority_operations(operation_id),
+                    lease_sha256 TEXT NOT NULL, lease_json TEXT NOT NULL,
+                    PRIMARY KEY (operation_id, lease_sha256)
+                );
                 CREATE TABLE IF NOT EXISTS local_authority_operation_dependencies (
                     operation_id TEXT NOT NULL REFERENCES local_authority_operations(operation_id),
                     receipt_id TEXT NOT NULL REFERENCES local_authority_receipts(receipt_id),
@@ -485,6 +490,7 @@ class UnixAuthorityService:
             "operation.acquire": self._acquire_operation,
             "operation.check": self._check_operation,
             "engine.native_check": self._native_engine_check,
+            "engine.renew": self._renew_engine_lease,
             "operation.release": self._release_operation,
             "operation.recover": self._recover_operation,
             "freeze.approve": self._approve_freeze,
@@ -726,59 +732,108 @@ class UnixAuthorityService:
         saved = json.loads(row["lease_json"])
         if isinstance(peer_uid, _KeyPeer) and saved.get("principal_id") != _principal_id(peer_uid):
             raise AuthorityError("The operation lease belongs to another principal.")
-        return (saved == dict(lease) and _signed_object_valid(self.signer, saved)
-                and time.time() < saved["expires_at"])
+        with self._connect() as db:
+            matches = self._engine_lease_matches(db, saved, lease)
+        return (matches and _signed_object_valid(self.signer, lease)
+                and time.time() < lease["expires_at"])
+
+    def _engine_lease_matches(self, db, current, lease):
+        if current == dict(lease):
+            return True
+        if lease.get("operation_kind") != "retrieval_engine_run":
+            return False
+        encoded = canonical_json(dict(lease)).decode()
+        row = db.execute("SELECT lease_json FROM local_authority_engine_lease_versions WHERE operation_id=? AND lease_sha256=?",
+                         (lease.get("operation_id"), sha256_bytes(encoded.encode()))).fetchone()
+        return row is not None and row["lease_json"] == encoded
+
+    def _engine_lease_details(self, db, peer_uid, lease, *, require_latest=False):
+        current = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
+                             (lease.get("operation_id"),)).fetchone()
+        if (current is None or current["status"] != "held"
+                or not self._engine_lease_matches(db, json.loads(current["lease_json"]), lease)
+                or (require_latest and json.loads(current["lease_json"]) != dict(lease))
+                or not _signed_object_valid(self.signer, lease) or time.time() >= lease["expires_at"]):
+            raise AuthorityError("The engine lease is not current.")
+        if (lease.get("operation_kind") != "retrieval_engine_run"
+                or (isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid))):
+            raise AuthorityError("The engine lease belongs to another principal.")
+        row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
+                         (lease.get("receipt_id"),)).fetchone()
+        if row is None:
+            raise AuthorityError("The engine run receipt is unavailable.")
+        run = json.loads(row["receipt_json"])
+        target = run["target"]
+        self._verified_receipt(db, peer_uid, run, {**target, "operation_sha256": run["operation_sha256"]},
+                               "read", run["operation_id"])
+        dependencies = []
+        for dep in db.execute("SELECT r.receipt_json FROM local_authority_operation_dependencies d "
+                "JOIN local_authority_receipts r ON r.receipt_id=d.receipt_id WHERE d.operation_id=? ORDER BY d.receipt_id",
+                (lease["operation_id"],)):
+            item = json.loads(dep["receipt_json"])
+            self._verified_receipt(db, peer_uid, item, {**item["target"], "operation_sha256": item["operation_sha256"]},
+                                   "read", item["operation_id"])
+            dependencies.append(item)
+        qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
+        launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
+        dependency_ids = [item.get("receipt_id") for item in dependencies]
+        dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
+        if (len(qualifications) != 1 or len(launches) != 1
+                or any(not _text(item) for item in dependency_ids)
+                or dependency_ids != sorted(set(dependency_ids))
+                or dependency_sha != lease.get("dependency_receipts_sha256")
+                or dependency_sha != target.get("dependency_receipts_sha256")
+                or any(item.get("target", {}).get("engine_spec_sha256") != target.get("engine_spec_sha256")
+                       or item.get("target", {}).get("qualification_status") != "passed" for item in dependencies)
+                or launches[0].get("target", {}).get("qualification_receipt_id") != qualifications[0].get("receipt_id")
+                or launches[0].get("target", {}).get("qualification_report_sha256")
+                   != qualifications[0].get("target", {}).get("qualification_report_sha256")):
+            raise AuthorityError("The engine lease has invalid dependencies.")
+
+        return run, target, qualifications[0], launches[0]
 
     def _native_engine_check(self, peer_uid, payload):
         lease, challenge = payload.get("lease"), payload.get("challenge")
         if set(payload) != {"lease", "challenge"} or not isinstance(lease, Mapping) or not _is_sha(challenge):
             raise AuthorityError("Native engine checks need one exact lease and challenge.")
-        if lease.get("operation_kind") != "retrieval_engine_run" or not self._check_operation(peer_uid, {"lease": lease}):
+        if lease.get("operation_kind") != "retrieval_engine_run":
             raise AuthorityError("The engine lease is not current.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
-                                 (lease.get("operation_id"),)).fetchone()
-            if (current is None or current["status"] != "held" or json.loads(current["lease_json"]) != dict(lease)
-                    or not _signed_object_valid(self.signer, lease) or time.time() >= lease["expires_at"]):
-                raise AuthorityError("The engine lease is not current.")
-            row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
-                             (lease.get("receipt_id"),)).fetchone()
-            if row is None:
-                raise AuthorityError("The engine run receipt is unavailable.")
-            run = json.loads(row["receipt_json"])
-            target = run["target"]
-            self._verified_receipt(db, peer_uid, run, {**target, "operation_sha256": run["operation_sha256"]},
-                                   "read", run["operation_id"])
-            dependencies = []
-            for dep in db.execute("SELECT r.receipt_json FROM local_authority_operation_dependencies d "
-                    "JOIN local_authority_receipts r ON r.receipt_id=d.receipt_id WHERE d.operation_id=? ORDER BY d.receipt_id",
-                    (lease["operation_id"],)):
-                item = json.loads(dep["receipt_json"])
-                self._verified_receipt(db, peer_uid, item, {**item["target"], "operation_sha256": item["operation_sha256"]},
-                                       "read", item["operation_id"])
-                dependencies.append(item)
-            qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
-            launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
-            dependency_ids = [item.get("receipt_id") for item in dependencies]
-            dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
-            if (len(qualifications) != 1 or len(launches) != 1
-                    or any(not _text(item) for item in dependency_ids)
-                    or dependency_ids != sorted(set(dependency_ids))
-                    or dependency_sha != lease.get("dependency_receipts_sha256")
-                    or dependency_sha != target.get("dependency_receipts_sha256")
-                    or any(item.get("target", {}).get("engine_spec_sha256") != target.get("engine_spec_sha256")
-                           or item.get("target", {}).get("qualification_status") != "passed" for item in dependencies)
-                    or launches[0].get("target", {}).get("qualification_receipt_id") != qualifications[0].get("receipt_id")
-                    or launches[0].get("target", {}).get("qualification_report_sha256")
-                       != qualifications[0].get("target", {}).get("qualification_report_sha256")):
-                raise AuthorityError("The engine lease has invalid dependencies.")
+            run, target, qualification, launch = self._engine_lease_details(db, peer_uid, lease)
             return {"challenge": challenge, "engine_spec_sha256": target["engine_spec_sha256"],
                     "supervisor_generation": target["supervisor_generation"], "lease_id": lease["lease_id"],
-                    "qualification_report_sha256": qualifications[0]["target"]["qualification_report_sha256"],
-                    "qualification_receipt_id": qualifications[0]["receipt_id"],
-                    "launch_receipt_id": launches[0]["receipt_id"], "operation_id": lease["operation_id"],
+                    "qualification_report_sha256": qualification["target"]["qualification_report_sha256"],
+                    "qualification_receipt_id": qualification["receipt_id"],
+                    "launch_receipt_id": launch["receipt_id"], "operation_id": lease["operation_id"],
                     "expires_unix_ms": int(lease["expires_at"] * 1000)}
+
+    def _renew_engine_lease(self, peer_uid, payload):
+        lease = payload.get("lease")
+        if set(payload) != {"lease"} or not isinstance(lease, Mapping) or lease.get("operation_kind") != "retrieval_engine_run":
+            raise AuthorityError("Engine renewal needs one exact engine lease.")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run, target, qualification, launch = self._engine_lease_details(db, peer_uid, lease, require_latest=True)
+            if isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid):
+                raise AuthorityError("The engine lease belongs to another principal.")
+            expires = min(time.time() + 30, run["expires_at"], qualification["expires_at"], launch["expires_at"])
+            if expires <= lease["expires_at"] + 1:
+                raise AuthorityError("The engine lease cannot be extended yet.")
+            count = db.execute("SELECT COUNT(*) FROM local_authority_engine_lease_versions WHERE operation_id=?",
+                               (lease["operation_id"],)).fetchone()[0]
+            if count >= 128:
+                raise AuthorityError("The engine lease renewal limit is exhausted.")
+            encoded = canonical_json(dict(lease)).decode()
+            db.execute("INSERT INTO local_authority_engine_lease_versions VALUES (?,?,?)",
+                       (lease["operation_id"], sha256_bytes(encoded.encode()), encoded))
+            renewed = {key: value for key, value in lease.items() if key != "signature"}
+            renewed["expires_at"] = expires
+            _sign_object(self.signer, renewed)
+            db.execute("UPDATE local_authority_operations SET lease_json=?,updated_at=? WHERE operation_id=?",
+                       (canonical_json(renewed).decode(), time.time(), lease["operation_id"]))
+            db.commit()
+            return renewed
 
     def _release_operation(self, peer_uid, payload):
         if set(payload) != {"lease", "status", "event_sha256"}:
@@ -793,7 +848,7 @@ class UnixAuthorityService:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM local_authority_operations WHERE operation_id=?",
                              (lease.get("operation_id"),)).fetchone()
-            if row is None or json.loads(row["lease_json"]) != dict(lease) or not _signed_object_valid(self.signer, lease):
+            if row is None or not self._engine_lease_matches(db, json.loads(row["lease_json"]), lease) or not _signed_object_valid(self.signer, lease):
                 raise AuthorityError("Operation release does not name the saved lease.")
             if isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid):
                 raise AuthorityError("The operation lease belongs to another principal.")
@@ -1446,6 +1501,11 @@ class UnixSocketPlanningFreezeProvider:
             "dependencies": json_value(dependencies)})
         _verify_signed_object(self.verifier, lease)
         return lease
+
+    def renew_engine_lease(self, lease):
+        result = self._call("engine.renew", {"lease": json_value(lease)})
+        _verify_signed_object(self.verifier, result)
+        return result
 
     def check_operation_lease(self, lease):
         _verify_signed_object(self.verifier, lease)

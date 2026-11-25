@@ -385,6 +385,33 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             for item in (qualification, launch, run):
                 with self.assertRaises(AuthorityError):
                     self.provider.revoke_receipt(item["receipt_id"], operation_id="held-" + item["operation_id"])
+            from unittest.mock import patch
+            base_time = time.time()
+            initial = dict(fence.lease)
+            with patch("ub_execute.context_bundle.local_authority.time.time", return_value=base_time + 11):
+                first = fence.renew()
+                self.assertTrue(self.provider.check_operation_lease(initial))
+                self.assertTrue(self.provider.check_operation_lease(first))
+            with patch("ub_execute.context_bundle.local_authority.time.time", return_value=base_time + 22):
+                second = fence.renew()
+                self.assertTrue(self.provider.check_operation_lease(first))
+                self.assertTrue(self.provider.check_operation_lease(second))
+            with patch("ub_execute.context_bundle.local_authority.time.time", return_value=base_time + 31):
+                self.assertFalse(self.provider.check_operation_lease(initial))
+                self.assertTrue(self.provider.check_operation_lease(second))
+                with self.assertRaises(AuthorityError): self.provider.renew_engine_lease(initial)
+                with self.assertRaises(AuthorityError):
+                    self.provider.revoke_receipt(qualification["receipt_id"], operation_id="renewed-held-revoke")
+            renewal_check = os.environ.get("UB_NATIVE_RENEWAL_CHECK")
+            if native and renewal_check:
+                def check_renewal(renewed):
+                    return subprocess.run([renewal_check, str(self.provider.socket_path), public_key,
+                        self.engine_spec.sha256, self.engine_spec.qualification_report_sha256, "1"],
+                        input=json.dumps({"initial": initial, "renewed": renewed}).encode(), capture_output=True)
+                valid = check_renewal(second)
+                self.assertEqual(0, valid.returncode, valid.stderr.decode())
+                altered = {**second, "operation_id": "different-operation"}
+                self.assertNotEqual(0, check_renewal(altered).returncode)
         if native:
             self.assertNotEqual(0, check_native())
         later_run = self.provider.issue_authority_receipt(target, operation_id="engine-run-expiry", operation_sha256=sha("engine-run-expiry"))

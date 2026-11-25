@@ -393,6 +393,31 @@ impl D18ASupervisor {
         Ok(())
     }
 
+    #[cfg(feature = "native-permit")]
+    pub fn is_ready(&self) -> io::Result<bool> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if generation == 0 || self.ready_generation.load(Ordering::SeqCst) != generation { return Ok(false); }
+        #[cfg(not(test))]
+        self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
+        let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
+        match state.as_mut() { Some(child) => Ok(child.try_wait()?.is_none()), None => Ok(false) }
+    }
+
+    /// Install a fresh signed host lease for this exact running generation.
+    #[cfg(feature = "native-permit")]
+    pub fn renew_host_lease(&self, lease: serde_json::Value) -> io::Result<()> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let verifier = self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?;
+        if generation == 0 || verifier.generation() != generation {
+            return Err(denied("The host lease binds another generation."));
+        }
+        verifier.renew(lease)?;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Err(denied("The worker changed during lease renewal."));
+        }
+        Ok(())
+    }
+
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         match state.as_mut() { None => Ok(None), Some(child) => child.try_wait() }
@@ -471,6 +496,13 @@ impl ReservedConnection {
         self.check()?;
         bytes[..count].copy_from_slice(&received[..count]);
         Ok(count)
+    }
+
+    #[cfg(feature = "native-permit")]
+    pub fn duplicate_socket(&self) -> io::Result<std::os::fd::RawFd> {
+        use std::os::fd::IntoRawFd;
+        self.check()?;
+        Ok(self.stream.try_clone()?.into_raw_fd())
     }
 
     pub fn abort(&self) -> io::Result<()> {
