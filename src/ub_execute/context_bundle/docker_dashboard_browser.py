@@ -156,6 +156,7 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
         self.container_name = "ub-dashboard-" + uuid.uuid4().hex
         self.container_id = None
         self.image_id = None
+        self._launch_attempted = False
         self._container_proofs = {}
 
     def _docker(self, *args, input=None):
@@ -165,6 +166,30 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
         if result.returncode != 0 or len(result.stdout) > 1024 * 1024:
             raise ValidationError("The Docker fixture command failed.")
         return result.stdout
+
+    def _check_docker(self):
+        if self._executable_hash() != self.executable_sha256:
+            raise ValidationError("The Docker executable changed.")
+
+    def _inspect_owned(self):
+        self._check_docker()
+        reference = self.container_id or self.container_name
+        result = subprocess.run([str(self.executable), "--host", self.docker_host, "inspect", reference],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=self.timeout, check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.fixture_directory), "LC_ALL": "C"})
+        if result.returncode != 0:
+            if self.container_id is None and (b"No such object" in result.stderr or b"No such container" in result.stderr):
+                return None
+            raise ValidationError("The fixture container state could not be checked.")
+        try: info = json.loads(result.stdout)[0]
+        except (ValueError, IndexError, TypeError) as exc:
+            raise ValidationError("The fixture container state is invalid.") from exc
+        if (info.get("Name") != "/" + self.container_name
+                or (info.get("Config", {}).get("Labels") or {}).get("ub.spec-relay.instance") != self.instance_id
+                or info.get("Image") != self.image_id
+                or (self.container_id is not None and info.get("Id") != self.container_id)):
+            raise ValidationError("The fixture container ownership does not match.")
+        return info
 
     def _require_process(self):
         if self.process is None or self.process.poll() is not None or self.container_id is None:
@@ -184,7 +209,9 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
         except (ValueError, OSError): profile_matches = False
         if (info.get("Id") != self.container_id or info.get("Image") != self.image_id
                 or not info.get("State", {}).get("Running") or config.get("NetworkMode") != "none"
-                or info.get("Config", {}).get("User") != "pwuser" or config.get("Privileged") is not False
+                or info.get("Config", {}).get("User") != "pwuser"
+                or (info.get("Config", {}).get("Labels") or {}).get("ub.spec-relay.instance") != self.instance_id
+                or config.get("Privileged") is not False
                 or config.get("ReadonlyRootfs") is not True or config.get("CapDrop") != ["ALL"]
                 or config.get("CapAdd") != ["CAP_SYS_CHROOT"] or "no-new-privileges" not in security
                 or not profile_matches
@@ -198,11 +225,15 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
             if self.process is not None:
                 self._require_process()
                 return self
+            if self._launch_attempted:
+                raise ValidationError("A fixture host cannot restart its container.")
+            self._check_docker()
             image = json.loads(self._docker("image", "inspect", IMAGE))[0]
             if image.get("Architecture") != "arm64":
                 raise ValidationError("The fixture image must use ARM64.")
             self.image_id = image["Id"]
-            args = [str(self.executable), "--host", self.docker_host, "run", "-i", "--name", self.container_name,
+            args = ["create", "-i", "--name", self.container_name,
+                "--label", "ub.spec-relay.instance=" + self.instance_id,
                 "--platform", "linux/arm64", "--network", "none", "--user", "pwuser", "--cap-drop", "ALL",
                 "--cap-add", "SYS_CHROOT", "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + str(self.seccomp),
                 "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m", "--shm-size", "256m",
@@ -210,14 +241,21 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
                 "--mount", "type=bind,src=" + str(self.staged) + ",dst=/fixture,readonly",
                 "--mount", "type=bind,src=" + str(self.output_directory) + ",dst=/output",
                 "--entrypoint", "/usr/bin/python3", IMAGE, "-I", "-c", _RUNNER, str(self.base.port)]
-            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                start_new_session=True, env={"PATH": "/usr/bin:/bin", "HOME": str(self.fixture_directory)})
+            self._check_docker()
+            self._launch_attempted = True
+            created = self._docker(*args).decode("ascii").strip()
+            if len(created) != 64 or any(char not in "0123456789abcdef" for char in created):
+                raise ValidationError("The fixture container ID is invalid.")
+            self.container_id = created
+            self._check_docker()
+            self.process = subprocess.Popen([str(self.executable), "--host", self.docker_host,
+                "start", "-a", "-i", self.container_id], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": str(self.fixture_directory)})
             self._input, self._output = os.dup(self.process.stdin.fileno()), os.dup(self.process.stdout.fileno())
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
                 try:
-                    info = json.loads(self._docker("inspect", self.container_name))[0]
-                    self.container_id = info["Id"]
                     self._call("Browser.getVersion", timeout=max(.1, deadline - time.monotonic()))
                     self._require_process()
                     if not self.database_path.is_file():
@@ -230,13 +268,25 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
 
     def close(self):
         process = self.process
-        if self.container_id is not None:
-            try: self._docker("stop", "--time", "3", self.container_id)
-            except (ValidationError, subprocess.SubprocessError): pass
-        super().close()
-        if process is not None:
-            for stream in (process.stdin, process.stdout):
-                if stream is not None: stream.close()
+        error = None
+        try:
+            if self._launch_attempted:
+                info = self._inspect_owned()
+                if info is not None and info.get("State", {}).get("Running"):
+                    self._docker("stop", "--time", "3", info["Id"])
+                    stopped = self._inspect_owned()
+                    if stopped is None or stopped.get("State", {}).get("Running") is not False:
+                        raise ValidationError("The fixture container did not stop.")
+        except (ValidationError, subprocess.SubprocessError, OSError) as exc:
+            error = exc
+        try:
+            super().close()
+        finally:
+            if process is not None:
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None: stream.close()
+        if error is not None:
+            raise ValidationError("The fixture container cleanup could not be verified.") from error
 
     def capture_step(self, *, context, timeout):
         evidence = super().capture_step(context=context, timeout=timeout)

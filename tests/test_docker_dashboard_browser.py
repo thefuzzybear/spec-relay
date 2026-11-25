@@ -83,6 +83,10 @@ class DockerDashboardIntegrationTests(unittest.TestCase):
                 "import socket; s=socket.socket(); s.settimeout(2); "
                 "r=s.connect_ex(('1.1.1.1',443)); print(r); s.close()")
             self.assertNotEqual(0, int(probe))
+            probe6 = host._docker("exec", host.container_id, "/usr/bin/python3", "-c",
+                "import socket; s=socket.socket(socket.AF_INET6); s.settimeout(2); "
+                "r=s.connect_ex(('2001:4860:4860::8888',443)); print(r); s.close()")
+            self.assertNotEqual(0, int(probe6))
             with sqlite3.connect(host.database_path) as database:
                 database.execute("UPDATE tasks SET status = 'open' WHERE title = ?", ("Synthetic isolated task",))
             self.assertFalse(host.verify_capture(evidence=capture, context=context))
@@ -92,5 +96,43 @@ class DockerDashboardIntegrationTests(unittest.TestCase):
             from ub_execute.context_bundle.errors import ValidationError
             with self.assertRaises(ValidationError):
                 host.verify_capture(evidence=capture, context=context)
+            container_id = host.container_id
+            real_docker = host._docker
+            def fail_stop(*args, **kwargs):
+                if args[0] == "stop": raise ValidationError("Synthetic stop failure.")
+                return real_docker(*args, **kwargs)
+            with patch.object(host, "_docker", side_effect=fail_stop):
+                with self.assertRaises(ValidationError): host.close()
+            host.container_id = None
+            host.close()
+            info = json.loads(real_docker("inspect", container_id))[0]
+            self.assertFalse(info["State"]["Running"])
         finally:
             host.close()
+
+    def test_lost_create_result_stops_owned_container_by_name(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        root = Path(tempfile.mkdtemp(prefix="docker-dashboard-fail-", dir=os.environ["UB_NATIVE_TEST_ROOT"]))
+        docker = Path(os.environ["UB_DOCKER_PATH"]).resolve(strict=True)
+        host = DockerDashboardBrowserHost(docker=docker,
+            docker_sha256=hashlib.sha256(docker.read_bytes()).hexdigest(), docker_host=os.environ["UB_DOCKER_HOST"],
+            seccomp=os.environ["UB_DOCKER_SECCOMP"], fixture_source=FIXTURE,
+            fixture_sha256=fixture_manifest(FIXTURE), fixture_directory=root,
+            database_path=root / "database" / "tasks.sqlite", base_url="http://127.0.0.1:18089",
+            step_titles={"create": "Synthetic isolated task"}, signer=_Signer(), timeout=25)
+        with patch.object(host, "_executable_hash", side_effect=[host.executable_sha256, "0" * 64]), \
+             patch.object(host, "_docker", return_value=b'[{"Architecture":"arm64","Id":"fixture"}]') as command:
+            with self.assertRaises(ValidationError): host._start()
+            self.assertEqual(1, command.call_count)
+        self.assertFalse(host._launch_attempted)
+        real_docker = host._docker
+        def lost_result(*args, **kwargs):
+            result = real_docker(*args, **kwargs)
+            if args[0] == "create": raise ValidationError("Synthetic lost create result.")
+            return result
+        with patch.object(host, "_docker", side_effect=lost_result):
+            with self.assertRaises(ValidationError): host.start()
+        self.assertIsNone(host.container_id)
+        info = json.loads(real_docker("inspect", host.container_name))[0]
+        self.assertFalse(info["State"]["Running"])
+        self.assertEqual(host.instance_id, info["Config"]["Labels"]["ub.spec-relay.instance"])
