@@ -1,8 +1,7 @@
 //! D-17A process lifecycle primitives. This module does not admit MLX.
 //!
-//! Production cannot construct `VerifiedLaunchPermit` in this checkout. A
-//! future trusted Rust authority must verify signed qualification evidence,
-//! enforce the file/process lifetime boundary, and construct that permit.
+//! The native verifier can construct a permit from a current signed host lease.
+//! The host must qualify the exact runtime and enforce artifact lifetime.
 //! A reserved connection is fenced to a live worker generation. The module
 //! does not establish peer process identity or claim semantic readiness.
 
@@ -59,11 +58,13 @@ pub struct EngineCandidate {
     pub restart_limit: u8,
 }
 
-/// This capability has no production constructor until host qualification
-/// and process-bound endpoint identity are implemented and reviewed.
+/// A native verifier binds this capability to a signed host lease.
+/// Endpoint peer identity and artifact lifetime need separate qualification.
 pub struct VerifiedLaunchPermit {
     candidate: EngineCandidate,
     endpoint_secret: String,
+    #[cfg(feature = "native-permit")]
+    verifier: Option<Arc<crate::HostLeaseVerifier>>,
 }
 
 /// A connected socket tied to one live supervisor generation.
@@ -76,6 +77,15 @@ pub struct ReservedConnection {
     expected_generation: u64,
     deadline: Instant,
     aborted: AtomicBool,
+    endpoint_secret: String,
+    #[cfg(feature = "native-permit")]
+    verifier: Option<Arc<crate::HostLeaseVerifier>>,
+}
+
+#[cfg(feature = "native-permit")]
+pub(crate) fn construct_verified_permit(candidate: EngineCandidate, endpoint_secret: String,
+    verifier: Arc<crate::HostLeaseVerifier>) -> VerifiedLaunchPermit {
+    VerifiedLaunchPermit { candidate, endpoint_secret, verifier: Some(verifier) }
 }
 
 pub struct D18ASupervisor {
@@ -84,6 +94,9 @@ pub struct D18ASupervisor {
     listener: Arc<Mutex<Option<TcpListener>>>,
     generation: Arc<AtomicU64>,
     starts: u8,
+    endpoint_secret: Option<String>,
+    #[cfg(feature = "native-permit")]
+    verifier: Option<Arc<crate::HostLeaseVerifier>>,
 }
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
@@ -161,7 +174,8 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
 impl D18ASupervisor {
     pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
         candidate.validate()?;
-        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), starts: 0 })
+        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), starts: 0, endpoint_secret: None,
+            #[cfg(feature = "native-permit")] verifier: None })
     }
 
     /// Start only from a host-verified, exact candidate permit. This method
@@ -175,6 +189,12 @@ impl D18ASupervisor {
             return Err(denied("The candidate is active or its restart limit is exhausted."));
         }
         self.candidate.validate()?;
+        #[cfg(all(feature = "native-permit", not(test)))]
+        {
+            let verifier = permit.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?;
+            if verifier.generation() != u64::from(self.starts) + 1 { return Err(denied("The host lease binds another generation.")); }
+            verifier.check()?;
+        }
         check_inheritable_descriptors()?;
         let deadline = Instant::now() + self.candidate.hash_deadline;
         for pin in [&self.candidate.executable, &self.candidate.sandbox_profile, &self.candidate.runtime_manifest,
@@ -182,6 +202,8 @@ impl D18ASupervisor {
             artifact_hash(pin, deadline)?;
         }
         check_inheritable_descriptors()?;
+        #[cfg(all(feature = "native-permit", not(test)))]
+        permit.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
         // Reserve the endpoint before the child starts. Keep the parent's
         // listener open while the supervisor owns the child, so another
         // process cannot replace the endpoint during this generation.
@@ -227,6 +249,9 @@ impl D18ASupervisor {
                 return Err(denied("The supervisor state is unavailable."));
             }
         }
+        self.endpoint_secret = Some(permit.endpoint_secret.clone());
+        #[cfg(feature = "native-permit")]
+        { self.verifier = permit.verifier.clone(); }
         // No qualified endpoint handshake exists yet. Stop the candidate at
         // the startup deadline rather than leave an unauthenticated listener.
         let process = Arc::downgrade(&self.child);
@@ -260,6 +285,8 @@ impl D18ASupervisor {
     /// Connect to the reserved endpoint while the same child remains live.
     /// The caller must not send source text until separate admission succeeds.
     pub fn connect_reserved(&self, deadline: Instant) -> io::Result<ReservedConnection> {
+        #[cfg(all(feature = "native-permit", not(test)))]
+        self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let generation = self.generation.load(Ordering::SeqCst);
         let child = state.as_mut().ok_or_else(|| denied("The worker is not running."))?;
@@ -282,7 +309,9 @@ impl D18ASupervisor {
         drop(listener);
         drop(state);
         Ok(ReservedConnection { stream, child: Arc::clone(&self.child), listener: Arc::clone(&self.listener),
-            generation: Arc::clone(&self.generation), expected_generation: generation, deadline, aborted: AtomicBool::new(false) })
+            generation: Arc::clone(&self.generation), expected_generation: generation, deadline, aborted: AtomicBool::new(false),
+            endpoint_secret: self.endpoint_secret.clone().ok_or_else(|| denied("The endpoint credential is unavailable."))?,
+            #[cfg(feature = "native-permit")] verifier: self.verifier.clone() })
     }
 
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -295,11 +324,13 @@ impl D18ASupervisor {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let Some(child) = state.as_mut() else {
             self.generation.store(0, Ordering::SeqCst);
+            self.endpoint_secret = None;
             *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
             return Ok(());
         };
         terminate_group(child, self.candidate.stop_deadline)?;
         *state = None;
+        self.endpoint_secret = None;
         *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
         self.generation.store(0, Ordering::SeqCst);
         Ok(())
@@ -310,6 +341,8 @@ impl D18ASupervisor {
 impl ReservedConnection {
     pub fn check(&self) -> io::Result<()> {
         if self.aborted.load(Ordering::SeqCst) { return Err(denied("The connection was aborted.")); }
+        #[cfg(all(feature = "native-permit", not(test)))]
+        self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
         if Instant::now() >= self.deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "The connection deadline expired.")); }
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let child = state.as_mut().ok_or_else(|| denied("The worker is not running."))?;
@@ -317,7 +350,22 @@ impl ReservedConnection {
             || self.listener.lock().map_err(|_| denied("The listener state is unavailable."))?.is_none() {
             return Err(denied("The worker lease has ended."));
         }
+        if self.aborted.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
+            return Err(denied("The connection lease has ended."));
+        }
         Ok(())
+    }
+
+    /// Send one bounded request to the only admitted engine endpoint.
+    pub fn send_embedding_request(&mut self, body: &[u8]) -> io::Result<()> {
+        if body.is_empty() || body.len() > 8 * 1024 * 1024 {
+            return Err(invalid("The embedding request exceeds its byte limit."));
+        }
+        let peer = self.stream.peer_addr()?;
+        let header = format!("POST /v1/embeddings HTTP/1.1\r\nHost: {peer}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.endpoint_secret, body.len());
+        let mut request = header.into_bytes();
+        request.extend_from_slice(body);
+        self.write_all(&request)
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -432,7 +480,8 @@ mod tests {
             model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port: 12345,
             max_batch: 2, startup_deadline: Duration::from_millis(1000), hash_deadline: Duration::from_secs(5),
             stop_deadline: Duration::from_secs(2), restart_limit: 2 };
-        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32) };
+        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32),
+            #[cfg(feature = "native-permit")] verifier: None };
         let mut supervisor = D18ASupervisor::new(candidate).unwrap();
         supervisor.start(&permit).unwrap();
         thread::sleep(Duration::from_millis(400));
@@ -484,7 +533,8 @@ int main(int n, char **v) {
             model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port,
             max_batch: 2, startup_deadline: Duration::from_secs(5), hash_deadline: Duration::from_secs(5),
             stop_deadline: Duration::from_secs(2), restart_limit: 2 };
-        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32) };
+        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32),
+            #[cfg(feature = "native-permit")] verifier: None };
         let mut supervisor = D18ASupervisor::new(candidate).unwrap();
         supervisor.start(&permit).unwrap();
         let mut lease = supervisor.connect_reserved(Instant::now() + Duration::from_secs(4)).unwrap();

@@ -149,3 +149,75 @@ def verify_engine_launch(provider, spec, qualification_receipt, launch_receipt):
                         ("issuer", launch.issuer), ("_seal", _ENGINE_VERIFICATION_SEAL)):
         object.__setattr__(value, name, field)
     return value
+
+
+class EngineRunFence:
+    """Hold exact qualification and launch receipts during one engine run.
+
+    This host fence does not construct a native launch permit. The native
+    supervisor must independently verify the signed lease and its generation.
+    """
+
+    def __init__(self, provider, spec, qualification_receipt, launch_receipt, run_receipt, *, generation):
+        if not isinstance(provider, UnixSocketPlanningFreezeProvider) or not isinstance(spec, EngineLaunchSpec):
+            raise ValidationError("Engine fencing needs the local host and an exact specification.")
+        if type(generation) is not int or generation < 1 or not isinstance(run_receipt, Mapping):
+            raise ValidationError("Engine fencing needs a signed run receipt and generation.")
+        self.provider, self.spec, self.generation = provider, spec, generation
+        self.qualification_receipt = freeze_json(qualification_receipt)
+        self.launch_receipt = freeze_json(launch_receipt)
+        self.run_receipt = freeze_json(run_receipt)
+        self.lease = None
+
+    def __enter__(self):
+        from .identity import context_identity_sha256
+        from .local_retrieval_authority import index_dependency_digest
+        verify_engine_launch(self.provider, self.spec, self.qualification_receipt, self.launch_receipt)
+        dependencies = sorted((self.qualification_receipt, self.launch_receipt), key=lambda item: item["receipt_id"])
+        dependency_sha = index_dependency_digest(dependencies)
+        receipt = self.run_receipt
+        target = receipt.get("target")
+        fields = {"action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
+                  "expected_state_head_sha256", "delegation_id", "delegation_version", "engine_spec_sha256",
+                  "supervisor_generation", "dependency_receipts_sha256"}
+        if (not isinstance(target, Mapping) or set(target) != fields or target.get("action") != "retrieval_engine_run"
+                or tuple(target.get("scope", ())) != ("retrieval:engine:" + self.spec.sha256,)
+                or target.get("engine_spec_sha256") != self.spec.sha256
+                or target.get("supervisor_generation") != self.generation
+                or target.get("dependency_receipts_sha256") != dependency_sha
+                or not isinstance(receipt.get("operation_id"), str) or not receipt["operation_id"].strip()
+                or not _sha(receipt.get("operation_sha256"))):
+            raise AuthorityError("The host run receipt does not bind this engine generation.")
+        expected = {**target, "operation_sha256": receipt["operation_sha256"]}
+        self.lease = self.provider.acquire_index_lease(receipt, expected,
+            operation_id=receipt["operation_id"], dependencies=dependencies)
+        try:
+            valid = (self.lease.get("operation_kind") == "retrieval_engine_run"
+                and self.lease.get("operation_id") == receipt["operation_id"]
+                and self.lease.get("receipt_id") == receipt["receipt_id"]
+                and self.lease.get("operation_sha256") == receipt["operation_sha256"]
+                and self.lease.get("target_sha256") == context_identity_sha256("authority_target", dict(target))
+                and self.lease.get("dependency_receipts_sha256") == dependency_sha
+                and self.check())
+            if not valid:
+                raise AuthorityError("The host did not hold the exact engine lease.")
+        except BaseException:
+            try: self.provider.release_operation_lease(self.lease, status="released", event_sha256=None)
+            finally: self.lease = None
+            raise
+        return self
+
+    def check(self):
+        return self.lease is not None and self.provider.check_operation_lease(self.lease)
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if self.lease is not None:
+                try:
+                    if exc_type is None and not self.check():
+                        raise AuthorityError("The engine lease ended before the operation completed.")
+                finally:
+                    self.provider.release_operation_lease(self.lease, status="released", event_sha256=None)
+        finally:
+            self.lease = None
+        return False

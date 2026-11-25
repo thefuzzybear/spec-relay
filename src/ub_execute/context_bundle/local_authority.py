@@ -484,6 +484,7 @@ class UnixAuthorityService:
             "authority.historical_read": self._admit_historical_read,
             "operation.acquire": self._acquire_operation,
             "operation.check": self._check_operation,
+            "engine.native_check": self._native_engine_check,
             "operation.release": self._release_operation,
             "operation.recover": self._recover_operation,
             "freeze.approve": self._approve_freeze,
@@ -637,8 +638,26 @@ class UnixAuthorityService:
             if (len(query) != 1 or query[0].get("target", {}).get("query_policy_sha256") != expected.get("query_policy_sha256")
                     or expected.get("dependency_receipts_sha256") != dependency_sha):
                 raise AuthorityError("Query lease does not bind its exact host dependencies.")
+        elif expected.get("action") == "retrieval_engine_run":
+            if len(dependencies) != 2 or any(not isinstance(item, Mapping) for item in dependencies):
+                raise AuthorityError("Engine execution needs exact launch and qualification receipts.")
+            dependency_ids = [item.get("receipt_id") for item in dependencies]
+            if any(not _text(item) for item in dependency_ids) or dependency_ids != sorted(set(dependency_ids)):
+                raise AuthorityError("Engine dependencies must use unique sorted receipt IDs.")
+            dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
+            qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
+            launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
+            if (len(qualifications) != 1 or len(launches) != 1 or not _is_sha(expected.get("engine_spec_sha256"))
+                    or type(expected.get("supervisor_generation")) is not int or expected["supervisor_generation"] < 1
+                    or expected.get("dependency_receipts_sha256") != dependency_sha
+                    or any(item.get("target", {}).get("engine_spec_sha256") != expected["engine_spec_sha256"]
+                           or item.get("target", {}).get("qualification_status") != "passed" for item in dependencies)
+                    or launches[0].get("target", {}).get("qualification_receipt_id") != qualifications[0].get("receipt_id")
+                    or launches[0].get("target", {}).get("qualification_report_sha256")
+                       != qualifications[0].get("target", {}).get("qualification_report_sha256")):
+                raise AuthorityError("Engine execution does not bind its exact qualified generation.")
         elif dependencies:
-            raise AuthorityError("Only an index build may request source dependencies.")
+            raise AuthorityError("This operation cannot request receipt dependencies.")
         else:
             dependency_ids, dependency_sha = [], None
         with self._connect() as db:
@@ -650,11 +669,17 @@ class UnixAuthorityService:
                     allowed = {"profile_artifact_grant"}
                 elif expected.get("action") == "retrieval_query_read":
                     allowed |= {"profile_artifact_grant", "retrieval_query"}
+                elif expected.get("action") == "retrieval_engine_run":
+                    allowed = {"retrieval_engine_qualification", "retrieval_engine_launch"}
                 if dependency.get("action") not in allowed:
                     raise AuthorityError("Index dependency has an unsupported authority action.")
-                self._verified_receipt(db, peer_uid, dependency,
+                dependency_principal = self._verified_receipt(db, peer_uid, dependency,
                     {**dependency["target"], "operation_sha256": dependency["operation_sha256"]},
                     "read", dependency["operation_id"])
+                if (expected.get("action") == "retrieval_engine_run"
+                        and (dependency_principal["principal_id"], dependency_principal["issuer"])
+                            != (principal["principal_id"], principal["issuer"])):
+                    raise AuthorityError("Engine receipts must share the same host identity.")
             target_sha = _target_sha(receipt["target"])
             row = db.execute("SELECT * FROM local_authority_operations WHERE operation_id=?", (operation_id,)).fetchone()
             if row is not None:
@@ -674,7 +699,7 @@ class UnixAuthorityService:
                          "receipt_id": receipt["receipt_id"], "operation_sha256": receipt["operation_sha256"],
                          "target_sha256": target_sha, "principal_id": principal["principal_id"],
                          "issuer": principal["issuer"], "expires_at": time.time() + self.freeze_lease_ttl_seconds}
-                if expected.get("action") in {"profile_artifact_read", "retrieval_query_read"}:
+                if expected.get("action") in {"profile_artifact_read", "retrieval_query_read", "retrieval_engine_run"}:
                     lease["operation_kind"] = expected["action"]
                     lease["expires_at"] = min(time.time() + 30, receipt["expires_at"],
                                               *(item["expires_at"] for item in dependencies))
@@ -704,6 +729,40 @@ class UnixAuthorityService:
         return (saved == dict(lease) and _signed_object_valid(self.signer, saved)
                 and time.time() < saved["expires_at"])
 
+    def _native_engine_check(self, peer_uid, payload):
+        lease, challenge = payload.get("lease"), payload.get("challenge")
+        if set(payload) != {"lease", "challenge"} or not isinstance(lease, Mapping) or not _is_sha(challenge):
+            raise AuthorityError("Native engine checks need one exact lease and challenge.")
+        if lease.get("operation_kind") != "retrieval_engine_run" or not self._check_operation(peer_uid, {"lease": lease}):
+            raise AuthorityError("The engine lease is not current.")
+        with self._connect() as db:
+            row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
+                             (lease.get("receipt_id"),)).fetchone()
+            if row is None:
+                raise AuthorityError("The engine run receipt is unavailable.")
+            run = json.loads(row["receipt_json"])
+            target = run["target"]
+            self._verified_receipt(db, peer_uid, run, {**target, "operation_sha256": run["operation_sha256"]},
+                                   "read", run["operation_id"])
+            dependencies = []
+            for dep in db.execute("SELECT r.receipt_json FROM local_authority_operation_dependencies d "
+                    "JOIN local_authority_receipts r ON r.receipt_id=d.receipt_id WHERE d.operation_id=? ORDER BY d.receipt_id",
+                    (lease["operation_id"],)):
+                item = json.loads(dep["receipt_json"])
+                self._verified_receipt(db, peer_uid, item, {**item["target"], "operation_sha256": item["operation_sha256"]},
+                                       "read", item["operation_id"])
+                dependencies.append(item)
+            qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
+            launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
+            if len(qualifications) != 1 or len(launches) != 1:
+                raise AuthorityError("The engine lease has invalid dependencies.")
+            return {"challenge": challenge, "engine_spec_sha256": target["engine_spec_sha256"],
+                    "supervisor_generation": target["supervisor_generation"], "lease_id": lease["lease_id"],
+                    "qualification_report_sha256": qualifications[0]["target"]["qualification_report_sha256"],
+                    "qualification_receipt_id": qualifications[0]["receipt_id"],
+                    "launch_receipt_id": launches[0]["receipt_id"], "operation_id": lease["operation_id"],
+                    "expires_unix_ms": int(lease["expires_at"] * 1000)}
+
     def _release_operation(self, peer_uid, payload):
         if set(payload) != {"lease", "status", "event_sha256"}:
             raise AuthorityError("Operation release has invalid fields.")
@@ -711,7 +770,7 @@ class UnixAuthorityService:
         if (not isinstance(lease, Mapping) or status not in {"committed", "aborted", "released"}
                 or (status == "committed" and not _is_sha(event_sha))
                 or (status in {"aborted", "released"} and event_sha is not None)
-                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "retrieval_query_read"})):
+                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "retrieval_query_read", "retrieval_engine_run"})):
             raise AuthorityError("Operation release needs an exact durable outcome.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1229,7 +1288,7 @@ class UnixAuthorityService:
     def _expire_profile_artifact_reads(self, db):
         for row in db.execute("SELECT operation_id,lease_json FROM local_authority_operations WHERE status='held'"):
             lease = json.loads(row["lease_json"])
-            if (lease.get("operation_kind") in {"profile_artifact_read", "retrieval_query_read"}
+            if (lease.get("operation_kind") in {"profile_artifact_read", "retrieval_query_read", "retrieval_engine_run"}
                     and _signed_object_valid(self.signer, lease)
                     and _finite_number(lease.get("expires_at")) and lease["expires_at"] <= time.time()):
                 db.execute("UPDATE local_authority_operations SET status='expired',updated_at=? WHERE operation_id=? AND status='held'",

@@ -22,7 +22,7 @@ from ub_execute.context_bundle.local_authority import (DelegationPolicyV1, OpenS
 from ub_execute.context_bundle.local_retrieval_authority import (LocalSourceReadPolicy, capability_scope,
     index_source_digest, source_view_digest, index_build_digest, index_dependency_digest,
     LocalIndexBuildAuthority, LocalProfileAdmission, LocalRetrievalAuthorizer, retrieval_query_digest)
-from ub_execute.context_bundle.local_engine_authority import EngineLaunchSpec, verify_engine_launch
+from ub_execute.context_bundle.local_engine_authority import EngineLaunchSpec, EngineRunFence, verify_engine_launch
 from ub_execute.context_bundle.retrieval import (IndexBuildRequestV1, IndexInputV1, RetrievalNamespaceV1,
     RetrievalProfileV1, RetrievalRecordV1, RetrievalRequestV1, SQLiteRetrievalIndex, fenced_generation_id)
 
@@ -87,7 +87,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             delegation_id="test-delegation", delegation_version=1,
             allowed_actions=("authority_receipt_revoke", "retrieval_source_read", "retrieval_index_build",
                              "planning_freeze", "source_approval", "retrieval_profile_admission",
-                             "retrieval_engine_launch", "retrieval_engine_qualification", "retrieval_query",
+                             "retrieval_engine_launch", "retrieval_engine_qualification", "retrieval_engine_run", "retrieval_query",
                              "profile_artifact_grant", "profile_artifact_read", "retrieval_query_read"),
             allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope,
                             "retrieval:profile:" + self.profile.sha256, self.engine_scope,
@@ -317,6 +317,75 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.provider.revoke_receipt(qualification["receipt_id"], operation_id="revoke-qualification")
         with self.assertRaises(AuthorityError):
             verify_engine_launch(self.provider, self.engine_spec, qualification, launch)
+
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "The candidate requires macOS arm64.")
+    def test_engine_fence_holds_signed_dependencies_and_generation(self):
+        def issue_engine(action, scope, op, qualification_id):
+            target = {"action": action, "workflow_stream": "host:engine", "policy_sha256": self.policy.policy_sha256,
+                "scope": [scope], "expected_parent_revision": 0, "expected_state_head_sha256": None,
+                "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+                "engine_spec_sha256": self.engine_spec.sha256,
+                "qualification_report_sha256": self.engine_spec.qualification_report_sha256,
+                "qualification_receipt_id": qualification_id, "qualification_status": "passed"}
+            return self.provider.issue_authority_receipt(target, operation_id=op, operation_sha256=sha(op))
+        qualification = issue_engine("retrieval_engine_qualification", self.qualification_scope, "qualification", None)
+        launch = issue_engine("retrieval_engine_launch", self.engine_scope, "launch", qualification["receipt_id"])
+        deps = sorted((qualification, launch), key=lambda item: item["receipt_id"])
+        target = {"action": "retrieval_engine_run", "workflow_stream": "host:engine",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.engine_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "engine_spec_sha256": self.engine_spec.sha256, "supervisor_generation": 1,
+            "dependency_receipts_sha256": index_dependency_digest(deps)}
+        run = self.provider.issue_authority_receipt(target, operation_id="engine-run", operation_sha256=sha("engine-run"))
+        with self.assertRaises(AuthorityError):
+            with EngineRunFence(self.provider, self.engine_spec, qualification, launch, run, generation=2): pass
+        forged = {**launch, "signature": "A" * len(launch["signature"])}
+        with self.assertRaises(AuthorityError):
+            with EngineRunFence(self.provider, self.engine_spec, qualification, forged, run, generation=1): pass
+        native = os.environ.get("UB_NATIVE_LEASE_CHECK")
+        saved_lease = None
+        with EngineRunFence(self.provider, self.engine_spec, qualification, launch, run, generation=1) as fence:
+            self.assertTrue(fence.check())
+            if native:
+                der = subprocess.check_output([str(self.openssl), "pkey", "-pubin", "-in", str(self.host.public_key_path), "-outform", "DER"])
+                public_key = der[-32:].hex()
+                saved_lease = dict(fence.lease)
+                def check_native(key=public_key, generation="1", lease=None):
+                    result = subprocess.run([native, str(self.provider.socket_path), key, self.engine_spec.sha256,
+                        self.engine_spec.qualification_report_sha256, generation],
+                        input=json.dumps(saved_lease if lease is None else lease).encode(), capture_output=True)
+                    return result.returncode
+                self.assertEqual(0, check_native())
+                self.assertNotEqual(0, check_native(key="00" * 32))
+                self.assertNotEqual(0, check_native(generation="2"))
+                forged_lease = {**saved_lease, "signature": "A" * len(saved_lease["signature"])}
+                self.assertNotEqual(0, check_native(lease=forged_lease))
+                candidate_check = os.environ.get("UB_NATIVE_CANDIDATE_CHECK")
+                if candidate_check:
+                    def check_candidate(spec):
+                        return subprocess.run([candidate_check, str(self.provider.socket_path), public_key,
+                            self.engine_spec.sha256, self.engine_spec.qualification_report_sha256, "1"],
+                            input=json.dumps({"lease": saved_lease, "spec": spec}).encode(), capture_output=True)
+                    correct = check_candidate(self.engine_spec.__dict__)
+                    self.assertEqual(0, correct.returncode, correct.stderr.decode())
+                    changed = {**self.engine_spec.__dict__, "port": 12346}
+                    self.assertNotEqual(0, check_candidate(changed).returncode)
+            for item in (qualification, launch, run):
+                with self.assertRaises(AuthorityError):
+                    self.provider.revoke_receipt(item["receipt_id"], operation_id="held-" + item["operation_id"])
+        if native:
+            self.assertNotEqual(0, check_native())
+        later_run = self.provider.issue_authority_receipt(target, operation_id="engine-run-expiry", operation_sha256=sha("engine-run-expiry"))
+        from unittest.mock import patch
+        future = time.time() + 31
+        with self.assertRaises(AuthorityError):
+            with EngineRunFence(self.provider, self.engine_spec, qualification, launch, later_run, generation=1) as fence:
+                with patch("ub_execute.context_bundle.local_authority.time.time", return_value=future):
+                    self.assertFalse(fence.check())
+                    self.provider.revoke_receipt(qualification["receipt_id"], operation_id="revoke-engine-qualification")
+        with self.assertRaises(AuthorityError):
+            with EngineRunFence(self.provider, self.engine_spec, qualification, launch, run, generation=1): pass
 
     def test_index_lease_fences_receipt_revocation_during_publication(self):
         authority, index, source, approved, profile_receipt = self._build_fence("publish")
