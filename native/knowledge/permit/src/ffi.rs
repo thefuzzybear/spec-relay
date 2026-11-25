@@ -24,6 +24,7 @@ fn candidate(spec: &Value) -> io::Result<EngineCandidate> {
     };
     let model = PathBuf::from(string(spec, "model_directory")?);
     Ok(EngineCandidate {
+        guard_executable: Some(pin("guard_executable_path", "guard_executable_sha256", "guard_executable_max_bytes")?),
         executable: pin("executable_path", "executable_sha256", "executable_max_bytes")?,
         runtime_manifest: pin("runtime_manifest_path", "runtime_manifest_sha256", "runtime_manifest_max_bytes")?,
         sandbox_profile: pin("sandbox_profile_path", "sandbox_profile_sha256", "sandbox_profile_max_bytes")?,
@@ -62,7 +63,9 @@ pub unsafe extern "C" fn sr_engine_create(input: *const u8, len: usize, output: 
         let spec = &value["spec"];
         let candidate = candidate(spec)?;
         let verifier = HostLeaseVerifier::new(PathBuf::from(string(&value,"socket")?), decode_key(&string(&value,"public_key")?)?,
-            value["lease"].clone(), string(&value,"spec_sha256")?, string(spec,"qualification_report_sha256")?, string(&value,"profile_sha256")?, number(&value,"generation")?)?;
+            value["lease"].clone(), string(&value,"spec_sha256")?, string(spec,"qualification_report_sha256")?, string(&value,"profile_sha256")?,
+            string(&value,"engine_run_id")?, number(spec,"restart_limit")?.try_into().map_err(|_| invalid())?,
+            string(&value,"library_sha256")?, number(&value,"generation")?)?;
         let permit = authorize_launch(candidate.clone(), verifier.clone())?;
         let supervisor = D18ASupervisor::new(candidate)?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -180,13 +183,15 @@ pub extern "C" fn sr_engine_stop(id: u64) -> i32 {
 pub unsafe extern "C" fn sr_test_fixture(output: *mut u64, port: *mut u16) -> i32 {
     guarded(|| {
         if output.is_null() || port.is_null() { return Err(invalid()); }
-        let (mut supervisor, permit) = crate::supervisor::tests::readiness_fixture("ffi-python");
+        let (mut supervisor, permit) = if std::env::var_os("UB_ENGINE_GUARD_BINARY").is_some() {
+            crate::supervisor::tests::readiness_fixture_guarded("ffi-python")
+        } else { crate::supervisor::tests::readiness_fixture("ffi-python") };
         supervisor.start(&permit)?;
         supervisor.confirm_ready(Instant::now() + Duration::from_secs(1))?;
         let key = ed25519_dalek::SigningKey::from_bytes(&[42;32]).verifying_key().to_bytes();
         let lease = serde_json::json!({"operation_id":"fixture","lease_id":"c".repeat(32),"operation_kind":"retrieval_engine_run"});
         let verifier = HostLeaseVerifier::new(PathBuf::from("/synthetic/unused.sock"), key, lease,
-            "a".repeat(64), "b".repeat(64), "d".repeat(64), 1)?;
+            "a".repeat(64), "b".repeat(64), "d".repeat(64), "fixture-run".into(), 2, "e".repeat(64), 1)?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let actual_port = supervisor.test_port();
         sessions().lock().map_err(|_| denied())?.insert(id, Arc::new(Session {supervisor: Mutex::new(supervisor),
@@ -210,7 +215,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[42;32]).verifying_key().to_bytes();
         let lease = json!({"operation_id":"fixture","lease_id":"c".repeat(32),"operation_kind":"retrieval_engine_run"});
         let verifier = HostLeaseVerifier::new(PathBuf::from("/synthetic/unused.sock"), key, lease,
-            "a".repeat(64), "b".repeat(64), "d".repeat(64), 1).unwrap();
+            "a".repeat(64), "b".repeat(64), "d".repeat(64), "fixture-run".into(), 2, "e".repeat(64), 1).unwrap();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         sessions().lock().unwrap().insert(id, Arc::new(Session { supervisor: Mutex::new(supervisor),
             permit: Mutex::new(None), verifier, active: Mutex::new(None) }));

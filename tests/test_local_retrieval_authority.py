@@ -48,7 +48,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                            check=True, capture_output=True)
             return OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
         bootstrap, host = key("bootstrap"), key("host")
-        self.host, self.openssl = host, Path(openssl).resolve()
+        self.host, self.bootstrap, self.openssl = host, bootstrap, Path(openssl).resolve()
         self.namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"), sha("history"))
         self.baseline = RecordRef("baseline", 1, "repository_baseline", 1, self.namespace.baseline_sha256)
         ref = RecordRef("source", 1, "source", 1, sha("record"))
@@ -80,7 +80,8 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             "/fixture/runtime.lock", sha("runtime"), 4096, "/fixture/model", "/fixture/scratch",
             "/fixture/policy.sb", sha("policy"), 4096, 4096, 4096, sha("report"),
             (subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
-             if sys.platform == "darwin" else "fixture-build"), "arm64", 12345, 2, 1000, 5000, 2000, 1)
+             if sys.platform == "darwin" else "fixture-build"), "arm64", 12345, 2, 1000, 5000, 2000, 2, sha("native library"),
+            "/fixture/guard", sha("guard"), 4096)
         self.engine_scope = "retrieval:engine:" + self.engine_spec.sha256
         self.qualification_scope = "retrieval:qualification:" + self.engine_spec.sha256
         self.policy = DelegationPolicyV1.approved(principal_uid=os.geteuid(), issuer="test-host",
@@ -349,7 +350,8 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             "expected_parent_revision": 0, "expected_state_head_sha256": None,
             "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
             "engine_spec_sha256": self.engine_spec.sha256, "supervisor_generation": 1,
-            "retrieval_profile_sha256": self.profile.sha256, "dependency_receipts_sha256": index_dependency_digest(deps)}
+            "retrieval_profile_sha256": self.profile.sha256, "dependency_receipts_sha256": index_dependency_digest(deps),
+            "engine_run_id": "synthetic-engine-run", "restart_limit": self.engine_spec.restart_limit}
         run = self.provider.issue_authority_receipt(target, operation_id="engine-run", operation_sha256=sha("engine-run"))
         from dataclasses import replace
         with self.assertRaises(AuthorityError):
@@ -370,7 +372,8 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 saved_lease = dict(fence.lease)
                 def check_native(key=public_key, generation="1", lease=None, profile_sha=None):
                     result = subprocess.run([native, str(self.provider.socket_path), key, self.engine_spec.sha256,
-                        self.engine_spec.qualification_report_sha256, profile_sha or self.profile.sha256, generation],
+                        self.engine_spec.qualification_report_sha256, profile_sha or self.profile.sha256,
+                        "synthetic-engine-run", str(self.engine_spec.restart_limit), self.engine_spec.native_library_sha256, generation],
                         input=json.dumps(saved_lease if lease is None else lease).encode(), capture_output=True)
                     check_native.last_error = result.stderr.decode()
                     return result.returncode
@@ -393,14 +396,18 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 self.assertEqual(0, check_native())
                 candidate_check = os.environ.get("UB_NATIVE_CANDIDATE_CHECK")
                 if candidate_check:
-                    def check_candidate(spec):
+                    def check_candidate(spec, library_sha=None):
                         return subprocess.run([candidate_check, str(self.provider.socket_path), public_key,
-                            self.engine_spec.sha256, self.engine_spec.qualification_report_sha256, self.profile.sha256, "1"],
+                            self.engine_spec.sha256, self.engine_spec.qualification_report_sha256, self.profile.sha256,
+                            "synthetic-engine-run", str(self.engine_spec.restart_limit), library_sha or self.engine_spec.native_library_sha256, "1"],
                             input=json.dumps({"lease": saved_lease, "spec": spec}).encode(), capture_output=True)
                     correct = check_candidate(self.engine_spec.__dict__)
                     self.assertEqual(0, correct.returncode, correct.stderr.decode())
                     changed = {**self.engine_spec.__dict__, "port": 12346}
                     self.assertNotEqual(0, check_candidate(changed).returncode)
+                    self.assertNotEqual(0, check_candidate(self.engine_spec.__dict__, library_sha="0" * 64).returncode)
+                    changed_guard = {**self.engine_spec.__dict__, "guard_executable_sha256": "0" * 64}
+                    self.assertNotEqual(0, check_candidate(changed_guard).returncode)
             for item in (qualification, launch, profile_receipt, run):
                 with self.assertRaises(AuthorityError):
                     self.provider.revoke_receipt(item["receipt_id"], operation_id="held-" + item["operation_id"])
@@ -421,11 +428,34 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 with self.assertRaises(AuthorityError): self.provider.renew_engine_lease(initial)
                 with self.assertRaises(AuthorityError):
                     self.provider.revoke_receipt(qualification["receipt_id"], operation_id="renewed-held-revoke")
+            native_claim = os.environ.get("UB_NATIVE_CLAIM_CHECK")
+            if native_claim:
+                command = [native_claim, str(self.provider.socket_path), public_key, self.engine_spec.sha256,
+                           self.engine_spec.qualification_report_sha256, self.profile.sha256,
+                           "synthetic-engine-run", str(self.engine_spec.restart_limit), self.engine_spec.native_library_sha256, "1"]
+                claimed = subprocess.run(command, input=json.dumps(fence.lease).encode(), capture_output=True)
+                self.assertEqual(0, claimed.returncode, claimed.stderr.decode())
+            else:
+                claim = self.provider._call("engine.claim_start", {"lease": fence.lease, "challenge": "a" * 64})
+                self.assertTrue(claim["claimed"])
+            with self.assertRaises(AuthorityError):
+                self.provider._call("engine.claim_start", {"lease": fence.lease, "challenge": "b" * 64})
+            self.service.close()
+            root = Path(self.temp.name)
+            self.service = UnixAuthorityService(root / "host.sock", root / "host.sqlite", signer=self.host,
+                bootstrap_verifier=self.bootstrap, bootstrap_policy=self.policy).start()
+            self.addCleanup(self.service.close)
+            with self.assertRaises(AuthorityError):
+                self.provider._call("engine.claim_start", {"lease": fence.lease, "challenge": "c" * 64})
+            if native_claim:
+                replayed = subprocess.run(command, input=json.dumps(fence.lease).encode(), capture_output=True)
+                self.assertNotEqual(0, replayed.returncode)
             renewal_check = os.environ.get("UB_NATIVE_RENEWAL_CHECK")
             if native and renewal_check:
                 def check_renewal(renewed):
                     return subprocess.run([renewal_check, str(self.provider.socket_path), public_key,
-                        self.engine_spec.sha256, self.engine_spec.qualification_report_sha256, self.profile.sha256, "1"],
+                        self.engine_spec.sha256, self.engine_spec.qualification_report_sha256, self.profile.sha256,
+                            "synthetic-engine-run", str(self.engine_spec.restart_limit), self.engine_spec.native_library_sha256, "1"],
                         input=json.dumps({"initial": initial, "renewed": renewed}).encode(), capture_output=True)
                 valid = check_renewal(second)
                 self.assertEqual(0, valid.returncode, valid.stderr.decode())
@@ -433,6 +463,19 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 self.assertNotEqual(0, check_renewal(altered).returncode)
         if native:
             self.assertNotEqual(0, check_native())
+        next_target = {**target, "supervisor_generation": 2}
+        next_run = self.provider.issue_authority_receipt(next_target, operation_id="engine-run-next", operation_sha256=sha("engine-run-next"))
+        with EngineRunFence(self.provider, self.engine_spec, qualification, launch, next_run, generation=2,
+                            profile=self.profile, profile_receipt=profile_receipt) as next_fence:
+            with self.assertRaises(AuthorityError):
+                self.provider._call("engine.claim_start", {"lease": next_fence.lease, "challenge": "d" * 64})
+        replacement_target = {**target, "engine_run_id": "new-session-run"}
+        replacement_run = self.provider.issue_authority_receipt(replacement_target, operation_id="engine-run-new-session",
+                                                                operation_sha256=sha("engine-run-new-session"))
+        with EngineRunFence(self.provider, self.engine_spec, qualification, launch, replacement_run, generation=1,
+                            profile=self.profile, profile_receipt=profile_receipt) as replacement_fence:
+            with self.assertRaises(AuthorityError):
+                self.provider._call("engine.claim_start", {"lease": replacement_fence.lease, "challenge": "e" * 64})
         later_run = self.provider.issue_authority_receipt(target, operation_id="engine-run-expiry", operation_sha256=sha("engine-run-expiry"))
         from unittest.mock import patch
         future = time.time() + 31

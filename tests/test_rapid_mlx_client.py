@@ -285,6 +285,22 @@ class RapidMlxClientTest(unittest.TestCase):
 
 
 class NativeExchangeProtocolTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("UB_NATIVE_TEST_ROOT"), "needs a private test directory")
+    def test_native_library_swap_during_load_is_rejected(self):
+        from unittest.mock import patch
+        from ub_execute.context_bundle.native_mlx_host import _NativeAPI
+        root = Path(tempfile.mkdtemp(prefix="native-library-test-", dir=os.environ["UB_NATIVE_TEST_ROOT"]))
+        library = root / "synthetic.dylib"
+        library.write_bytes(b"original synthetic library")
+        expected = hashlib.sha256(library.read_bytes()).hexdigest()
+        def replace_during_load(path):
+            library.rename(root / "original.dylib")
+            library.write_bytes(b"changed synthetic library")
+            return object()
+        with patch("ub_execute.context_bundle.native_mlx_host.ctypes.CDLL", side_effect=replace_during_load):
+            with self.assertRaises(AuthorityError):
+                _NativeAPI(library, expected)
+
     @unittest.skipUnless(os.environ.get("UB_NATIVE_TEST_LIBRARY"), "needs the test-only native fixture library")
     def test_python_exchange_with_sandboxed_native_worker(self):
         from types import SimpleNamespace

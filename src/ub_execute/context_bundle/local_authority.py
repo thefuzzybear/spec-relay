@@ -316,6 +316,14 @@ class UnixAuthorityService:
                     lease_json TEXT NOT NULL, status TEXT NOT NULL,
                     event_sha256 TEXT, updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS local_authority_engine_starts (
+                    engine_run_id TEXT PRIMARY KEY, engine_spec_sha256 TEXT NOT NULL,
+                    retrieval_profile_sha256 TEXT NOT NULL, operation_id TEXT NOT NULL,
+                    lease_id TEXT NOT NULL, supervisor_generation INTEGER NOT NULL,
+                    restart_limit INTEGER NOT NULL, claimed_at REAL NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS local_authority_engine_one_start_per_spec
+                    ON local_authority_engine_starts(engine_spec_sha256);
                 CREATE TABLE IF NOT EXISTS local_authority_engine_lease_versions (
                     operation_id TEXT NOT NULL REFERENCES local_authority_operations(operation_id),
                     lease_sha256 TEXT NOT NULL, lease_json TEXT NOT NULL,
@@ -490,6 +498,7 @@ class UnixAuthorityService:
             "operation.acquire": self._acquire_operation,
             "operation.check": self._check_operation,
             "engine.native_check": self._native_engine_check,
+            "engine.claim_start": self._claim_engine_start,
             "engine.renew": self._renew_engine_lease,
             "operation.release": self._release_operation,
             "operation.recover": self._recover_operation,
@@ -659,6 +668,9 @@ class UnixAuthorityService:
                     or profiles[0].get("target", {}).get("profile_sha256") != expected["retrieval_profile_sha256"]
                     or tuple(profiles[0].get("scope", ())) != ("retrieval:profile:" + expected["retrieval_profile_sha256"],)
                     or not _is_sha(expected.get("engine_spec_sha256"))
+                    or not _text(expected.get("engine_run_id")) or len(expected["engine_run_id"]) > 128
+                    or not re.fullmatch(r"[A-Za-z0-9._:-]+", expected["engine_run_id"])
+                    or type(expected.get("restart_limit")) is not int or not 1 <= expected["restart_limit"] <= 8
                     or tuple(expected.get("scope", ())) != ("retrieval:engine:" + expected["engine_spec_sha256"],)
                     or type(expected.get("supervisor_generation")) is not int or expected["supervisor_generation"] < 1
                     or expected.get("dependency_receipts_sha256") != dependency_sha
@@ -795,6 +807,9 @@ class UnixAuthorityService:
                 or profiles[0].get("target", {}).get("profile_sha256") != target["retrieval_profile_sha256"]
                 or tuple(profiles[0].get("scope", ())) != ("retrieval:profile:" + target["retrieval_profile_sha256"],)
                 or not _is_sha(target.get("engine_spec_sha256"))
+                or not _text(target.get("engine_run_id")) or len(target["engine_run_id"]) > 128
+                or not re.fullmatch(r"[A-Za-z0-9._:-]+", target["engine_run_id"])
+                or type(target.get("restart_limit")) is not int or not 1 <= target["restart_limit"] <= 8
                 or tuple(target.get("scope", ())) != ("retrieval:engine:" + target["engine_spec_sha256"],)
                 or any(not _text(item) for item in dependency_ids)
                 or dependency_ids != sorted(set(dependency_ids))
@@ -818,13 +833,41 @@ class UnixAuthorityService:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             run, target, qualification, launch, profile = self._engine_lease_details(db, peer_uid, lease)
+            start = db.execute("SELECT * FROM local_authority_engine_starts WHERE engine_run_id=?",
+                               (target["engine_run_id"],)).fetchone()
+            claimed = (start is not None and start["engine_spec_sha256"] == target["engine_spec_sha256"]
+                and start["retrieval_profile_sha256"] == target["retrieval_profile_sha256"]
+                and start["operation_id"] == lease["operation_id"] and start["lease_id"] == lease["lease_id"]
+                and start["supervisor_generation"] == target["supervisor_generation"]
+                and start["restart_limit"] == target["restart_limit"])
             return {"challenge": challenge, "engine_spec_sha256": target["engine_spec_sha256"],
+                    "engine_run_id": target["engine_run_id"], "restart_limit": target["restart_limit"],
+                    "claimed": claimed,
                     "supervisor_generation": target["supervisor_generation"], "lease_id": lease["lease_id"],
                     "retrieval_profile_sha256": target["retrieval_profile_sha256"],
                     "qualification_report_sha256": qualification["target"]["qualification_report_sha256"],
                     "qualification_receipt_id": qualification["receipt_id"],
                     "launch_receipt_id": launch["receipt_id"], "operation_id": lease["operation_id"],
                     "expires_unix_ms": int(lease["expires_at"] * 1000)}
+
+    def _claim_engine_start(self, peer_uid, payload):
+        lease, challenge = payload.get("lease"), payload.get("challenge")
+        if set(payload) != {"lease", "challenge"} or not isinstance(lease, Mapping) or not _is_sha(challenge):
+            raise AuthorityError("Engine startup needs one exact lease and challenge.")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run, target, qualification, launch, profile = self._engine_lease_details(db, peer_uid, lease)
+            if target["supervisor_generation"] != 1:
+                raise AuthorityError("Engine restart is closed until the previous process exit is verified.")
+            if db.execute("SELECT 1 FROM local_authority_engine_starts WHERE engine_run_id=? OR engine_spec_sha256=?",
+                          (target["engine_run_id"], target["engine_spec_sha256"])).fetchone() is not None:
+                raise AuthorityError("This engine run or specification already consumed its start.")
+            db.execute("INSERT INTO local_authority_engine_starts VALUES (?,?,?,?,?,?,?,?)",
+                (target["engine_run_id"], target["engine_spec_sha256"], target["retrieval_profile_sha256"],
+                 lease["operation_id"], lease["lease_id"], target["supervisor_generation"],
+                 target["restart_limit"], time.time()))
+            db.commit()
+        return self._native_engine_check(peer_uid, payload)
 
     def _renew_engine_lease(self, peer_uid, payload):
         lease = payload.get("lease")

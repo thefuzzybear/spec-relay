@@ -42,6 +42,7 @@ pub struct ArtifactPin {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct EngineCandidate {
+    pub guard_executable: Option<ArtifactPin>,
     pub executable: ArtifactPin,
     pub sandbox_profile: ArtifactPin,
     pub runtime_manifest: ArtifactPin,
@@ -217,7 +218,7 @@ impl D18ASupervisor {
         match permit.verifier.as_ref() {
             Some(verifier) => {
                 if verifier.generation() != u64::from(self.starts) + 1 { return Err(denied("The host lease binds another generation.")); }
-                verifier.check()?;
+                verifier.preflight()?;
             },
             None if !cfg!(test) => return Err(denied("A live signed host lease is required.")),
             None => (),
@@ -225,6 +226,7 @@ impl D18ASupervisor {
         check_inheritable_descriptors()?;
         let deadline = Instant::now() + self.candidate.hash_deadline;
         let mut guards = Vec::new();
+        if let Some(pin) = &self.candidate.guard_executable { guards.push(artifact_hash(pin, deadline)?); }
         for pin in [&self.candidate.executable, &self.candidate.sandbox_profile, &self.candidate.runtime_manifest,
                     &self.candidate.weights, &self.candidate.tokenizer] {
             guards.push(artifact_hash(pin, deadline)?);
@@ -233,14 +235,18 @@ impl D18ASupervisor {
         for guard in artifacts.iter() { guard.check()?; }
         check_inheritable_descriptors()?;
         #[cfg(feature = "native-permit")]
-        if let Some(verifier) = permit.verifier.as_ref() { verifier.check()?; }
+        if let Some(verifier) = permit.verifier.as_ref() { verifier.preflight()?; }
         // Reserve the endpoint before the child starts. Keep the parent's
         // listener open while the supervisor owns the child, so another
         // process cannot replace the endpoint during this generation.
         let listener = TcpListener::bind((self.candidate.host.as_str(), self.candidate.port))?;
         let listener_fd = listener.as_raw_fd();
+        #[cfg(feature = "native-permit")]
+        if let Some(verifier) = permit.verifier.as_ref() { verifier.claim()?; }
         self.starts += 1;
-        let mut command = Command::new(SANDBOX_EXEC);
+        let guarded = self.candidate.guard_executable.is_some();
+        let mut command = Command::new(self.candidate.guard_executable.as_ref()
+            .map(|pin| pin.path.as_os_str()).unwrap_or_else(|| std::ffi::OsStr::new(SANDBOX_EXEC)));
         command
             .arg("-f").arg(&self.candidate.sandbox_profile.path).arg(&self.candidate.executable.path)
             .arg("serve").arg("--listen-fd").arg(listener_fd.to_string())
@@ -250,7 +256,7 @@ impl D18ASupervisor {
             .env_clear().env("PATH", "/usr/bin:/bin").env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1").env("RAPID_MLX_API_KEY", &permit.endpoint_secret)
             .current_dir(&self.candidate.scratch_directory)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+            .stdin(if guarded { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
         // Only the forked child changes the descriptor flag. The parent
         // keeps close-on-exec set for all unrelated future children.
         unsafe {
@@ -262,10 +268,13 @@ impl D18ASupervisor {
         match self.listener.lock() {
             Ok(mut held) => *held = Some(listener),
             Err(_) => {
-                let _ = terminate_group(&mut child, self.candidate.stop_deadline);
+                let _ = terminate_group(&mut child, self.candidate.stop_deadline, guarded);
                 return Err(denied("The listener state is unavailable."));
             }
         }
+        #[cfg(feature = "native-permit")]
+        let generation = permit.verifier.as_ref().map_or(u64::from(self.starts), |verifier| verifier.generation());
+        #[cfg(not(feature = "native-permit"))]
         let generation = u64::from(self.starts);
         match self.child.lock() {
             Ok(mut state) => {
@@ -273,7 +282,7 @@ impl D18ASupervisor {
                 *state = Some(child);
             },
             Err(_) => {
-                if terminate_group(&mut child, self.candidate.stop_deadline).is_ok() {
+                if terminate_group(&mut child, self.candidate.stop_deadline, guarded).is_ok() {
                     if let Ok(mut held) = self.listener.lock() { *held = None; }
                 }
                 return Err(denied("The supervisor state is unavailable."));
@@ -291,6 +300,7 @@ impl D18ASupervisor {
         let ready_generation = Arc::clone(&self.ready_generation);
         let listener = Arc::downgrade(&self.listener);
         let stop_deadline = self.candidate.stop_deadline;
+        let guarded = self.candidate.guard_executable.is_some();
         #[cfg(feature = "native-permit")]
         let verifier = permit.verifier.clone();
         thread::spawn(move || loop {
@@ -308,7 +318,7 @@ impl D18ASupervisor {
                     if let Ok(mut state) = process.lock() {
                         if current_generation.load(Ordering::SeqCst) == generation {
                             if let Some(child) = state.as_mut() {
-                                if terminate_group(child, stop_deadline).is_ok() {
+                                if terminate_group(child, stop_deadline, guarded).is_ok() {
                                     if let Some(listener) = listener.upgrade() {
                                         if let Ok(mut held) = listener.lock() {
                                             *held = None;
@@ -472,7 +482,7 @@ impl D18ASupervisor {
             *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
             return Ok(());
         };
-        terminate_group(child, self.candidate.stop_deadline)?;
+        terminate_group(child, self.candidate.stop_deadline, self.candidate.guard_executable.is_some())?;
         *state = None;
         self.endpoint_secret = None;
         self.artifacts = None;
@@ -593,8 +603,23 @@ fn check_inheritable_descriptors() -> io::Result<()> {
     Ok(())
 }
 
-fn terminate_group(child: &mut Child, limit: Duration) -> io::Result<()> {
-    if child.try_wait()?.is_some() { return Ok(()); }
+fn terminate_group(child: &mut Child, limit: Duration, guarded: bool) -> io::Result<()> {
+    if let Some(status) = child.try_wait()? {
+        if guarded && !status.success() { return Err(denied("The engine guard exited without verified shutdown.")); }
+        return Ok(());
+    }
+    if guarded {
+        drop(child.stdin.take());
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() { return Err(denied("The engine guard exited without verified shutdown.")); }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "The engine guard did not exit."));
+    }
     let group = i32::try_from(child.id()).map_err(|_| invalid("Candidate PID is invalid."))?;
     if unsafe { kill(-group, 15) } != 0 { child.kill()?; }
     let deadline = Instant::now() + limit;
@@ -644,7 +669,7 @@ pub(crate) mod tests {
         let manifest = root.join("runtime.lock"); fs::write(&manifest, "fixture runtime").unwrap();
         let weights = model.join("model.safetensors"); fs::write(&weights, "fixture weights").unwrap();
         let tokenizer = model.join("tokenizer.json"); fs::write(&tokenizer, "fixture tokenizer").unwrap();
-        let candidate = EngineCandidate { executable: pin(&executable, 4096), sandbox_profile: pin(&sandbox, 4096),
+        let candidate = EngineCandidate { guard_executable: None, executable: pin(&executable, 4096), sandbox_profile: pin(&sandbox, 4096),
             runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
             model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port: 12345,
             max_batch: 2, startup_deadline: Duration::from_millis(1000), hash_deadline: Duration::from_secs(5),
@@ -710,7 +735,7 @@ int main(int n, char **v) {
         let manifest = root.join("runtime.lock"); fs::write(&manifest, "fixture runtime").unwrap();
         let weights = model.join("model.safetensors"); fs::write(&weights, "fixture weights").unwrap();
         let tokenizer = model.join("tokenizer.json"); fs::write(&tokenizer, "fixture tokenizer").unwrap();
-        let candidate = EngineCandidate { executable: pin(&executable, 4 * 1024 * 1024), sandbox_profile: pin(&sandbox, 4096),
+        let candidate = EngineCandidate { guard_executable: None, executable: pin(&executable, 4 * 1024 * 1024), sandbox_profile: pin(&sandbox, 4096),
             runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
             model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port,
             max_batch: 2, startup_deadline: Duration::from_secs(5), hash_deadline: Duration::from_secs(5),
@@ -784,13 +809,34 @@ int main(int n, char **v) {
         let manifest = root.join("runtime.lock"); fs::write(&manifest, "fixture runtime").unwrap();
         let weights = model.join("model.safetensors"); fs::write(&weights, "fixture weights").unwrap();
         let tokenizer = model.join("tokenizer.json"); fs::write(&tokenizer, "fixture tokenizer").unwrap();
-        let candidate = EngineCandidate { executable: pin(&executable, 4 * 1024 * 1024), sandbox_profile: pin(&sandbox, 4096),
+        let candidate = EngineCandidate { guard_executable: None, executable: pin(&executable, 4 * 1024 * 1024), sandbox_profile: pin(&sandbox, 4096),
             runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
             model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port,
             max_batch: 2, startup_deadline: Duration::from_millis(1200), hash_deadline: Duration::from_secs(5),
             stop_deadline: Duration::from_secs(2), restart_limit: 2 };
         let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32), verifier: None };
         (D18ASupervisor::new(candidate).unwrap(), permit)
+    }
+
+    #[cfg(feature = "native-permit")]
+    pub(crate) fn readiness_fixture_guarded(label: &str) -> (D18ASupervisor, VerifiedLaunchPermit) {
+        let (supervisor, old_permit) = readiness_fixture(label);
+        let mut candidate = supervisor.candidate.clone();
+        let guard = PathBuf::from(std::env::var("UB_ENGINE_GUARD_BINARY").unwrap());
+        candidate.guard_executable = Some(pin(&guard, 16 * 1024 * 1024));
+        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: old_permit.endpoint_secret, verifier: None };
+        (D18ASupervisor::new(candidate).unwrap(), permit)
+    }
+
+    #[cfg(feature = "native-permit")]
+    #[test]
+    fn guarded_supervisor_stops_its_sandboxed_worker() {
+        let (mut supervisor, permit) = readiness_fixture_guarded("guarded");
+        supervisor.start(&permit).unwrap();
+        supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        assert!(supervisor.poll().unwrap().is_none());
+        supervisor.stop().unwrap();
+        assert!(supervisor.child.lock().unwrap().is_none());
     }
 
     #[cfg(feature = "native-permit")]
@@ -871,7 +917,8 @@ int main(int n, char **v) {
                 let mut response = if flags.0.load(Ordering::SeqCst) {
                     json!({"version":1,"request_id":request["request_id"],"result":{
                         "challenge":request["payload"]["challenge"],"engine_spec_sha256":"a".repeat(64),
-                        "qualification_report_sha256":"b".repeat(64),"retrieval_profile_sha256":"d".repeat(64),"supervisor_generation":flags.3.load(Ordering::SeqCst),
+                        "qualification_report_sha256":"b".repeat(64),"retrieval_profile_sha256":"d".repeat(64),
+                        "engine_run_id":"fixture-run","restart_limit":2,"claimed":true,"supervisor_generation":flags.3.load(Ordering::SeqCst),
                         "lease_id":"c".repeat(32),"operation_id":"synthetic-run",
                         "qualification_receipt_id":"synthetic-qualification","launch_receipt_id":"synthetic-launch",
                         "expires_unix_ms":if flags.1.load(Ordering::SeqCst) { now - 1 } else { now + 10000 }
@@ -885,7 +932,7 @@ int main(int n, char **v) {
         });
         let lease = json!({"operation_id":"synthetic-run","lease_id":"c".repeat(32),"operation_kind":"retrieval_engine_run"});
         permit.verifier = Some(Arc::new(crate::HostLeaseVerifier::new(socket.clone(), public, lease.clone(),
-            "a".repeat(64), "b".repeat(64), "d".repeat(64), 1).unwrap()));
+            "a".repeat(64), "b".repeat(64), "d".repeat(64), "fixture-run".into(), 2, "e".repeat(64), 1).unwrap()));
         supervisor.start(&permit).unwrap();
         supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
         let mut connection = supervisor.connect_reserved(Instant::now() + Duration::from_secs(2)).unwrap();
@@ -902,7 +949,7 @@ int main(int n, char **v) {
         active.store(true, Ordering::SeqCst);
         host_generation.store(2, Ordering::SeqCst);
         permit.verifier = Some(Arc::new(crate::HostLeaseVerifier::new(socket, public, lease,
-            "a".repeat(64), "b".repeat(64), "d".repeat(64), 2).unwrap()));
+            "a".repeat(64), "b".repeat(64), "d".repeat(64), "fixture-run".into(), 2, "e".repeat(64), 2).unwrap()));
         supervisor.start(&permit).unwrap();
         supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
         expired.store(true, Ordering::SeqCst);

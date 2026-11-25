@@ -6,6 +6,9 @@ import ctypes
 import http.client
 import io
 import json
+import os
+import hashlib
+import stat
 from pathlib import Path
 import threading
 import time
@@ -39,9 +42,30 @@ def _host_public_key(provider):
 
 class _NativeAPI:
     def __init__(self, path, digest):
-        from .host_config import _pinned
-        _pinned(path, digest, 128 * 1024 * 1024)
-        self.library = ctypes.CDLL(str(path))
+        path = Path(path)
+        if not path.is_absolute() or not isinstance(digest, str) or len(digest) != 64:
+            raise ValidationError("The native library needs an absolute path and SHA-256 pin.")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode) or before.st_size > 128 * 1024 * 1024 or before.st_nlink != 1:
+                    raise AuthorityError("The native library is not a bounded regular file.")
+                def identity(info):
+                    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                def digest_stream():
+                    stream.seek(0)
+                    value = hashlib.sha256()
+                    for block in iter(lambda: stream.read(131072), b""): value.update(block)
+                    return value.hexdigest()
+                if identity(os.lstat(path)) != identity(before) or digest_stream() != digest:
+                    raise AuthorityError("The native library does not match its signed pin.")
+                self.library = ctypes.CDLL(str(path))
+                if (identity(os.fstat(stream.fileno())) != identity(before)
+                        or identity(os.lstat(path)) != identity(before) or digest_stream() != digest):
+                    raise AuthorityError("The native library changed during loading.")
+        except OSError as exc:
+            raise AuthorityError("The pinned native library is unavailable.") from exc
         byte_pointer = ctypes.POINTER(ctypes.c_ubyte)
         definitions = {
             "sr_engine_create": ([byte_pointer, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int),
@@ -172,7 +196,8 @@ class NativeMlxHost:
         if (not isinstance(profile, RetrievalProfileV1) or not isinstance(spec, EngineLaunchSpec)
                 or profile.model_id != MODEL_ID or profile.checkpoint_sha256 != WEIGHTS_SHA256
                 or profile.tokenizer_sha256 != TOKENIZER_SHA256 or profile.dimension != 768
-                or profile.max_query_tokens != 1600 or spec.max_batch > profile.max_batch):
+                or profile.max_query_tokens != 1600 or spec.max_batch > profile.max_batch
+                or spec.native_library_sha256 != library_sha256 or spec.guard_executable_path is None):
             raise ValidationError("The engine and retrieval profile do not match the selected model.")
         self.provider, self.profile, self.spec = provider, profile, spec
         self.profile_admission = LocalProfileAdmission(provider, profile_receipt)
@@ -191,7 +216,9 @@ class NativeMlxHost:
             config = {"socket": str(self.provider.socket_path), "public_key": self.public_key,
                 "lease": json_value(self.fence.lease), "spec": dict(self.spec.__dict__),
                 "spec_sha256": self.spec.sha256, "profile_sha256": self.profile.sha256,
-                "generation": self.fence.generation}
+                "library_sha256": self.spec.native_library_sha256,
+                "generation": self.fence.generation,
+                "engine_run_id": self.fence.run_receipt["target"]["engine_run_id"]}
             self.session = self.api.create(config)
             self._thread = threading.Thread(target=self._renew, name="native-mlx-lease", daemon=True)
             self._thread.start()

@@ -80,6 +80,9 @@ pub struct HostLeaseVerifier {
     spec_sha256: String,
     report_sha256: String,
     profile_sha256: String,
+    engine_run_id: String,
+    restart_limit: u8,
+    library_sha256: String,
     generation: u64,
     operation_id: String,
     lease_id: String,
@@ -90,8 +93,11 @@ fn is_sha(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit
 impl HostLeaseVerifier {
     /// The caller supplies an operator-pinned host public key and exact lease.
     pub fn new(socket: PathBuf, public_key: [u8; 32], lease: Value, spec_sha256: String,
-               report_sha256: String, profile_sha256: String, generation: u64) -> io::Result<Self> {
-        if !socket.is_absolute() || !is_sha(&spec_sha256) || !is_sha(&report_sha256) || !is_sha(&profile_sha256) || generation == 0 {
+               report_sha256: String, profile_sha256: String, engine_run_id: String, restart_limit: u8, library_sha256: String, generation: u64) -> io::Result<Self> {
+        if !socket.is_absolute() || !is_sha(&spec_sha256) || !is_sha(&report_sha256) || !is_sha(&profile_sha256) || generation == 0
+            || engine_run_id.is_empty() || engine_run_id.len() > 128
+            || !engine_run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            || !(1..=8).contains(&restart_limit) || !is_sha(&library_sha256) {
             return Err(denied("The host lease binding is invalid."));
         }
         let operation_id = lease.get("operation_id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256)
@@ -102,7 +108,7 @@ impl HostLeaseVerifier {
             return Err(denied("The host lease is not an engine lease."));
         }
         let key = VerifyingKey::from_bytes(&public_key).map_err(|_| denied("The host public key is invalid."))?;
-        Ok(Self { socket, key, lease: Arc::new(std::sync::RwLock::new(lease)), spec_sha256, report_sha256, profile_sha256, generation, operation_id, lease_id })
+        Ok(Self { socket, key, lease: Arc::new(std::sync::RwLock::new(lease)), spec_sha256, report_sha256, profile_sha256, engine_run_id, restart_limit, library_sha256, generation, operation_id, lease_id })
     }
 
     /// Install a newly signed lease for the same fenced operation.
@@ -117,7 +123,7 @@ impl HostLeaseVerifier {
             return Err(denied("The renewed host lease binds another operation."));
         }
         let temporary = Self { lease: Arc::new(std::sync::RwLock::new(renewed.clone())), ..self.clone() };
-        temporary.check()?;
+        temporary.preflight()?;
         let mut current = self.lease.write().map_err(|_| denied("The host lease state is unavailable."))?;
         if *current != previous { return Err(denied("The host lease changed during renewal.")); }
         *current = renewed;
@@ -125,7 +131,13 @@ impl HostLeaseVerifier {
     }
 
     /// Check one nonce-bound response and current host lease state.
-    pub fn check(&self) -> io::Result<()> {
+    pub fn preflight(&self) -> io::Result<()> { self.query("engine.native_check", false) }
+
+    pub fn claim(&self) -> io::Result<()> { self.query("engine.claim_start", true) }
+
+    pub fn check(&self) -> io::Result<()> { self.query("engine.native_check", true) }
+
+    fn query(&self, command: &str, require_claimed: bool) -> io::Result<()> {
         let metadata = fs::symlink_metadata(&self.socket)?;
         if !metadata.file_type().is_socket() || metadata.uid() != unsafe { geteuid() } || metadata.mode() & 0o077 != 0 {
             return Err(denied("The host socket is not private."));
@@ -135,7 +147,7 @@ impl HostLeaseVerifier {
         let challenge: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let request_id = &challenge[..32];
         let lease = self.lease.read().map_err(|_| denied("The host lease state is unavailable."))?.clone();
-        let request = json!({"version":1,"request_id":request_id,"command":"engine.native_check",
+        let request = json!({"version":1,"request_id":request_id,"command":command,
                              "payload":{"lease":lease,"challenge":challenge}});
         let mut socket = UnixStream::connect(&self.socket)?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -162,10 +174,14 @@ impl HostLeaseVerifier {
         }
         let value = response.get("result").and_then(Value::as_object).ok_or_else(|| denied("The host result is invalid."))?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| denied("The host clock is invalid."))?.as_millis();
-        if value.len() != 10 || value.get("challenge").and_then(Value::as_str) != Some(challenge.as_str())
+        if value.len() != 13 || value.get("challenge").and_then(Value::as_str) != Some(challenge.as_str())
             || value.get("engine_spec_sha256").and_then(Value::as_str) != Some(self.spec_sha256.as_str())
             || value.get("qualification_report_sha256").and_then(Value::as_str) != Some(self.report_sha256.as_str())
             || value.get("retrieval_profile_sha256").and_then(Value::as_str) != Some(self.profile_sha256.as_str())
+            || value.get("engine_run_id").and_then(Value::as_str) != Some(self.engine_run_id.as_str())
+            || value.get("restart_limit").and_then(Value::as_u64) != Some(u64::from(self.restart_limit))
+            || (require_claimed && value.get("claimed").and_then(Value::as_bool) != Some(true))
+            || value.get("claimed").and_then(Value::as_bool).is_none()
             || value.get("supervisor_generation").and_then(Value::as_u64) != Some(self.generation)
             || value.get("lease_id").and_then(Value::as_str) != Some(self.lease_id.as_str())
             || value.get("operation_id").and_then(Value::as_str) != Some(self.operation_id.as_str())
@@ -192,10 +208,12 @@ impl HostLeaseVerifier {
 /// The signed host qualification must cover the candidate and OS build.
 pub fn authorize_launch(candidate: supervisor::EngineCandidate, verifier: HostLeaseVerifier)
     -> io::Result<supervisor::VerifiedLaunchPermit> {
+    let guard = candidate.guard_executable.as_ref().ok_or_else(|| denied("A pinned engine guard is required."))?;
     if !cfg!(target_os = "macos") || std::env::consts::ARCH != "aarch64"
         || candidate.host != "127.0.0.1"
         || candidate.weights.sha256 != supervisor::WEIGHTS_SHA256
         || candidate.tokenizer.sha256 != supervisor::TOKENIZER_SHA256
+        || candidate.restart_limit != verifier.restart_limit
         || candidate.weights.path != candidate.model_directory.join("model.safetensors")
         || candidate.tokenizer.path != candidate.model_directory.join("tokenizer.json") {
         return Err(denied("The native candidate does not match the selected profile."));
@@ -227,7 +245,10 @@ pub fn authorize_launch(candidate: supervisor::EngineCandidate, verifier: HostLe
         "startup_ms":u64::try_from(candidate.startup_deadline.as_millis()).map_err(|_| denied("The startup limit is invalid."))?,
         "hash_ms":u64::try_from(candidate.hash_deadline.as_millis()).map_err(|_| denied("The hash limit is invalid."))?,
         "stop_ms":u64::try_from(candidate.stop_deadline.as_millis()).map_err(|_| denied("The stop limit is invalid."))?,
-        "restart_limit":candidate.restart_limit, "model_id":supervisor::CANDIDATE_MODEL,
+        "restart_limit":candidate.restart_limit, "native_library_sha256":verifier.library_sha256,
+        "guard_executable_path":path(&guard.path)?, "guard_executable_sha256":guard.sha256,
+        "guard_executable_max_bytes":guard.max_bytes,
+        "model_id":supervisor::CANDIDATE_MODEL,
         "model_revision":supervisor::CANDIDATE_REVISION, "source_revision":supervisor::SOURCE_REVISION,
         "weights_sha256":supervisor::WEIGHTS_SHA256, "tokenizer_sha256":supervisor::TOKENIZER_SHA256,
         "engine_revision":supervisor::ENGINE_SOURCE_REVISION, "host":"127.0.0.1", "dimension":768,
@@ -239,7 +260,7 @@ pub fn authorize_launch(candidate: supervisor::EngineCandidate, verifier: HostLe
     digest.update(encoded);
     let result = format!("{:x}", digest.finalize());
     if result != verifier.spec_sha256 { return Err(denied("The host lease binds another candidate.")); }
-    verifier.check()?;
+    verifier.preflight()?;
     let mut random = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let secret = random.iter().map(|b| format!("{b:02x}")).collect();

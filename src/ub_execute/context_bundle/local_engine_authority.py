@@ -54,15 +54,26 @@ class EngineLaunchSpec:
     hash_ms: int
     stop_ms: int
     restart_limit: int
+    native_library_sha256: str | None = None
+    guard_executable_path: str | None = None
+    guard_executable_sha256: str | None = None
+    guard_executable_max_bytes: int | None = None
 
     def __post_init__(self):
         paths = (self.executable_path, self.runtime_manifest_path, self.model_directory,
                  self.scratch_directory, self.sandbox_profile_path)
+        guard = (self.guard_executable_path, self.guard_executable_sha256, self.guard_executable_max_bytes)
+        if guard != (None, None, None):
+            if (not isinstance(guard[0], str) or not PurePath(guard[0]).is_absolute()
+                    or ".." in PurePath(guard[0]).parts or "\0" in guard[0] or not _sha(guard[1])
+                    or type(guard[2]) is not int or not 1 <= guard[2] <= 16 * 1024 * 1024):
+                raise ValidationError("The engine guard needs an exact pinned executable.")
         if (any(not isinstance(path, str) or "\0" in path or not PurePath(path).is_absolute()
                 or ".." in PurePath(path).parts
                 for path in paths)
                 or any(not _sha(value) for value in (self.executable_sha256, self.runtime_manifest_sha256,
                     self.sandbox_profile_sha256, self.qualification_report_sha256))
+                or (self.native_library_sha256 is not None and not _sha(self.native_library_sha256))
                 or not isinstance(self.os_build, str) or not self.os_build.strip()
                 or self.architecture != "arm64" or type(self.port) is not int or not 1 <= self.port <= 65535
                 or type(self.max_batch) is not int or not 1 <= self.max_batch <= 64
@@ -80,8 +91,14 @@ class EngineLaunchSpec:
 
     @property
     def sha256(self):
+        fields = dict(self.__dict__)
+        if fields["native_library_sha256"] is None:
+            del fields["native_library_sha256"]
+        if fields["guard_executable_path"] is None:
+            for key in ("guard_executable_path", "guard_executable_sha256", "guard_executable_max_bytes"):
+                del fields[key]
         return sha256_bytes(b"spec-relay/d18a-engine-launch/v1\0" + canonical_json({
-            **self.__dict__, "model_id": MODEL_ID, "model_revision": MODEL_REVISION,
+            **fields, "model_id": MODEL_ID, "model_revision": MODEL_REVISION,
             "source_revision": SOURCE_REVISION, "weights_sha256": WEIGHTS_SHA256,
             "tokenizer_sha256": TOKENIZER_SHA256, "engine_revision": ENGINE_REVISION,
             "host": "127.0.0.1", "dimension": 768, "precision": "bf16",
@@ -186,12 +203,15 @@ class EngineRunFence:
         target = receipt.get("target")
         fields = {"action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
                   "expected_state_head_sha256", "delegation_id", "delegation_version", "engine_spec_sha256",
-                  "supervisor_generation", "dependency_receipts_sha256", "retrieval_profile_sha256"}
+                  "supervisor_generation", "dependency_receipts_sha256", "retrieval_profile_sha256",
+                  "engine_run_id", "restart_limit"}
         if (not isinstance(target, Mapping) or set(target) != fields or target.get("action") != "retrieval_engine_run"
                 or tuple(target.get("scope", ())) != ("retrieval:engine:" + self.spec.sha256,)
                 or target.get("engine_spec_sha256") != self.spec.sha256
                 or target.get("supervisor_generation") != self.generation
                 or target.get("retrieval_profile_sha256") != self.profile.sha256
+                or target.get("restart_limit") != self.spec.restart_limit
+                or not isinstance(target.get("engine_run_id"), str) or not target["engine_run_id"].strip()
                 or target.get("dependency_receipts_sha256") != dependency_sha
                 or not isinstance(receipt.get("operation_id"), str) or not receipt["operation_id"].strip()
                 or not _sha(receipt.get("operation_sha256"))):
