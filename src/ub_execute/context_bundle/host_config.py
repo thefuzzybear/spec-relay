@@ -188,6 +188,33 @@ def _compose_walkthrough(config, openssl):
         raise ValidationError("Walkthrough configuration must use the exact required fields.")
     browser = config["browser"]
     host = None
+    if isinstance(browser, dict) and browser.get("backend") == "docker-staged-v1":
+        from .docker_staged_browser import DockerStagedBrowserHost, StagedBrowserObservationAdapter
+        fields = {"backend", "docker_path", "docker_sha256", "docker_host", "seccomp_path", "fixture_source",
+                  "fixture_sha256", "source_files", "script", "script_args", "steps", "output_directory",
+                  "signing_public_key_path", "signing_public_key_sha256", "signing_private_key_path", "timeout"}
+        if set(browser) != fields or config["database_path"] is not None:
+            raise ValidationError("The staged browser configuration has invalid fields.")
+        _pinned(browser["signing_public_key_path"], browser["signing_public_key_sha256"], 16384)
+        _read_file(browser["signing_private_key_path"], maximum=16384, private=True)
+        signer = OpenSSLEd25519Key(public_key_path=browser["signing_public_key_path"],
+            private_key_path=browser["signing_private_key_path"], openssl=openssl)
+        check = b"spec-relay/browser-key-match/v1"
+        if not signer.verify(check, signer.sign(check)):
+            raise AuthorityError("The browser private key does not match its pinned public key.")
+        host = DockerStagedBrowserHost(docker=browser["docker_path"], docker_sha256=browser["docker_sha256"],
+            docker_host=browser["docker_host"], seccomp=browser["seccomp_path"], fixture_source=browser["fixture_source"],
+            fixture_sha256=browser["fixture_sha256"], fixture_directory=config["fixture_directory"],
+            base_url=config["base_url"], output_directory=browser["output_directory"],
+            source_files=browser["source_files"], script=browser["script"], script_args=browser["script_args"],
+            steps=browser["steps"], signer=signer, timeout=browser["timeout"])
+        try:
+            host.start()
+            return StagedBrowserObservationAdapter(artifact_directory=config["artifact_directory"],
+                fixture_directory=config["fixture_directory"], browser_host=host, timeout=config["timeout"])
+        except BaseException:
+            host.close()
+            raise
     if isinstance(browser, dict) and browser.get("backend") == "docker-fixture-v1":
         from .docker_dashboard_browser import DockerDashboardBrowserHost, DockerDashboardObservationAdapter
         fields = {"backend", "docker_path", "docker_sha256", "docker_host", "seccomp_path", "fixture_source",

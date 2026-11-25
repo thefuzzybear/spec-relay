@@ -98,12 +98,12 @@ def _database_hash(path):
         raise ValidationError("The fixture database is unavailable.") from exc
 
 
-def fixture_manifest(directory):
+def fixture_manifest(directory, names=FIXTURE_FILES):
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ValidationError("The fixture source directory is invalid.")
     rows = []
-    for name in FIXTURE_FILES:
+    for name in names:
         path = directory / name
         if any(part.is_symlink() for part in (path, *path.parents) if part != directory.parent):
             raise ValidationError("The fixture source cannot contain symbolic links.")
@@ -118,7 +118,8 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
     """Capture the pinned fixture in a dedicated Docker container."""
 
     def __init__(self, *, docker, docker_sha256, docker_host, seccomp, fixture_source,
-                 fixture_sha256, fixture_directory, database_path, base_url, step_titles, signer, timeout=10.0, step_statuses=None):
+                 fixture_sha256, fixture_directory, database_path, base_url, step_titles, signer, timeout=10.0, step_statuses=None,
+                 _source_files=FIXTURE_FILES, _runner=_RUNNER, _runner_args=(), _needs_database=True):
         super().__init__(executable=docker, executable_sha256=docker_sha256,
                          fixture_directory=fixture_directory, base_url=base_url,
                          step_titles=step_titles, signer=signer, timeout=timeout)
@@ -133,7 +134,8 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
         if _hash_file(self.seccomp) != SECCOMP_SHA256:
             raise ValidationError("The Docker seccomp profile does not match its pin.")
         self.fixture_source = Path(fixture_source)
-        if fixture_manifest(self.fixture_source) != fixture_sha256:
+        self._source_files, self._runner, self._runner_args, self._needs_database = _source_files, _runner, _runner_args, _needs_database
+        if fixture_manifest(self.fixture_source, self._source_files) != fixture_sha256:
             raise ValidationError("The fixture source does not match its pin.")
         self.fixture_sha256 = fixture_sha256
         output = Path(database_path)
@@ -144,12 +146,12 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
         self.output_directory = output.parent.resolve(strict=True)
         self.database_path = self.output_directory / output.name
         self.staged = Path(tempfile.mkdtemp(prefix="docker-fixture-", dir=self.fixture_directory))
-        for name in FIXTURE_FILES:
+        for name in self._source_files:
             target = self.staged / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.fixture_source / name, target)
             target.chmod(0o444)
-        if fixture_manifest(self.staged) != self.fixture_sha256:
+        if fixture_manifest(self.staged, self._source_files) != self.fixture_sha256:
             raise ValidationError("The staged fixture does not match its pin.")
         if any("," in str(path) for path in (self.staged, self.output_directory)):
             raise ValidationError("Docker fixture paths cannot contain commas.")
@@ -196,7 +198,7 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
             raise ValidationError("The isolated fixture container is not running.")
         if self._executable_hash() != self.executable_sha256 or _hash_file(self.seccomp) != SECCOMP_SHA256:
             raise ValidationError("The Docker executable or sandbox profile changed.")
-        if fixture_manifest(self.staged) != self.fixture_sha256:
+        if fixture_manifest(self.staged, self._source_files) != self.fixture_sha256:
             raise ValidationError("The staged fixture changed.")
         info = json.loads(self._docker("inspect", self.container_id))[0]
         config = info.get("HostConfig", {})
@@ -240,7 +242,7 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
                 "--memory", "2g", "--pids-limit", "512", "--cpuset-cpus", "0-1",
                 "--mount", "type=bind,src=" + str(self.staged) + ",dst=/fixture,readonly",
                 "--mount", "type=bind,src=" + str(self.output_directory) + ",dst=/output",
-                "--entrypoint", "/usr/bin/python3", IMAGE, "-I", "-c", _RUNNER, str(self.base.port)]
+                "--entrypoint", "/usr/bin/python3", IMAGE, "-I", "-c", self._runner, str(self.base.port), *self._runner_args]
             self._check_docker()
             self._launch_attempted = True
             created = self._docker(*args).decode("ascii").strip()
@@ -258,7 +260,7 @@ class DockerDashboardBrowserHost(IsolatedDashboardBrowserHost):
                 try:
                     self._call("Browser.getVersion", timeout=max(.1, deadline - time.monotonic()))
                     self._require_process()
-                    if not self.database_path.is_file():
+                    if self._needs_database and not self.database_path.is_file():
                         raise ValidationError("The fixture database was not created.")
                     return self
                 except (ValidationError, KeyError, json.JSONDecodeError):
