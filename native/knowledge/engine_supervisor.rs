@@ -3,19 +3,19 @@
 //! Production cannot construct `VerifiedLaunchPermit` in this checkout. A
 //! future trusted Rust authority must verify signed qualification evidence,
 //! enforce the file/process lifetime boundary, and construct that permit.
-//! TCP peer ownership is not established here, so this module never returns
-//! a connection or claims semantic readiness.
+//! A reserved connection is fenced to a live worker generation. The module
+//! does not establish peer process identity or claim semantic readiness.
 
 use std::fs::{self, File};
-use std::io;
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,18 @@ pub struct EngineCandidate {
 pub struct VerifiedLaunchPermit {
     candidate: EngineCandidate,
     endpoint_secret: String,
+}
+
+/// A connected socket tied to one live supervisor generation.
+/// This lease does not prove that the candidate passed containment checks.
+pub struct ReservedConnection {
+    stream: TcpStream,
+    child: Arc<Mutex<Option<Child>>>,
+    listener: Arc<Mutex<Option<TcpListener>>>,
+    generation: Arc<AtomicU64>,
+    expected_generation: u64,
+    deadline: Instant,
+    aborted: AtomicBool,
 }
 
 pub struct D18ASupervisor {
@@ -132,7 +144,6 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    use std::io::Read;
     let mut output = Vec::new();
     hash.stdout.take().ok_or_else(|| denied("Artifact hash output is unavailable."))?
         .take(128).read_to_end(&mut output)?;
@@ -246,6 +257,34 @@ impl D18ASupervisor {
         Ok(())
     }
 
+    /// Connect to the reserved endpoint while the same child remains live.
+    /// The caller must not send source text until separate admission succeeds.
+    pub fn connect_reserved(&self, deadline: Instant) -> io::Result<ReservedConnection> {
+        let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
+        let generation = self.generation.load(Ordering::SeqCst);
+        let child = state.as_mut().ok_or_else(|| denied("The worker is not running."))?;
+        if generation == 0 || child.try_wait()?.is_some() {
+            return Err(denied("The worker is not running."));
+        }
+        let listener = self.listener.lock().map_err(|_| denied("The listener state is unavailable."))?;
+        let expected: SocketAddr = format!("{}:{}", self.candidate.host, self.candidate.port)
+            .parse().map_err(|_| invalid("The endpoint address is invalid."))?;
+        if listener.as_ref().ok_or_else(|| denied("The reserved listener is unavailable."))?.local_addr()? != expected {
+            return Err(denied("The reserved listener changed."));
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())
+            .filter(|value| !value.is_zero()).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "The connection deadline expired."))?;
+        let stream = TcpStream::connect_timeout(&expected, remaining)?;
+        if stream.peer_addr()? != expected || child.try_wait()?.is_some()
+            || self.generation.load(Ordering::SeqCst) != generation {
+            return Err(denied("The worker changed during connection."));
+        }
+        drop(listener);
+        drop(state);
+        Ok(ReservedConnection { stream, child: Arc::clone(&self.child), listener: Arc::clone(&self.listener),
+            generation: Arc::clone(&self.generation), expected_generation: generation, deadline, aborted: AtomicBool::new(false) })
+    }
+
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         match state.as_mut() { None => Ok(None), Some(child) => child.try_wait() }
@@ -266,6 +305,51 @@ impl D18ASupervisor {
         Ok(())
     }
 
+}
+
+impl ReservedConnection {
+    pub fn check(&self) -> io::Result<()> {
+        if self.aborted.load(Ordering::SeqCst) { return Err(denied("The connection was aborted.")); }
+        if Instant::now() >= self.deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "The connection deadline expired.")); }
+        let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
+        let child = state.as_mut().ok_or_else(|| denied("The worker is not running."))?;
+        if self.generation.load(Ordering::SeqCst) != self.expected_generation || child.try_wait()?.is_some()
+            || self.listener.lock().map_err(|_| denied("The listener state is unavailable."))?.is_none() {
+            return Err(denied("The worker lease has ended."));
+        }
+        Ok(())
+    }
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.check()?;
+        let remaining = self.deadline.checked_duration_since(Instant::now())
+            .filter(|value| !value.is_zero()).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "The connection deadline expired."))?;
+        self.stream.set_write_timeout(Some(remaining))?;
+        self.stream.write_all(bytes)?;
+        self.check()
+    }
+
+    pub fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        let remaining = self.deadline.checked_duration_since(Instant::now())
+            .filter(|value| !value.is_zero()).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "The connection deadline expired."))?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        if bytes.len() > 16 * 1024 * 1024 { return Err(invalid("The read buffer exceeds its limit.")); }
+        let mut received = vec![0; bytes.len()];
+        let count = self.stream.read(&mut received)?;
+        self.check()?;
+        bytes[..count].copy_from_slice(&received[..count]);
+        Ok(count)
+    }
+
+    pub fn abort(&self) -> io::Result<()> {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.stream.shutdown(Shutdown::Both)
+    }
+}
+
+impl Drop for ReservedConnection {
+    fn drop(&mut self) { let _ = self.stream.shutdown(Shutdown::Both); }
 }
 
 fn inherit_descriptor(fd: i32) -> io::Result<()> {
@@ -364,6 +448,60 @@ mod tests {
         assert!(TcpListener::bind(("127.0.0.1", 12345)).is_ok());
         supervisor.stop().unwrap();
         assert!(supervisor.start(&permit).is_err());
+    }
+
+    #[test]
+    fn connected_lease_ends_with_its_sandboxed_worker() {
+        let root = PathBuf::from(std::env::var("UB_NATIVE_TEST_ROOT").unwrap())
+            .join(format!("connection-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let scratch = root.join("scratch"); let model = root.join("model");
+        fs::create_dir(&scratch).unwrap(); fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&model).unwrap();
+        let source = root.join("worker.c");
+        fs::write(&source, r#"#include <sys/socket.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int n, char **v) {
+    if (n < 4) return 1;
+    int fd = atoi(v[3]);
+    int peer = accept(fd, 0, 0);
+    char data[4];
+    if (peer < 0 || read(peer, data, 4) != 4 || write(peer, data, 4) != 4) return 2;
+    for (;;) pause();
+}
+"#).unwrap();
+        let executable = root.join("worker");
+        assert!(Command::new("/usr/bin/cc").arg(&source).arg("-o").arg(&executable).status().unwrap().success());
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let sandbox = root.join("profile.sb");
+        fs::write(&sandbox, format!("(version 1)(import \"/System/Library/Sandbox/Profiles/dyld-support.sb\")(deny default)(allow process-exec)(allow file-read* (literal \"{}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))(allow sysctl-read)(allow syscall-unix syscall-mach)(allow network-inbound (local ip \"localhost:{}\"))", executable.display(), port)).unwrap();
+        let manifest = root.join("runtime.lock"); fs::write(&manifest, "fixture runtime").unwrap();
+        let weights = model.join("model.safetensors"); fs::write(&weights, "fixture weights").unwrap();
+        let tokenizer = model.join("tokenizer.json"); fs::write(&tokenizer, "fixture tokenizer").unwrap();
+        let candidate = EngineCandidate { executable: pin(&executable, 4 * 1024 * 1024), sandbox_profile: pin(&sandbox, 4096),
+            runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
+            model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port,
+            max_batch: 2, startup_deadline: Duration::from_secs(5), hash_deadline: Duration::from_secs(5),
+            stop_deadline: Duration::from_secs(2), restart_limit: 2 };
+        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32) };
+        let mut supervisor = D18ASupervisor::new(candidate).unwrap();
+        supervisor.start(&permit).unwrap();
+        let mut lease = supervisor.connect_reserved(Instant::now() + Duration::from_secs(4)).unwrap();
+        lease.write_all(b"ping").unwrap();
+        let mut response = [0; 4];
+        assert_eq!(lease.read(&mut response).unwrap(), 4);
+        assert_eq!(&response, b"ping");
+        assert!(lease.check().is_ok());
+        supervisor.stop().unwrap();
+        assert!(lease.check().is_err());
+        assert!(lease.write_all(b"more").is_err());
+        supervisor.start(&permit).unwrap();
+        assert!(lease.check().is_err());
+        let next = supervisor.connect_reserved(Instant::now() + Duration::from_secs(2)).unwrap();
+        next.abort().unwrap();
+        assert!(next.check().is_err());
+        supervisor.stop().unwrap();
     }
 
     #[test]
