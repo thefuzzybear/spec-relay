@@ -128,7 +128,12 @@ class DockerDashboardIntegrationTests(unittest.TestCase):
         real_docker = host._docker
         def lost_result(*args, **kwargs):
             result = real_docker(*args, **kwargs)
-            if args[0] == "create": raise ValidationError("Synthetic lost create result.")
+            if args[0] == "create":
+                container_id = result.decode().strip()
+                real_docker("start", container_id)
+                state = json.loads(real_docker("inspect", container_id))[0]["State"]
+                self.assertTrue(state["Running"])
+                raise ValidationError("Synthetic lost create result.")
             return result
         with patch.object(host, "_docker", side_effect=lost_result):
             with self.assertRaises(ValidationError): host.start()
