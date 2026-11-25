@@ -93,6 +93,8 @@ pub struct D18ASupervisor {
     child: Arc<Mutex<Option<Child>>>,
     listener: Arc<Mutex<Option<TcpListener>>>,
     generation: Arc<AtomicU64>,
+    ready_generation: Arc<AtomicU64>,
+    startup_expires: Option<Instant>,
     starts: u8,
     endpoint_secret: Option<String>,
     #[cfg(feature = "native-permit")]
@@ -174,7 +176,8 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
 impl D18ASupervisor {
     pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
         candidate.validate()?;
-        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), starts: 0, endpoint_secret: None,
+        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), ready_generation: Arc::new(AtomicU64::new(0)),
+            startup_expires: None, starts: 0, endpoint_secret: None,
             #[cfg(feature = "native-permit")] verifier: None })
     }
 
@@ -250,33 +253,47 @@ impl D18ASupervisor {
             }
         }
         self.endpoint_secret = Some(permit.endpoint_secret.clone());
+        self.ready_generation.store(0, Ordering::SeqCst);
+        let startup_expires = Instant::now() + self.candidate.startup_deadline;
+        self.startup_expires = Some(startup_expires);
         #[cfg(feature = "native-permit")]
         { self.verifier = permit.verifier.clone(); }
-        // No qualified endpoint handshake exists yet. Stop the candidate at
-        // the startup deadline rather than leave an unauthenticated listener.
         let process = Arc::downgrade(&self.child);
         let current_generation = Arc::clone(&self.generation);
+        let ready_generation = Arc::clone(&self.ready_generation);
         let listener = Arc::downgrade(&self.listener);
-        let startup_deadline = self.candidate.startup_deadline;
         let stop_deadline = self.candidate.stop_deadline;
-        thread::spawn(move || {
-            thread::sleep(startup_deadline);
-            if let Some(process) = process.upgrade() {
-                if let Ok(mut state) = process.lock() {
-                    if current_generation.load(Ordering::SeqCst) == generation {
-                        if let Some(child) = state.as_mut() {
-                            if terminate_group(child, stop_deadline).is_ok() {
-                                if let Some(listener) = listener.upgrade() {
-                                    if let Ok(mut held) = listener.lock() {
-                                        *held = None;
-                                        *state = None;
-                                        current_generation.store(0, Ordering::SeqCst);
+        #[cfg(feature = "native-permit")]
+        let verifier = permit.verifier.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(250));
+            if current_generation.load(Ordering::SeqCst) != generation { return; }
+            let startup_failed = ready_generation.load(Ordering::SeqCst) != generation
+                && Instant::now() >= startup_expires;
+            #[cfg(feature = "native-permit")]
+            let authority_failed = verifier.as_ref().map_or(!cfg!(test), |lease| lease.check().is_err());
+            #[cfg(not(feature = "native-permit"))]
+            let authority_failed = false;
+            if startup_failed || authority_failed {
+                if let Some(process) = process.upgrade() {
+                    if let Ok(mut state) = process.lock() {
+                        if current_generation.load(Ordering::SeqCst) == generation {
+                            if let Some(child) = state.as_mut() {
+                                if terminate_group(child, stop_deadline).is_ok() {
+                                    if let Some(listener) = listener.upgrade() {
+                                        if let Ok(mut held) = listener.lock() {
+                                            *held = None;
+                                            *state = None;
+                                            ready_generation.store(0, Ordering::SeqCst);
+                                            current_generation.store(0, Ordering::SeqCst);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                return;
             }
         });
         Ok(())
@@ -285,6 +302,15 @@ impl D18ASupervisor {
     /// Connect to the reserved endpoint while the same child remains live.
     /// The caller must not send source text until separate admission succeeds.
     pub fn connect_reserved(&self, deadline: Instant) -> io::Result<ReservedConnection> {
+        #[cfg(not(test))]
+        if self.ready_generation.load(Ordering::SeqCst) != self.generation.load(Ordering::SeqCst)
+            || self.ready_generation.load(Ordering::SeqCst) == 0 {
+            return Err(denied("The worker has not passed its readiness check."));
+        }
+        self.connect_for_readiness(deadline)
+    }
+
+    fn connect_for_readiness(&self, deadline: Instant) -> io::Result<ReservedConnection> {
         #[cfg(all(feature = "native-permit", not(test)))]
         self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
@@ -314,6 +340,59 @@ impl D18ASupervisor {
             #[cfg(feature = "native-permit")] verifier: self.verifier.clone() })
     }
 
+    /// Authenticate the selected model listing before accepting embedding work.
+    #[cfg(feature = "native-permit")]
+    pub fn confirm_ready(&mut self, deadline: Instant) -> io::Result<()> {
+        let startup_expires = self.startup_expires.ok_or_else(|| denied("The worker is not starting."))?;
+        let deadline = deadline.min(startup_expires);
+        let generation = self.generation.load(Ordering::SeqCst);
+        if generation == 0 || Instant::now() >= deadline { return Err(denied("The readiness deadline expired.")); }
+        let mut lease = self.connect_for_readiness(deadline)?;
+        let peer = lease.stream.peer_addr()?;
+        let request = format!("GET /v1/models HTTP/1.1\r\nHost: {peer}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", lease.endpoint_secret);
+        lease.write_all(request.as_bytes())?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = lease.read(&mut chunk)?;
+            if count == 0 { break; }
+            raw.extend_from_slice(&chunk[..count]);
+            if raw.len() > 128 * 1024 { return Err(denied("The readiness response exceeds its limit.")); }
+        }
+        let split = raw.windows(4).position(|part| part == b"\r\n\r\n")
+            .ok_or_else(|| denied("The readiness response is invalid."))?;
+        let header = std::str::from_utf8(&raw[..split]).map_err(|_| denied("The readiness response is invalid."))?;
+        let mut lines = header.split("\r\n");
+        if !matches!(lines.next(), Some(line) if line.starts_with("HTTP/1.1 200 ") || line == "HTTP/1.1 200") {
+            return Err(denied("The worker rejected the readiness request."));
+        }
+        let mut content_length = None;
+        for line in lines {
+            let (name, value) = line.split_once(':').ok_or_else(|| denied("The readiness response is invalid."))?;
+            if name.eq_ignore_ascii_case("transfer-encoding") { return Err(denied("The readiness encoding is invalid.")); }
+            if name.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() { return Err(denied("The readiness length is ambiguous.")); }
+                content_length = Some(value.trim().parse::<usize>().map_err(|_| denied("The readiness length is invalid."))?);
+            }
+        }
+        let body = &raw[split + 4..];
+        if content_length != Some(body.len()) { return Err(denied("The readiness body is incomplete.")); }
+        let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| denied("The readiness body is invalid."))?;
+        let data = value.get("data").and_then(serde_json::Value::as_array).ok_or_else(|| denied("The readiness models are invalid."))?;
+        let model = self.candidate.model_directory.to_str().ok_or_else(|| denied("The model directory is invalid."))?;
+        if data.len() != 1 || data[0].get("id").and_then(serde_json::Value::as_str) != Some(model) {
+            return Err(denied("The worker model does not match the signed candidate."));
+        }
+        lease.check()?;
+        let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
+        if Instant::now() >= startup_expires || self.generation.load(Ordering::SeqCst) != generation
+            || state.as_mut().ok_or_else(|| denied("The worker is not running."))?.try_wait()?.is_some() {
+            return Err(denied("The worker changed during readiness."));
+        }
+        self.ready_generation.store(generation, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         match state.as_mut() { None => Ok(None), Some(child) => child.try_wait() }
@@ -324,6 +403,8 @@ impl D18ASupervisor {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let Some(child) = state.as_mut() else {
             self.generation.store(0, Ordering::SeqCst);
+            self.ready_generation.store(0, Ordering::SeqCst);
+            self.startup_expires = None;
             self.endpoint_secret = None;
             *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
             return Ok(());
@@ -331,6 +412,8 @@ impl D18ASupervisor {
         terminate_group(child, self.candidate.stop_deadline)?;
         *state = None;
         self.endpoint_secret = None;
+        self.ready_generation.store(0, Ordering::SeqCst);
+        self.startup_expires = None;
         *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
         self.generation.store(0, Ordering::SeqCst);
         Ok(())
@@ -510,13 +593,26 @@ mod tests {
         let source = root.join("worker.c");
         fs::write(&source, r#"#include <sys/socket.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 #include <unistd.h>
 int main(int n, char **v) {
     if (n < 4) return 1;
     int fd = atoi(v[3]);
     int peer = accept(fd, 0, 0);
-    char data[4];
-    if (peer < 0 || read(peer, data, 4) != 4 || write(peer, data, 4) != 4) return 2;
+    char data[4096] = {0}, auth[512];
+    if (peer < 0) return 2;
+    int total = 0;
+    while (total < (int)sizeof(data) - 1 && !strstr(data, "\r\n\r\n")) {
+        int count = (int)read(peer, data + total, sizeof(data) - 1 - total);
+        if (count <= 0) return 3;
+        total += count;
+    }
+    const char *key = getenv("RAPID_MLX_API_KEY");
+    if (!key) return 4;
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\n", key);
+    if (strncmp(data, "POST /v1/embeddings HTTP/1.1\r\n", 30) || !strstr(data, auth)) return 5;
+    if (write(peer, "ok", 2) != 2) return 6;
     for (;;) pause();
 }
 "#).unwrap();
@@ -538,10 +634,10 @@ int main(int n, char **v) {
         let mut supervisor = D18ASupervisor::new(candidate).unwrap();
         supervisor.start(&permit).unwrap();
         let mut lease = supervisor.connect_reserved(Instant::now() + Duration::from_secs(4)).unwrap();
-        lease.write_all(b"ping").unwrap();
-        let mut response = [0; 4];
-        assert_eq!(lease.read(&mut response).unwrap(), 4);
-        assert_eq!(&response, b"ping");
+        lease.send_embedding_request(b"{}").unwrap();
+        let mut response = [0; 2];
+        assert_eq!(lease.read(&mut response).unwrap(), 2);
+        assert_eq!(&response, b"ok");
         assert!(lease.check().is_ok());
         supervisor.stop().unwrap();
         assert!(lease.check().is_err());
@@ -552,6 +648,158 @@ int main(int n, char **v) {
         next.abort().unwrap();
         assert!(next.check().is_err());
         supervisor.stop().unwrap();
+    }
+
+    #[cfg(feature = "native-permit")]
+    fn readiness_fixture(label: &str) -> (D18ASupervisor, VerifiedLaunchPermit) {
+        let root = PathBuf::from(std::env::var("UB_NATIVE_TEST_ROOT").unwrap())
+            .join(format!("ready-{label}-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let scratch = root.join("scratch"); let model = root.join("model");
+        fs::create_dir(&scratch).unwrap(); fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&model).unwrap();
+        let source = root.join("worker.c");
+        fs::write(&source, r#"#include <sys/socket.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int n, char **v) {
+    if (n < 6) return 1;
+    int fd = atoi(v[3]);
+    for (;;) {
+        int peer = accept(fd, 0, 0); if (peer < 0) return 2;
+        char data[4096] = {0}, auth[512], body[2048], response[4096];
+        int total = 0;
+        while (total < (int)sizeof(data)-1 && !strstr(data, "\r\n\r\n")) {
+            int count = (int)read(peer, data+total, sizeof(data)-1-total);
+            if (count <= 0) return 3; total += count;
+        }
+        const char *key = getenv("RAPID_MLX_API_KEY"); if (!key) return 4;
+        snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\n", key);
+        if (strncmp(data, "GET /v1/models HTTP/1.1\r\n", 25) || !strstr(data, auth)) return 5;
+        const char *model = strstr(v[0], "wrong") ? "/wrong/model" : v[5];
+        snprintf(body, sizeof(body), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\"}]}", model);
+        int size = snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
+        if (write(peer, response, size) != size) return 6;
+        close(peer);
+    }
+}
+"#).unwrap();
+        let executable = root.join(format!("worker-{label}"));
+        assert!(Command::new("/usr/bin/cc").arg(&source).arg("-o").arg(&executable).status().unwrap().success());
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let sandbox = root.join("profile.sb");
+        fs::write(&sandbox, format!("(version 1)(import \"/System/Library/Sandbox/Profiles/dyld-support.sb\")(deny default)(allow process-exec)(allow file-read* (literal \"{}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))(allow sysctl-read)(allow syscall-unix syscall-mach)(allow network-inbound (local ip \"localhost:{}\"))", executable.display(), port)).unwrap();
+        let manifest = root.join("runtime.lock"); fs::write(&manifest, "fixture runtime").unwrap();
+        let weights = model.join("model.safetensors"); fs::write(&weights, "fixture weights").unwrap();
+        let tokenizer = model.join("tokenizer.json"); fs::write(&tokenizer, "fixture tokenizer").unwrap();
+        let candidate = EngineCandidate { executable: pin(&executable, 4 * 1024 * 1024), sandbox_profile: pin(&sandbox, 4096),
+            runtime_manifest: pin(&manifest, 4096), weights: pin(&weights, 4096), tokenizer: pin(&tokenizer, 4096),
+            model_directory: model, scratch_directory: scratch, host: "127.0.0.1".into(), port,
+            max_batch: 2, startup_deadline: Duration::from_millis(1200), hash_deadline: Duration::from_secs(5),
+            stop_deadline: Duration::from_secs(2), restart_limit: 2 };
+        let permit = VerifiedLaunchPermit { candidate: candidate.clone(), endpoint_secret: "x".repeat(32), verifier: None };
+        (D18ASupervisor::new(candidate).unwrap(), permit)
+    }
+
+    #[cfg(feature = "native-permit")]
+    #[test]
+    fn authenticated_readiness_keeps_the_worker_until_stop() {
+        let (mut supervisor, permit) = readiness_fixture("good");
+        supervisor.start(&permit).unwrap();
+        supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(1500));
+        assert!(supervisor.poll().unwrap().is_none());
+        assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 1);
+        supervisor.stop().unwrap();
+        assert!(supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).is_err());
+        supervisor.start(&permit).unwrap();
+        assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 0);
+        supervisor.stop().unwrap();
+    }
+
+    #[cfg(feature = "native-permit")]
+    #[test]
+    fn wrong_model_never_becomes_ready_and_watchdog_stops_it() {
+        let (mut supervisor, permit) = readiness_fixture("wrong");
+        supervisor.start(&permit).unwrap();
+        assert!(supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).is_err());
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 0);
+        assert!(supervisor.child.lock().unwrap().is_none());
+        assert!(supervisor.listener.lock().unwrap().is_none());
+    }
+
+    #[cfg(feature = "native-permit")]
+    #[test]
+    fn watchdog_stops_on_revocation_and_expiry_after_readiness() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ed25519_dalek::{Signer, SigningKey};
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let (mut supervisor, mut permit) = readiness_fixture("lease");
+        let socket = PathBuf::from(std::env::var("UB_NATIVE_SOCKET_ROOT").unwrap())
+            .join(format!("engine-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let signing = SigningKey::from_bytes(&[42; 32]);
+        let public = signing.verifying_key().to_bytes();
+        let active = Arc::new(AtomicBool::new(true));
+        let expired = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        let host_generation = Arc::new(AtomicU64::new(1));
+        let flags = (Arc::clone(&active), Arc::clone(&expired), Arc::clone(&running), Arc::clone(&host_generation));
+        let server = thread::spawn(move || {
+            while flags.2.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => { thread::sleep(Duration::from_millis(10)); continue; },
+                    Err(_) => break,
+                };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).is_err() { continue; }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                let mut response = if flags.0.load(Ordering::SeqCst) {
+                    json!({"version":1,"request_id":request["request_id"],"result":{
+                        "challenge":request["payload"]["challenge"],"engine_spec_sha256":"a".repeat(64),
+                        "qualification_report_sha256":"b".repeat(64),"supervisor_generation":flags.3.load(Ordering::SeqCst),
+                        "lease_id":"c".repeat(32),"operation_id":"synthetic-run",
+                        "qualification_receipt_id":"synthetic-qualification","launch_receipt_id":"synthetic-launch",
+                        "expires_unix_ms":if flags.1.load(Ordering::SeqCst) { now - 1 } else { now + 10000 }
+                    }})
+                } else { json!({"version":1,"request_id":request["request_id"],"error":"revoked"}) };
+                let signature = signing.sign(&serde_json::to_vec(&response).unwrap());
+                response["signature"] = Value::String(STANDARD.encode(signature.to_bytes()));
+                let _ = stream.write_all(&serde_json::to_vec(&response).unwrap());
+                let _ = stream.write_all(b"\n");
+            }
+        });
+        let lease = json!({"operation_id":"synthetic-run","lease_id":"c".repeat(32),"operation_kind":"retrieval_engine_run"});
+        permit.verifier = Some(Arc::new(crate::HostLeaseVerifier::new(socket.clone(), public, lease.clone(),
+            "a".repeat(64), "b".repeat(64), 1).unwrap()));
+        supervisor.start(&permit).unwrap();
+        supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        active.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(900));
+        assert!(supervisor.child.lock().unwrap().is_none());
+        assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 0);
+        active.store(true, Ordering::SeqCst);
+        host_generation.store(2, Ordering::SeqCst);
+        permit.verifier = Some(Arc::new(crate::HostLeaseVerifier::new(socket, public, lease,
+            "a".repeat(64), "b".repeat(64), 2).unwrap()));
+        supervisor.start(&permit).unwrap();
+        supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        expired.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(900));
+        assert!(supervisor.child.lock().unwrap().is_none());
+        assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 0);
+        running.store(false, Ordering::SeqCst);
+        server.join().unwrap();
     }
 
     #[test]
