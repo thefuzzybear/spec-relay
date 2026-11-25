@@ -8,12 +8,12 @@ use std::time::Duration;
 fn main() { if let Err(error) = run() { eprintln!("{error}"); std::process::exit(1); } }
 fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 6 || args[2].len() != 64 { return Err(io::ErrorKind::InvalidInput.into()); }
+    if args.len() != 7 || args[2].len() != 64 { return Err(io::ErrorKind::InvalidInput.into()); }
     let mut key = [0u8; 32];
     for (index, byte) in key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&args[2][index * 2..index * 2 + 2], 16).map_err(|_| io::ErrorKind::InvalidInput)?;
     }
-    let generation = args[5].parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+    let generation = args[6].parse().map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut input = Vec::new(); io::stdin().take(2 * 1024 * 1024).read_to_end(&mut input)?;
     let value: Value = serde_json::from_slice(&input).map_err(|_| io::ErrorKind::InvalidInput)?;
     let spec = &value["spec"];
@@ -36,7 +36,7 @@ fn run() -> io::Result<()> {
         stop_deadline:Duration::from_millis(number("stop_ms")?), restart_limit:number("restart_limit")?.try_into().map_err(|_| io::ErrorKind::InvalidInput)?,
     };
     let verifier = HostLeaseVerifier::new(PathBuf::from(&args[1]), key, value["lease"].clone(),
-        args[3].clone(), args[4].clone(), generation)?;
+        args[3].clone(), args[4].clone(), args[5].clone(), generation)?;
     let _permit = authorize_launch(candidate, verifier)?;
     Ok(())
 }

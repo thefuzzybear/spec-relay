@@ -350,9 +350,9 @@ def retrieval_query_digest(namespace, generation_id, profile_sha256, modes, max_
             or any(char not in "0123456789abcdef" for char in profile_sha256)
             or not isinstance(modes, (tuple, list)) or not modes
             or list(modes) != sorted(set(modes))
-            or not set(modes).issubset({"exact", "fts5", "graph"})
+            or not set(modes).issubset({"dense", "exact", "fts5", "graph"})
             or type(max_candidates) is not int or not 1 <= max_candidates <= 100000):
-        raise ValidationError("Query authority needs exact bounded lexical retrieval claims.")
+        raise ValidationError("Query authority needs exact bounded retrieval claims.")
     return sha256_bytes(b"spec-relay/retrieval-query/v1\0" + canonical_json({
         "namespace": _namespace(namespace), "generation_id": generation_id,
         "profile_sha256": profile_sha256, "modes": list(modes), "max_candidates": max_candidates,
@@ -360,7 +360,7 @@ def retrieval_query_digest(namespace, generation_id, profile_sha256, modes, max_
 
 
 class LocalRetrievalAuthorizer:
-    """Admit lexical queries only under an exact current signed host receipt."""
+    """Admit bounded queries only under an exact current signed host receipt."""
 
     def __init__(self, provider, receipt, *, namespace, generation_id, profile, modes, max_candidates):
         from .retrieval import RetrievalProfileV1

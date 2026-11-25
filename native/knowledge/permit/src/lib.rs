@@ -4,6 +4,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
+use serde::de::{Deserialize, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -16,6 +17,61 @@ const MAX_FRAME: u64 = 2 * 1024 * 1024;
 
 fn denied(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, message) }
 
+// The signed host response uses ASCII strings and non-negative safe integers.
+// This restricted JCS domain avoids ambiguous floating-point serialization.
+struct StrictValue(Value);
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a strict host JSON value") }
+            fn visit_bool<E: DeError>(self, v: bool) -> Result<Self::Value, E> { Ok(StrictValue(Value::Bool(v))) }
+            fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> { Ok(StrictValue(Value::Null)) }
+            fn visit_u64<E: DeError>(self, v: u64) -> Result<Self::Value, E> {
+                if v > 9_007_199_254_740_991 { return Err(E::custom("integer exceeds the JCS safe range")); }
+                Ok(StrictValue(Value::Number(v.into())))
+            }
+            fn visit_i64<E: DeError>(self, v: i64) -> Result<Self::Value, E> {
+                if v < 0 { return Err(E::custom("negative numbers are not host response values")); }
+                self.visit_u64(v as u64)
+            }
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<Self::Value, E> { Err(E::custom("floating numbers are not host response values")) }
+            fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
+                if !v.is_ascii() || v.bytes().any(|b| b.is_ascii_control()) { return Err(E::custom("host strings must use printable ASCII")); }
+                Ok(StrictValue(Value::String(v.to_owned())))
+            }
+            fn visit_string<E: DeError>(self, v: String) -> Result<Self::Value, E> { self.visit_str(&v) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(StrictValue(value)) = seq.next_element()? { values.push(value); }
+                Ok(StrictValue(Value::Array(values)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, StrictValue(value))) = map.next_entry::<String, StrictValue>()? {
+                    if !key.is_ascii() || key.bytes().any(|b| b.is_ascii_control()) || values.insert(key, value).is_some() {
+                        return Err(A::Error::custom("duplicate or invalid host field"));
+                    }
+                }
+                Ok(StrictValue(Value::Object(values)))
+            }
+        }
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+fn parse_signed_response(raw: &[u8]) -> io::Result<Value> {
+    let bytes = raw.strip_suffix(b"\n").ok_or_else(|| denied("The host response is invalid."))?;
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let value = StrictValue::deserialize(&mut parser).map_err(|_| denied("The host response is invalid."))?.0;
+    parser.end().map_err(|_| denied("The host response is invalid."))?;
+    if serde_json::to_vec(&value).map_err(|_| denied("The host response is invalid."))? != bytes {
+        return Err(denied("The host response is not canonical."));
+    }
+    Ok(value)
+}
+
 #[derive(Clone)]
 pub struct HostLeaseVerifier {
     socket: PathBuf,
@@ -23,6 +79,7 @@ pub struct HostLeaseVerifier {
     lease: Arc<std::sync::RwLock<Value>>,
     spec_sha256: String,
     report_sha256: String,
+    profile_sha256: String,
     generation: u64,
     operation_id: String,
     lease_id: String,
@@ -33,8 +90,8 @@ fn is_sha(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit
 impl HostLeaseVerifier {
     /// The caller supplies an operator-pinned host public key and exact lease.
     pub fn new(socket: PathBuf, public_key: [u8; 32], lease: Value, spec_sha256: String,
-               report_sha256: String, generation: u64) -> io::Result<Self> {
-        if !socket.is_absolute() || !is_sha(&spec_sha256) || !is_sha(&report_sha256) || generation == 0 {
+               report_sha256: String, profile_sha256: String, generation: u64) -> io::Result<Self> {
+        if !socket.is_absolute() || !is_sha(&spec_sha256) || !is_sha(&report_sha256) || !is_sha(&profile_sha256) || generation == 0 {
             return Err(denied("The host lease binding is invalid."));
         }
         let operation_id = lease.get("operation_id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256)
@@ -45,7 +102,7 @@ impl HostLeaseVerifier {
             return Err(denied("The host lease is not an engine lease."));
         }
         let key = VerifyingKey::from_bytes(&public_key).map_err(|_| denied("The host public key is invalid."))?;
-        Ok(Self { socket, key, lease: Arc::new(std::sync::RwLock::new(lease)), spec_sha256, report_sha256, generation, operation_id, lease_id })
+        Ok(Self { socket, key, lease: Arc::new(std::sync::RwLock::new(lease)), spec_sha256, report_sha256, profile_sha256, generation, operation_id, lease_id })
     }
 
     /// Install a newly signed lease for the same fenced operation.
@@ -88,7 +145,7 @@ impl HostLeaseVerifier {
         let mut raw = Vec::new();
         BufReader::new(socket).take(MAX_FRAME + 1).read_until(b'\n', &mut raw)?;
         if raw.len() as u64 > MAX_FRAME || raw.last() != Some(&b'\n') { return Err(denied("The host response is invalid.")); }
-        let mut response: Value = serde_json::from_slice(&raw).map_err(|_| denied("The host response is invalid."))?;
+        let mut response = parse_signed_response(&raw)?;
         let object = response.as_object_mut().ok_or_else(|| denied("The host response is invalid."))?;
         let signature = object.remove("signature").and_then(|v| v.as_str().map(str::to_owned))
             .ok_or_else(|| denied("The host response has no signature."))?;
@@ -97,13 +154,18 @@ impl HostLeaseVerifier {
         let signed = serde_json::to_vec(&response).map_err(|_| denied("The host response is invalid."))?;
         self.key.verify_strict(&signed, &signature).map_err(|_| denied("The host signature is invalid."))?;
         if response.get("version").and_then(Value::as_u64) != Some(1)
-            || response.get("request_id").and_then(Value::as_str) != Some(request_id)
-            || response.get("error").is_some() { return Err(denied("The host rejected the engine lease.")); }
+            || response.get("request_id").and_then(Value::as_str) != Some(request_id) {
+            return Err(denied("The host response identity is invalid."));
+        }
+        if let Some(error) = response.get("error").and_then(Value::as_str) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("The host rejected the engine lease: {error}")));
+        }
         let value = response.get("result").and_then(Value::as_object).ok_or_else(|| denied("The host result is invalid."))?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| denied("The host clock is invalid."))?.as_millis();
-        if value.len() != 9 || value.get("challenge").and_then(Value::as_str) != Some(challenge.as_str())
+        if value.len() != 10 || value.get("challenge").and_then(Value::as_str) != Some(challenge.as_str())
             || value.get("engine_spec_sha256").and_then(Value::as_str) != Some(self.spec_sha256.as_str())
             || value.get("qualification_report_sha256").and_then(Value::as_str) != Some(self.report_sha256.as_str())
+            || value.get("retrieval_profile_sha256").and_then(Value::as_str) != Some(self.profile_sha256.as_str())
             || value.get("supervisor_generation").and_then(Value::as_u64) != Some(self.generation)
             || value.get("lease_id").and_then(Value::as_str) != Some(self.lease_id.as_str())
             || value.get("operation_id").and_then(Value::as_str) != Some(self.operation_id.as_str())
@@ -182,4 +244,25 @@ pub fn authorize_launch(candidate: supervisor::EngineCandidate, verifier: HostLe
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let secret = random.iter().map(|b| format!("{b:02x}")).collect();
     Ok(supervisor::construct_verified_permit(candidate, secret, Arc::new(verifier)))
+}
+
+pub mod ffi;
+
+#[cfg(test)]
+mod numeric_tests {
+    #[test]
+    fn strict_host_response_rejects_ambiguous_json() {
+        use super::parse_signed_response;
+        for value in [b"{\"x\":1,\"x\":2}\n".as_slice(), b"{\"x\":1e0}\n", b"{\"x\":-0}\n", b"{\"x\":-0.0}\n", b"{\"x\":9007199254740992}\n"] {
+            assert!(parse_signed_response(value).is_err());
+        }
+        assert!(parse_signed_response(b"{\"x\":0}\n").is_ok());
+    }
+
+    #[test]
+    fn lease_timestamp_keeps_the_signed_float_value() {
+        let value = "1795670000.0000003";
+        let parsed: f64 = serde_json::from_str(value).unwrap();
+        assert_eq!(parsed.to_bits(), value.parse::<f64>().unwrap().to_bits());
+    }
 }

@@ -158,12 +158,17 @@ class EngineRunFence:
     supervisor must independently verify the signed lease and its generation.
     """
 
-    def __init__(self, provider, spec, qualification_receipt, launch_receipt, run_receipt, *, generation):
+    def __init__(self, provider, spec, qualification_receipt, launch_receipt, run_receipt, *, generation,
+                 profile, profile_receipt):
         if not isinstance(provider, UnixSocketPlanningFreezeProvider) or not isinstance(spec, EngineLaunchSpec):
             raise ValidationError("Engine fencing needs the local host and an exact specification.")
         if type(generation) is not int or generation < 1 or not isinstance(run_receipt, Mapping):
             raise ValidationError("Engine fencing needs a signed run receipt and generation.")
+        from .retrieval import RetrievalProfileV1
+        if not isinstance(profile, RetrievalProfileV1) or not isinstance(profile_receipt, Mapping):
+            raise ValidationError("Engine fencing needs a signed retrieval profile.")
         self.provider, self.spec, self.generation = provider, spec, generation
+        self.profile, self.profile_receipt = profile, freeze_json(profile_receipt)
         self.qualification_receipt = freeze_json(qualification_receipt)
         self.launch_receipt = freeze_json(launch_receipt)
         self.run_receipt = freeze_json(run_receipt)
@@ -173,17 +178,20 @@ class EngineRunFence:
         from .identity import context_identity_sha256
         from .local_retrieval_authority import index_dependency_digest
         verify_engine_launch(self.provider, self.spec, self.qualification_receipt, self.launch_receipt)
-        dependencies = sorted((self.qualification_receipt, self.launch_receipt), key=lambda item: item["receipt_id"])
+        from .local_retrieval_authority import LocalProfileAdmission
+        LocalProfileAdmission(self.provider, self.profile_receipt).require_admitted(self.profile, str(self.generation))
+        dependencies = sorted((self.qualification_receipt, self.launch_receipt, self.profile_receipt), key=lambda item: item["receipt_id"])
         dependency_sha = index_dependency_digest(dependencies)
         receipt = self.run_receipt
         target = receipt.get("target")
         fields = {"action", "workflow_stream", "policy_sha256", "scope", "expected_parent_revision",
                   "expected_state_head_sha256", "delegation_id", "delegation_version", "engine_spec_sha256",
-                  "supervisor_generation", "dependency_receipts_sha256"}
+                  "supervisor_generation", "dependency_receipts_sha256", "retrieval_profile_sha256"}
         if (not isinstance(target, Mapping) or set(target) != fields or target.get("action") != "retrieval_engine_run"
                 or tuple(target.get("scope", ())) != ("retrieval:engine:" + self.spec.sha256,)
                 or target.get("engine_spec_sha256") != self.spec.sha256
                 or target.get("supervisor_generation") != self.generation
+                or target.get("retrieval_profile_sha256") != self.profile.sha256
                 or target.get("dependency_receipts_sha256") != dependency_sha
                 or not isinstance(receipt.get("operation_id"), str) or not receipt["operation_id"].strip()
                 or not _sha(receipt.get("operation_sha256"))):

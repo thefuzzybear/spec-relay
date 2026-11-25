@@ -9,14 +9,14 @@ fn main() {
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 6 || args[2].len() != 64 { return Err(io::ErrorKind::InvalidInput.into()); }
+    if args.len() != 7 || args[2].len() != 64 { return Err(io::ErrorKind::InvalidInput.into()); }
     let mut key = [0u8; 32];
     for (index, byte) in key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&args[2][index * 2..index * 2 + 2], 16).map_err(|_| io::ErrorKind::InvalidInput)?;
     }
-    let generation = args[5].parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+    let generation = args[6].parse().map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut input = Vec::new();
     io::stdin().take(2 * 1024 * 1024).read_to_end(&mut input)?;
     let lease = serde_json::from_slice(&input).map_err(|_| io::ErrorKind::InvalidInput)?;
-    HostLeaseVerifier::new(PathBuf::from(&args[1]), key, lease, args[3].clone(), args[4].clone(), generation)?.check()
+    HostLeaseVerifier::new(PathBuf::from(&args[1]), key, lease, args[3].clone(), args[4].clone(), args[5].clone(), generation)?.check()
 }

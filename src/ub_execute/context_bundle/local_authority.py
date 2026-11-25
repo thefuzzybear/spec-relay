@@ -645,19 +645,25 @@ class UnixAuthorityService:
                     or expected.get("dependency_receipts_sha256") != dependency_sha):
                 raise AuthorityError("Query lease does not bind its exact host dependencies.")
         elif expected.get("action") == "retrieval_engine_run":
-            if len(dependencies) != 2 or any(not isinstance(item, Mapping) for item in dependencies):
-                raise AuthorityError("Engine execution needs exact launch and qualification receipts.")
+            if len(dependencies) != 3 or any(not isinstance(item, Mapping) for item in dependencies):
+                raise AuthorityError("Engine execution needs exact launch, qualification, and profile receipts.")
             dependency_ids = [item.get("receipt_id") for item in dependencies]
             if any(not _text(item) for item in dependency_ids) or dependency_ids != sorted(set(dependency_ids)):
                 raise AuthorityError("Engine dependencies must use unique sorted receipt IDs.")
             dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
             qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
             launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
-            if (len(qualifications) != 1 or len(launches) != 1 or not _is_sha(expected.get("engine_spec_sha256"))
+            profiles = [item for item in dependencies if item.get("action") == "retrieval_profile_admission"]
+            if (len(qualifications) != 1 or len(launches) != 1 or len(profiles) != 1
+                    or not _is_sha(expected.get("retrieval_profile_sha256"))
+                    or profiles[0].get("target", {}).get("profile_sha256") != expected["retrieval_profile_sha256"]
+                    or tuple(profiles[0].get("scope", ())) != ("retrieval:profile:" + expected["retrieval_profile_sha256"],)
+                    or not _is_sha(expected.get("engine_spec_sha256"))
+                    or tuple(expected.get("scope", ())) != ("retrieval:engine:" + expected["engine_spec_sha256"],)
                     or type(expected.get("supervisor_generation")) is not int or expected["supervisor_generation"] < 1
                     or expected.get("dependency_receipts_sha256") != dependency_sha
                     or any(item.get("target", {}).get("engine_spec_sha256") != expected["engine_spec_sha256"]
-                           or item.get("target", {}).get("qualification_status") != "passed" for item in dependencies)
+                           or item.get("target", {}).get("qualification_status") != "passed" for item in qualifications + launches)
                     or launches[0].get("target", {}).get("qualification_receipt_id") != qualifications[0].get("receipt_id")
                     or launches[0].get("target", {}).get("qualification_report_sha256")
                        != qualifications[0].get("target", {}).get("qualification_report_sha256")):
@@ -676,7 +682,7 @@ class UnixAuthorityService:
                 elif expected.get("action") == "retrieval_query_read":
                     allowed |= {"profile_artifact_grant", "retrieval_query"}
                 elif expected.get("action") == "retrieval_engine_run":
-                    allowed = {"retrieval_engine_qualification", "retrieval_engine_launch"}
+                    allowed = {"retrieval_engine_qualification", "retrieval_engine_launch", "retrieval_profile_admission"}
                 if dependency.get("action") not in allowed:
                     raise AuthorityError("Index dependency has an unsupported authority action.")
                 dependency_principal = self._verified_receipt(db, peer_uid, dependency,
@@ -750,11 +756,16 @@ class UnixAuthorityService:
     def _engine_lease_details(self, db, peer_uid, lease, *, require_latest=False):
         current = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
                              (lease.get("operation_id"),)).fetchone()
-        if (current is None or current["status"] != "held"
-                or not self._engine_lease_matches(db, json.loads(current["lease_json"]), lease)
-                or (require_latest and json.loads(current["lease_json"]) != dict(lease))
-                or not _signed_object_valid(self.signer, lease) or time.time() >= lease["expires_at"]):
-            raise AuthorityError("The engine lease is not current.")
+        if current is None or current["status"] != "held":
+            raise AuthorityError("The engine operation is not held.")
+        if not self._engine_lease_matches(db, json.loads(current["lease_json"]), lease):
+            raise AuthorityError("The engine lease version is unknown.")
+        if require_latest and json.loads(current["lease_json"]) != dict(lease):
+            raise AuthorityError("Engine renewal needs the latest lease.")
+        if not _signed_object_valid(self.signer, lease):
+            raise AuthorityError("The engine lease signature is invalid.")
+        if time.time() >= lease["expires_at"]:
+            raise AuthorityError("The engine lease expired.")
         if (lease.get("operation_kind") != "retrieval_engine_run"
                 or (isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid))):
             raise AuthorityError("The engine lease belongs to another principal.")
@@ -776,21 +787,27 @@ class UnixAuthorityService:
             dependencies.append(item)
         qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
         launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
+        profiles = [item for item in dependencies if item.get("action") == "retrieval_profile_admission"]
         dependency_ids = [item.get("receipt_id") for item in dependencies]
         dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
-        if (len(qualifications) != 1 or len(launches) != 1
+        if (len(qualifications) != 1 or len(launches) != 1 or len(profiles) != 1
+                or not _is_sha(target.get("retrieval_profile_sha256"))
+                or profiles[0].get("target", {}).get("profile_sha256") != target["retrieval_profile_sha256"]
+                or tuple(profiles[0].get("scope", ())) != ("retrieval:profile:" + target["retrieval_profile_sha256"],)
+                or not _is_sha(target.get("engine_spec_sha256"))
+                or tuple(target.get("scope", ())) != ("retrieval:engine:" + target["engine_spec_sha256"],)
                 or any(not _text(item) for item in dependency_ids)
                 or dependency_ids != sorted(set(dependency_ids))
                 or dependency_sha != lease.get("dependency_receipts_sha256")
                 or dependency_sha != target.get("dependency_receipts_sha256")
                 or any(item.get("target", {}).get("engine_spec_sha256") != target.get("engine_spec_sha256")
-                       or item.get("target", {}).get("qualification_status") != "passed" for item in dependencies)
+                       or item.get("target", {}).get("qualification_status") != "passed" for item in qualifications + launches)
                 or launches[0].get("target", {}).get("qualification_receipt_id") != qualifications[0].get("receipt_id")
                 or launches[0].get("target", {}).get("qualification_report_sha256")
                    != qualifications[0].get("target", {}).get("qualification_report_sha256")):
             raise AuthorityError("The engine lease has invalid dependencies.")
 
-        return run, target, qualifications[0], launches[0]
+        return run, target, qualifications[0], launches[0], profiles[0]
 
     def _native_engine_check(self, peer_uid, payload):
         lease, challenge = payload.get("lease"), payload.get("challenge")
@@ -800,9 +817,10 @@ class UnixAuthorityService:
             raise AuthorityError("The engine lease is not current.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            run, target, qualification, launch = self._engine_lease_details(db, peer_uid, lease)
+            run, target, qualification, launch, profile = self._engine_lease_details(db, peer_uid, lease)
             return {"challenge": challenge, "engine_spec_sha256": target["engine_spec_sha256"],
                     "supervisor_generation": target["supervisor_generation"], "lease_id": lease["lease_id"],
+                    "retrieval_profile_sha256": target["retrieval_profile_sha256"],
                     "qualification_report_sha256": qualification["target"]["qualification_report_sha256"],
                     "qualification_receipt_id": qualification["receipt_id"],
                     "launch_receipt_id": launch["receipt_id"], "operation_id": lease["operation_id"],
@@ -814,10 +832,10 @@ class UnixAuthorityService:
             raise AuthorityError("Engine renewal needs one exact engine lease.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            run, target, qualification, launch = self._engine_lease_details(db, peer_uid, lease, require_latest=True)
+            run, target, qualification, launch, profile = self._engine_lease_details(db, peer_uid, lease, require_latest=True)
             if isinstance(peer_uid, _KeyPeer) and lease.get("principal_id") != _principal_id(peer_uid):
                 raise AuthorityError("The engine lease belongs to another principal.")
-            expires = min(time.time() + 30, run["expires_at"], qualification["expires_at"], launch["expires_at"])
+            expires = min(time.time() + 30, run["expires_at"], qualification["expires_at"], launch["expires_at"], profile["expires_at"])
             if expires <= lease["expires_at"] + 1:
                 raise AuthorityError("The engine lease cannot be extended yet.")
             count = db.execute("SELECT COUNT(*) FROM local_authority_engine_lease_versions WHERE operation_id=?",

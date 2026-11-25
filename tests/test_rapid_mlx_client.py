@@ -1,6 +1,8 @@
 """Loopback transport and host-authorized indexing tests."""
 
 import hashlib
+import ctypes
+import os
 import http.client
 import socket
 import json
@@ -280,6 +282,90 @@ class RapidMlxClientTest(unittest.TestCase):
             self.assertEqual(ref, index.search_snapshot(
                 RetrievalRequestV1(namespace, generation, "source", "document"),
                 frozenset({"fts5"}), 10).records[0].ref)
+
+
+class NativeExchangeProtocolTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("UB_NATIVE_TEST_LIBRARY"), "needs the test-only native fixture library")
+    def test_python_exchange_with_sandboxed_native_worker(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.native_mlx_host import _NativeAPI, _NativeExchange
+        library = Path(os.environ["UB_NATIVE_TEST_LIBRARY"])
+        api = _NativeAPI(library, hashlib.sha256(library.read_bytes()).hexdigest())
+        fixture = api.library.sr_test_fixture
+        fixture.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint16)]
+        fixture.restype = ctypes.c_int
+        session, port = ctypes.c_uint64(), ctypes.c_uint16()
+        self.assertEqual(0, fixture(ctypes.byref(session), ctypes.byref(port)))
+        self.addCleanup(api.library.sr_engine_stop, session.value)
+        locked = str(Path(os.environ["UB_NATIVE_TEST_ROOT"]) / f"ready-ffi-python-{os.getpid()}" / "model")
+        profile = RetrievalProfileV1("test", "canonical-model", sha("weights"), sha("tokenizer"),
+            sha("inference"), "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"), max_batch=1)
+        owner = SimpleNamespace(profile=profile, spec=SimpleNamespace(port=port.value), session=session.value, api=api,
+            current=lambda: api.library.sr_engine_check(session.value) == 0)
+        class Host:
+            def attest(self, requested):
+                if not owner.current(): raise AuthorityError("The synthetic worker is not ready.")
+                return RapidMlxHostAttestation(MlxAdapterStatusV1("ready", profile.sha256, profile.model_id, 3, 1),
+                    "127.0.0.1", port.value, profile.max_query_tokens, "error", True, locked)
+            def open_connection(self, requested, address, requested_port, deadline):
+                return _NativeExchange(owner, deadline)
+        client = RapidMlxEmbeddingClient(profile, host="127.0.0.1", port=port.value,
+                                        attestor=Host(), locked_model_directory=locked)
+        result = client.embed_batch(["synthetic"], prefix=profile.document_prefix,
+            max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+        self.assertEqual(((1.0, 0.0, 0.0),), result)
+        original = api.read
+        def revoke_after_read(lease, capacity):
+            data = original(lease, capacity)
+            api.library.sr_engine_exchange_close(lease)
+            return data
+        api.read = revoke_after_read
+        with self.assertRaises(AuthorityError):
+            client.embed_batch(["synthetic"], prefix=profile.document_prefix,
+                max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+
+    def test_private_exchange_uses_locked_model_and_discards_revoked_response(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.native_mlx_host import _NativeExchange
+        profile = RetrievalProfileV1("test", "canonical-model", sha("weights"), sha("tokenizer"),
+            sha("inference"), "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"), max_batch=1)
+        locked = "/synthetic/locked-model"
+        class Library:
+            valid = True
+            def sr_engine_exchange_check(self, lease): return 0 if self.valid else -1
+            def sr_engine_exchange_close(self, lease): return 0
+        class API:
+            def __init__(self):
+                self.library, self.payload, self.parts, self.revoke = Library(), None, [], False
+            def open(self, session, payload, timeout):
+                self.payload = json.loads(payload)
+                body = json.dumps({"object":"list", "model":locked, "data":[
+                    {"object":"embedding", "index":0, "embedding":[1,0,0]}]}).encode()
+                self.parts = [b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body]
+                return 7
+            def read(self, lease, capacity):
+                if not self.parts: return b""
+                part = self.parts.pop(0)
+                if self.revoke: self.library.valid = False
+                return part
+        api = API()
+        owner = SimpleNamespace(profile=profile, spec=SimpleNamespace(port=12345), session=1, api=api,
+                                current=lambda: api.library.valid)
+        class Host:
+            def attest(self, requested):
+                return RapidMlxHostAttestation(MlxAdapterStatusV1("ready", profile.sha256, profile.model_id, 3, 1),
+                    "127.0.0.1", 12345, profile.max_query_tokens, "error", True, locked)
+            def open_connection(self, requested, address, port, deadline):
+                return _NativeExchange(owner, deadline)
+        client = RapidMlxEmbeddingClient(profile, host="127.0.0.1", port=12345, attestor=Host(),
+                                        locked_model_directory=locked)
+        self.assertEqual(((1.0, 0.0, 0.0),), client.embed_batch(["one"], prefix=profile.document_prefix,
+            max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False))
+        self.assertEqual("default", api.payload["model"])
+        api.revoke = True
+        with self.assertRaises(AuthorityError):
+            client.embed_batch(["one"], prefix=profile.document_prefix,
+                max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
 
 
 if __name__ == "__main__":

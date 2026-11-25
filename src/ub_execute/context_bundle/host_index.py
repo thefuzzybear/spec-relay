@@ -90,7 +90,7 @@ def _classification(value):
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
-    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build"}:
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build"}:
         raise ValidationError("Host source configuration must use the exact required fields.")
     authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
     if authorizer is None or profile is None:
@@ -135,14 +135,21 @@ def compose_source_retrieval(runtime, config):
     runtime.context_retrieval_source_is_current = loader.source_is_current
     retriever = HybridContextRetriever(profile=profile,
         authorizer=_ProfiledAuthorizer(authorizer, admission, profile), index=index,
-        embedder=None, admission=admission, source_is_current=loader.source_is_current)
+        embedder=runtime.context_retrieval_embedder, admission=admission, source_is_current=loader.source_is_current)
     runtime.context_retriever = _FencedRetriever(retriever, authorizer, source_policy, runtime.context_authority_provider)
     runtime._context_retriever_composed = True
-    build = config.get("lexical_index_build")
+    lexical_build, semantic_build = config.get("lexical_index_build"), config.get("semantic_index_build")
+    if lexical_build is not None and semantic_build is not None:
+        raise ValidationError("Select one index build mode.")
+    build = lexical_build if lexical_build is not None else semantic_build
     if build is not None:
         _closed(build, {"receipt", "lock_directory"})
+        lexical_only = lexical_build is not None
+        if not lexical_only and runtime.context_retrieval_embedder is None:
+            raise AuthorityError("Semantic indexing needs an admitted native engine.")
         authority = LocalIndexBuildAuthority(runtime.context_authority_provider, index, source_policy,
-                                             build["receipt"], build["lock_directory"], lexical_only=True)
-        runtime.context_index_builder = AuthorizedIndexBuilder(profile=profile, embedder=None, admission=admission,
-            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+                                             build["receipt"], build["lock_directory"], lexical_only=lexical_only)
+        runtime.context_index_builder = AuthorizedIndexBuilder(profile=profile,
+            embedder=None if lexical_only else runtime.context_retrieval_embedder, admission=admission,
+            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=lexical_only)
     return runtime

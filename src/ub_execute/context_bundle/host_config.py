@@ -84,7 +84,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal", "walkthrough"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal", "walkthrough", "native_mlx"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
@@ -149,10 +149,34 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                    context_planning_validation_inputs={"check_catalog": catalog},
                    context_retrieval_profile=profile, context_retrieval_authorizer=authorizer,
                    walkthrough_evidence_verifier=walkthrough)
-    if config.get("source_retrieval") is not None:
-        from .host_index import compose_source_retrieval
-        compose_source_retrieval(runtime, config["source_retrieval"])
-    return runtime
+    native_host = None
+    try:
+        native = config.get("native_mlx")
+        if native is not None:
+            from .native_mlx_host import NativeMlxHost
+            from .local_engine_authority import EngineLaunchSpec
+            from .rapid_mlx import RapidMlxEmbeddingClient
+            fields = {"library_path", "library_sha256", "spec", "qualification_receipt", "launch_receipt", "run_receipt", "generation"}
+            source = config.get("source_retrieval")
+            if (not isinstance(native, dict) or set(native) != fields or not isinstance(source, dict)
+                    or "profile_receipt" not in source or profile is None or authorizer is None):
+                raise ValidationError("Native MLX needs exact host, source, and profile configuration.")
+            try: spec = EngineLaunchSpec(**native["spec"])
+            except (TypeError, ValueError) as exc: raise ValidationError("The native engine specification is invalid.") from exc
+            native_host = NativeMlxHost(provider=provider, profile=profile, profile_receipt=source["profile_receipt"],
+                spec=spec, qualification_receipt=native["qualification_receipt"], launch_receipt=native["launch_receipt"],
+                run_receipt=native["run_receipt"], generation=native["generation"], library_path=native["library_path"],
+                library_sha256=native["library_sha256"]).start()
+            runtime.context_native_mlx_host = native_host
+            runtime.context_retrieval_embedder = RapidMlxEmbeddingClient(profile, host="127.0.0.1", port=spec.port,
+                attestor=native_host, locked_model_directory=spec.model_directory)
+        if config.get("source_retrieval") is not None:
+            from .host_index import compose_source_retrieval
+            compose_source_retrieval(runtime, config["source_retrieval"])
+        return runtime
+    except BaseException:
+        if native_host is not None: native_host.close()
+        raise
 
 
 def _compose_walkthrough(config, openssl):

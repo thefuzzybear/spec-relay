@@ -135,22 +135,27 @@ class RapidMlxEmbeddingClient:
                         raise AuthorityError("The pinned connection lease is invalid.")
                     with active_lock:
                         active["lease"] = lease
-                    connection = getattr(lease, "connection", None)
                     if (stopped.is_set() or time.monotonic() >= deadline):
                         lease.abort()
                         raise TimeoutError("Embedding request was cancelled before sending.")
-                    if (not isinstance(connection, http.client.HTTPConnection) or connection.sock is None
-                            or connection.sock.getpeername()[:2] != (self.host, self.port)
-                            or lease.check(self.profile, self.host, self.port) is not True):
+                    if lease.check(self.profile, self.host, self.port) is not True:
                         raise AuthorityError("The host did not pin the exact connected worker.")
-                    connection.request("POST", "/v1/embeddings", body=payload,
-                                       headers={"Content-Type": "application/json", "Accept": "application/json"})
-                    response = connection.getresponse()
-                    raw = response.read(response_limit + 1)
+                    exchange = getattr(lease, "exchange", None)
+                    if callable(exchange):
+                        status, raw = exchange(payload, response_limit, deadline)
+                    else:
+                        connection = getattr(lease, "connection", None)
+                        if (not isinstance(connection, http.client.HTTPConnection) or connection.sock is None
+                                or connection.sock.getpeername()[:2] != (self.host, self.port)):
+                            raise AuthorityError("The host did not pin the exact connected worker.")
+                        connection.request("POST", "/v1/embeddings", body=payload,
+                                           headers={"Content-Type": "application/json", "Accept": "application/json"})
+                        response = connection.getresponse()
+                        status, raw = response.status, response.read(response_limit + 1)
                     if (stopped.is_set() or time.monotonic() >= deadline
                             or lease.check(self.profile, self.host, self.port) is not True):
                         raise AuthorityError("The pinned worker lease ended during the request.")
-                    if response.status != 200 or len(raw) > response_limit:
+                    if type(status) is not int or not isinstance(raw, bytes) or status != 200 or len(raw) > response_limit:
                         raise AuthorityError("The local embedding endpoint rejected the request or exceeded its response limit.")
                     result["value"] = self._parse_response(raw, len(texts), self.locked_model_directory or self.profile.model_id)
             except Exception as exc:

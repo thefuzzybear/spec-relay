@@ -76,8 +76,9 @@ pub struct ReservedConnection {
     generation: Arc<AtomicU64>,
     expected_generation: u64,
     deadline: Instant,
-    aborted: AtomicBool,
+    aborted: Arc<AtomicBool>,
     endpoint_secret: String,
+    artifacts: Arc<Vec<ArtifactGuard>>,
     #[cfg(feature = "native-permit")]
     verifier: Option<Arc<crate::HostLeaseVerifier>>,
 }
@@ -97,6 +98,7 @@ pub struct D18ASupervisor {
     startup_expires: Option<Instant>,
     starts: u8,
     endpoint_secret: Option<String>,
+    artifacts: Option<Arc<Vec<ArtifactGuard>>>,
     #[cfg(feature = "native-permit")]
     verifier: Option<Arc<crate::HostLeaseVerifier>>,
 }
@@ -131,7 +133,24 @@ impl EngineCandidate {
     }
 }
 
-fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
+struct ArtifactGuard { path: PathBuf, file: File, identity: (u64, u64, u64, i64, i64, i64, i64) }
+
+fn identity(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+    (metadata.dev(), metadata.ino(), metadata.len(), metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec())
+}
+
+impl ArtifactGuard {
+    fn check(&self) -> io::Result<()> {
+        let path = fs::symlink_metadata(&self.path)?;
+        if path.file_type().is_symlink() || !path.is_file() || identity(&path) != self.identity
+            || identity(&self.file.metadata()?) != self.identity {
+            return Err(denied("An engine artifact changed during the worker lifetime."));
+        }
+        Ok(())
+    }
+}
+
+fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<ArtifactGuard> {
     if !pin.path.is_absolute() || pin.max_bytes == 0 || pin.sha256.len() != 64
         || !pin.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(invalid("Artifact pin is invalid."));
@@ -170,14 +189,16 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
         || (before.dev(), before.ino()) != (current.dev(), current.ino()) {
         return Err(denied("Artifact digest or identity changed."));
     }
-    Ok(())
+    let guard = ArtifactGuard { path: pin.path.clone(), file, identity: identity(&before) };
+    guard.check()?;
+    Ok(guard)
 }
 
 impl D18ASupervisor {
     pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
         candidate.validate()?;
         Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), ready_generation: Arc::new(AtomicU64::new(0)),
-            startup_expires: None, starts: 0, endpoint_secret: None,
+            startup_expires: None, starts: 0, endpoint_secret: None, artifacts: None,
             #[cfg(feature = "native-permit")] verifier: None })
     }
 
@@ -192,21 +213,27 @@ impl D18ASupervisor {
             return Err(denied("The candidate is active or its restart limit is exhausted."));
         }
         self.candidate.validate()?;
-        #[cfg(all(feature = "native-permit", not(test)))]
-        {
-            let verifier = permit.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?;
-            if verifier.generation() != u64::from(self.starts) + 1 { return Err(denied("The host lease binds another generation.")); }
-            verifier.check()?;
+        #[cfg(feature = "native-permit")]
+        match permit.verifier.as_ref() {
+            Some(verifier) => {
+                if verifier.generation() != u64::from(self.starts) + 1 { return Err(denied("The host lease binds another generation.")); }
+                verifier.check()?;
+            },
+            None if !cfg!(test) => return Err(denied("A live signed host lease is required.")),
+            None => (),
         }
         check_inheritable_descriptors()?;
         let deadline = Instant::now() + self.candidate.hash_deadline;
+        let mut guards = Vec::new();
         for pin in [&self.candidate.executable, &self.candidate.sandbox_profile, &self.candidate.runtime_manifest,
                     &self.candidate.weights, &self.candidate.tokenizer] {
-            artifact_hash(pin, deadline)?;
+            guards.push(artifact_hash(pin, deadline)?);
         }
+        let artifacts = Arc::new(guards);
+        for guard in artifacts.iter() { guard.check()?; }
         check_inheritable_descriptors()?;
-        #[cfg(all(feature = "native-permit", not(test)))]
-        permit.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
+        #[cfg(feature = "native-permit")]
+        if let Some(verifier) = permit.verifier.as_ref() { verifier.check()?; }
         // Reserve the endpoint before the child starts. Keep the parent's
         // listener open while the supervisor owns the child, so another
         // process cannot replace the endpoint during this generation.
@@ -253,6 +280,7 @@ impl D18ASupervisor {
             }
         }
         self.endpoint_secret = Some(permit.endpoint_secret.clone());
+        self.artifacts = Some(Arc::clone(&artifacts));
         self.ready_generation.store(0, Ordering::SeqCst);
         let startup_expires = Instant::now() + self.candidate.startup_deadline;
         self.startup_expires = Some(startup_expires);
@@ -268,13 +296,14 @@ impl D18ASupervisor {
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(250));
             if current_generation.load(Ordering::SeqCst) != generation { return; }
+            let artifacts_failed = artifacts.iter().any(|guard| guard.check().is_err());
             let startup_failed = ready_generation.load(Ordering::SeqCst) != generation
                 && Instant::now() >= startup_expires;
             #[cfg(feature = "native-permit")]
             let authority_failed = verifier.as_ref().map_or(!cfg!(test), |lease| lease.check().is_err());
             #[cfg(not(feature = "native-permit"))]
             let authority_failed = false;
-            if startup_failed || authority_failed {
+            if startup_failed || authority_failed || artifacts_failed {
                 if let Some(process) = process.upgrade() {
                     if let Ok(mut state) = process.lock() {
                         if current_generation.load(Ordering::SeqCst) == generation {
@@ -311,8 +340,12 @@ impl D18ASupervisor {
     }
 
     fn connect_for_readiness(&self, deadline: Instant) -> io::Result<ReservedConnection> {
-        #[cfg(all(feature = "native-permit", not(test)))]
-        self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
+        #[cfg(feature = "native-permit")]
+        match self.verifier.as_ref() {
+            Some(verifier) => verifier.check()?,
+            None if !cfg!(test) => return Err(denied("A live signed host lease is required.")),
+            None => (),
+        }
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let generation = self.generation.load(Ordering::SeqCst);
         let child = state.as_mut().ok_or_else(|| denied("The worker is not running."))?;
@@ -335,8 +368,9 @@ impl D18ASupervisor {
         drop(listener);
         drop(state);
         Ok(ReservedConnection { stream, child: Arc::clone(&self.child), listener: Arc::clone(&self.listener),
-            generation: Arc::clone(&self.generation), expected_generation: generation, deadline, aborted: AtomicBool::new(false),
+            generation: Arc::clone(&self.generation), expected_generation: generation, deadline, aborted: Arc::new(AtomicBool::new(false)),
             endpoint_secret: self.endpoint_secret.clone().ok_or_else(|| denied("The endpoint credential is unavailable."))?,
+            artifacts: self.artifacts.clone().ok_or_else(|| denied("The engine artifacts are unavailable."))?,
             #[cfg(feature = "native-permit")] verifier: self.verifier.clone() })
     }
 
@@ -393,6 +427,9 @@ impl D18ASupervisor {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_port(&self) -> u16 { self.candidate.port }
+
     #[cfg(feature = "native-permit")]
     pub fn is_ready(&self) -> io::Result<bool> {
         let generation = self.generation.load(Ordering::SeqCst);
@@ -431,12 +468,14 @@ impl D18ASupervisor {
             self.ready_generation.store(0, Ordering::SeqCst);
             self.startup_expires = None;
             self.endpoint_secret = None;
+            self.artifacts = None;
             *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
             return Ok(());
         };
         terminate_group(child, self.candidate.stop_deadline)?;
         *state = None;
         self.endpoint_secret = None;
+        self.artifacts = None;
         self.ready_generation.store(0, Ordering::SeqCst);
         self.startup_expires = None;
         *self.listener.lock().map_err(|_| denied("The listener state is unavailable."))? = None;
@@ -449,8 +488,13 @@ impl D18ASupervisor {
 impl ReservedConnection {
     pub fn check(&self) -> io::Result<()> {
         if self.aborted.load(Ordering::SeqCst) { return Err(denied("The connection was aborted.")); }
-        #[cfg(all(feature = "native-permit", not(test)))]
-        self.verifier.as_ref().ok_or_else(|| denied("A live signed host lease is required."))?.check()?;
+        for artifact in self.artifacts.iter() { artifact.check()?; }
+        #[cfg(feature = "native-permit")]
+        match self.verifier.as_ref() {
+            Some(verifier) => verifier.check()?,
+            None if !cfg!(test) => return Err(denied("A live signed host lease is required.")),
+            None => (),
+        }
         if Instant::now() >= self.deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "The connection deadline expired.")); }
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let child = state.as_mut().ok_or_else(|| denied("The worker is not running."))?;
@@ -499,12 +543,22 @@ impl ReservedConnection {
     }
 
     #[cfg(feature = "native-permit")]
-    pub fn duplicate_socket(&self) -> io::Result<std::os::fd::RawFd> {
-        use std::os::fd::IntoRawFd;
+    pub fn abort_handle(&self) -> io::Result<ConnectionAbort> {
         self.check()?;
-        Ok(self.stream.try_clone()?.into_raw_fd())
+        Ok(ConnectionAbort { stream: self.stream.try_clone()?, aborted: Arc::clone(&self.aborted) })
     }
 
+    pub fn abort(&self) -> io::Result<()> {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.stream.shutdown(Shutdown::Both)
+    }
+}
+
+#[cfg(feature = "native-permit")]
+pub struct ConnectionAbort { stream: TcpStream, aborted: Arc<AtomicBool> }
+
+#[cfg(feature = "native-permit")]
+impl ConnectionAbort {
     pub fn abort(&self) -> io::Result<()> {
         self.aborted.store(true, Ordering::SeqCst);
         self.stream.shutdown(Shutdown::Both)
@@ -563,7 +617,7 @@ impl Drop for D18ASupervisor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -683,7 +737,7 @@ int main(int n, char **v) {
     }
 
     #[cfg(feature = "native-permit")]
-    fn readiness_fixture(label: &str) -> (D18ASupervisor, VerifiedLaunchPermit) {
+    pub(crate) fn readiness_fixture(label: &str) -> (D18ASupervisor, VerifiedLaunchPermit) {
         let root = PathBuf::from(std::env::var("UB_NATIVE_TEST_ROOT").unwrap())
             .join(format!("ready-{label}-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -709,9 +763,13 @@ int main(int n, char **v) {
         }
         const char *key = getenv("RAPID_MLX_API_KEY"); if (!key) return 4;
         snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\n", key);
-        if (strncmp(data, "GET /v1/models HTTP/1.1\r\n", 25) || !strstr(data, auth)) return 5;
+        if (!strstr(data, auth)) return 5;
         const char *model = strstr(v[0], "wrong") ? "/wrong/model" : v[5];
-        snprintf(body, sizeof(body), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\"}]}", model);
+        if (!strncmp(data, "GET /v1/models HTTP/1.1\r\n", 25)) {
+            snprintf(body, sizeof(body), "{\"object\":\"list\",\"data\":[{\"id\":\"%s\"}]}", model);
+        } else if (!strncmp(data, "POST /v1/embeddings HTTP/1.1\r\n", 30)) {
+            snprintf(body, sizeof(body), "{\"object\":\"list\",\"model\":\"%s\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[1,0,0]}]}", model);
+        } else return 7;
         int size = snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
         if (write(peer, response, size) != size) return 6;
         close(peer);
@@ -749,6 +807,20 @@ int main(int n, char **v) {
         supervisor.start(&permit).unwrap();
         assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 0);
         supervisor.stop().unwrap();
+    }
+
+    #[cfg(feature = "native-permit")]
+    #[test]
+    fn artifact_change_invalidates_connection_and_stops_worker() {
+        let (mut supervisor, permit) = readiness_fixture("artifact");
+        supervisor.start(&permit).unwrap();
+        supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        let mut connection = supervisor.connect_reserved(Instant::now() + Duration::from_secs(2)).unwrap();
+        fs::write(&supervisor.candidate.tokenizer.path, "changed tokenizer").unwrap();
+        assert!(connection.send_embedding_request(b"{}").is_err());
+        thread::sleep(Duration::from_millis(700));
+        assert!(supervisor.child.lock().unwrap().is_none());
+        assert!(supervisor.listener.lock().unwrap().is_none());
     }
 
     #[cfg(feature = "native-permit")]
@@ -799,7 +871,7 @@ int main(int n, char **v) {
                 let mut response = if flags.0.load(Ordering::SeqCst) {
                     json!({"version":1,"request_id":request["request_id"],"result":{
                         "challenge":request["payload"]["challenge"],"engine_spec_sha256":"a".repeat(64),
-                        "qualification_report_sha256":"b".repeat(64),"supervisor_generation":flags.3.load(Ordering::SeqCst),
+                        "qualification_report_sha256":"b".repeat(64),"retrieval_profile_sha256":"d".repeat(64),"supervisor_generation":flags.3.load(Ordering::SeqCst),
                         "lease_id":"c".repeat(32),"operation_id":"synthetic-run",
                         "qualification_receipt_id":"synthetic-qualification","launch_receipt_id":"synthetic-launch",
                         "expires_unix_ms":if flags.1.load(Ordering::SeqCst) { now - 1 } else { now + 10000 }
@@ -813,17 +885,24 @@ int main(int n, char **v) {
         });
         let lease = json!({"operation_id":"synthetic-run","lease_id":"c".repeat(32),"operation_kind":"retrieval_engine_run"});
         permit.verifier = Some(Arc::new(crate::HostLeaseVerifier::new(socket.clone(), public, lease.clone(),
-            "a".repeat(64), "b".repeat(64), 1).unwrap()));
+            "a".repeat(64), "b".repeat(64), "d".repeat(64), 1).unwrap()));
         supervisor.start(&permit).unwrap();
         supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
+        let mut connection = supervisor.connect_reserved(Instant::now() + Duration::from_secs(2)).unwrap();
+        connection.send_embedding_request(b"{}").unwrap();
+        let mut first = [0u8; 1];
+        assert_eq!(connection.read(&mut first).unwrap(), 1);
         active.store(false, Ordering::SeqCst);
+        let mut protected = [0x7fu8; 1];
+        assert!(connection.read(&mut protected).is_err());
+        assert_eq!(protected, [0x7f]);
         thread::sleep(Duration::from_millis(900));
         assert!(supervisor.child.lock().unwrap().is_none());
         assert_eq!(supervisor.ready_generation.load(Ordering::SeqCst), 0);
         active.store(true, Ordering::SeqCst);
         host_generation.store(2, Ordering::SeqCst);
         permit.verifier = Some(Arc::new(crate::HostLeaseVerifier::new(socket, public, lease,
-            "a".repeat(64), "b".repeat(64), 2).unwrap()));
+            "a".repeat(64), "b".repeat(64), "d".repeat(64), 2).unwrap()));
         supervisor.start(&permit).unwrap();
         supervisor.confirm_ready(Instant::now() + Duration::from_secs(1)).unwrap();
         expired.store(true, Ordering::SeqCst);
@@ -892,8 +971,9 @@ int main(int n, char **v) {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("artifact"); fs::write(&path, "original").unwrap();
         let expected = pin(&path, 16);
-        artifact_hash(&expected, Instant::now() + Duration::from_secs(5)).unwrap();
+        let guard = artifact_hash(&expected, Instant::now() + Duration::from_secs(5)).unwrap();
         fs::write(&path, "changed").unwrap();
+        assert!(guard.check().is_err());
         assert!(artifact_hash(&expected, Instant::now() + Duration::from_secs(5)).is_err());
         let mut small = expected.clone(); small.max_bytes = 1;
         assert!(artifact_hash(&small, Instant::now() + Duration::from_secs(5)).is_err());

@@ -3,6 +3,9 @@ name = "spec-relay-native-permit"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [features]
 default = ["native-permit"]
 native-permit = []
@@ -10,5 +13,6 @@ native-permit = []
 [dependencies]
 base64 = "=0.22.1"
 ed25519-dalek = "=2.2.0"
-serde_json = "=1.0.151"
+serde = "=1.0.229"
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
