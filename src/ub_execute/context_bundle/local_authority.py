@@ -736,6 +736,12 @@ class UnixAuthorityService:
         if lease.get("operation_kind") != "retrieval_engine_run" or not self._check_operation(peer_uid, {"lease": lease}):
             raise AuthorityError("The engine lease is not current.")
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
+                                 (lease.get("operation_id"),)).fetchone()
+            if (current is None or current["status"] != "held" or json.loads(current["lease_json"]) != dict(lease)
+                    or not _signed_object_valid(self.signer, lease) or time.time() >= lease["expires_at"]):
+                raise AuthorityError("The engine lease is not current.")
             row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
                              (lease.get("receipt_id"),)).fetchone()
             if row is None:
@@ -754,7 +760,18 @@ class UnixAuthorityService:
                 dependencies.append(item)
             qualifications = [item for item in dependencies if item.get("action") == "retrieval_engine_qualification"]
             launches = [item for item in dependencies if item.get("action") == "retrieval_engine_launch"]
-            if len(qualifications) != 1 or len(launches) != 1:
+            dependency_ids = [item.get("receipt_id") for item in dependencies]
+            dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
+            if (len(qualifications) != 1 or len(launches) != 1
+                    or any(not _text(item) for item in dependency_ids)
+                    or dependency_ids != sorted(set(dependency_ids))
+                    or dependency_sha != lease.get("dependency_receipts_sha256")
+                    or dependency_sha != target.get("dependency_receipts_sha256")
+                    or any(item.get("target", {}).get("engine_spec_sha256") != target.get("engine_spec_sha256")
+                           or item.get("target", {}).get("qualification_status") != "passed" for item in dependencies)
+                    or launches[0].get("target", {}).get("qualification_receipt_id") != qualifications[0].get("receipt_id")
+                    or launches[0].get("target", {}).get("qualification_report_sha256")
+                       != qualifications[0].get("target", {}).get("qualification_report_sha256")):
                 raise AuthorityError("The engine lease has invalid dependencies.")
             return {"challenge": challenge, "engine_spec_sha256": target["engine_spec_sha256"],
                     "supervisor_generation": target["supervisor_generation"], "lease_id": lease["lease_id"],

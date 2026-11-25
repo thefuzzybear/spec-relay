@@ -361,6 +361,17 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 self.assertNotEqual(0, check_native(generation="2"))
                 forged_lease = {**saved_lease, "signature": "A" * len(saved_lease["signature"])}
                 self.assertNotEqual(0, check_native(lease=forged_lease))
+                replacement = issue_engine("retrieval_engine_qualification", self.qualification_scope, "other-qualification", None)
+                with sqlite3.connect(Path(self.temp.name) / "host.sqlite") as db:
+                    db.execute("UPDATE local_authority_operation_dependencies SET receipt_id=? WHERE operation_id=? AND receipt_id=?",
+                               (replacement["receipt_id"], "engine-run", qualification["receipt_id"]))
+                try:
+                    self.assertNotEqual(0, check_native())
+                finally:
+                    with sqlite3.connect(Path(self.temp.name) / "host.sqlite") as db:
+                        db.execute("UPDATE local_authority_operation_dependencies SET receipt_id=? WHERE operation_id=? AND receipt_id=?",
+                                   (qualification["receipt_id"], "engine-run", replacement["receipt_id"]))
+                self.assertEqual(0, check_native())
                 candidate_check = os.environ.get("UB_NATIVE_CANDIDATE_CHECK")
                 if candidate_check:
                     def check_candidate(spec):
