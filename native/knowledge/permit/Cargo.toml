@@ -13,6 +13,7 @@ native-permit = []
 [dependencies]
 base64 = "=0.22.1"
 ed25519-dalek = "=2.2.0"
+libc = "=0.2.191"
 serde = "=1.0.229"
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"

@@ -23,22 +23,26 @@ fn run() -> io::Result<()> {
             }
         }
     });
-    loop {
-        // try_wait only reaps a worker that already exited. Never signal it after that.
-        if child.try_wait()?.is_some() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "The owned worker exited before shutdown."));
+    let unexpected_exit = loop {
+        // Keep the exited child waitable until after the group signal. This reserves its PID.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 {
+            return Err(io::Error::last_os_error());
         }
+        if unsafe { info.si_pid() } != 0 { break true; }
         match receiver.recv_timeout(Duration::from_millis(20)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break false,
             Err(mpsc::RecvTimeoutError::Timeout) => (),
         }
-    }
+    };
     // The child remains unreaped here. Its PID cannot yet be reused.
     let group = i32::try_from(child.id()).map_err(|_| io::ErrorKind::InvalidInput)?;
     if unsafe { kill(-group, 9) } != 0 { child.kill()?; }
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if child.try_wait()?.is_some() { return Ok(()); }
+        if child.try_wait()?.is_some() {
+            return if unexpected_exit { Err(io::Error::new(io::ErrorKind::BrokenPipe, "The owned worker exited before shutdown.")) } else { Ok(()) };
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
     Err(io::Error::new(io::ErrorKind::TimedOut, "The owned worker did not exit."))

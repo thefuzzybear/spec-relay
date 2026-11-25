@@ -11,14 +11,15 @@ import unittest
 
 @unittest.skipUnless(os.environ.get("UB_ENGINE_GUARD_BINARY"), "needs the native guard binary")
 class EngineGuardTest(unittest.TestCase):
-    def _worker(self, root, body):
+    def _worker(self, root, body, allow_fork=False):
         source, executable = root / "worker.c", root / "worker"
         source.write_text("#include <unistd.h>\nint main(void) { " + body + " }\n")
         subprocess.run(["/usr/bin/cc", str(source), "-o", str(executable)], check=True, capture_output=True)
         profile = root / "profile.sb"
         profile.write_text('(version 1)(import "/System/Library/Sandbox/Profiles/dyld-support.sb")'
             '(deny default)(allow process-exec)(allow file-read* (literal "' + str(executable) + '")'
-            ' (subpath "/usr/lib") (subpath "/System/Library"))(allow sysctl-read)(allow syscall-unix syscall-mach)')
+            ' (subpath "/usr/lib") (subpath "/System/Library"))(allow sysctl-read)(allow syscall-unix syscall-mach)'
+            + ('(allow process-fork)' if allow_fork else ''))
         return executable, profile
 
     def test_supervisor_death_closes_guard_pipe_and_kills_owned_worker(self):
@@ -99,6 +100,38 @@ class EngineGuardTest(unittest.TestCase):
         finally:
             if guard.poll() is None: guard.kill(); guard.wait(timeout=3)
             if guard.stdin is not None: guard.stdin.close()
+            if sentinel.poll() is None: sentinel.terminate(); sentinel.wait(timeout=3)
+
+    def test_guard_kills_descendant_after_worker_exits(self):
+        root = Path(tempfile.mkdtemp(prefix="guard-descendant-proof-", dir=os.environ["UB_NATIVE_TEST_ROOT"]))
+        executable, profile = self._worker(root, "if (fork() == 0) { for (;;) pause(); } sleep(2); return 0;", True)
+        sentinel = subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        guard = subprocess.Popen([os.environ["UB_ENGINE_GUARD_BINARY"], "-f", str(profile), str(executable)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def child_of(pid):
+                result = subprocess.run(["/usr/bin/pgrep", "-P", str(pid)], capture_output=True, text=True)
+                return int(result.stdout.split()[0]) if result.returncode == 0 else None
+            deadline = time.monotonic() + 2
+            descendant = None
+            while time.monotonic() < deadline:
+                worker = child_of(guard.pid)
+                if worker:
+                    descendant = child_of(worker)
+                    if descendant: break
+                time.sleep(.02)
+            self.assertIsNotNone(descendant)
+            self.assertNotEqual(0, guard.wait(timeout=5))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                result = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(descendant)], capture_output=True, text=True)
+                if result.returncode != 0 or result.stdout.strip().startswith("Z"): break
+                time.sleep(.02)
+            else: self.fail("The descendant survived the worker exit.")
+            self.assertIsNone(sentinel.poll())
+        finally:
+            if guard.poll() is None: guard.stdin.close(); guard.wait(timeout=5)
+            elif guard.stdin is not None: guard.stdin.close()
             if sentinel.poll() is None: sentinel.terminate(); sentinel.wait(timeout=3)
 
 
