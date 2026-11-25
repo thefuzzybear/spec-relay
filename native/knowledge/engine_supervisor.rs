@@ -8,6 +8,8 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -67,6 +69,7 @@ pub struct VerifiedLaunchPermit {
 pub struct D18ASupervisor {
     candidate: EngineCandidate,
     child: Arc<Mutex<Option<Child>>>,
+    listener: Option<TcpListener>,
     generation: Arc<AtomicU64>,
     starts: u8,
 }
@@ -147,7 +150,7 @@ fn artifact_hash(pin: &ArtifactPin, deadline: Instant) -> io::Result<()> {
 impl D18ASupervisor {
     pub fn new(candidate: EngineCandidate) -> io::Result<Self> {
         candidate.validate()?;
-        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), generation: Arc::new(AtomicU64::new(0)), starts: 0 })
+        Ok(Self { candidate, child: Arc::new(Mutex::new(None)), listener: None, generation: Arc::new(AtomicU64::new(0)), starts: 0 })
     }
 
     /// Start only from a host-verified, exact candidate permit. This method
@@ -168,17 +171,31 @@ impl D18ASupervisor {
             artifact_hash(pin, deadline)?;
         }
         check_inheritable_descriptors()?;
+        // Reserve the endpoint before the child starts. Keep the parent's
+        // listener open while the supervisor owns the child, so another
+        // process cannot replace the endpoint during this generation.
+        let listener = TcpListener::bind((self.candidate.host.as_str(), self.candidate.port))?;
+        let listener_fd = listener.as_raw_fd();
         self.starts += 1;
-        let mut child = Command::new(SANDBOX_EXEC)
+        let mut command = Command::new(SANDBOX_EXEC);
+        command
             .arg("-f").arg(&self.candidate.sandbox_profile.path).arg(&self.candidate.executable.path)
-            .arg("serve").arg("--host").arg(&self.candidate.host).arg("--port").arg(self.candidate.port.to_string())
+            .arg("serve").arg("--listen-fd").arg(listener_fd.to_string())
             .arg("--embedding-model").arg(&self.candidate.model_directory)
             .arg("--embedding-max-length").arg("1600").arg("--embedding-overflow-policy").arg("error")
             .arg("--embedding-max-inputs").arg(self.candidate.max_batch.to_string())
             .env_clear().env("PATH", "/usr/bin:/bin").env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1").env("RAPID_MLX_API_KEY", &permit.endpoint_secret)
             .current_dir(&self.candidate.scratch_directory)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        // Only the forked child changes the descriptor flag. The parent
+        // keeps close-on-exec set for all unrelated future children.
+        unsafe {
+            command.pre_exec(move || {
+                inherit_descriptor(listener_fd)
+            });
+        }
+        let mut child = command.spawn()?;
         let generation = u64::from(self.starts);
         match self.child.lock() {
             Ok(mut state) => {
@@ -190,6 +207,7 @@ impl D18ASupervisor {
                 return Err(denied("The supervisor state is unavailable."));
             }
         }
+        self.listener = Some(listener);
         // No qualified endpoint handshake exists yet. Stop the candidate at
         // the startup deadline rather than leave an unauthenticated listener.
         let process = Arc::downgrade(&self.child);
@@ -219,14 +237,24 @@ impl D18ASupervisor {
         let mut state = self.child.lock().map_err(|_| denied("The supervisor state is unavailable."))?;
         let Some(child) = state.as_mut() else {
             self.generation.store(0, Ordering::SeqCst);
+            self.listener = None;
             return Ok(());
         };
         terminate_group(child, self.candidate.stop_deadline)?;
         *state = None;
+        self.listener = None;
         self.generation.store(0, Ordering::SeqCst);
         Ok(())
     }
 
+}
+
+fn inherit_descriptor(fd: i32) -> io::Result<()> {
+    let flags = unsafe { fcntl(fd, 1) }; // F_GETFD
+    if flags < 0 || unsafe { fcntl(fd, 2, flags & !1) } < 0 { // F_SETFD
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn check_inheritable_descriptors() -> io::Result<()> {
@@ -315,6 +343,45 @@ mod tests {
         assert!(supervisor.poll().unwrap().is_some());
         supervisor.stop().unwrap();
         assert!(supervisor.start(&permit).is_err());
+    }
+
+    #[test]
+    fn passes_only_the_selected_descriptor_to_a_child() {
+        use std::os::unix::net::UnixStream;
+        let (selected, other) = UnixStream::pair().unwrap();
+        let selected_fd = selected.as_raw_fd();
+        let other_fd = other.as_raw_fd();
+        let selected_flags = unsafe { fcntl(selected_fd, 1) };
+        assert_ne!(selected_flags & 1, 0);
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("test -e /dev/fd/$1 && test ! -e /dev/fd/$2")
+            .arg("fd-check").arg(selected_fd.to_string()).arg(other_fd.to_string())
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        unsafe { command.pre_exec(move || inherit_descriptor(selected_fd)); }
+        assert!(command.status().unwrap().success());
+        assert_eq!(unsafe { fcntl(selected_fd, 1) }, selected_flags);
+    }
+
+    #[test]
+    fn sandbox_launcher_preserves_the_reserved_listener() {
+        use std::os::unix::net::UnixStream;
+        let root = PathBuf::from(std::env::var("UB_NATIVE_TEST_ROOT").unwrap());
+        let profile = root.join("listener-fd-test.sb");
+        fs::write(&profile, "(version 1)(deny default)(allow process-exec)(allow file-read*)").unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(TcpListener::bind(address).is_err());
+        let (other, _peer) = UnixStream::pair().unwrap();
+        let listener_fd = listener.as_raw_fd();
+        let other_fd = other.as_raw_fd();
+        let mut command = Command::new(SANDBOX_EXEC);
+        command.arg("-f").arg(profile).arg("/bin/sh").arg("-c")
+            .arg("test -e /dev/fd/$1 && test ! -e /dev/fd/$2")
+            .arg("fd-check").arg(listener_fd.to_string()).arg(other_fd.to_string())
+            .env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        unsafe { command.pre_exec(move || inherit_descriptor(listener_fd)); }
+        assert!(command.status().unwrap().success());
+        assert!(TcpListener::bind(address).is_err());
     }
 
     #[test]
