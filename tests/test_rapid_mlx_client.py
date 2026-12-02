@@ -1,5 +1,7 @@
 """Loopback transport and host-authorized indexing tests."""
 
+from contextlib import closing
+
 import hashlib
 import ctypes
 import os
@@ -527,3 +529,41 @@ class UserManagedMlxTest(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             call(runtime, "context_retrieve_user_managed", {"request": request})
         self.assertEqual([], client.sent)
+
+
+class AdvisoryStorageTest(unittest.TestCase):
+    def test_persistent_vectors_are_separate_and_reopen_for_bounded_candidates(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.advisory_index import AdvisorySQLiteIndex
+        from ub_execute.context_bundle.retrieval import RetrievalRecordV1, RetrievalRequestV1
+        profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
+            "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"))
+        namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "advisory.sqlite"
+            index = AdvisorySQLiteIndex(path)
+            digest = sha("build")
+            generation = index.begin_fenced(namespace, profile.sha256, None,
+                                            operation_id="build", request_sha256=digest)
+            index.bind(generation, "source-generation", "wire-model", digest)
+            records = []
+            for number in range(130):
+                text = "source " + str(number)
+                ref = RecordRef("record-" + str(number), 1, "source", 1, sha("record-" + str(number)))
+                records.append(RetrievalRecordV1(namespace, generation, profile.sha256, ref, "revision", "accepted",
+                    "frozen_plan", "record:1", sha(text), text, (), (1.0, 0.0, 0.0)))
+            for start in range(0, len(records), 16):
+                index.add_batch(generation, records[start:start + 16])
+            index.publish(generation, expected_active_generation=None)
+            reopened = AdvisorySQLiteIndex(path)
+            reopened.build_receipt = {"operation_id": "build", "target": {"action": "retrieval_index_build",
+                "scope": ["retrieval:index:" + digest], "index_request_sha256": digest}}
+            request = RetrievalRequestV1(namespace, "source-generation", "source", "document")
+            candidates = tuple(replace(record, generation_id="source-generation", vector=None)
+                               for record in (records[1], records[-1]))
+            self.assertEqual(((1.0, 0.0, 0.0),) * 2,
+                reopened.vectors_for(request, profile, "wire-model", candidates))
+            with self.assertRaises(AuthorityError):
+                reopened.vectors_for(request, profile, "other-model", candidates)
+            with closing(reopened._connect()) as db:
+                self.assertEqual("unavailable", db.execute("SELECT semantic_state FROM retrieval_generations").fetchone()[0])

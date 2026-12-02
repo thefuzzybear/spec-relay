@@ -32,10 +32,12 @@ class _FencedRetriever(HybridContextRetriever):
     def search(self, request, *, cancellation=lambda: False):
         return self._under_lease(request, lambda: self.inner.search(request, cancellation=cancellation))
 
-    def search_user_managed(self, request, client):
-        return self._under_lease(request, lambda: self._search_user_managed(request, client))
+    def search_user_managed(self, request, client, advisory_index=None):
+        dependencies = () if advisory_index is None else (advisory_index.build_receipt,)
+        return self._under_lease(request, lambda: self._search_user_managed(request, client, advisory_index),
+                                 extra_dependencies=dependencies)
 
-    def _search_user_managed(self, request, client):
+    def _search_user_managed(self, request, client, advisory_index=None):
         profile = self.inner.profile
         permit = self.inner.authorizer.authorize(request)
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
@@ -45,17 +47,22 @@ class _FencedRetriever(HybridContextRetriever):
             raise ValidationError("The query exceeds the profile limits.")
         snapshot = self.inner.index.search_snapshot(request, permit.allowed_modes,
             min(profile.max_candidate_records, permit.max_candidates))
-        if (not snapshot.complete or snapshot.namespace != request.namespace
+        if ((advisory_index is None and not snapshot.complete) or snapshot.namespace != request.namespace
                 or snapshot.generation_id != request.generation_id or snapshot.profile_sha256 != profile.sha256
                 or snapshot.lexical_policy_id != profile.lexical_policy_id
                 or len(snapshot.records) > min(profile.max_candidate_records, permit.max_candidates)):
             raise AuthorityError("The authorized index snapshot is incomplete or mismatched.")
         records = snapshot.records
+        def current(values):
+            batch_check = getattr(self.inner, "sources_are_current", None)
+            return (batch_check(values) if callable(batch_check)
+                    else all(self.inner.source_is_current(record) for record in values))
         for record in records:
             if (record.namespace != request.namespace or record.generation_id != request.generation_id
-                    or record.profile_sha256 != profile.sha256 or len(record.text) > profile.max_document_chars
-                    or not self.inner.source_is_current(record)):
+                    or record.profile_sha256 != profile.sha256 or len(record.text) > profile.max_document_chars):
                 raise AuthorityError("An index source is stale or no longer authorized.")
+        if not current(records):
+            raise AuthorityError("An index source is stale or no longer authorized.")
         deadline = time.monotonic() + profile.timeout_ms / 1000
         def remaining():
             milliseconds = int((deadline - time.monotonic()) * 1000)
@@ -63,9 +70,11 @@ class _FencedRetriever(HybridContextRetriever):
                 raise TimeoutError("The user-managed retrieval exceeded its time limit.")
             return milliseconds
         vectors = []
-        for start in range(0, len(records), profile.max_batch):
+        if advisory_index is not None:
+            vectors = advisory_index.vectors_for(request, profile, client.wire_model_id, records)
+        for start in range(0, len(records) if advisory_index is None else 0, profile.max_batch):
             batch = records[start:start + profile.max_batch]
-            if any(not self.inner.source_is_current(record) for record in batch):
+            if not current(batch):
                 raise AuthorityError("An index source is stale or no longer authorized.")
             vectors.extend(client.embed_batch([record.text for record in batch],
                 prefix=profile.document_prefix, max_tokens=profile.max_query_tokens,
@@ -77,7 +86,7 @@ class _FencedRetriever(HybridContextRetriever):
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
                 or "dense" not in permit.allowed_modes or permit.expires_at_monotonic <= self.inner.clock()):
             raise AuthorityError("The query capability no longer allows semantic retrieval.")
-        if any(not self.inner.source_is_current(record) for record in records):
+        if not current(records):
             raise AuthorityError("An index source is stale or no longer authorized.")
         remaining()
         ranked = sorted(zip(records, vectors), key=lambda pair: (
@@ -91,10 +100,11 @@ class _FencedRetriever(HybridContextRetriever):
                          "content_sha256": record.content_sha256, "text": text,
                          "score": sum(a * b for a, b in zip(vector, query_vector))})
         return {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
-                "generation_id": request.generation_id, "profile_sha256": profile.sha256, "hits": hits}
+                "generation_id": request.generation_id, "profile_sha256": profile.sha256, "hits": hits,
+                "candidate_scope": "complete" if snapshot.complete else "bounded_candidates"}
 
-    def _under_lease(self, request, action):
-        dependencies = list(self.source_policy.dependency_receipts())
+    def _under_lease(self, request, action, *, extra_dependencies=()):
+        dependencies = list(self.source_policy.dependency_receipts()) + list(extra_dependencies)
         dependencies += [self.query.receipt, *self.provider.profile_artifact_receipts.values()]
         by_id = {}
         for receipt in dependencies:
@@ -155,7 +165,7 @@ def _classification(value):
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
-    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build"}:
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build"}:
         raise ValidationError("Host source configuration must use the exact required fields.")
     authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
     if authorizer is None or profile is None:
@@ -201,8 +211,25 @@ def compose_source_retrieval(runtime, config):
     retriever = HybridContextRetriever(profile=profile,
         authorizer=_ProfiledAuthorizer(authorizer, admission, profile), index=index,
         embedder=runtime.context_retrieval_embedder, admission=admission, source_is_current=loader.source_is_current)
+    retriever.sources_are_current = loader.sources_are_current
     runtime.context_retriever = _FencedRetriever(retriever, authorizer, source_policy, runtime.context_authority_provider)
     runtime._context_retriever_composed = True
+    advisory_build = config.get("advisory_index_build")
+    if advisory_build is not None:
+        from .advisory_index import AdvisoryIndexAuthority, AdvisoryIndexBuilder, AdvisorySQLiteIndex
+        _closed(advisory_build, {"receipt", "lock_directory"})
+        client = getattr(runtime, "context_user_managed_mlx", None)
+        if client is None:
+            raise AuthorityError("Advisory indexing needs the user-managed server.")
+        advisory_index = AdvisorySQLiteIndex(Path(runtime.store.root) / "context-advisory.sqlite3")
+        advisory_index.build_receipt = advisory_build["receipt"]
+        authority = AdvisoryIndexAuthority(runtime.context_authority_provider, advisory_index, source_policy,
+            advisory_build["receipt"], advisory_build["lock_directory"],
+            source_generation_id=authorizer.generation_id, wire_model_id=client.wire_model_id)
+        runtime.context_advisory_index = advisory_index
+        runtime.context_advisory_index_builder = AdvisoryIndexBuilder(profile=profile, client=client,
+            admission=admission, loader=loader, authority=authority, source_index=index,
+            source_generation_id=authorizer.generation_id)
     lexical_build, semantic_build = config.get("lexical_index_build"), config.get("semantic_index_build")
     if lexical_build is not None and semantic_build is not None:
         raise ValidationError("Select one index build mode.")

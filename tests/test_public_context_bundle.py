@@ -32,7 +32,7 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_planning_conflict", "context_planning_disposition", "context_planning_reopening",
             "context_planning_recover", "context_index_build", "context_task_page",
             "context_task_delivery", "context_task_readiness", "run_walkthrough_capture_browser",
-            "context_retrieve_user_managed",
+            "context_retrieve_user_managed", "context_index_build_user_managed",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

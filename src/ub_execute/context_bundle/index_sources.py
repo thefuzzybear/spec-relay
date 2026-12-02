@@ -250,6 +250,25 @@ class RepositoryIndexSourceLoader:
         except Exception:
             return False
 
+    def sources_are_current(self, records):
+        """Check a bounded set against one verified source view."""
+        try:
+            items = {item.ref: item for item in self._verified_inputs()}
+            for record in records:
+                item = items.get(record.ref)
+                if item is None or item.namespace != record.namespace:
+                    return False
+                if self.source_policy.require_indexable(item) is False:
+                    return False
+                if (item.source_revision != record.source_revision or item.source_state != record.source_state
+                        or item.authority != record.authority or item.source_anchor != record.source_anchor
+                        or item.exact_keys != record.exact_keys or item.text != record.text
+                        or sha256_bytes(item.text.encode("utf-8")) != record.content_sha256):
+                    return False
+            return True
+        except Exception:
+            return False
+
 
 def compose_repository_index(*, state_directory, namespace, store, baseline, artifact_reader,
                              artifact_budget, planning_verifier, planning_stream,

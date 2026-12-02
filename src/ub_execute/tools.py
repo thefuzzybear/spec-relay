@@ -80,6 +80,7 @@ DESCRIPTIONS = {
     "context_task_readiness": "Check authenticated delivery of every required task page.",
     "run_walkthrough_capture_browser": "Capture one approved browser step through the trusted host.",
     "context_retrieve_user_managed": "Search authorized sources with an unsandboxed, unqualified server. Results are not acceptance evidence.",
+    "context_index_build_user_managed": "Build an isolated unqualified advisory index from authorized sources.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_task_page", "context_task_readiness"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}

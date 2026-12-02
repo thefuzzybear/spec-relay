@@ -692,7 +692,7 @@ class UnixAuthorityService:
                 if expected.get("action") == "profile_artifact_read":
                     allowed = {"profile_artifact_grant"}
                 elif expected.get("action") == "retrieval_query_read":
-                    allowed |= {"profile_artifact_grant", "retrieval_query"}
+                    allowed |= {"profile_artifact_grant", "retrieval_query", "retrieval_index_build"}
                 elif expected.get("action") == "retrieval_engine_run":
                     allowed = {"retrieval_engine_qualification", "retrieval_engine_launch", "retrieval_profile_admission"}
                 if dependency.get("action") not in allowed:

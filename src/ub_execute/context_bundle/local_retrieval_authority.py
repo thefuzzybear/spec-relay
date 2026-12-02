@@ -197,8 +197,11 @@ class LocalIndexBuildAuthority:
             raise ValidationError("Index build mode must be explicit.")
         self.lexical_only = lexical_only
 
+    def _request_digest(self, request, profile):
+        return index_build_digest(request, profile, lexical_only=self.lexical_only)
+
     def _binding(self, request, profile):
-        digest = index_build_digest(request, profile, lexical_only=self.lexical_only)
+        digest = self._request_digest(request, profile)
         dependencies = self.source_policy.dependency_receipts()
         if (not any(item.get("action") == "planning_freeze" for item in dependencies)
                 or not any(item.get("target", {}).get("source_scope_kind") == "view" for item in dependencies)

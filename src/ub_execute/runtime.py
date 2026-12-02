@@ -365,6 +365,25 @@ class Runtime(AgentPolicy, Lifecycle):
         generation = self.context_index_builder.build(typed_request)
         return {"generation_id": generation, "profile_sha256": self.context_index_builder.profile.sha256}
 
+    def context_index_build_user_managed(self, request):
+        """Build an isolated, unqualified advisory index under a signed lease."""
+        from .context_bundle.advisory_index import AdvisoryIndexBuilder
+        from .context_bundle.identity import RecordRef
+        from .context_bundle.retrieval import IndexBuildRequestV1, RetrievalNamespaceV1
+        builder = getattr(self, "context_advisory_index_builder", None)
+        need(isinstance(builder, AdvisoryIndexBuilder), "Advisory indexing is not configured.")
+        need(isinstance(request, dict) and set(request) == {"namespace", "source_refs", "expected_active_generation"},
+             "Advisory index request needs the exact build fields.")
+        namespace = request["namespace"]
+        need(isinstance(namespace, dict) and set(namespace) == {
+            "project_id", "bundle_id", "run_id", "baseline_sha256", "overlay_sha256"},
+            "Retrieval namespace must use the exact versioned fields.")
+        need(isinstance(request["source_refs"], list), "Index source references must be an array.")
+        typed = IndexBuildRequestV1(RetrievalNamespaceV1(**namespace),
+            tuple(RecordRef.from_value(ref) for ref in request["source_refs"]), request["expected_active_generation"])
+        generation = builder.build(typed)
+        return {"generation_id": generation, "qualification": "unsandboxed_unqualified", "evidence_eligible": False}
+
     def context_retrieve_user_managed(self, request):
         """Search an authorized snapshot using an unqualified local server."""
         from .context_bundle.host_index import _FencedRetriever
@@ -382,7 +401,8 @@ class Runtime(AgentPolicy, Lifecycle):
         typed = RetrievalRequestV1(namespace=RetrievalNamespaceV1(**namespace),
             generation_id=request["generation_id"], query=request["query"],
             query_kind=request["query_kind"], limit=request.get("limit", 10))
-        return self.context_retriever.search_user_managed(typed, client)
+        return self.context_retriever.search_user_managed(typed, client,
+            getattr(self, "context_advisory_index", None))
 
     def context_retrieve(self, request):
         """Run a typed query only through an explicitly injected authorized retriever."""

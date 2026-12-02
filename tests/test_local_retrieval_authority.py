@@ -1,5 +1,7 @@
 """Disposable signed-host tests for exact retrieval source capabilities."""
 
+from contextlib import closing
+
 import hashlib
 import json
 import os
@@ -81,11 +83,15 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.lexical_index_scope = "retrieval:index:" + self.lexical_index_digest
         self.generation_id = fenced_generation_id("lexical-build", self.lexical_index_digest)
         self.query_modes = (("dense", "exact", "fts5")
-                            if self._testMethodName == "test_live_mlx_with_signed_host_and_lexical_generation"
+                            if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_signed_advisory_build_and_query"}
                             else ("exact", "fts5"))
         self.query_digest = retrieval_query_digest(self.namespace, self.generation_id, self.profile.sha256,
                                                    self.query_modes, 100)
         self.query_scope = "retrieval:query:" + self.query_digest
+        from ub_execute.context_bundle.advisory_index import advisory_build_digest
+        self.advisory_digest = advisory_build_digest(self.request, self.profile,
+            source_generation_id=self.generation_id, wire_model_id="fixture-model")
+        self.advisory_scope = "retrieval:index:" + self.advisory_digest
         self.engine_spec = EngineLaunchSpec("/fixture/rapid-mlx", sha("cli"), 4096,
             "/fixture/runtime.lock", sha("runtime"), 4096, "/fixture/model", "/fixture/scratch",
             "/fixture/policy.sb", sha("policy"), 4096, 4096, 4096, sha("report"),
@@ -100,7 +106,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                              "planning_freeze", "source_approval", "retrieval_profile_admission",
                              "retrieval_engine_launch", "retrieval_engine_qualification", "retrieval_engine_run", "retrieval_query",
                              "profile_artifact_grant", "profile_artifact_read", "retrieval_query_read"),
-            allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope,
+            allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope, self.advisory_scope,
                             "retrieval:profile:" + self.profile.sha256, self.engine_scope,
                             self.qualification_scope, self.view_scope, self.source_scope, self.query_scope,
                             self.artifact_scope),
@@ -190,6 +196,107 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.assertEqual([self.item.ref.id], [row["record_id"] for row in result["hits"]])
         with self.assertRaises(AuthorityError):
             runtime.context_retrieve({**request, "require_semantic": True})
+
+    def test_signed_advisory_build_and_query(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.context_bundle.host_index import _FencedRetriever, _ProfiledAuthorizer
+        from ub_execute.context_bundle.advisory_index import AdvisoryIndexAuthority, AdvisoryIndexBuilder, AdvisorySQLiteIndex
+        from ub_execute.context_bundle.retrieval import AuthorizedIndexBuilder, HybridContextRetriever
+        from ub_execute.runtime import Runtime
+        from ub_execute.tools import call
+
+        authority, source_index, _, _, profile_receipt = self._build_fence("lexical")
+        loader = object.__new__(RepositoryIndexSourceLoader)
+        loader.namespace, loader.source_policy = self.namespace, authority.source_policy
+        loader.source_budget = SimpleNamespace(max_sources=10)
+        loader._verified_inputs = lambda: (self.item,)
+        admission = LocalProfileAdmission(self.provider, profile_receipt)
+        lexical = AuthorizedIndexBuilder(profile=self.profile, embedder=None, admission=admission,
+            input_authority=loader, writer=source_index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+        runtime = Runtime(Path(self.temp.name) / "advisory-runtime")
+        runtime.context_index_builder = lexical
+        build = {"namespace": self.namespace.__dict__, "source_refs": [self.item.ref.to_mapping()],
+                 "expected_active_generation": None}
+        self.assertEqual(self.generation_id, call(runtime, "context_index_build", {"request": build})["generation_id"])
+        target = {"action": "retrieval_query", "workflow_stream": "host:query",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.query_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "query_policy_sha256": self.query_digest}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="advisory-query", operation_sha256=sha("query"))
+        query = LocalRetrievalAuthorizer(self.provider, receipt, namespace=self.namespace,
+            generation_id=self.generation_id, profile=self.profile, modes=self.query_modes, max_candidates=100)
+        inner = HybridContextRetriever(profile=self.profile, authorizer=_ProfiledAuthorizer(query, admission, self.profile),
+            index=source_index, embedder=None, admission=admission, source_is_current=loader.source_is_current)
+        runtime.context_retriever = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+        target = {"action": "retrieval_index_build", "workflow_stream": "host:advisory-index",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.advisory_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "index_request_sha256": self.advisory_digest,
+            "dependency_receipts_sha256": index_dependency_digest(authority.source_policy.dependency_receipts())}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="advisory-build", operation_sha256=sha("advisory"))
+        index = AdvisorySQLiteIndex(Path(self.temp.name) / "advisory.sqlite")
+        index.build_receipt = receipt
+        locks = Path(self.temp.name) / "advisory-locks"
+        locks.mkdir(mode=0o700)
+        build_auth = AdvisoryIndexAuthority(self.provider, index, authority.source_policy, receipt, locks,
+            source_generation_id=self.generation_id, wire_model_id="fixture-model")
+        class Client:
+            wire_model_id = "fixture-model"
+            calls = []
+            def embed_batch(inner, texts, **kwargs):
+                inner.calls.append(tuple(texts))
+                return tuple((1.0, 0.0, 0.0) for _ in texts)
+        client = Client()
+        runtime.context_user_managed_mlx, runtime.context_advisory_index = client, index
+        runtime.context_advisory_index_builder = AdvisoryIndexBuilder(profile=self.profile, client=client,
+            admission=admission, loader=loader, authority=build_auth, source_index=source_index,
+            source_generation_id=self.generation_id)
+        result = call(runtime, "context_index_build_user_managed", {"request": build})
+        self.assertFalse(result["evidence_eligible"])
+        self.assertEqual([("approved text",)], client.calls)
+        request = {"namespace": self.namespace.__dict__, "generation_id": self.generation_id,
+                   "query": "approved", "query_kind": "document"}
+        result = call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual([("approved text",), ("approved",)], client.calls)
+        self.assertEqual([self.item.ref.id], [hit["record_id"] for hit in result["hits"]])
+        self.assertEqual("unsandboxed_unqualified", result["qualification"])
+        with closing(index._connect()) as db:
+            state = db.execute("SELECT semantic_state FROM retrieval_generations WHERE generation_id=?",
+                               (result.get("generation_id"),)).fetchone()
+            self.assertIsNone(state)  # Query reports the signed source generation.
+            self.assertEqual("unavailable", db.execute("SELECT semantic_state FROM retrieval_generations").fetchone()[0])
+        client.wire_model_id = "other-model"
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual([("approved text",), ("approved",)], client.calls)
+        client.wire_model_id = "fixture-model"
+        loader._verified_inputs = lambda: ()
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        loader._verified_inputs = lambda: (self.item,)
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-advisory-build")
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+
+    def test_advisory_interrupted_build_is_not_published(self):
+        from ub_execute.context_bundle.advisory_index import AdvisorySQLiteIndex
+        index = AdvisorySQLiteIndex(Path(self.temp.name) / "interrupted-advisory.sqlite")
+        operation_id, digest = "interrupted", sha("advisory-request")
+        generation = index.begin_fenced(self.namespace, self.profile.sha256, None,
+                                        operation_id=operation_id, request_sha256=digest)
+        index.bind(generation, self.generation_id, "fixture-model", digest)
+        record = RetrievalRecordV1(self.namespace, generation, self.profile.sha256, self.item.ref,
+            self.item.source_revision, self.item.source_state, self.item.authority, self.item.source_anchor,
+            sha(self.item.text), self.item.text, self.item.exact_keys, (1.0, 0.0, 0.0))
+        index.add_batch(generation, [record])
+        self.assertEqual("aborted", index.reconcile_fenced_operation(operation_id, digest)["status"])
+        with closing(index._connect()) as db:
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM retrieval_active_generation").fetchone()[0])
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM advisory_vectors").fetchone()[0])
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM advisory_metadata").fetchone()[0])
 
     @unittest.skipUnless(os.environ.get("SPEC_RELAY_LIVE_MLX_TEST") == "1", "Live MLX test is opt-in.")
     def test_live_mlx_with_signed_host_and_lexical_generation(self):
@@ -622,7 +729,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.assertEqual("held", self.provider.recover_operation_lease("crash-build")["status"])
         index.reconcile_fenced_operation = reconcile
         self.assertEqual({"status": "aborted", "event_sha256": None}, authority.recover(self.request, self.profile))
-        with index._connect() as db:
+        with closing(index._connect()) as db:
             for table in ("retrieval_records", "retrieval_exact_terms", "retrieval_fts"):
                 self.assertEqual(0, db.execute(f"SELECT COUNT(*) FROM {table} WHERE generation_id=?", (generation,)).fetchone()[0])
             self.assertEqual("aborted", db.execute("SELECT status FROM retrieval_fenced_operations WHERE generation_id=?", (generation,)).fetchone()[0])
