@@ -385,7 +385,8 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         git("config", "user.email", "fixture@example.invalid")
         git("config", "user.name", "Fixture")
         (repo / "module.txt").write_text("Frozen repository source for search.\n")
-        git("add", "module.txt")
+        (repo / "extra.txt").write_text("A separate source for another partition.\n")
+        git("add", "module.txt", "extra.txt")
         git("commit", "-qm", "fixture")
         artifact_access = TestProfileArtifactWriter(fixture.store)
         budget = ProfileArtifactBudgetV1("index-budget", "b" * 64, 1024 * 1024, "test")
@@ -469,13 +470,22 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
             planning_stream=stream, planning_validation_inputs=validation, runtime_history=history,
             source_budget=IndexSourceBudget(), source_policy=policy_gate, repository_chunk_bytes=16)
         chunked = tuple(item for item in chunk_loader._verified_inputs()
-                        if item.ref.kind == "repository_file_chunk")
+                        if item.ref.kind == "repository_file_chunk" and item.source_anchor.startswith("module.txt@"))
         self.assertGreater(len(chunked), 1)
         self.assertEqual((repo / "module.txt").read_bytes(), b"".join(item.text.encode() for item in chunked))
         self.assertEqual(chunked, chunk_loader.load_index_inputs(
             IndexBuildRequestV1(namespace, tuple(item.ref for item in chunked))))
         with self.assertRaisesRegex(Exception, "absent or differs"):
             chunk_loader.load_index_inputs(IndexBuildRequestV1(namespace, (file_ref,)))
+        partition_loader = RepositoryIndexSourceLoader(namespace=namespace, store=fixture.store, baseline=baseline,
+            artifact_reader=artifact_access, artifact_budget=budget, planning_verifier=verifier,
+            planning_stream=stream, planning_validation_inputs=validation, runtime_history=history,
+            source_budget=IndexSourceBudget(), source_policy=policy_gate, repository_chunk_bytes=16,
+            repository_partition_paths=("module.txt",))
+        artifact_access.operations.clear()
+        partition_rows = partition_loader._verified_inputs()
+        self.assertEqual(chunked, tuple(item for item in partition_rows if item.ref.kind == "repository_file_chunk"))
+        self.assertFalse(any(":raw:extra.txt" in operation for operation in artifact_access.operations))
         requests_before = len(mock_mlx.Handler.requests)
         tight_builder, _, _ = compose_repository_index(
             state_directory=Path(fixture._temporary.name) / "tight-index.sqlite", namespace=namespace,

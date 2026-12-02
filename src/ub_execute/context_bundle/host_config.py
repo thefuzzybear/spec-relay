@@ -13,7 +13,7 @@ import tempfile
 
 from .contracts import CheckCatalog, CheckDefinition
 from .errors import AuthorityError, ValidationError
-from .identity import parse_json_strict
+from .identity import _parse_json_strict_with_limit, parse_json_strict
 from .local_authority import OpenSSLEd25519Key, UnixSocketPlanningFreezeProvider
 
 
@@ -44,6 +44,21 @@ def _pinned(path, digest, maximum, *, private=False):
     if hashlib.sha256(content).hexdigest() != digest:
         raise AuthorityError("A configured host file does not match its pinned digest.")
     return content
+
+
+def _artifact_receipts(config):
+    """Load an optional pinned capability file without expanding the host config limit."""
+    external = config.get("profile_artifact_receipts_file")
+    if external is None:
+        return config.get("profile_artifact_receipts")
+    if "profile_artifact_receipts" in config or not isinstance(external, dict) or set(external) != {"path", "sha256"}:
+        raise ValidationError("Select one exact artifact receipt source.")
+    limit = 8 * 1024 * 1024
+    data = _pinned(external["path"], external["sha256"], limit, private=True)
+    receipts = _parse_json_strict_with_limit(data, limit)
+    if not isinstance(receipts, dict) or len(receipts) > 4096:
+        raise ValidationError("Artifact capabilities need a bounded receipt mapping.")
+    return receipts
 
 
 class _PinnedHostVerifier:
@@ -84,7 +99,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal", "walkthrough", "native_mlx", "user_managed_mlx"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "principal", "walkthrough", "native_mlx", "user_managed_mlx"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
@@ -125,7 +140,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         except (TypeError, ValueError) as exc:
             raise ValidationError("Principal grant or key configuration is invalid.") from exc
     provider = UnixSocketPlanningFreezeProvider(socket_path, verifier,
-        profile_artifact_receipts=config.get("profile_artifact_receipts"),
+        profile_artifact_receipts=_artifact_receipts(config),
         principal_grant=principal_grant, principal_signer=principal_signer)
     query = config.get("retrieval_query")
     authorizer = profile = None

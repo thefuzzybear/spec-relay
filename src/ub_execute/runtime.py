@@ -431,7 +431,7 @@ class Runtime(AgentPolicy, Lifecycle):
         need(isinstance(self.context_retriever, HybridContextRetriever),
              "Context retrieval needs the versioned, authorized hybrid retriever.")
         result = self.context_retriever.search(typed_request)
-        return {
+        response = {
             "semantic_state": result.semantic_state,
             "retrieval_mode": result.retrieval_mode,
             "generation_id": result.generation_id,
@@ -455,6 +455,10 @@ class Runtime(AgentPolicy, Lifecycle):
                 "dense_score": hit.dense_score,
             } for hit in result.hits],
         }
+        partition = getattr(self.context_retriever, "partition_sha256", None)
+        if partition is not None:
+            response.update(repository_partition_sha256=partition, repository_complete=False)
+        return response
 
     def context_bundle_validate(self, bundle):
         """Inspect JSON draft records without asserting source authority."""

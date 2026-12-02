@@ -10,7 +10,8 @@ from .errors import AuthorityError, ValidationError
 from .history import RuntimeHistory
 from .identity import (CanonicalRecord, ClassificationContext, RawSourceIdentity, RecordRef,
                        canonical_json, context_identity_sha256, json_value, sha256_bytes)
-from .index_sources import IndexSourceBudget, RepositoryIndexSourceLoader, repository_chunking_policy_sha256
+from .index_sources import (IndexSourceBudget, RepositoryIndexSourceLoader, repository_chunking_policy_sha256,
+                            repository_partition_sha256)
 from .local_retrieval_authority import LocalIndexBuildAuthority, LocalProfileAdmission, LocalSourceReadPolicy, index_dependency_digest
 from .retrieval import AuthorizedIndexBuilder, HybridContextRetriever, SQLiteRetrievalIndex
 from .storage import ProfileArtifactBudgetV1
@@ -110,10 +111,14 @@ class _FencedRetriever(HybridContextRetriever):
                          "returned_text_sha256": sha256_bytes(text.encode("utf-8")),
                          "text_truncated": text_truncated,
                          "score": sum(a * b for a, b in zip(vector, query_vector))})
-        return {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
+        result = {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
                 "generation_id": request.generation_id, "profile_sha256": profile.sha256, "hits": hits,
                 "truncated": truncated,
                 "candidate_scope": "complete" if snapshot.complete else "bounded_candidates"}
+        partition = getattr(self, "partition_sha256", None)
+        if partition is not None:
+            result.update(repository_partition_sha256=partition, repository_complete=False)
+        return result
 
     def _under_lease(self, request, action, *, extra_dependencies=()):
         dependencies = list(self.source_policy.dependency_receipts()) + list(extra_dependencies)
@@ -182,7 +187,7 @@ def _classification(value):
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
-    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets"}:
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets", "repository_partition_paths"}:
         raise ValidationError("Host source configuration must use the exact required fields.")
     authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
     if authorizer is None or profile is None:
@@ -191,6 +196,10 @@ def compose_source_retrieval(runtime, config):
     if chunk_bytes is not None and (repository_chunking_policy_sha256(chunk_bytes) != profile.chunking_policy_sha256
                                     or chunk_bytes > profile.max_document_chars):
         raise AuthorityError("Repository chunks must match the admitted retrieval profile.")
+    partition_paths = config.get("repository_partition_paths")
+    if partition_paths is not None and not isinstance(partition_paths, list):
+        raise ValidationError("Repository partition paths must be an array.")
+    partition_paths = None if partition_paths is None else tuple(partition_paths)
     baseline = _closed(config["baseline"], {"record", "manifest", "repository_root", "object_format", "head_commit",
                          "tree_sha256", "entry_count", "excluded", "unsupported_capabilities"})
     record = _closed(baseline["record"], {"id", "revision", "kind", "schema_version", "body", "content_sha256"})
@@ -226,8 +235,12 @@ def compose_source_retrieval(runtime, config):
         artifact_reader=verifier, artifact_budget=budget, planning_verifier=verifier,
         planning_stream=config["planning_stream"], planning_validation_inputs=runtime.context_planning_validation_inputs,
         runtime_history=RuntimeHistory(verifier._store, config["history_stream"]),
-        source_budget=source_budget, source_policy=source_policy, repository_chunk_bytes=chunk_bytes)
-    index = SQLiteRetrievalIndex(Path(runtime.store.root) / "context-retrieval.sqlite3")
+        source_budget=source_budget, source_policy=source_policy, repository_chunk_bytes=chunk_bytes,
+        repository_partition_paths=partition_paths)
+    partition_sha = None if partition_paths is None else repository_partition_sha256(
+        baseline.baseline_sha256, profile.chunking_policy_sha256, partition_paths)
+    index_name = "context-retrieval.sqlite3" if partition_sha is None else f"context-retrieval-{partition_sha}.sqlite3"
+    index = SQLiteRetrievalIndex(Path(runtime.store.root) / index_name)
     runtime.context_retrieval_admission = admission
     runtime.context_retrieval_source_is_current = loader.source_is_current
     retriever = HybridContextRetriever(profile=profile,
@@ -235,6 +248,7 @@ def compose_source_retrieval(runtime, config):
         embedder=runtime.context_retrieval_embedder, admission=admission, source_is_current=loader.source_is_current)
     retriever.sources_are_current = loader.sources_are_current
     runtime.context_retriever = _FencedRetriever(retriever, authorizer, source_policy, runtime.context_authority_provider)
+    runtime.context_retriever.partition_sha256 = partition_sha
     runtime._context_retriever_composed = True
     advisory_build = config.get("advisory_index_build")
     if advisory_build is not None:
@@ -243,7 +257,8 @@ def compose_source_retrieval(runtime, config):
         client = getattr(runtime, "context_user_managed_mlx", None)
         if client is None:
             raise AuthorityError("Advisory indexing needs the user-managed server.")
-        advisory_index = AdvisorySQLiteIndex(Path(runtime.store.root) / "context-advisory.sqlite3")
+        advisory_name = "context-advisory.sqlite3" if partition_sha is None else f"context-advisory-{partition_sha}.sqlite3"
+        advisory_index = AdvisorySQLiteIndex(Path(runtime.store.root) / advisory_name)
         advisory_index.build_receipt = advisory_build["receipt"]
         authority = AdvisoryIndexAuthority(runtime.context_authority_provider, advisory_index, source_policy,
             advisory_build["receipt"], advisory_build["lock_directory"],

@@ -5,7 +5,8 @@ from pathlib import Path
 import uuid
 
 from .authority import AuthorityVerifier
-from .baseline import RepositoryBaseline, read_repository_baseline
+from .baseline import (RepositoryBaseline, RepositoryBaselinePartition, read_repository_baseline,
+                       read_repository_baseline_partition)
 from .errors import AuthorityError, ValidationError
 from .history import RuntimeHistory
 from .identity import CanonicalRecord, canonical_json, context_identity_sha256, json_value, sha256_bytes
@@ -32,6 +33,24 @@ def repository_chunking_policy_sha256(max_bytes):
     return sha256_bytes(b"spec-relay/repository-chunking-policy/v1\0" + canonical_json({
         "version": 1, "encoding": "utf-8", "max_bytes": max_bytes,
         "boundary": "complete-codepoint", "overlap": 0,
+    }))
+
+
+def repository_partition_sha256(baseline_sha256, chunking_policy_sha256, paths):
+    """Bind a partition to the exact baseline, chunk policy, and selected paths."""
+    if (any(not isinstance(value, str) or len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)
+            for value in (baseline_sha256, chunking_policy_sha256))
+            or not isinstance(paths, tuple) or not paths or len(paths) > 4096
+            or any(not isinstance(path, str) or not path for path in paths)
+            or list(paths) != sorted(set(paths))):
+        raise ValidationError("Repository partitions need exact identities and unique sorted paths.")
+    from .baseline import _validate_repo_path
+    for path in paths:
+        _validate_repo_path(path)
+    return sha256_bytes(b"spec-relay/repository-partition/v1\0" + canonical_json({
+        "baseline_sha256": baseline_sha256, "chunking_policy_sha256": chunking_policy_sha256,
+        "paths": list(paths),
     }))
 
 
@@ -91,6 +110,48 @@ class IndexSourceBudget:
             raise ValidationError("Index source traversal needs finite host limits.")
 
 
+@dataclass(frozen=True)
+class RepositoryPartitionPlan:
+    paths: tuple[str, ...]
+    byte_count: int
+    max_chunks: int
+
+
+def plan_repository_partitions(inventory, *, chunk_bytes, max_sources, max_bytes,
+                               reserved_sources=0, reserved_bytes=0):
+    """Partition a verified inventory under explicit per-index resource limits."""
+    repository_chunking_policy_sha256(chunk_bytes)
+    if (not isinstance(inventory, RepositoryBaselinePartition) or inventory.selected_paths
+            or type(max_sources) is not int or not 1 <= max_sources <= 4096
+            or type(max_bytes) is not int or not 1 <= max_bytes <= 64 * 1024 * 1024
+            or type(reserved_sources) is not int or not 0 <= reserved_sources < max_sources
+            or type(reserved_bytes) is not int or not 0 <= reserved_bytes < max_bytes):
+        raise ValidationError("Partition planning needs a verified inventory and bounded budgets.")
+    sources_limit, bytes_limit = max_sources - reserved_sources, max_bytes - reserved_bytes
+    result, paths, total_bytes, total_chunks = [], [], 0, 0
+    def flush():
+        nonlocal paths, total_bytes, total_chunks
+        if paths:
+            result.append(RepositoryPartitionPlan(tuple(paths), total_bytes, total_chunks))
+            paths, total_bytes, total_chunks = [], 0, 0
+    for path, entry in sorted(inventory.entries.items()):
+        if entry.kind != "file":
+            continue
+        size = entry.byte_length
+        # A UTF-8 boundary can leave at most three bytes unused per chunk.
+        upper = (size + chunk_bytes - 4) // (chunk_bytes - 3)
+        if size > bytes_limit or upper > sources_limit:
+            raise ValidationError("A captured file exceeds the per-partition resource limits.")
+        if paths and (len(paths) == 4096 or total_bytes + size > bytes_limit
+                      or total_chunks + upper > sources_limit):
+            flush()
+        paths.append(path)
+        total_bytes += size
+        total_chunks += upper
+    flush()
+    return tuple(result)
+
+
 def _traverse_head(history, *, max_records, max_pages, max_bytes):
     head = history.store.read_head(history.stream)
     if head is None:
@@ -111,7 +172,8 @@ class RepositoryIndexSourceLoader:
 
     def __init__(self, *, namespace, store, baseline, artifact_reader, artifact_budget,
                  planning_verifier, planning_stream, planning_validation_inputs,
-                 runtime_history, source_budget, source_policy, repository_chunk_bytes=None):
+                 runtime_history, source_budget, source_policy, repository_chunk_bytes=None,
+                 repository_partition_paths=None):
         if (not isinstance(namespace, RetrievalNamespaceV1) or not isinstance(store, BundleStore)
                 or not isinstance(baseline, RepositoryBaseline)
                 or not isinstance(artifact_budget, ProfileArtifactBudgetV1)
@@ -128,7 +190,14 @@ class RepositoryIndexSourceLoader:
             raise ValidationError("Baseline read budget exceeds the index source byte limit.")
         if repository_chunk_bytes is not None:
             repository_chunking_policy_sha256(repository_chunk_bytes)
+        if repository_partition_paths is not None:
+            if (repository_chunk_bytes is None or not isinstance(repository_partition_paths, tuple)
+                    or not repository_partition_paths or len(repository_partition_paths) > source_budget.max_sources
+                    or any(not isinstance(path, str) for path in repository_partition_paths)
+                    or list(repository_partition_paths) != sorted(set(repository_partition_paths))):
+                raise ValidationError("Repository partitions need bounded sorted paths and an explicit chunk policy.")
         self.repository_chunk_bytes = repository_chunk_bytes
+        self.repository_partition_paths = repository_partition_paths
         self.namespace, self.store, self.baseline = namespace, store, baseline
         self.artifact_reader, self.artifact_budget = artifact_reader, artifact_budget
         self.planning = PlanningEventStore(planning_verifier, planning_stream)
@@ -154,10 +223,15 @@ class RepositoryIndexSourceLoader:
                     and event.payload.get("manifest_artifact") == manifest
                     for event in baseline_history.events)):
             raise AuthorityError("The baseline record and manifest lack exact retained lineage.")
-        if baseline.entry_count > self.source_budget.max_sources:
+        partition = getattr(self, "repository_partition_paths", None)
+        if partition is None and baseline.entry_count > self.source_budget.max_sources:
             raise ValidationError("Baseline inventory exceeds the index source limit.")
-        snapshot = read_repository_baseline(self.store, self.artifact_reader, baseline.manifest,
-            self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex)
+        if partition is None:
+            snapshot = read_repository_baseline(self.store, self.artifact_reader, baseline.manifest,
+                self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex)
+        else:
+            snapshot = read_repository_baseline_partition(self.store, self.artifact_reader, baseline.manifest,
+                self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex, selected_paths=partition)
         if (snapshot.manifest.get("tree_sha256") != baseline.record.body.get("tree_sha256")
                 or snapshot.manifest.get("head_commit") != baseline.record.body.get("head_commit")):
             raise AuthorityError("The baseline manifest differs from its retained record.")

@@ -226,6 +226,11 @@ class PublicContextBundleTest(unittest.TestCase):
             self.assertEqual(2, len(admission.calls))
             self.assertEqual(2, authorizer.calls)
             self.assertEqual(["SRC-1", "SRC-1"], freshness_checks)
+            self.assertNotIn("repository_complete", result)
+            runtime.context_retriever.partition_sha256 = sha("partition")
+            partitioned = runtime.context_retrieve(request)
+            self.assertFalse(partitioned["repository_complete"])
+            self.assertEqual(sha("partition"), partitioned["repository_partition_sha256"])
 
     def test_mcp_and_cli_expose_the_additive_status_tool(self):
         requests = [

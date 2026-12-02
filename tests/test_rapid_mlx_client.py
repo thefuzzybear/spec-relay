@@ -530,6 +530,11 @@ class UserManagedMlxTest(unittest.TestCase):
         self.assertTrue(provider.released)
         self.assertFalse(result["truncated"])
         self.assertEqual(sha("authorized text"), result["hits"][0]["returned_text_sha256"])
+        self.assertNotIn("repository_complete", result)
+        fenced.partition_sha256 = sha("partition")
+        partitioned = call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual(fenced.partition_sha256, partitioned["repository_partition_sha256"])
+        self.assertFalse(partitioned["repository_complete"])
         client.expire = True
         with self.assertRaises(TimeoutError):
             call(runtime, "context_retrieve_user_managed", {"request": request})

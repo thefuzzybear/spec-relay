@@ -1,17 +1,22 @@
 """Tests for opt-in, independently authorized repository chunks."""
 
 from types import SimpleNamespace
+import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import test_bundle_core  # noqa: F401
 from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.identity import sha256_bytes
 from ub_execute.context_bundle.index_sources import (
-    RepositoryIndexSourceLoader, repository_chunking_policy_sha256, repository_file_chunks,
+    RepositoryIndexSourceLoader, repository_chunking_policy_sha256, repository_file_chunks, repository_partition_sha256,
 )
 from ub_execute.context_bundle.local_retrieval_authority import index_source_digest
 from ub_execute.context_bundle.retrieval import IndexBuildRequestV1, RetrievalNamespaceV1, _require_indexable_inputs
 from ub_execute.context_bundle.host_index import compose_source_retrieval
+from ub_execute.context_bundle.host_config import _artifact_receipts
 
 
 class RepositoryChunkTests(unittest.TestCase):
@@ -78,6 +83,37 @@ class RepositoryChunkTests(unittest.TestCase):
         authority = SimpleNamespace(require_indexable_batch=lambda items: False)
         with self.assertRaises(AuthorityError):
             _require_indexable_inputs(authority, self.chunks())
+
+    def test_partition_identity_binds_policy_baseline_and_exact_paths(self):
+        policy = repository_chunking_policy_sha256(2000)
+        first = repository_partition_sha256("a" * 64, policy, ("src/a.py",))
+        self.assertNotEqual(first, repository_partition_sha256("b" * 64, policy, ("src/a.py",)))
+        self.assertNotEqual(first, repository_partition_sha256("a" * 64, policy, ("src/b.py",)))
+        self.assertNotEqual(first, repository_partition_sha256("a" * 64,
+            repository_chunking_policy_sha256(1999), ("src/a.py",)))
+        with self.assertRaises(ValidationError):
+            repository_partition_sha256("a" * 64, policy, ("src/b.py", "src/a.py"))
+
+    def test_pinned_receipt_file_is_bounded_private_and_exact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipts.json"
+            values = {f"receipt-{index}": {"fixture": "x" * 1200} for index in range(300)}
+            payload = json.dumps(values).encode()
+            self.assertGreater(len(payload), 256 * 1024)
+            path.write_bytes(payload)
+            path.chmod(0o600)
+            config = {"profile_artifact_receipts_file": {"path": str(path),
+                      "sha256": hashlib.sha256(payload).hexdigest()}}
+            self.assertEqual(values, _artifact_receipts(config))
+            with self.assertRaises(ValidationError):
+                _artifact_receipts({**config, "profile_artifact_receipts": {}})
+            path.write_bytes(payload + b" ")
+            with self.assertRaises(AuthorityError):
+                _artifact_receipts(config)
+            path.write_bytes(payload)
+            path.chmod(0o644)
+            with self.assertRaises(AuthorityError):
+                _artifact_receipts(config)
 
 
 if __name__ == "__main__":

@@ -6,12 +6,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from ub_execute.context_bundle.baseline import capture_repository_baseline, read_repository_baseline
+from ub_execute.context_bundle.baseline import (capture_repository_baseline, read_repository_baseline,
+                                                read_repository_baseline_inventory, read_repository_baseline_partition)
 from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity
 from ub_execute.context_bundle.errors import DigestMismatchError, ValidationError
 from ub_execute.context_bundle.identity import sha256_bytes
 from ub_execute.context_bundle.storage import BundleStore, ProfileArtifactBudgetV1
+from ub_execute.context_bundle.identity import canonical_json
 
 
 class TestCapturePolicy:
@@ -110,6 +113,91 @@ class RepositoryBaselineTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("capture-1:raw:tracked.txt:") for item in self.writer.operations))
         event = self.store.events("repository-baseline:baseline-fixture")
         self.assertEqual(event[0]["payload"]["baseline_sha256"], result.baseline_sha256)
+
+    def test_partition_verifies_full_inventory_but_reads_only_selected_files(self):
+        (self.root / "private.txt").write_bytes(b"x" * 16000)
+        result = capture_repository_baseline(self.root, self.store, self.writer, self.budget, TestCapturePolicy(),
+            baseline_id="baseline-partition", operation_id="capture-partition", idempotency_key="capture-partition")
+        self.writer.operations.clear()
+        selected = ("run.sh", "tracked.txt")
+        limited = ProfileArtifactBudgetV1("partition", "b" * 64, 4096, "test-profile")
+        part = read_repository_baseline_partition(self.store, self.writer, result.manifest, limited,
+                                                 operation_id="read-partition", selected_paths=selected)
+        self.assertEqual(result.tree_sha256, part.manifest["tree_sha256"])
+        self.assertEqual(set(selected), set(part.raw_artifacts))
+        self.assertEqual((self.root / "tracked.txt").read_bytes(), part.raw_artifacts["tracked.txt"])
+        self.assertFalse(any(":raw:private.txt" in op for op in self.writer.operations))
+        self.assertFalse(any(":raw:link.txt" in op for op in self.writer.operations))
+        with self.assertRaises(DigestMismatchError):
+            read_repository_baseline(self.store, self.writer, result.manifest, limited, operation_id="full-too-large")
+        with self.assertRaises(ValidationError):
+            read_repository_baseline_partition(self.store, self.writer, result.manifest, limited,
+                operation_id="selected-too-large", selected_paths=("private.txt",))
+        with self.assertRaises(ValidationError):
+            read_repository_baseline_partition(self.store, self.writer, result.manifest, self.budget,
+                operation_id="unsorted", selected_paths=("tracked.txt", "run.sh"))
+        with self.assertRaises(DigestMismatchError):
+            read_repository_baseline_partition(self.store, self.writer, result.manifest, self.budget,
+                operation_id="missing", selected_paths=("missing.txt",))
+        from ub_execute.context_bundle.errors import AuthorityError
+        with self.assertRaises(AuthorityError):
+            read_repository_baseline_partition(self.store, self.writer, result.manifest, self.budget,
+                operation_id="symlink", selected_paths=("link.txt",))
+
+    def test_partition_rejects_corrupt_selected_artifact(self):
+        result = capture_repository_baseline(self.root, self.store, self.writer, self.budget, TestCapturePolicy(),
+            baseline_id="baseline-corrupt-partition", operation_id="capture-corrupt-partition",
+            idempotency_key="capture-corrupt-partition")
+        class CorruptReader:
+            def read_profile_artifact(inner_self, reference, budget, *, operation_id):
+                value = self.writer.read_profile_artifact(reference, budget, operation_id=operation_id)
+                return b"corrupt" if operation_id.endswith(":raw:tracked.txt") else value
+        with self.assertRaises(DigestMismatchError):
+            read_repository_baseline_partition(self.store, CorruptReader(), result.manifest, self.budget,
+                operation_id="corrupt-read", selected_paths=("tracked.txt",))
+
+    def test_shard_boundaries_and_bytes_match_the_original_algorithm(self):
+        from ub_execute.context_bundle.baseline import BaselineEntry, _write_shards
+        entries = [BaselineEntry(f"path/{index:04d}-漢", "excluded", None, exclusion_reason="policy")
+                   for index in range(200)]
+        limit = 1024
+        expected, current = [], []
+        for entry in entries:
+            candidate = [*current, entry.to_mapping()]
+            if current and len(canonical_json({"entries": candidate})) > limit:
+                expected.append(current)
+                current = [entry.to_mapping()]
+            else:
+                current = candidate
+            self.assertLessEqual(len(canonical_json({"entries": current})), limit)
+        if current:
+            expected.append(current)
+        with patch("ub_execute.context_bundle.baseline._BASELINE_SHARD_LIMIT", limit):
+            refs = _write_shards(entries, self.writer, self.budget, "shard-differential")
+        actual = [self.store.read_artifact_reference(ref) for ref in refs]
+        expected_bytes = [canonical_json({"schema": "spec-relay-baseline-shard-v1", "index": index,
+                                          "entries": values}) for index, values in enumerate(expected)]
+        self.assertEqual(expected_bytes, actual)
+
+    def test_inventory_plans_bounded_partitions_without_reading_file_artifacts(self):
+        from ub_execute.context_bundle.index_sources import plan_repository_partitions
+        result = capture_repository_baseline(self.root, self.store, self.writer, self.budget, TestCapturePolicy(),
+            baseline_id="baseline-inventory", operation_id="capture-inventory", idempotency_key="capture-inventory")
+        self.writer.operations.clear()
+        inventory = read_repository_baseline_inventory(self.store, self.writer, result.manifest, self.budget,
+                                                       operation_id="inventory")
+        self.assertFalse(inventory.raw_artifacts)
+        self.assertFalse(any(":raw:" in op for op in self.writer.operations))
+        plans = plan_repository_partitions(inventory, chunk_bytes=8, max_sources=8, max_bytes=40,
+                                           reserved_sources=1, reserved_bytes=1)
+        self.assertGreater(len(plans), 1)
+        self.assertEqual(plans, plan_repository_partitions(inventory, chunk_bytes=8, max_sources=8, max_bytes=40,
+                                                           reserved_sources=1, reserved_bytes=1))
+        files = {path for path, entry in inventory.entries.items() if entry.kind == "file"}
+        self.assertEqual(files, {path for part in plans for path in part.paths})
+        self.assertTrue(all(part.max_chunks <= 7 and part.byte_count <= 39 for part in plans))
+        with self.assertRaises(ValidationError):
+            plan_repository_partitions(inventory, chunk_bytes=8, max_sources=1, max_bytes=4)
 
     def test_path_policy_denies_private_file_before_file_admission_or_publication(self):
         """A denied path is listed without reading or hashing its content."""

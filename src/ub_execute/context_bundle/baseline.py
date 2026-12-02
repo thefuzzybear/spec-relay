@@ -14,7 +14,7 @@ from typing import Any, Mapping, Protocol
 
 from .capture import CapturePolicyDenied, CapturePolicyIdentity
 from .contracts import ArtifactReference
-from .errors import ConcurrentWriteError, DigestMismatchError, ValidationError
+from .errors import AuthorityError, ConcurrentWriteError, DigestMismatchError, ValidationError
 from .identity import CanonicalRecord, MAX_JSON_BYTES, _canonical_json_with_limit, canonical_json, sha256_bytes
 from .storage import BundleStore, ProfileArtifactBudgetV1
 
@@ -96,6 +96,21 @@ class RepositoryBaselineSnapshot:
     manifest: Mapping[str, Any]
     entries: Mapping[str, BaselineEntry]
     raw_artifacts: Mapping[str, bytes]
+
+    def __post_init__(self):
+        object.__setattr__(self, "manifest", MappingProxyType(dict(self.manifest)))
+        object.__setattr__(self, "entries", MappingProxyType(dict(self.entries)))
+        object.__setattr__(self, "raw_artifacts", MappingProxyType(dict(self.raw_artifacts)))
+
+
+@dataclass(frozen=True)
+class RepositoryBaselinePartition:
+    """Verified complete inventory and raw bytes for one selected partition."""
+
+    manifest: Mapping[str, Any]
+    entries: Mapping[str, BaselineEntry]
+    raw_artifacts: Mapping[str, bytes]
+    selected_paths: tuple[str, ...]
 
     def __post_init__(self):
         object.__setattr__(self, "manifest", MappingProxyType(dict(self.manifest)))
@@ -249,6 +264,81 @@ def read_repository_baseline(
     if _tree_identity(ordered) != value.get("tree_sha256"):
         raise DigestMismatchError("The baseline tree identity does not match its exact path records.")
     return RepositoryBaselineSnapshot(value, entries, raw_artifacts)
+
+
+def read_repository_baseline_partition(
+    store: BundleStore, artifact_reader: Any, manifest_ref: ArtifactReference,
+    budget: ProfileArtifactBudgetV1, *, operation_id: str, selected_paths: tuple[str, ...],
+    _inventory_only: bool = False,
+) -> RepositoryBaselinePartition:
+    """Verify the complete inventory and read only exact selected file artifacts."""
+    reader = getattr(artifact_reader, "read_profile_artifact", None)
+    if not callable(reader):
+        raise ValidationError("Baseline reads require a leased profile artifact reader.")
+    if (type(_inventory_only) is not bool or not isinstance(selected_paths, tuple)
+            or (not selected_paths and not _inventory_only) or (_inventory_only and selected_paths)
+            or len(selected_paths) > 4096
+            or any(not isinstance(path, str) for path in selected_paths)
+            or list(selected_paths) != sorted(set(selected_paths))):
+        raise ValidationError("Baseline partitions need unique sorted selected paths.")
+    for path in selected_paths:
+        _validate_repo_path(path)
+    selected = set(selected_paths)
+    value = _read_json_artifact(reader, manifest_ref, budget, operation_id, _BASELINE_MEDIA)
+    if not isinstance(value, dict) or value.get("schema") != "spec-relay-repository-baseline-v1":
+        raise DigestMismatchError("The stored artifact is not a supported repository baseline.")
+    shards = value.get("shards")
+    if not isinstance(shards, list) or len(shards) > 4096:
+        raise DigestMismatchError("The baseline manifest does not list its immutable shards.")
+    entries, raw_artifacts, inventory_bytes, selected_bytes = {}, {}, 0, 0
+    metadata_bytes = manifest_ref.byte_length
+    for index, item in enumerate(shards):
+        ref = _parse_reference(item, _SHARD_MEDIA)
+        metadata_bytes += ref.byte_length
+        if metadata_bytes > 64 * 1024 * 1024:
+            raise ValidationError("Baseline partition inventory exceeds the metadata byte limit.")
+        shard = _read_json_artifact(reader, ref, budget, f"{operation_id}:shard:{index}", _SHARD_MEDIA)
+        if (not isinstance(shard, dict) or shard.get("schema") != "spec-relay-baseline-shard-v1"
+                or shard.get("index") != index or not isinstance(shard.get("entries"), list)):
+            raise DigestMismatchError("A baseline shard does not match its manifest position.")
+        for raw_entry in shard["entries"]:
+            entry, reference = _parse_baseline_entry(raw_entry)
+            if entry.path in entries or len(entries) >= 100000:
+                raise DigestMismatchError("The baseline inventory contains duplicate or excessive paths.")
+            if reference is not None:
+                if reference.digest != raw_entry.get("raw_sha256") or reference.byte_length != raw_entry.get("byte_length"):
+                    raise DigestMismatchError("A baseline file does not match its exact raw artifact reference.")
+                if entry.kind == "symlink" and (not isinstance(entry.symlink_target, str)
+                        or sha256_bytes(os.fsencode(entry.symlink_target)) != reference.digest
+                        or len(os.fsencode(entry.symlink_target)) != reference.byte_length):
+                    raise DigestMismatchError("A baseline symlink target does not match its raw artifact bytes.")
+                if entry.kind == "file" and entry.symlink_target is not None:
+                    raise DigestMismatchError("A regular baseline file cannot contain a symlink target.")
+                inventory_bytes += reference.byte_length
+            entries[entry.path] = entry
+            if entry.path in selected:
+                if entry.kind != "file" or reference is None:
+                    raise AuthorityError("A baseline partition can select only captured regular files.")
+                selected_bytes += reference.byte_length
+                if selected_bytes > budget.byte_ceiling:
+                    raise ValidationError("Baseline partition exceeds the admitted byte ceiling.")
+                _, raw = _read_baseline_entry(raw_entry, reader, budget, operation_id)
+                raw_artifacts[entry.path] = raw
+    if (len(entries) != value.get("entry_count") or inventory_bytes != value.get("captured_bytes")
+            or set(raw_artifacts) != selected):
+        raise DigestMismatchError("The baseline manifest does not match its complete path inventory or byte total.")
+    if _tree_identity(tuple(entries[path] for path in sorted(entries))) != value.get("tree_sha256"):
+        raise DigestMismatchError("The baseline tree identity does not match its exact path records.")
+    return RepositoryBaselinePartition(value, entries, raw_artifacts, selected_paths)
+
+
+def read_repository_baseline_inventory(
+    store: BundleStore, artifact_reader: Any, manifest_ref: ArtifactReference,
+    budget: ProfileArtifactBudgetV1, *, operation_id: str,
+) -> RepositoryBaselinePartition:
+    """Verify a complete baseline inventory without reading raw file contents."""
+    return read_repository_baseline_partition(store, artifact_reader, manifest_ref, budget,
+        operation_id=operation_id, selected_paths=(), _inventory_only=True)
 
 
 def compare_baseline_entries(before: tuple[BaselineEntry, ...], after: tuple[BaselineEntry, ...]) -> RepositoryDrift:
@@ -430,14 +520,23 @@ def _verify_capture_stability(root, object_format, head, inventory, signatures):
 def _write_shards(entries, writer, budget, operation_id):
     shards: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
+    empty_size = len(canonical_json({"entries": []}))
+    current_size = empty_size
     for entry in entries:
-        candidate = [*current, entry.to_mapping()]
-        if current and len(canonical_json({"entries": candidate})) > _BASELINE_SHARD_LIMIT:
+        value = entry.to_mapping()
+        single_size = len(canonical_json({"entries": [value]}))
+        candidate_size = current_size + single_size - empty_size + bool(current)
+        if candidate_size > MAX_JSON_BYTES:
+            # Preserve the original canonical-JSON failure before considering a split.
+            canonical_json({"entries": [*current, value]})
+        if current and candidate_size > _BASELINE_SHARD_LIMIT:
             shards.append(current)
-            current = [entry.to_mapping()]
+            current = [value]
+            current_size = single_size
         else:
-            current = candidate
-        if len(canonical_json({"entries": current})) > _BASELINE_SHARD_LIMIT:
+            current.append(value)
+            current_size = candidate_size
+        if current_size > _BASELINE_SHARD_LIMIT:
             raise ValidationError("One baseline entry exceeds the canonical shard size limit.")
     if current or not shards:
         shards.append(current)
@@ -530,7 +629,7 @@ def _read_json_artifact(reader, reference, budget, operation_id, media_type):
     return value
 
 
-def _read_baseline_entry(item, reader, budget, operation_id):
+def _parse_baseline_entry(item):
     if not isinstance(item, dict) or set(item) - {
         "path", "kind", "mode", "raw_sha256", "byte_length", "artifact", "symlink_target", "exclusion_reason",
     }:
@@ -551,22 +650,28 @@ def _read_baseline_entry(item, reader, budget, operation_id):
     if kind not in {"file", "symlink"}:
         raise DigestMismatchError("A baseline path entry has an unsupported content kind.")
     reference = _parse_reference(item.get("artifact"), _RAW_MEDIA)
+    return BaselineEntry(path, kind, mode, reference.digest, reference.byte_length,
+                         _reference_mapping(reference), item.get("symlink_target")), reference
+
+
+def _read_baseline_entry(item, reader, budget, operation_id):
+    entry, reference = _parse_baseline_entry(item)
+    if reference is None:
+        return entry, None
+    path, kind = entry.path, entry.kind
     raw = reader(reference, budget, operation_id=f"{operation_id}:raw:{path}")
     if (not isinstance(raw, bytes) or len(raw) != reference.byte_length
             or sha256_bytes(raw) != reference.digest
             or reference.digest != item.get("raw_sha256")
             or reference.byte_length != item.get("byte_length")):
         raise DigestMismatchError("A baseline file does not match its exact raw artifact reference.")
-    symlink_target = item.get("symlink_target")
+    symlink_target = entry.symlink_target
     if kind == "symlink":
         if not isinstance(symlink_target, str) or os.fsencode(symlink_target) != raw:
             raise DigestMismatchError("A baseline symlink target does not match its raw artifact bytes.")
     elif symlink_target is not None:
         raise DigestMismatchError("A regular baseline file cannot contain a symlink target.")
-    return BaselineEntry(
-        path, kind, mode, reference.digest, reference.byte_length,
-        _reference_mapping(reference), symlink_target,
-    ), raw
+    return entry, raw
 
 
 def _parse_reference(value, expected_media):

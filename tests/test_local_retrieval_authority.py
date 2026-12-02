@@ -52,8 +52,15 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             return OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
         bootstrap, host = key("bootstrap"), key("host")
         self.host, self.bootstrap, self.openssl = host, bootstrap, Path(openssl).resolve()
-        self.namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"), sha("history"))
-        self.baseline = RecordRef("baseline", 1, "repository_baseline", 1, self.namespace.baseline_sha256)
+        baseline_sha = sha("baseline")
+        baseline_id = "baseline"
+        if self._testMethodName == "test_spark_partition_live_mlx_index":
+            from ub_execute.context_bundle.storage import BundleStore
+            saved = BundleStore(Path(os.environ["SPEC_RELAY_SPARK_BASELINE_DB"]))
+            baseline_sha = saved.events("repository-baseline:spark-test-baseline")[-1]["payload"]["baseline_sha256"]
+            baseline_id = "spark-test-baseline"
+        self.namespace = RetrievalNamespaceV1("project", "bundle", "run", baseline_sha, sha("history"))
+        self.baseline = RecordRef(baseline_id, 1, "repository_baseline", 1, self.namespace.baseline_sha256)
         ref = RecordRef("source", 1, "source", 1, sha("record"))
         self.item = IndexInputV1(self.namespace, ref, "rev-1", "accepted", "frozen_plan", "record:1", "approved text")
         self.other_item = replace(self.item, ref=replace(ref, id="source-2", content_sha256=sha("record-2")),
@@ -66,6 +73,32 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.source_set_digest = index_source_set_digest(self.source_set_members)
         self.source_set_scope = capability_scope("source_set", self.source_set_digest)
         self.full_repo_scope = None
+        if self._testMethodName == "test_spark_partition_live_mlx_index":
+            from test_bundle_baseline import TestProfileArtifactWriter
+            from ub_execute.context_bundle.baseline import read_repository_baseline_inventory, read_repository_baseline_partition
+            from ub_execute.context_bundle.contracts import ArtifactReference
+            from ub_execute.context_bundle.index_sources import plan_repository_partitions, repository_file_chunks
+            from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+            ref = ArtifactReference(**saved.events("repository-baseline:spark-test-baseline")[-1]["payload"]["manifest_artifact"])
+            writer = TestProfileArtifactWriter(saved)
+            budget = ProfileArtifactBudgetV1("partition", "b" * 64, 64 * 1024 * 1024, "fixture")
+            inventory = read_repository_baseline_inventory(saved, writer, ref, budget, operation_id="spark-live-inventory")
+            plans = plan_repository_partitions(inventory, chunk_bytes=2000, max_sources=3000,
+                max_bytes=64 * 1024 * 1024, reserved_sources=128, reserved_bytes=1024 * 1024)
+            partition = read_repository_baseline_partition(saved, writer, ref, budget,
+                operation_id="spark-live-partition", selected_paths=plans[0].paths)
+            items = []
+            for path, raw in sorted(partition.raw_artifacts.items()):
+                try:
+                    items.extend(repository_file_chunks(self.namespace, baseline_sha, partition.entries[path], raw, 2000))
+                except UnicodeDecodeError:
+                    continue
+            self.full_repo_items = tuple(items)
+            self.full_repo_members = sorted(index_source_digest(item) for item in items)
+            self.full_repo_digest = index_source_set_digest(self.full_repo_members)
+            self.full_repo_scope = capability_scope("source_set", self.full_repo_digest)
+            self.source_set_members, self.source_set_digest, self.source_set_scope = (
+                self.full_repo_members, self.full_repo_digest, self.full_repo_scope)
         if self._testMethodName in {"test_full_repository_chunk_permissions", "test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index"}:
             from ub_execute.context_bundle.index_sources import repository_file_chunks
             from types import SimpleNamespace
@@ -93,13 +126,13 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 self.source_set_members = self.full_repo_members
                 self.source_set_digest = self.full_repo_digest
                 self.source_set_scope = self.full_repo_scope
-        if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_full_repository_live_mlx_index"}:
+        if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_full_repository_live_mlx_index", "test_spark_partition_live_mlx_index"}:
             from ub_execute.context_bundle.local_engine_authority import MODEL_ID
             from ub_execute.context_bundle.index_sources import repository_chunking_policy_sha256
             self.profile = RetrievalProfileV1("live-fixture", MODEL_ID, sha("fixture-weights"),
                 sha("fixture-tokenizer"), sha("fixture-inference"), "l2_unit_v1", 768,
                 "title: none | text: ", "task: code | query: ", "task: search | query: ",
-                repository_chunking_policy_sha256(2000) if self._testMethodName == "test_full_repository_live_mlx_index"
+                repository_chunking_policy_sha256(2000) if self._testMethodName in {"test_full_repository_live_mlx_index", "test_spark_partition_live_mlx_index"}
                 else sha("fixture-chunking"), timeout_ms=120000)
         else:
             self.profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
@@ -112,7 +145,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             "read", self.artifact_ref, "fixture-budget", sha("placeholder"), 1024,
             "fixture-profile", "profile_artifact", "fixture-operation"))
         self.artifact_scope = "profile:artifact:" + self.artifact_digest
-        if self._testMethodName in {"test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index"}:
+        if self._testMethodName in {"test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index", "test_spark_partition_live_mlx_index"}:
             refs = tuple(item.ref for item in self.full_repo_items)
         else:
             refs = (ref, self.other_item.ref) if self._testMethodName == "test_signed_set_builds_exact_sources" else (ref,)
@@ -123,14 +156,14 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.lexical_index_scope = "retrieval:index:" + self.lexical_index_digest
         self.generation_id = fenced_generation_id("lexical-build", self.lexical_index_digest)
         self.query_modes = (("dense", "exact", "fts5")
-                            if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_signed_advisory_build_and_query", "test_full_repository_live_mlx_index"}
+                            if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_signed_advisory_build_and_query", "test_full_repository_live_mlx_index", "test_spark_partition_live_mlx_index"}
                             else ("exact", "fts5"))
         self.query_digest = retrieval_query_digest(self.namespace, self.generation_id, self.profile.sha256,
                                                    self.query_modes, 100)
         self.query_scope = "retrieval:query:" + self.query_digest
         from ub_execute.context_bundle.advisory_index import advisory_build_digest
         advisory_wire_model = (os.environ["SPEC_RELAY_LIVE_MLX_WIRE_MODEL_ID"]
-                               if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_full_repository_live_mlx_index"}
+                               if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_full_repository_live_mlx_index", "test_spark_partition_live_mlx_index"}
                                else "fixture-model")
         self.advisory_digest = advisory_build_digest(self.request, self.profile,
             source_generation_id=self.generation_id, wire_model_id=advisory_wire_model)
@@ -640,11 +673,19 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             index=source_index, embedder=None, admission=admission, source_is_current=loader.source_is_current)
         inner.sources_are_current = loader.sources_are_current
         retriever = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+        if self._testMethodName == "test_spark_partition_live_mlx_index":
+            retriever.partition_sha256 = sha("spark-fixture-partition")
         request = RetrievalRequestV1(self.namespace, self.generation_id, "repository chunk authorization", "code")
         result = retriever.search_user_managed(request, client, advisory)
         self.assertEqual("unsandboxed_unqualified", result["qualification"])
         self.assertFalse(result["evidence_eligible"])
         self.assertTrue(result["hits"])
+        if self._testMethodName == "test_spark_partition_live_mlx_index":
+            self.assertFalse(result["repository_complete"])
+
+    @unittest.skipUnless(os.environ.get("SPEC_RELAY_SPARK_PARTITION_TEST") == "1", "Spark partition test is opt-in.")
+    def test_spark_partition_live_mlx_index(self):
+        self.test_full_repository_live_mlx_index()
 
     def test_source_set_receipt_is_fenced_during_index_build(self):
         authority, _, group_receipt, _, _ = self._build_fence("grouped", grouped=True)
@@ -884,9 +925,9 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                 self.provider._call("engine.claim_start", {"lease": replacement_fence.lease, "challenge": "e" * 64})
         later_run = self.provider.issue_authority_receipt(target, operation_id="engine-run-expiry", operation_sha256=sha("engine-run-expiry"))
         from unittest.mock import patch
-        future = time.time() + 31
         with self.assertRaises(AuthorityError):
             with EngineRunFence(self.provider, self.engine_spec, qualification, launch, later_run, generation=1, profile=self.profile, profile_receipt=profile_receipt) as fence:
+                future = time.time() + 31
                 with patch("ub_execute.context_bundle.local_authority.time.time", return_value=future):
                     self.assertFalse(fence.check())
                     self.provider.revoke_receipt(profile_receipt["receipt_id"], operation_id="revoke-engine-profile")
