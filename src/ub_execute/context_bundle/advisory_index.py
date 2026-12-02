@@ -195,6 +195,11 @@ class AdvisoryIndexBuilder:
                 if lease.check(request, self.profile) is not True:
                     raise AuthorityError("The advisory build lease is not current.")
                 self.authority.index.bind(generation, self.source_generation_id, self.client.wire_model_id, digest)
+                def cancelled():
+                    try:
+                        return lease.check(request, self.profile) is not True
+                    except Exception:
+                        return True
                 for start in range(0, len(items), self.profile.max_batch):
                     batch = items[start:start + self.profile.max_batch]
                     for item in batch:
@@ -203,7 +208,7 @@ class AdvisoryIndexBuilder:
                         raise AuthorityError("The advisory build lease is not current.")
                     vectors = self.client.embed_batch([item.text for item in batch],
                         prefix=self.profile.document_prefix, max_tokens=self.profile.max_query_tokens,
-                        timeout_ms=self.profile.timeout_ms, cancellation=lambda: False)
+                        timeout_ms=self.profile.timeout_ms, cancellation=cancelled)
                     if len(vectors) != len(batch):
                         raise ValidationError("The server returned the wrong embedding count.")
                     records = [RetrievalRecordV1(namespace=request.namespace, generation_id=generation,

@@ -276,7 +276,7 @@ class UserManagedRapidMlxClient:
                     if stopped.is_set():
                         return
                 connection.connect()
-                if stopped.is_set() or connection.sock.getpeername()[:2] != ("127.0.0.1", 18080):
+                if stopped.is_set() or cancellation() or connection.sock.getpeername()[:2] != ("127.0.0.1", 18080):
                     raise AuthorityError("The server connection does not match the configured endpoint.")
                 headers = {"Content-Type": "application/json", "Accept": "application/json"}
                 if self._api_key is not None:

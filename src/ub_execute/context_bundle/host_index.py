@@ -30,14 +30,14 @@ class _FencedRetriever(HybridContextRetriever):
         self.inner, self.query, self.source_policy, self.provider = inner, query, source_policy, provider
 
     def search(self, request, *, cancellation=lambda: False):
-        return self._under_lease(request, lambda: self.inner.search(request, cancellation=cancellation))
+        return self._under_lease(request, lambda _current: self.inner.search(request, cancellation=cancellation))
 
     def search_user_managed(self, request, client, advisory_index=None):
         dependencies = () if advisory_index is None else (advisory_index.build_receipt,)
-        return self._under_lease(request, lambda: self._search_user_managed(request, client, advisory_index),
+        return self._under_lease(request, lambda current: self._search_user_managed(request, client, advisory_index, current),
                                  extra_dependencies=dependencies)
 
-    def _search_user_managed(self, request, client, advisory_index=None):
+    def _search_user_managed(self, request, client, advisory_index=None, lease_is_current=lambda: False):
         profile = self.inner.profile
         permit = self.inner.authorizer.authorize(request)
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
@@ -64,7 +64,11 @@ class _FencedRetriever(HybridContextRetriever):
         if not current(records):
             raise AuthorityError("An index source is stale or no longer authorized.")
         deadline = time.monotonic() + profile.timeout_ms / 1000
+        def cancelled():
+            return time.monotonic() >= deadline or not lease_is_current()
         def remaining():
+            if not lease_is_current():
+                raise AuthorityError("The query lease is not current.")
             milliseconds = int((deadline - time.monotonic()) * 1000)
             if milliseconds < 1:
                 raise TimeoutError("The user-managed retrieval exceeded its time limit.")
@@ -78,10 +82,10 @@ class _FencedRetriever(HybridContextRetriever):
                 raise AuthorityError("An index source is stale or no longer authorized.")
             vectors.extend(client.embed_batch([record.text for record in batch],
                 prefix=profile.document_prefix, max_tokens=profile.max_query_tokens,
-                timeout_ms=remaining(), cancellation=lambda: time.monotonic() >= deadline))
+                timeout_ms=remaining(), cancellation=cancelled))
         prefix = profile.code_query_prefix if request.query_kind == "code" else profile.document_query_prefix
         query_vector = client.embed_batch([request.query], prefix=prefix, max_tokens=profile.max_query_tokens,
-            timeout_ms=remaining(), cancellation=lambda: time.monotonic() >= deadline)[0]
+            timeout_ms=remaining(), cancellation=cancelled)[0]
         permit = self.inner.authorizer.authorize(request)
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
                 or "dense" not in permit.allowed_modes or permit.expires_at_monotonic <= self.inner.clock()):
@@ -92,15 +96,23 @@ class _FencedRetriever(HybridContextRetriever):
         ranked = sorted(zip(records, vectors), key=lambda pair: (
             -sum(a * b for a, b in zip(pair[1], query_vector)), pair[0].ref.id))
         hits, budget = [], profile.max_result_chars
+        truncated = len(ranked) > request.limit
         for record, vector in ranked[:request.limit]:
-            if budget <= 0: break
+            if budget <= 0:
+                truncated = True
+                break
             text = record.text[:budget]
+            text_truncated = len(text) != len(record.text)
+            truncated = truncated or text_truncated
             budget -= len(text)
             hits.append({"record_id": record.ref.id, "record_revision": record.ref.revision,
                          "content_sha256": record.content_sha256, "text": text,
+                         "returned_text_sha256": sha256_bytes(text.encode("utf-8")),
+                         "text_truncated": text_truncated,
                          "score": sum(a * b for a, b in zip(vector, query_vector))})
         return {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
                 "generation_id": request.generation_id, "profile_sha256": profile.sha256, "hits": hits,
+                "truncated": truncated,
                 "candidate_scope": "complete" if snapshot.complete else "bounded_candidates"}
 
     def _under_lease(self, request, action, *, extra_dependencies=()):
@@ -133,7 +145,12 @@ class _FencedRetriever(HybridContextRetriever):
                     or lease.get("target_sha256") != context_identity_sha256("authority_target", target)
                     or not self.provider.check_operation_lease(lease)):
                 raise AuthorityError("The host did not hold the exact query lease.")
-            result = action()
+            def current():
+                try:
+                    return self.provider.check_operation_lease(lease) is True
+                except Exception:
+                    return False
+            result = action(current)
             if not self.provider.check_operation_lease(lease):
                 raise AuthorityError("The query lease expired before result delivery.")
             return result

@@ -437,6 +437,17 @@ class UserManagedMlxTest(unittest.TestCase):
                 keyless.embed_batch(["sample"], prefix=profile.document_prefix,
                     max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
                 self.assertIsNone(ManualHandler.authorization)
+                cancelled = threading.Event()
+                ManualHandler.delay = 0.3
+                timer = threading.Timer(0.05, cancelled.set)
+                timer.start()
+                try:
+                    with self.assertRaises(TimeoutError):
+                        client.embed_batch(["sample"], prefix=profile.document_prefix,
+                            max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=cancelled.is_set)
+                finally:
+                    timer.cancel()
+                    ManualHandler.delay = 0
                 with self.assertRaises((AuthorityError, AttributeError)):
                     _require_mlx_ready(client, profile)
                 client.wire_model_id = "wrong"
@@ -491,8 +502,13 @@ class UserManagedMlxTest(unittest.TestCase):
             def release_operation_lease(self, lease, **kwargs): self.released = True
         class Client:
             sent = []
+            expire = False
             def embed_batch(self, texts, **kwargs):
                 self.sent.extend(texts)
+                if self.expire:
+                    provider.current = False
+                    if kwargs["cancellation"]():
+                        raise TimeoutError("The lease expired.")
                 return tuple((1.0, 0.0, 0.0) for _ in texts)
         authorizer, provider, client = Authorizer(), Provider(), Client()
         fresh = {"value": True}
@@ -512,6 +528,12 @@ class UserManagedMlxTest(unittest.TestCase):
         self.assertEqual("authorized text", result["hits"][0]["text"])
         self.assertEqual(["authorized text", "find"], client.sent)
         self.assertTrue(provider.released)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(sha("authorized text"), result["hits"][0]["returned_text_sha256"])
+        client.expire = True
+        with self.assertRaises(TimeoutError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        client.expire, provider.current = False, True
         fresh["value"] = False
         client.sent.clear()
         with self.assertRaises(AuthorityError):
@@ -567,3 +589,84 @@ class AdvisoryStorageTest(unittest.TestCase):
                 reopened.vectors_for(request, profile, "other-model", candidates)
             with closing(reopened._connect()) as db:
                 self.assertEqual("unavailable", db.execute("SELECT semantic_state FROM retrieval_generations").fetchone()[0])
+
+    def test_expired_lease_stops_before_later_build_batch(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.advisory_index import AdvisoryIndexBuilder, AdvisorySQLiteIndex
+        from ub_execute.context_bundle.retrieval import RetrievalRecordV1
+        profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
+            "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"), max_batch=1)
+        namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))
+        items = tuple(IndexInputV1(namespace, RecordRef("r" + str(n), 1, "source", 1, sha("r" + str(n))),
+            "rev", "accepted", "frozen_plan", "anchor", "text " + str(n)) for n in range(2))
+        request = IndexBuildRequestV1(namespace, tuple(item.ref for item in items))
+        class Lease:
+            allowed = True
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def check(self, requested, selected_profile): return self.allowed
+        lease = Lease()
+        class Client:
+            wire_model_id = "wire"
+            calls = 0
+            def embed_batch(self, texts, **kwargs):
+                self.calls += 1
+                lease.allowed = False
+                return ((1.0, 0.0, 0.0),)
+        client = Client()
+        class Loader:
+            source_budget = SimpleNamespace(max_sources=10)
+            source_policy = SimpleNamespace(require_indexable=lambda item: True)
+            def load_index_inputs(self, value): return items
+        class Admission:
+            def require_admitted(self, selected_profile, generation): pass
+        with tempfile.TemporaryDirectory() as directory:
+            source = SQLiteRetrievalIndex(Path(directory) / "source.sqlite")
+            source_id = source.begin(namespace, profile.sha256, None)
+            source.add_batch(source_id, [RetrievalRecordV1(namespace, source_id, profile.sha256, item.ref,
+                item.source_revision, item.source_state, item.authority, item.source_anchor,
+                sha(item.text), item.text, item.exact_keys) for item in items])
+            source.publish(source_id, expected_active_generation=None)
+            index = AdvisorySQLiteIndex(Path(directory) / "advisory.sqlite")
+            class Authority:
+                def __init__(self): self.index = index
+                def validate_composition(self, *args): pass
+                def authorize_index(self, *args): return lease
+                def _request_digest(self, *args): return sha("build")
+            builder = AdvisoryIndexBuilder(profile=profile, client=client, admission=Admission(), loader=Loader(),
+                authority=Authority(), source_index=source, source_generation_id=source_id)
+            with self.assertRaises(AuthorityError):
+                builder.build(request)
+            self.assertEqual(1, client.calls)
+            with closing(index._connect()) as db:
+                self.assertEqual(0, db.execute("SELECT COUNT(*) FROM retrieval_active_generation").fetchone()[0])
+                self.assertEqual(0, db.execute("SELECT COUNT(*) FROM advisory_vectors").fetchone()[0])
+
+    def test_advisory_query_reports_truncated_text_and_its_hash(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.host_index import _FencedRetriever
+        from ub_execute.context_bundle.retrieval import (HybridContextRetriever, RetrievalRecordV1,
+            RetrievalRequestV1, RetrievalSnapshotV1)
+        profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
+            "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"), max_result_chars=256)
+        namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))
+        ref = RecordRef("record", 1, "source", 1, sha("record"))
+        original = "x" * 300
+        record = RetrievalRecordV1(namespace, "generation", profile.sha256, ref, "revision", "accepted",
+            "frozen_plan", "anchor", sha(original), original)
+        snapshot = RetrievalSnapshotV1(namespace, "generation", profile.sha256, profile.lexical_policy_id,
+            "unavailable", (record,), (), (), 1, True)
+        permit = RetrievalPermitV1(namespace, "generation", frozenset({"dense"}), 1, time.monotonic() + 10)
+        inner = HybridContextRetriever(profile=profile,
+            authorizer=SimpleNamespace(authorize=lambda request: permit),
+            index=SimpleNamespace(search_snapshot=lambda *args: snapshot), embedder=None, admission=None,
+            source_is_current=lambda item: True)
+        client = SimpleNamespace(embed_batch=lambda texts, **kwargs: tuple((1.0, 0.0, 0.0) for _ in texts))
+        request = RetrievalRequestV1(namespace, "generation", "query", "document")
+        result = _FencedRetriever(inner, None, None, None)._search_user_managed(request, client,
+                                                                               lease_is_current=lambda: True)
+        hit = result["hits"][0]
+        self.assertTrue(result["truncated"])
+        self.assertTrue(hit["text_truncated"])
+        self.assertEqual(sha(original), hit["content_sha256"])
+        self.assertEqual(sha(original[:256]), hit["returned_text_sha256"])
