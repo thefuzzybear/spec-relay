@@ -57,8 +57,15 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.source_digest = index_source_digest(self.item)
         self.view_scope = capability_scope("view", self.view_digest)
         self.source_scope = capability_scope("source", self.source_digest)
-        self.profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
-            "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"))
+        if self._testMethodName == "test_live_mlx_with_signed_host_and_lexical_generation":
+            from ub_execute.context_bundle.local_engine_authority import MODEL_ID
+            self.profile = RetrievalProfileV1("live-fixture", MODEL_ID, sha("fixture-weights"),
+                sha("fixture-tokenizer"), sha("fixture-inference"), "l2_unit_v1", 768,
+                "title: none | text: ", "task: code | query: ", "task: search | query: ",
+                sha("fixture-chunking"), timeout_ms=120000)
+        else:
+            self.profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
+                "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"))
         from ub_execute.context_bundle.contracts import ArtifactReference
         from ub_execute.context_bundle.storage import ProfileArtifactAccessRequestV1
         self.artifact_bytes = b"profile artifact fixture"
@@ -73,8 +80,11 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.lexical_index_digest = index_build_digest(self.request, self.profile, lexical_only=True)
         self.lexical_index_scope = "retrieval:index:" + self.lexical_index_digest
         self.generation_id = fenced_generation_id("lexical-build", self.lexical_index_digest)
+        self.query_modes = (("dense", "exact", "fts5")
+                            if self._testMethodName == "test_live_mlx_with_signed_host_and_lexical_generation"
+                            else ("exact", "fts5"))
         self.query_digest = retrieval_query_digest(self.namespace, self.generation_id, self.profile.sha256,
-                                                   ("exact", "fts5"), 100)
+                                                   self.query_modes, 100)
         self.query_scope = "retrieval:query:" + self.query_digest
         self.engine_spec = EngineLaunchSpec("/fixture/rapid-mlx", sha("cli"), 4096,
             "/fixture/runtime.lock", sha("runtime"), 4096, "/fixture/model", "/fixture/scratch",
@@ -178,6 +188,54 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         result = runtime.context_retrieve(request)
         self.assertEqual("lexical_only", result["retrieval_mode"])
         self.assertEqual([self.item.ref.id], [row["record_id"] for row in result["hits"]])
+        with self.assertRaises(AuthorityError):
+            runtime.context_retrieve({**request, "require_semantic": True})
+
+    @unittest.skipUnless(os.environ.get("SPEC_RELAY_LIVE_MLX_TEST") == "1", "Live MLX test is opt-in.")
+    def test_live_mlx_with_signed_host_and_lexical_generation(self):
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.context_bundle.host_index import _FencedRetriever, _ProfiledAuthorizer
+        from ub_execute.context_bundle.rapid_mlx import UserManagedRapidMlxClient
+        from ub_execute.context_bundle.retrieval import AuthorizedIndexBuilder, HybridContextRetriever
+        from ub_execute.runtime import Runtime
+        from ub_execute.tools import call
+
+        key_path = os.environ["SPEC_RELAY_LIVE_MLX_KEY_PATH"]
+        wire_model_id = os.environ["SPEC_RELAY_LIVE_MLX_WIRE_MODEL_ID"]
+        authority, index, _, _, profile_receipt = self._build_fence("lexical")
+        loader = object.__new__(RepositoryIndexSourceLoader)
+        loader.namespace, loader.source_policy = self.namespace, authority.source_policy
+        # The fixture supplies a frozen source. Separate tests cover baseline replay.
+        loader._verified_inputs = lambda: (self.item,)
+        admission = LocalProfileAdmission(self.provider, profile_receipt)
+        builder = AuthorizedIndexBuilder(profile=self.profile, embedder=None, admission=admission,
+            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+        runtime = Runtime(Path(self.temp.name) / "live-mlx-runtime")
+        runtime.context_index_builder = builder
+        built = call(runtime, "context_index_build", {"request": {"namespace": self.namespace.__dict__,
+            "source_refs": [self.item.ref.to_mapping()], "expected_active_generation": None}})
+        self.assertEqual(self.generation_id, built["generation_id"])
+        target = {"action": "retrieval_query", "workflow_stream": "host:query",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.query_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "query_policy_sha256": self.query_digest}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="live-query", operation_sha256=sha("query"))
+        query = LocalRetrievalAuthorizer(self.provider, receipt, namespace=self.namespace,
+            generation_id=self.generation_id, profile=self.profile, modes=self.query_modes, max_candidates=100)
+        inner = HybridContextRetriever(profile=self.profile, authorizer=_ProfiledAuthorizer(query, admission, self.profile),
+            index=index, embedder=None, admission=admission, source_is_current=loader.source_is_current)
+        runtime.context_retriever = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+        runtime.context_user_managed_mlx = UserManagedRapidMlxClient(self.profile,
+            api_key_path=key_path, wire_model_id=wire_model_id)
+        request = {"namespace": self.namespace.__dict__, "generation_id": self.generation_id,
+                   "query": "approved", "query_kind": "document"}
+        result = call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual("unsandboxed_unqualified", result["qualification"])
+        self.assertFalse(result["evidence_eligible"])
+        self.assertEqual([self.item.ref.id], [row["record_id"] for row in result["hits"]])
+        self.assertEqual(self.item.text, result["hits"][0]["text"])
+        self.assertTrue(-1.0001 <= result["hits"][0]["score"] <= 1.0001)
         with self.assertRaises(AuthorityError):
             runtime.context_retrieve({**request, "require_semantic": True})
 
