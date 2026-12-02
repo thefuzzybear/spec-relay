@@ -45,10 +45,20 @@ def index_source_digest(item):
 
 
 def capability_scope(kind, digest):
-    if (kind not in {"view", "source"} or not isinstance(digest, str) or len(digest) != 64
+    if (kind not in {"view", "source", "source_set"} or not isinstance(digest, str) or len(digest) != 64
             or any(char not in "0123456789abcdef" for char in digest)):
         raise ValidationError("Source capability scope needs a supported kind and full digest.")
     return f"retrieval:{kind}:{digest}"
+
+
+def index_source_set_digest(members):
+    """Bind an exact sorted set of source digests to one host capability."""
+    if (not isinstance(members, (list, tuple)) or not 1 <= len(members) <= 4096
+            or any(not isinstance(value, str) or len(value) != 64
+                   or any(char not in "0123456789abcdef" for char in value) for value in members)
+            or list(members) != sorted(set(members))):
+        raise ValidationError("Source sets need unique sorted source digests.")
+    return sha256_bytes(b"spec-relay/index-source-set/v1\0" + canonical_json({"members": list(members)}))
 
 
 class LocalSourceReadPolicy:
@@ -58,7 +68,7 @@ class LocalSourceReadPolicy:
     changes until index publication. This policy supplies no such lease.
     """
 
-    def __init__(self, provider, receipts, *, approval_receipts=()):
+    def __init__(self, provider, receipts, *, approval_receipts=(), source_sets=None):
         if not isinstance(provider, UnixSocketPlanningFreezeProvider) or not isinstance(receipts, Mapping):
             raise ValidationError("Source reads need the composed local authority provider and receipts.")
         if (not isinstance(approval_receipts, (tuple, list))
@@ -74,6 +84,20 @@ class LocalSourceReadPolicy:
         self.receipts = MappingProxyType({key: freeze_json(value) for key, value in receipts.items()})
         if any(not isinstance(key, str) or not isinstance(value, Mapping) for key, value in self.receipts.items()):
             raise ValidationError("Source capabilities must map exact scopes to signed receipts.")
+        sets = {} if source_sets is None else source_sets
+        if not isinstance(sets, Mapping) or len(sets) > 256 or len(canonical_json(sets)) > 1024 * 1024:
+            raise ValidationError("Source sets exceed the host limit.")
+        members_by_digest = {}
+        for digest, members in sets.items():
+            if index_source_set_digest(members) != digest or capability_scope("source_set", digest) not in self.receipts:
+                raise AuthorityError("The source set needs its exact signed capability.")
+            for member in members:
+                if member in members_by_digest:
+                    raise ValidationError("Source sets cannot overlap.")
+                members_by_digest[member] = digest
+                if len(members_by_digest) > 4096:
+                    raise ValidationError("Source set members exceed the host limit.")
+        self.source_sets = MappingProxyType(members_by_digest)
 
     def _require(self, kind, digest):
         scope = capability_scope(kind, digest)
@@ -126,7 +150,20 @@ class LocalSourceReadPolicy:
         return self._require("view", source_view_digest(namespace, baseline_ref, planning_stream, history_stream))
 
     def require_indexable(self, item):
-        self._require("source", index_source_digest(item))
+        self.require_indexable_batch((item,))
+
+    def require_indexable_batch(self, items):
+        capabilities = set()
+        for item in items:
+            digest = index_source_digest(item)
+            if capability_scope("source", digest) in self.receipts:
+                capabilities.add(("source", digest))
+            elif digest in self.source_sets:
+                capabilities.add(("source_set", self.source_sets[digest]))
+            else:
+                raise AuthorityError("No host receipt authorizes the exact source scope.")
+        for kind, digest in sorted(capabilities):
+            self._require(kind, digest)
 
 
 
@@ -205,7 +242,7 @@ class LocalIndexBuildAuthority:
         dependencies = self.source_policy.dependency_receipts()
         if (not any(item.get("action") == "planning_freeze" for item in dependencies)
                 or not any(item.get("target", {}).get("source_scope_kind") == "view" for item in dependencies)
-                or not any(item.get("target", {}).get("source_scope_kind") == "source" for item in dependencies)
+                or not any(item.get("target", {}).get("source_scope_kind") in {"source", "source_set"} for item in dependencies)
                 or not any(item.get("action") == "retrieval_profile_admission"
                            and item.get("target", {}).get("profile_sha256") == profile.sha256
                            for item in dependencies)):

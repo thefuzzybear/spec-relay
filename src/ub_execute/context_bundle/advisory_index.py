@@ -9,7 +9,7 @@ from .errors import AuthorityError, ValidationError
 from .identity import canonical_json, sha256_bytes
 from .local_retrieval_authority import LocalIndexBuildAuthority
 from .retrieval import (SQLiteRetrievalIndex, _LeasedIndexWriter, _retrieval_record_from_json,
-                        _unit_vector, IndexBuildRequestV1, RetrievalProfileV1)
+                        _require_indexable_inputs, _unit_vector, IndexBuildRequestV1, RetrievalProfileV1)
 
 
 def advisory_build_digest(request, profile, *, source_generation_id, wire_model_id):
@@ -202,8 +202,7 @@ class AdvisoryIndexBuilder:
                         return True
                 for start in range(0, len(items), self.profile.max_batch):
                     batch = items[start:start + self.profile.max_batch]
-                    for item in batch:
-                        self.loader.source_policy.require_indexable(item)
+                    _require_indexable_inputs(self.loader.source_policy, batch)
                     if lease.check(request, self.profile) is not True:
                         raise AuthorityError("The advisory build lease is not current.")
                     vectors = self.client.embed_batch([item.text for item in batch],

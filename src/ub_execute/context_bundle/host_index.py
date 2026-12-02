@@ -10,7 +10,7 @@ from .errors import AuthorityError, ValidationError
 from .history import RuntimeHistory
 from .identity import (CanonicalRecord, ClassificationContext, RawSourceIdentity, RecordRef,
                        canonical_json, context_identity_sha256, json_value, sha256_bytes)
-from .index_sources import IndexSourceBudget, RepositoryIndexSourceLoader
+from .index_sources import IndexSourceBudget, RepositoryIndexSourceLoader, repository_chunking_policy_sha256
 from .local_retrieval_authority import LocalIndexBuildAuthority, LocalProfileAdmission, LocalSourceReadPolicy, index_dependency_digest
 from .retrieval import AuthorizedIndexBuilder, HybridContextRetriever, SQLiteRetrievalIndex
 from .storage import ProfileArtifactBudgetV1
@@ -182,11 +182,15 @@ def _classification(value):
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
-    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build"}:
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets"}:
         raise ValidationError("Host source configuration must use the exact required fields.")
     authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
     if authorizer is None or profile is None:
         raise AuthorityError("Source retrieval needs an exact signed query capability.")
+    chunk_bytes = config.get("repository_chunk_bytes")
+    if chunk_bytes is not None and (repository_chunking_policy_sha256(chunk_bytes) != profile.chunking_policy_sha256
+                                    or chunk_bytes > profile.max_document_chars):
+        raise AuthorityError("Repository chunks must match the admitted retrieval profile.")
     baseline = _closed(config["baseline"], {"record", "manifest", "repository_root", "object_format", "head_commit",
                          "tree_sha256", "entry_count", "excluded", "unsupported_capabilities"})
     record = _closed(baseline["record"], {"id", "revision", "kind", "schema_version", "body", "content_sha256"})
@@ -212,7 +216,8 @@ def compose_source_retrieval(runtime, config):
         "artifact_store": verifier._store,
     })
     source_policy = LocalSourceReadPolicy(runtime.context_authority_provider, config["source_receipts"],
-                                          approval_receipts=config["approval_receipts"])
+                                          approval_receipts=config["approval_receipts"],
+                                          source_sets=config.get("source_sets"))
     admission = LocalProfileAdmission(runtime.context_authority_provider, config["profile_receipt"])
     if admission.receipt not in source_policy.approval_receipts:
         raise AuthorityError("Source retrieval must fence the exact profile admission receipt.")
@@ -221,7 +226,7 @@ def compose_source_retrieval(runtime, config):
         artifact_reader=verifier, artifact_budget=budget, planning_verifier=verifier,
         planning_stream=config["planning_stream"], planning_validation_inputs=runtime.context_planning_validation_inputs,
         runtime_history=RuntimeHistory(verifier._store, config["history_stream"]),
-        source_budget=source_budget, source_policy=source_policy)
+        source_budget=source_budget, source_policy=source_policy, repository_chunk_bytes=chunk_bytes)
     index = SQLiteRetrievalIndex(Path(runtime.store.root) / "context-retrieval.sqlite3")
     runtime.context_retrieval_admission = admission
     runtime.context_retrieval_source_is_current = loader.source_is_current

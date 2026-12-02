@@ -1,6 +1,7 @@
 """Disposable signed-host tests for exact retrieval source capabilities."""
 
 from contextlib import closing
+from dataclasses import replace
 
 import hashlib
 import json
@@ -22,7 +23,7 @@ from ub_execute.context_bundle.identity import RecordRef
 from ub_execute.context_bundle.local_authority import (DelegationPolicyV1, OpenSSLEd25519Key,
     UnixAuthorityService, UnixSocketPlanningFreezeProvider, profile_artifact_access_sha256)
 from ub_execute.context_bundle.local_retrieval_authority import (LocalSourceReadPolicy, capability_scope,
-    index_source_digest, source_view_digest, index_build_digest, index_dependency_digest,
+    index_source_digest, index_source_set_digest, source_view_digest, index_build_digest, index_dependency_digest,
     LocalIndexBuildAuthority, LocalProfileAdmission, LocalRetrievalAuthorizer, retrieval_query_digest)
 from ub_execute.context_bundle.local_engine_authority import EngineLaunchSpec, EngineRunFence, verify_engine_launch
 from ub_execute.context_bundle.retrieval import (IndexBuildRequestV1, IndexInputV1, RetrievalNamespaceV1,
@@ -55,16 +56,51 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.baseline = RecordRef("baseline", 1, "repository_baseline", 1, self.namespace.baseline_sha256)
         ref = RecordRef("source", 1, "source", 1, sha("record"))
         self.item = IndexInputV1(self.namespace, ref, "rev-1", "accepted", "frozen_plan", "record:1", "approved text")
+        self.other_item = replace(self.item, ref=replace(ref, id="source-2", content_sha256=sha("record-2")),
+                                  text="second authorized")
         self.view_digest = source_view_digest(self.namespace, self.baseline, "planning:one", "runtime:one")
         self.source_digest = index_source_digest(self.item)
         self.view_scope = capability_scope("view", self.view_digest)
         self.source_scope = capability_scope("source", self.source_digest)
-        if self._testMethodName == "test_live_mlx_with_signed_host_and_lexical_generation":
+        self.source_set_members = sorted([self.source_digest, index_source_digest(self.other_item)])
+        self.source_set_digest = index_source_set_digest(self.source_set_members)
+        self.source_set_scope = capability_scope("source_set", self.source_set_digest)
+        self.full_repo_scope = None
+        if self._testMethodName in {"test_full_repository_chunk_permissions", "test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index"}:
+            from ub_execute.context_bundle.index_sources import repository_file_chunks
+            from types import SimpleNamespace
+            import stat
+            repo = Path(os.environ["SPEC_RELAY_FULL_REPO_PATH"]).resolve(strict=True)
+            names = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], check=True,
+                                   capture_output=True).stdout.decode().split("\0")
+            items = []
+            for name in filter(None, names):
+                path = repo / name
+                if path.is_symlink() or not path.is_file():
+                    raise AssertionError("The full repository test requires regular tracked files.")
+                raw = path.read_bytes()
+                entry = SimpleNamespace(path=name, raw_sha256=hashlib.sha256(raw).hexdigest(),
+                                        byte_length=len(raw), mode=stat.S_IMODE(path.stat().st_mode))
+                chunks = tuple(repository_file_chunks(self.namespace, self.namespace.baseline_sha256, entry, raw, 2000))
+                if b"".join(item.text.encode() for item in chunks) != raw:
+                    raise AssertionError("A chunk did not reconstruct its source file.")
+                items.extend(chunks)
+            self.full_repo_items = tuple(items)
+            self.full_repo_members = sorted(index_source_digest(item) for item in items)
+            self.full_repo_digest = index_source_set_digest(self.full_repo_members)
+            self.full_repo_scope = capability_scope("source_set", self.full_repo_digest)
+            if self._testMethodName in {"test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index"}:
+                self.source_set_members = self.full_repo_members
+                self.source_set_digest = self.full_repo_digest
+                self.source_set_scope = self.full_repo_scope
+        if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_full_repository_live_mlx_index"}:
             from ub_execute.context_bundle.local_engine_authority import MODEL_ID
+            from ub_execute.context_bundle.index_sources import repository_chunking_policy_sha256
             self.profile = RetrievalProfileV1("live-fixture", MODEL_ID, sha("fixture-weights"),
                 sha("fixture-tokenizer"), sha("fixture-inference"), "l2_unit_v1", 768,
                 "title: none | text: ", "task: code | query: ", "task: search | query: ",
-                sha("fixture-chunking"), timeout_ms=120000)
+                repository_chunking_policy_sha256(2000) if self._testMethodName == "test_full_repository_live_mlx_index"
+                else sha("fixture-chunking"), timeout_ms=120000)
         else:
             self.profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"), sha("inference"),
                 "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"))
@@ -76,21 +112,25 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             "read", self.artifact_ref, "fixture-budget", sha("placeholder"), 1024,
             "fixture-profile", "profile_artifact", "fixture-operation"))
         self.artifact_scope = "profile:artifact:" + self.artifact_digest
-        self.request = IndexBuildRequestV1(self.namespace, (ref,))
+        if self._testMethodName in {"test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index"}:
+            refs = tuple(item.ref for item in self.full_repo_items)
+        else:
+            refs = (ref, self.other_item.ref) if self._testMethodName == "test_signed_set_builds_exact_sources" else (ref,)
+        self.request = IndexBuildRequestV1(self.namespace, refs)
         self.index_digest = index_build_digest(self.request, self.profile)
         self.index_scope = "retrieval:index:" + self.index_digest
         self.lexical_index_digest = index_build_digest(self.request, self.profile, lexical_only=True)
         self.lexical_index_scope = "retrieval:index:" + self.lexical_index_digest
         self.generation_id = fenced_generation_id("lexical-build", self.lexical_index_digest)
         self.query_modes = (("dense", "exact", "fts5")
-                            if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_signed_advisory_build_and_query"}
+                            if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_signed_advisory_build_and_query", "test_full_repository_live_mlx_index"}
                             else ("exact", "fts5"))
         self.query_digest = retrieval_query_digest(self.namespace, self.generation_id, self.profile.sha256,
                                                    self.query_modes, 100)
         self.query_scope = "retrieval:query:" + self.query_digest
         from ub_execute.context_bundle.advisory_index import advisory_build_digest
         advisory_wire_model = (os.environ["SPEC_RELAY_LIVE_MLX_WIRE_MODEL_ID"]
-                               if self._testMethodName == "test_live_mlx_with_signed_host_and_lexical_generation"
+                               if self._testMethodName in {"test_live_mlx_with_signed_host_and_lexical_generation", "test_full_repository_live_mlx_index"}
                                else "fixture-model")
         self.advisory_digest = advisory_build_digest(self.request, self.profile,
             source_generation_id=self.generation_id, wire_model_id=advisory_wire_model)
@@ -111,8 +151,8 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                              "profile_artifact_grant", "profile_artifact_read", "retrieval_query_read"),
             allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope, self.advisory_scope,
                             "retrieval:profile:" + self.profile.sha256, self.engine_scope,
-                            self.qualification_scope, self.view_scope, self.source_scope, self.query_scope,
-                            self.artifact_scope),
+                            self.qualification_scope, self.view_scope, self.source_scope, self.source_set_scope, self.query_scope,
+                            self.artifact_scope, *((self.full_repo_scope,) if self.full_repo_scope and self.full_repo_scope != self.source_set_scope else ())),
             expires_at=time.time() + 3600, bootstrap_signer=bootstrap)
         self.service = UnixAuthorityService(root / "host.sock", root / "host.sqlite", signer=host,
             bootstrap_verifier=bootstrap, bootstrap_policy=self.policy).start()
@@ -486,9 +526,160 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             "source_scope_sha256": digest, "source_scope_kind": kind}
         return self.provider.issue_authority_receipt(target, operation_id=operation, operation_sha256=sha(operation))
 
-    def _build_fence(self, label):
+    def test_signed_source_set_is_exact_and_revocable(self):
+        receipt = self.issue("source_set", self.source_set_digest, "source-set")
+        source_policy = LocalSourceReadPolicy(self.provider, {self.source_set_scope: receipt},
+            source_sets={self.source_set_digest: self.source_set_members})
+        from unittest.mock import patch
+        with patch.object(source_policy, "_require", wraps=source_policy._require) as checked:
+            source_policy.require_indexable_batch((self.item, self.other_item))
+            self.assertEqual(1, checked.call_count)
+        with self.assertRaises(AuthorityError):
+            source_policy.require_indexable(replace(self.item, text="changed text"))
+        with self.assertRaises(AuthorityError):
+            LocalSourceReadPolicy(self.provider, {self.source_set_scope: receipt},
+                                  source_sets={self.source_set_digest: [self.source_digest]})
+        with self.assertRaises(ValidationError):
+            index_source_set_digest([self.source_digest, self.source_digest])
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-source-set")
+        with self.assertRaises(AuthorityError):
+            source_policy.require_indexable(self.item)
+
+    @unittest.skipUnless(os.environ.get("SPEC_RELAY_FULL_REPO_TEST") == "1", "Full repository test is opt-in.")
+    def test_full_repository_chunk_permissions(self):
+        receipt = self.issue("source_set", self.full_repo_digest, "full-repository-source-set")
+        source_policy = LocalSourceReadPolicy(self.provider, {self.full_repo_scope: receipt},
+            source_sets={self.full_repo_digest: self.full_repo_members})
+        self.assertGreater(len(self.full_repo_items), 1)
+        source_policy.require_indexable_batch(self.full_repo_items)
+        changed = replace(self.full_repo_items[0], text=self.full_repo_items[0].text + "changed")
+        with self.assertRaises(AuthorityError):
+            source_policy.require_indexable(changed)
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-full-repository-set")
+        with self.assertRaises(AuthorityError):
+            source_policy.require_indexable_batch(self.full_repo_items)
+
+    @unittest.skipUnless(os.environ.get("SPEC_RELAY_FULL_REPO_TEST") == "1", "Full repository test is opt-in.")
+    def test_full_repository_signed_lexical_build(self):
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.context_bundle.retrieval import AuthorizedIndexBuilder
+        authority, index, _, _, profile_receipt = self._build_fence("lexical", grouped=True)
+        loader = object.__new__(RepositoryIndexSourceLoader)
+        loader.namespace, loader.source_policy = self.namespace, authority.source_policy
+        loader._verified_inputs = lambda: self.full_repo_items
+        admission = LocalProfileAdmission(self.provider, profile_receipt)
+        builder = AuthorizedIndexBuilder(profile=self.profile, embedder=None, admission=admission,
+            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+        generation = builder.build(self.request)
+        with closing(index._connect()) as db:
+            self.assertEqual(len(self.full_repo_items), db.execute(
+                "SELECT COUNT(*) FROM retrieval_records WHERE generation_id=?", (generation,)).fetchone()[0])
+
+    @unittest.skipUnless(os.environ.get("SPEC_RELAY_FULL_LIVE_MLX_TEST") == "1", "Full live MLX test is opt-in.")
+    def test_full_repository_live_mlx_index(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.advisory_index import AdvisoryIndexAuthority, AdvisoryIndexBuilder, AdvisorySQLiteIndex
+        from ub_execute.context_bundle.host_index import _FencedRetriever, _ProfiledAuthorizer
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.context_bundle.rapid_mlx import UserManagedRapidMlxClient
+        from ub_execute.context_bundle.retrieval import AuthorizedIndexBuilder, HybridContextRetriever
+
+        authority, source_index, _, _, profile_receipt = self._build_fence("lexical", grouped=True)
+        loader = object.__new__(RepositoryIndexSourceLoader)
+        loader.namespace, loader.source_policy = self.namespace, authority.source_policy
+        loader.source_budget = SimpleNamespace(max_sources=4096)
+        loader._verified_inputs = lambda: self.full_repo_items
+        admission = LocalProfileAdmission(self.provider, profile_receipt)
+        lexical = AuthorizedIndexBuilder(profile=self.profile, embedder=None, admission=admission,
+            input_authority=loader, writer=source_index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+        self.assertEqual(self.generation_id, lexical.build(self.request))
+        print(f"Indexed {len(self.full_repo_items)} lexical chunks; starting embeddings.", flush=True)
+        target = {"action": "retrieval_index_build", "workflow_stream": "host:full-advisory-index",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.advisory_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "index_request_sha256": self.advisory_digest,
+            "dependency_receipts_sha256": index_dependency_digest(authority.source_policy.dependency_receipts())}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="full-advisory-build",
+                                                        operation_sha256=sha("full-advisory"))
+        advisory = AdvisorySQLiteIndex(Path(self.temp.name) / "full-advisory.sqlite")
+        advisory.build_receipt = receipt
+        locks = Path(self.temp.name) / "full-advisory-locks"
+        locks.mkdir(mode=0o700)
+        model = os.environ["SPEC_RELAY_LIVE_MLX_WIRE_MODEL_ID"]
+        client = UserManagedRapidMlxClient(self.profile, api_key_path=os.environ["SPEC_RELAY_LIVE_MLX_KEY_PATH"],
+                                          wire_model_id=model)
+        build_authority = AdvisoryIndexAuthority(self.provider, advisory, authority.source_policy, receipt, locks,
+            source_generation_id=self.generation_id, wire_model_id=model)
+        builder = AdvisoryIndexBuilder(profile=self.profile, client=client, admission=admission, loader=loader,
+            authority=build_authority, source_index=source_index, source_generation_id=self.generation_id)
+        from unittest.mock import patch
+        original = client.embed_batch
+        progress = {"count": 0}
+        def embed(texts, **kwargs):
+            result = original(texts, **kwargs)
+            progress["count"] += len(texts)
+            if progress["count"] % 256 == 0:
+                print(f"Embedded {progress['count']} of {len(self.full_repo_items)} chunks.", flush=True)
+            return result
+        with patch.object(client, "embed_batch", side_effect=embed):
+            generation = builder.build(self.request)
+        with closing(advisory._connect()) as db:
+            self.assertEqual(len(self.full_repo_items), db.execute(
+                "SELECT COUNT(*) FROM advisory_vectors WHERE generation_id=?", (generation,)).fetchone()[0])
+        query_target = {"action": "retrieval_query", "workflow_stream": "host:query",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.query_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "query_policy_sha256": self.query_digest}
+        query_receipt = self.provider.issue_authority_receipt(query_target, operation_id="full-query",
+                                                              operation_sha256=sha("full-query"))
+        query = LocalRetrievalAuthorizer(self.provider, query_receipt, namespace=self.namespace,
+            generation_id=self.generation_id, profile=self.profile, modes=self.query_modes, max_candidates=100)
+        inner = HybridContextRetriever(profile=self.profile, authorizer=_ProfiledAuthorizer(query, admission, self.profile),
+            index=source_index, embedder=None, admission=admission, source_is_current=loader.source_is_current)
+        inner.sources_are_current = loader.sources_are_current
+        retriever = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+        request = RetrievalRequestV1(self.namespace, self.generation_id, "repository chunk authorization", "code")
+        result = retriever.search_user_managed(request, client, advisory)
+        self.assertEqual("unsandboxed_unqualified", result["qualification"])
+        self.assertFalse(result["evidence_eligible"])
+        self.assertTrue(result["hits"])
+
+    def test_source_set_receipt_is_fenced_during_index_build(self):
+        authority, _, group_receipt, _, _ = self._build_fence("grouped", grouped=True)
+        with self.assertRaisesRegex(AuthorityError, "did not produce a committed outcome"):
+            with authority.authorize_index(self.request, self.profile) as lease:
+                self.assertTrue(lease.check(self.request, self.profile))
+                authority.source_policy.require_indexable(self.item)
+                with self.assertRaises(AuthorityError):
+                    self.provider.revoke_receipt(group_receipt["receipt_id"], operation_id="revoke-held-set")
+        self.provider.revoke_receipt(group_receipt["receipt_id"], operation_id="revoke-released-set")
+        with self.assertRaises(AuthorityError):
+            authority.source_policy.require_indexable(self.item)
+
+    def test_signed_set_builds_exact_sources(self):
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.context_bundle.retrieval import AuthorizedIndexBuilder
+        authority, index, receipt, _, profile_receipt = self._build_fence("lexical", grouped=True)
+        loader = object.__new__(RepositoryIndexSourceLoader)
+        loader.namespace, loader.source_policy = self.namespace, authority.source_policy
+        loader._verified_inputs = lambda: (self.item, self.other_item)
+        admission = LocalProfileAdmission(self.provider, profile_receipt)
+        builder = AuthorizedIndexBuilder(profile=self.profile, embedder=None, admission=admission,
+            input_authority=loader, writer=index, source_loader=loader, build_authorizer=authority, lexical_only=True)
+        generation = builder.build(self.request)
+        with closing(index._connect()) as db:
+            self.assertEqual(2, db.execute("SELECT COUNT(*) FROM retrieval_records WHERE generation_id=?",
+                                           (generation,)).fetchone()[0])
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-built-set")
+        with self.assertRaises(AuthorityError):
+            loader.require_indexable(self.item)
+
+    def _build_fence(self, label, grouped=False):
         view = self.issue("view", self.view_digest, label + "-view")
-        source = self.issue("source", self.source_digest, label + "-source")
+        source = self.issue("source_set" if grouped else "source",
+                            self.source_set_digest if grouped else self.source_digest, label + "-source")
         def simple(action, scope, operation, **fields):
             target = {"action": action, "workflow_stream": "host:test", "policy_sha256": self.policy.policy_sha256,
                 "scope": [scope], "expected_parent_revision": 0, "expected_state_head_sha256": None,
@@ -499,8 +690,10 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         approved = simple("source_approval", "source:approve", label + "-approved")
         profile_receipt = simple("retrieval_profile_admission", "retrieval:profile:" + self.profile.sha256,
                                  label + "-profile", profile_sha256=self.profile.sha256)
-        source_policy = LocalSourceReadPolicy(self.provider, {self.view_scope: view, self.source_scope: source},
-                                             approval_receipts=(frozen, approved, profile_receipt))
+        source_policy = LocalSourceReadPolicy(self.provider,
+            {self.view_scope: view, self.source_set_scope if grouped else self.source_scope: source},
+            approval_receipts=(frozen, approved, profile_receipt),
+            source_sets={self.source_set_digest: self.source_set_members} if grouped else None)
         deps = source_policy.dependency_receipts()
         lexical = label == "lexical"
         index_digest = self.lexical_index_digest if lexical else self.index_digest

@@ -372,7 +372,7 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         import test_rapid_mlx_client as mock_mlx
         from ub_execute.context_bundle.baseline import capture_repository_baseline, read_repository_baseline
         from ub_execute.context_bundle.history import RuntimeHistory
-        from ub_execute.context_bundle.index_sources import (IndexSourceBudget, baseline_file_record,
+        from ub_execute.context_bundle.index_sources import (IndexSourceBudget, RepositoryIndexSourceLoader, baseline_file_record,
             compose_repository_index, history_event_record)
         from ub_execute.context_bundle.rapid_mlx import RapidMlxEmbeddingClient
         from ub_execute.context_bundle.retrieval import RetrievalNamespaceV1, RetrievalPermitV1, RetrievalProfileV1
@@ -464,6 +464,18 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         self.assertEqual("hybrid", found["retrieval_mode"])
         self.assertEqual({file_ref.id, task.id, history_ref.id}, {hit["record_id"] for hit in found["hits"]})
         from ub_execute.context_bundle.retrieval import IndexBuildRequestV1
+        chunk_loader = RepositoryIndexSourceLoader(namespace=namespace, store=fixture.store, baseline=baseline,
+            artifact_reader=artifact_access, artifact_budget=budget, planning_verifier=verifier,
+            planning_stream=stream, planning_validation_inputs=validation, runtime_history=history,
+            source_budget=IndexSourceBudget(), source_policy=policy_gate, repository_chunk_bytes=16)
+        chunked = tuple(item for item in chunk_loader._verified_inputs()
+                        if item.ref.kind == "repository_file_chunk")
+        self.assertGreater(len(chunked), 1)
+        self.assertEqual((repo / "module.txt").read_bytes(), b"".join(item.text.encode() for item in chunked))
+        self.assertEqual(chunked, chunk_loader.load_index_inputs(
+            IndexBuildRequestV1(namespace, tuple(item.ref for item in chunked))))
+        with self.assertRaisesRegex(Exception, "absent or differs"):
+            chunk_loader.load_index_inputs(IndexBuildRequestV1(namespace, (file_ref,)))
         requests_before = len(mock_mlx.Handler.requests)
         tight_builder, _, _ = compose_repository_index(
             state_directory=Path(fixture._temporary.name) / "tight-index.sqlite", namespace=namespace,

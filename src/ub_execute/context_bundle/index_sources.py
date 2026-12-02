@@ -25,6 +25,41 @@ def baseline_file_record(baseline_sha256, entry):
     })
 
 
+def repository_chunking_policy_sha256(max_bytes):
+    """Bind byte-based UTF-8 chunks to an explicit retrieval profile."""
+    if type(max_bytes) is not int or not 4 <= max_bytes <= 12000:
+        raise ValidationError("Repository chunk size must be between 4 and 12000 bytes.")
+    return sha256_bytes(b"spec-relay/repository-chunking-policy/v1\0" + canonical_json({
+        "version": 1, "encoding": "utf-8", "max_bytes": max_bytes,
+        "boundary": "complete-codepoint", "overlap": 0,
+    }))
+
+
+def repository_file_chunks(namespace, baseline_sha256, entry, raw, max_bytes):
+    """Derive distinct, content-bound sources from one captured file."""
+    policy = repository_chunking_policy_sha256(max_bytes)
+    if not isinstance(raw, bytes) or sha256_bytes(raw) != entry.raw_sha256 or len(raw) != entry.byte_length:
+        raise AuthorityError("Captured baseline bytes differ from the exact source identity.")
+    raw.decode("utf-8", errors="strict")
+    parent = baseline_file_record(baseline_sha256, entry).reference()
+    offset = 0
+    while offset < len(raw):
+        end = min(offset + max_bytes, len(raw))
+        while end < len(raw) and raw[end] & 0xC0 == 0x80:
+            end -= 1
+        if end <= offset:
+            raise ValidationError("The chunk size cannot hold one UTF-8 character.")
+        part = raw[offset:end]
+        body = {"parent_ref": parent.to_mapping(), "policy_sha256": policy,
+                "start_byte": offset, "end_byte": end, "text_sha256": sha256_bytes(part)}
+        chunk_id = "baseline-chunk:" + sha256_bytes(canonical_json(body))
+        ref = CanonicalRecord(chunk_id, 1, "repository_file_chunk", 1, body).reference()
+        yield IndexInputV1(namespace, ref, baseline_sha256, "historical",
+                           "captured_repository_baseline", f"{entry.path}@bytes:{offset}-{end}",
+                           part.decode("utf-8"), (entry.path,))
+        offset = end
+
+
 def history_event_record(event):
     """Return the exact index identity for one verified runtime event."""
     return CanonicalRecord(f"runtime-event:{event.stream}:{event.revision}", 1, "runtime_history_event", 1, {
@@ -76,7 +111,7 @@ class RepositoryIndexSourceLoader:
 
     def __init__(self, *, namespace, store, baseline, artifact_reader, artifact_budget,
                  planning_verifier, planning_stream, planning_validation_inputs,
-                 runtime_history, source_budget, source_policy):
+                 runtime_history, source_budget, source_policy, repository_chunk_bytes=None):
         if (not isinstance(namespace, RetrievalNamespaceV1) or not isinstance(store, BundleStore)
                 or not isinstance(baseline, RepositoryBaseline)
                 or not isinstance(artifact_budget, ProfileArtifactBudgetV1)
@@ -91,6 +126,9 @@ class RepositoryIndexSourceLoader:
             raise ValidationError("Plan and runtime history must use the same source store.")
         if artifact_budget.byte_ceiling > source_budget.max_source_bytes:
             raise ValidationError("Baseline read budget exceeds the index source byte limit.")
+        if repository_chunk_bytes is not None:
+            repository_chunking_policy_sha256(repository_chunk_bytes)
+        self.repository_chunk_bytes = repository_chunk_bytes
         self.namespace, self.store, self.baseline = namespace, store, baseline
         self.artifact_reader, self.artifact_budget = artifact_reader, artifact_budget
         self.planning = PlanningEventStore(planning_verifier, planning_stream)
@@ -197,9 +235,14 @@ class RepositoryIndexSourceLoader:
                 continue
             if not text:
                 continue
-            ref = baseline_file_record(baseline.baseline_sha256, entry).reference()
-            add(IndexInputV1(namespace, ref, baseline.baseline_sha256, "historical",
-                                     "captured_repository_baseline", path, text, (path,)))
+            chunk_bytes = getattr(self, "repository_chunk_bytes", None)
+            if chunk_bytes is None:
+                ref = baseline_file_record(baseline.baseline_sha256, entry).reference()
+                add(IndexInputV1(namespace, ref, baseline.baseline_sha256, "historical",
+                                 "captured_repository_baseline", path, text, (path,)))
+            else:
+                for item in repository_file_chunks(namespace, baseline.baseline_sha256, entry, raw, chunk_bytes):
+                    add(item)
         for record in plan.records:
             add(IndexInputV1(namespace, record.reference(), plan.review_content_sha256, "accepted",
                                      "authenticated_frozen_plan", record.id, _record_text(record), (record.id,)))
@@ -222,18 +265,28 @@ class RepositoryIndexSourceLoader:
             selected = tuple(by_ref[ref] for ref in request.source_refs)
         except KeyError as exc:
             raise AuthorityError("An index source is absent or differs from its exact identity.") from exc
-        for item in selected:
-            if self.source_policy.require_indexable(item) is False:
-                raise AuthorityError("The host denied this source.")
+        self._check_policy(selected)
         return selected
 
+    def _check_policy(self, items):
+        batch = getattr(self.source_policy, "require_indexable_batch", None)
+        if callable(batch):
+            if batch(items) is False:
+                raise AuthorityError("The host denied this source.")
+        else:
+            for item in items:
+                if self.source_policy.require_indexable(item) is False:
+                    raise AuthorityError("The host denied this source.")
+
     def require_indexable(self, item):
-        if not isinstance(item, IndexInputV1) or item.namespace != self.namespace:
+        self.require_indexable_batch((item,))
+
+    def require_indexable_batch(self, items):
+        if any(not isinstance(item, IndexInputV1) or item.namespace != self.namespace for item in items):
             raise AuthorityError("The source belongs to another namespace.")
-        if self.source_policy.require_indexable(item) is False:
-            raise AuthorityError("The host denied this source.")
-        current = next((candidate for candidate in self._verified_inputs() if candidate.ref == item.ref), None)
-        if current != item:
+        self._check_policy(items)
+        current = {item.ref: item for item in self._verified_inputs()}
+        if any(current.get(item.ref) != item for item in items):
             raise AuthorityError("The exact index source is stale or no longer authorized.")
 
     def source_is_current(self, record):
@@ -254,17 +307,18 @@ class RepositoryIndexSourceLoader:
         """Check a bounded set against one verified source view."""
         try:
             items = {item.ref: item for item in self._verified_inputs()}
+            selected = []
             for record in records:
                 item = items.get(record.ref)
                 if item is None or item.namespace != record.namespace:
-                    return False
-                if self.source_policy.require_indexable(item) is False:
                     return False
                 if (item.source_revision != record.source_revision or item.source_state != record.source_state
                         or item.authority != record.authority or item.source_anchor != record.source_anchor
                         or item.exact_keys != record.exact_keys or item.text != record.text
                         or sha256_bytes(item.text.encode("utf-8")) != record.content_sha256):
                     return False
+                selected.append(item)
+            self._check_policy(selected)
             return True
         except Exception:
             return False

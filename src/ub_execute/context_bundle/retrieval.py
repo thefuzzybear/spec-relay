@@ -663,7 +663,7 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
             raise AuthorityError("Index input belongs to another authorized namespace.")
         if len(item.text) > profile.max_document_chars:
             raise ValidationError("Index document exceeds the profile character limit.")
-        input_authority.require_indexable(item)
+    _require_indexable_inputs(input_authority, inputs)
     generation_id = writer.begin(namespace, profile.sha256, expected_active_generation)
     try:
         admission.require_admitted(profile, generation_id)
@@ -673,8 +673,7 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
             if cancellation():
                 raise TimeoutError("Index generation build was cancelled.")
             batch = inputs[offset:offset + batch_size]
-            for item in batch:
-                input_authority.require_indexable(item)
+            _require_indexable_inputs(input_authority, batch)
             vectors = [None] * len(batch) if lexical_only else embedder.embed_batch(
                 [item.text for item in batch], prefix=profile.document_prefix,
                 max_tokens=profile.max_query_tokens, timeout_ms=profile.timeout_ms,
@@ -696,8 +695,7 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
             writer.add_batch(generation_id, records)
         if cancellation():
             raise TimeoutError("Index generation build was cancelled before publication.")
-        for item in inputs:
-            input_authority.require_indexable(item)
+        _require_indexable_inputs(input_authority, inputs)
         admission.require_admitted(profile, generation_id)
         if cancellation():
             raise TimeoutError("Index generation build was cancelled before publication.")
@@ -706,6 +704,16 @@ def build_index_generation(*, namespace: RetrievalNamespaceV1, inputs: Sequence[
     except BaseException:
         writer.abort(generation_id)
         raise
+
+
+def _require_indexable_inputs(authority, items):
+    batch = getattr(authority, "require_indexable_batch", None)
+    if callable(batch):
+        if batch(items) is False:
+            raise AuthorityError("The host denied this source.")
+    else:
+        for item in items:
+            authority.require_indexable(item)
 
 
 @dataclass(frozen=True)
