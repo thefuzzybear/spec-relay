@@ -40,6 +40,26 @@ def _sha(value):
     return hashlib.sha256(value).hexdigest()
 
 
+class BrowserCleanupTests(unittest.TestCase):
+    def test_failed_process_termination_keeps_handle_and_closes_proxy(self):
+        from unittest.mock import Mock, patch
+        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
+
+        host = object.__new__(IsolatedDashboardBrowserHost)
+        host._lock = threading.RLock()
+        host._input = host._output = None
+        host.process = Mock(pid=12345)
+        host.process.poll.return_value = None
+        process = host.process
+        proxy = host.network_proxy = Mock()
+        with patch("ub_execute.context_bundle.dashboard_browser_host.os.killpg", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                host.close()
+        self.assertIs(host.process, process)
+        self.assertIsNone(host.network_proxy)
+        proxy.close.assert_called_once_with()
+
+
 class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="p5-walk-", dir="/private/tmp")

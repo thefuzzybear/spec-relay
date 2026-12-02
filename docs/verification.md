@@ -2,6 +2,30 @@
 
 The latest verification appears first. Earlier release evidence remains below.
 
+## Partition and sandbox diagnostics, 2026-12-03
+
+The source changes are at `3b6bd37` and `09baf3c`. They are not installed.
+The partition reader passed nine focused tests, including corrupt file rejection.
+A test-policy Spark baseline contained 9,689 inventory entries. A planner split
+the eligible regular files into 23 bounded partitions. One test partition indexed
+and queried 2,866 chunks with the user-managed MLX server in 444 seconds. The
+server is not qualified, the test policy is not production admission, and the
+result does not establish complete repository coverage. Cross-partition queries
+and repository-chunk delivery in task packets are not complete.
+
+The ad-hoc XPC canary built and passed its static signature and entitlement
+check. It was not launched and does not include an engine. Model qualification,
+the Spark application walkthrough, and installation remain open.
+
+A full regression run executed 1,018 tests in 783 seconds. It failed with one
+Chrome fixture error and 35 skips. Chrome closed its isolated pipe; the cleanup
+then received a process permission error. A separate rerun skipped because Chrome
+could not initialize its renderer sandbox under the network sandbox. The browser
+gate remains open. The private full-run log SHA-256 is
+`6c0980bd827acd19a703653e5135f6230b9ec20d7eeec5090d578901cb7856fa`.
+The run began before the lease-test timing correction and the added corruption
+test. Those two tests passed separately after the changes.
+
 ## Local MLX and repository diagnostics, 2026-12-03
 
 These diagnostics do not qualify the engine or complete the release gates.

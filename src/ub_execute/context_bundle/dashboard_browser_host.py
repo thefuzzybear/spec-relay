@@ -153,23 +153,26 @@ class IsolatedDashboardBrowserHost:
 
     def close(self):
         with self._lock:
-            process, self.process = self.process, None
+            process = self.process
             for descriptor in (self._input, self._output):
                 if descriptor is not None:
                     try: os.close(descriptor)
                     except OSError: pass
             self._input = self._output = None
-            if process is not None and process.poll() is None:
-                try: os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError: pass
-                try: process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    try: os.killpg(process.pid, signal.SIGKILL)
+            try:
+                if process is not None and process.poll() is None:
+                    try: os.killpg(process.pid, signal.SIGTERM)
                     except ProcessLookupError: pass
-                    process.wait(timeout=3)
-            if self.network_proxy is not None:
-                self.network_proxy.close()
-                self.network_proxy = None
+                    try: process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        try: os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        process.wait(timeout=3)
+                self.process = None
+            finally:
+                if self.network_proxy is not None:
+                    self.network_proxy.close()
+                    self.network_proxy = None
 
     def __enter__(self):
         return self.start()
