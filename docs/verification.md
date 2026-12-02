@@ -2,6 +2,31 @@
 
 The latest verification appears first. Earlier release evidence remains below.
 
+## Local MLX and repository diagnostics, 2026-12-03
+
+These diagnostics do not qualify the engine or complete the release gates.
+They used the user-managed server and a test capture policy.
+
+The local reference comparison used 64 synthetic inputs based on eight patterns.
+The pinned FP32 reference and the running MLX server returned 768-dimensional vectors.
+The minimum cosine was 0.9997283650. The maximum component difference was 0.0029140264.
+The maximum norm error was 0.0000000690. The comparison did not cover all Q-03 cases.
+An input with 1,600 tokens returned HTTP 200. An input with 1,601 tokens returned HTTP 400.
+The reference-comparison script SHA-256 is `fc85a922f154461dd6dbedf01109ab7400d0593fe810fff63f95a721e468b1ae`.
+Its private log SHA-256 is `45bcec8d751f8af4117db608f774af28b231da664e841dd6f7c2a815724a6a2c`.
+The boundary-test script SHA-256 is `a72e3c4ce8ba65e9e8ed63e7b4fc40deb9a7bd55b63e5997c85cd0107e032859`.
+Its private log SHA-256 is `b2164b35e0f46838291f44ff751af7596f1c031c815b70018e3577532f81fd86`.
+
+A repository capture and readback retained 264 tracked file artifacts.
+It used a test policy, not a signed host admission.
+The Git head was `7dc54f71f265f103e926e5baf35059847ae10339` with a local skill edit.
+The baseline SHA-256 was `ba48c61c7d3b8690b1e2fc03562679444a0290d952e321df1897d79953116cb0`.
+The captured tree SHA-256 was `067127bc185d03d04eebf2586993c0a6773bcdb6eea825ee6aeff6b439134dda`.
+The inventory had 498 entries, including excluded entries. The default source limit is 256.
+Ninety-two tracked text files exceed the default 12,000-character document limit.
+The source loader does not split files into independently authorized chunks.
+Full-repository indexing and the Spark pilot therefore remain unverified.
+
 ## Version 0.6.0 bounded recovery and qualification
 
 Date: 2026-11-13. Platform: macOS, Python 3.14, disposable PostgreSQL.
