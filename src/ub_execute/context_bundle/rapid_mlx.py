@@ -206,3 +206,104 @@ class RapidMlxEmbeddingClient:
             return tuple(vectors)
         except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
             raise ValidationError("The local embedding response is invalid.") from exc
+
+
+class UserManagedRapidMlxClient:
+    """Connect to an unsandboxed, unqualified server under user control.
+
+    This client cannot attest the server process or model artifacts. It does not
+    implement the retrieval adapter status interface and cannot satisfy admission.
+    """
+
+    def __init__(self, profile: RetrievalProfileV1, *, api_key_path: str | None, wire_model_id: str):
+        from .host_config import _read_file
+        from .local_engine_authority import MODEL_ID
+        if (not isinstance(profile, RetrievalProfileV1) or profile.model_id != MODEL_ID
+                or not isinstance(wire_model_id, str) or not wire_model_id
+                or len(wire_model_id) > 4096 or any(ord(c) < 32 for c in wire_model_id)):
+            raise ValidationError("The user-managed server needs the exact model and wire model ID.")
+        key = None
+        if api_key_path is not None:
+            key = _read_file(api_key_path, maximum=4096, private=True)
+            try:
+                key = key.decode("ascii").strip()
+            except UnicodeDecodeError as exc:
+                raise ValidationError("The API key file must contain an ASCII key.") from exc
+            if not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
+                raise ValidationError("The API key file must contain one nonempty key.")
+        self.profile, self.wire_model_id, self._api_key = profile, wire_model_id, key
+        self._slot = threading.BoundedSemaphore(1)
+
+    def embed_batch(self, texts: Sequence[str], *, prefix: str, max_tokens: int,
+                    timeout_ms: int, cancellation: Callable[[], bool]):
+        profile = self.profile
+        if (not isinstance(texts, (tuple, list)) or not 1 <= len(texts) <= profile.max_batch
+                or prefix not in {profile.document_prefix, profile.code_query_prefix, profile.document_query_prefix}
+                or max_tokens != profile.max_query_tokens or type(timeout_ms) is not int
+                or not 1 <= timeout_ms <= profile.timeout_ms or not callable(cancellation)):
+            raise ValidationError("The embedding request differs from the profile limits.")
+        limit = profile.max_document_chars if prefix == profile.document_prefix else profile.max_query_chars
+        if any(not isinstance(item, str) or not item or len(item) > limit for item in texts):
+            raise ValidationError("Embedding text exceeds the profile bounds.")
+        if cancellation():
+            raise TimeoutError("The embedding request was cancelled.")
+        if not self._slot.acquire(blocking=False):
+            raise AuthorityError("The user-managed client already has a pending request.")
+        payload = json.dumps({"model": "default", "input": [prefix + text for text in texts],
+                              "encoding_format": "float", "dimensions": profile.dimension},
+                             ensure_ascii=False, allow_nan=False).encode("utf-8")
+        response_limit = min(16 * 1024 * 1024, 4096 + len(texts) * profile.dimension * 32)
+        deadline = time.monotonic() + timeout_ms / 1000
+        finished, stopped = threading.Event(), threading.Event()
+        lock, active, result = threading.Lock(), {}, {}
+
+        def abort():
+            stopped.set()
+            with lock:
+                connection = active.get("connection")
+                if connection is not None and connection.sock is not None:
+                    try:
+                        connection.sock.shutdown(2)
+                    except OSError:
+                        pass
+                    connection.close()
+
+        def send():
+            connection = http.client.HTTPConnection("127.0.0.1", 18080, timeout=timeout_ms / 1000)
+            try:
+                with lock:
+                    active["connection"] = connection
+                    if stopped.is_set():
+                        return
+                connection.connect()
+                if stopped.is_set() or connection.sock.getpeername()[:2] != ("127.0.0.1", 18080):
+                    raise AuthorityError("The server connection does not match the configured endpoint.")
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                if self._api_key is not None:
+                    headers["Authorization"] = "Bearer " + self._api_key
+                connection.request("POST", "/v1/embeddings", body=payload, headers=headers)
+                response = connection.getresponse()
+                raw = response.read(response_limit + 1)
+                if response.status != 200 or len(raw) > response_limit:
+                    raise AuthorityError("The user-managed server rejected the request or exceeded its response limit.")
+                result["value"] = RapidMlxEmbeddingClient._parse_response(self, raw, len(texts), self.wire_model_id)
+            except Exception:
+                result["error"] = True
+            finally:
+                connection.close()
+                with lock:
+                    active.pop("connection", None)
+                self._slot.release()
+                finished.set()
+
+        threading.Thread(target=send, name="user-managed-rapid-mlx", daemon=True).start()
+        while not finished.wait(min(0.02, max(0, deadline - time.monotonic()))):
+            if cancellation() or time.monotonic() >= deadline:
+                abort()
+                raise TimeoutError("The embedding request was cancelled or exceeded its time limit.")
+        if cancellation() or time.monotonic() >= deadline:
+            abort()
+            raise TimeoutError("The embedding request was cancelled or exceeded its time limit.")
+        if "error" in result or "value" not in result:
+            raise AuthorityError("The user-managed embedding request failed.")
+        return result["value"]

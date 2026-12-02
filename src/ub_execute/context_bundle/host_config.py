@@ -84,7 +84,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal", "walkthrough", "native_mlx"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "source_retrieval", "principal", "walkthrough", "native_mlx", "user_managed_mlx"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
@@ -170,6 +170,13 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
             runtime.context_native_mlx_host = native_host
             runtime.context_retrieval_embedder = RapidMlxEmbeddingClient(profile, host="127.0.0.1", port=spec.port,
                 attestor=native_host, locked_model_directory=spec.model_directory)
+        manual = config.get("user_managed_mlx")
+        if manual is not None:
+            from .rapid_mlx import UserManagedRapidMlxClient
+            if (native is not None or profile is None or not isinstance(manual, dict)
+                    or set(manual) != {"api_key_path", "wire_model_id"}):
+                raise ValidationError("User-managed MLX needs a profile, key path, and wire model ID.")
+            runtime.context_user_managed_mlx = UserManagedRapidMlxClient(profile, **manual)
         if config.get("source_retrieval") is not None:
             from .host_index import compose_source_retrieval
             compose_source_retrieval(runtime, config["source_retrieval"])

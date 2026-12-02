@@ -386,3 +386,144 @@ class NativeExchangeProtocolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UserManagedMlxTest(unittest.TestCase):
+    def test_user_managed_client_uses_key_and_checks_response_without_admission(self):
+        from unittest.mock import patch
+        from ub_execute.context_bundle.local_engine_authority import MODEL_ID
+        from ub_execute.context_bundle.rapid_mlx import UserManagedRapidMlxClient
+        from ub_execute.context_bundle.retrieval import _require_mlx_ready
+
+        class ManualHandler(Handler):
+            authorization = None
+            def do_POST(self):
+                type(self).authorization = self.headers.get("Authorization")
+                super().do_POST()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ManualHandler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        original_connection = http.client.HTTPConnection
+        class RedirectedConnection(original_connection):
+            def __init__(self, host, port, **kwargs):
+                self.assert_endpoint = (host, port)
+                super().__init__(host, server.server_port, **kwargs)
+            def connect(self):
+                super().connect()
+                actual = self.sock
+                class SocketProxy:
+                    def __getattr__(self, name): return getattr(actual, name)
+                    def getpeername(self): return ("127.0.0.1", 18080)
+                self.sock = SocketProxy()
+        profile = RetrievalProfileV1("test", MODEL_ID, sha("weights"), sha("tokenizer"),
+            sha("inference"), "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunker"),
+            max_batch=2, timeout_ms=1000)
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"
+            key.write_text("synthetic-key\n")
+            key.chmod(0o600)
+            with patch("ub_execute.context_bundle.rapid_mlx.http.client.HTTPConnection", RedirectedConnection):
+                client = UserManagedRapidMlxClient(profile, api_key_path=str(key), wire_model_id="default")
+                self.assertEqual(((1.0, 0.0, 0.0),), client.embed_batch(["sample"],
+                    prefix=profile.document_prefix, max_tokens=profile.max_query_tokens,
+                    timeout_ms=1000, cancellation=lambda: False))
+                self.assertEqual("Bearer synthetic-key", ManualHandler.authorization)
+                keyless = UserManagedRapidMlxClient(profile, api_key_path=None, wire_model_id="default")
+                keyless.embed_batch(["sample"], prefix=profile.document_prefix,
+                    max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+                self.assertIsNone(ManualHandler.authorization)
+                with self.assertRaises((AuthorityError, AttributeError)):
+                    _require_mlx_ready(client, profile)
+                client.wire_model_id = "wrong"
+                with self.assertRaises(AuthorityError):
+                    client.embed_batch(["sample"], prefix=profile.document_prefix,
+                        max_tokens=profile.max_query_tokens, timeout_ms=1000, cancellation=lambda: False)
+            key.chmod(0o644)
+            with self.assertRaises(AuthorityError):
+                UserManagedRapidMlxClient(profile, api_key_path=str(key), wire_model_id="default")
+
+    def test_mcp_advisory_query_uses_authorized_generation_and_lease(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.host_index import _FencedRetriever
+        from ub_execute.context_bundle.identity import context_identity_sha256
+        from ub_execute.context_bundle.retrieval import (HybridContextRetriever, RetrievalPermitV1,
+            RetrievalRecordV1, RetrievalSnapshotV1)
+        from ub_execute.tools import call
+
+        profile = RetrievalProfileV1("test", "model", sha("weights"), sha("tokenizer"),
+            sha("inference"), "l2_unit_v1", 3, "doc: ", "code: ", "query: ", sha("chunking"), timeout_ms=1000)
+        namespace = RetrievalNamespaceV1("project", "bundle", "run", sha("baseline"))
+        ref = RecordRef("record", 1, "source", 1, sha("record"))
+        record = RetrievalRecordV1(namespace, "generation", profile.sha256, ref, "revision", "accepted",
+            "frozen_plan", "record:1", sha("authorized text"), "authorized text")
+        snapshot = RetrievalSnapshotV1(namespace, "generation", profile.sha256, profile.lexical_policy_id,
+            "unavailable", (record,), (), (), 1, True)
+        class Index:
+            oversized = False
+            def search_snapshot(self, request, modes, limit):
+                if self.oversized:
+                    return RetrievalSnapshotV1(namespace, "generation", profile.sha256,
+                        profile.lexical_policy_id, "unavailable", (record,), (), (), 2, False)
+                return snapshot
+        class Authorizer:
+            allowed = True
+            modes = frozenset({"dense"})
+            def authorize(self, request):
+                if not self.allowed: raise AuthorityError("Denied.")
+                return RetrievalPermitV1(namespace, "generation", self.modes, 1, time.monotonic() + 10)
+        class Provider:
+            profile_artifact_receipts = {}
+            current = True
+            released = False
+            def issue_authority_receipt(self, target, **kwargs): return {"receipt_id": "operation"}
+            def acquire_index_lease(self, receipt, target, operation_id, dependencies):
+                clean = {key: value for key, value in target.items() if key != "operation_sha256"}
+                return {"operation_kind": "retrieval_query_read", "operation_id": operation_id,
+                    "receipt_id": "operation", "operation_sha256": target["operation_sha256"],
+                    "dependency_receipts_sha256": target["dependency_receipts_sha256"],
+                    "target_sha256": context_identity_sha256("authority_target", clean)}
+            def check_operation_lease(self, lease): return self.current
+            def release_operation_lease(self, lease, **kwargs): self.released = True
+        class Client:
+            sent = []
+            def embed_batch(self, texts, **kwargs):
+                self.sent.extend(texts)
+                return tuple((1.0, 0.0, 0.0) for _ in texts)
+        authorizer, provider, client = Authorizer(), Provider(), Client()
+        fresh = {"value": True}
+        index = Index()
+        inner = HybridContextRetriever(profile=profile, authorizer=authorizer, index=index, embedder=None,
+            admission=None, source_is_current=lambda item: fresh["value"])
+        query = SimpleNamespace(receipt={"receipt_id": "query", "target": {}})
+        fenced = _FencedRetriever(inner, query, SimpleNamespace(dependency_receipts=lambda: []), provider)
+        runtime = Runtime.__new__(Runtime)
+        runtime.context_retriever, runtime.context_user_managed_mlx = fenced, client
+        runtime.recorder = None
+        request = {"namespace": namespace.__dict__, "generation_id": "generation", "query": "find",
+                   "query_kind": "document"}
+        result = call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual("unsandboxed_unqualified", result["qualification"])
+        self.assertFalse(result["evidence_eligible"])
+        self.assertEqual("authorized text", result["hits"][0]["text"])
+        self.assertEqual(["authorized text", "find"], client.sent)
+        self.assertTrue(provider.released)
+        fresh["value"] = False
+        client.sent.clear()
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual([], client.sent)
+        fresh["value"], provider.current = True, False
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual([], client.sent)
+        provider.current, index.oversized = True, True
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual([], client.sent)
+        index.oversized, authorizer.modes = False, frozenset({"fts5"})
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_user_managed", {"request": request})
+        self.assertEqual([], client.sent)

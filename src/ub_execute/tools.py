@@ -66,6 +66,7 @@ DESCRIPTIONS = {
     "context_bundle_validate": "Inspect a draft context bundle for structural and obligation findings. Draft source authority remains unverified.",
     "context_planning_state": "Read an exact planning state with a current host-signed receipt.",
     "context_retrieve": "Search an authorized, versioned context index through the configured retrieval adapter.",
+    "context_retrieve_user_managed": "Search authorized sources with an unsandboxed, unqualified server. Results are not acceptance evidence.",
     "context_planning_revision": "Commit a plan revision with an exact host-signed receipt.",
     "context_planning_checkpoint": "Start a planning review checkpoint with an exact host-signed receipt.",
     "context_planning_report": "Record an independent planning review with an exact host-signed receipt.",
@@ -80,7 +81,7 @@ DESCRIPTIONS = {
     "context_task_readiness": "Check authenticated delivery of every required task page.",
     "run_walkthrough_capture_browser": "Capture one approved browser step through the trusted host.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_retrieve", "context_task_page", "context_task_readiness"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_task_page", "context_task_readiness"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}

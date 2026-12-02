@@ -365,6 +365,25 @@ class Runtime(AgentPolicy, Lifecycle):
         generation = self.context_index_builder.build(typed_request)
         return {"generation_id": generation, "profile_sha256": self.context_index_builder.profile.sha256}
 
+    def context_retrieve_user_managed(self, request):
+        """Search an authorized snapshot using an unqualified local server."""
+        from .context_bundle.host_index import _FencedRetriever
+        from .context_bundle.retrieval import RetrievalNamespaceV1, RetrievalRequestV1
+        client = getattr(self, "context_user_managed_mlx", None)
+        need(client is not None and isinstance(self.context_retriever, _FencedRetriever),
+             "User-managed retrieval needs a configured server and fenced source retrieval.")
+        need(isinstance(request, dict) and set(request) <= {"namespace", "generation_id", "query", "query_kind", "limit"}
+             and {"namespace", "generation_id", "query", "query_kind"} <= set(request),
+             "User-managed retrieval needs the exact query fields.")
+        namespace = request["namespace"]
+        need(isinstance(namespace, dict) and set(namespace) == {
+            "project_id", "bundle_id", "run_id", "baseline_sha256", "overlay_sha256"},
+            "Retrieval namespace must use the exact versioned fields.")
+        typed = RetrievalRequestV1(namespace=RetrievalNamespaceV1(**namespace),
+            generation_id=request["generation_id"], query=request["query"],
+            query_kind=request["query_kind"], limit=request.get("limit", 10))
+        return self.context_retriever.search_user_managed(typed, client)
+
     def context_retrieve(self, request):
         """Run a typed query only through an explicitly injected authorized retriever."""
         need(isinstance(request, dict), "Provide a typed context retrieval request object.")

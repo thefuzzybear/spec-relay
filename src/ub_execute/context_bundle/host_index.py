@@ -1,6 +1,7 @@
 """Compose retrieval from exact host receipts and retained repository sources."""
 
 from pathlib import Path
+import time
 import uuid
 
 from .baseline import RepositoryBaseline
@@ -29,6 +30,70 @@ class _FencedRetriever(HybridContextRetriever):
         self.inner, self.query, self.source_policy, self.provider = inner, query, source_policy, provider
 
     def search(self, request, *, cancellation=lambda: False):
+        return self._under_lease(request, lambda: self.inner.search(request, cancellation=cancellation))
+
+    def search_user_managed(self, request, client):
+        return self._under_lease(request, lambda: self._search_user_managed(request, client))
+
+    def _search_user_managed(self, request, client):
+        profile = self.inner.profile
+        permit = self.inner.authorizer.authorize(request)
+        if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
+                or permit.expires_at_monotonic <= self.inner.clock() or "dense" not in permit.allowed_modes):
+            raise AuthorityError("The query capability does not allow semantic retrieval.")
+        if len(request.query) > profile.max_query_chars or request.limit > profile.max_result_count:
+            raise ValidationError("The query exceeds the profile limits.")
+        snapshot = self.inner.index.search_snapshot(request, permit.allowed_modes,
+            min(profile.max_candidate_records, permit.max_candidates))
+        if (not snapshot.complete or snapshot.namespace != request.namespace
+                or snapshot.generation_id != request.generation_id or snapshot.profile_sha256 != profile.sha256
+                or snapshot.lexical_policy_id != profile.lexical_policy_id
+                or len(snapshot.records) > min(profile.max_candidate_records, permit.max_candidates)):
+            raise AuthorityError("The authorized index snapshot is incomplete or mismatched.")
+        records = snapshot.records
+        for record in records:
+            if (record.namespace != request.namespace or record.generation_id != request.generation_id
+                    or record.profile_sha256 != profile.sha256 or len(record.text) > profile.max_document_chars
+                    or not self.inner.source_is_current(record)):
+                raise AuthorityError("An index source is stale or no longer authorized.")
+        deadline = time.monotonic() + profile.timeout_ms / 1000
+        def remaining():
+            milliseconds = int((deadline - time.monotonic()) * 1000)
+            if milliseconds < 1:
+                raise TimeoutError("The user-managed retrieval exceeded its time limit.")
+            return milliseconds
+        vectors = []
+        for start in range(0, len(records), profile.max_batch):
+            batch = records[start:start + profile.max_batch]
+            if any(not self.inner.source_is_current(record) for record in batch):
+                raise AuthorityError("An index source is stale or no longer authorized.")
+            vectors.extend(client.embed_batch([record.text for record in batch],
+                prefix=profile.document_prefix, max_tokens=profile.max_query_tokens,
+                timeout_ms=remaining(), cancellation=lambda: time.monotonic() >= deadline))
+        prefix = profile.code_query_prefix if request.query_kind == "code" else profile.document_query_prefix
+        query_vector = client.embed_batch([request.query], prefix=prefix, max_tokens=profile.max_query_tokens,
+            timeout_ms=remaining(), cancellation=lambda: time.monotonic() >= deadline)[0]
+        permit = self.inner.authorizer.authorize(request)
+        if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
+                or "dense" not in permit.allowed_modes or permit.expires_at_monotonic <= self.inner.clock()):
+            raise AuthorityError("The query capability no longer allows semantic retrieval.")
+        if any(not self.inner.source_is_current(record) for record in records):
+            raise AuthorityError("An index source is stale or no longer authorized.")
+        remaining()
+        ranked = sorted(zip(records, vectors), key=lambda pair: (
+            -sum(a * b for a, b in zip(pair[1], query_vector)), pair[0].ref.id))
+        hits, budget = [], profile.max_result_chars
+        for record, vector in ranked[:request.limit]:
+            if budget <= 0: break
+            text = record.text[:budget]
+            budget -= len(text)
+            hits.append({"record_id": record.ref.id, "record_revision": record.ref.revision,
+                         "content_sha256": record.content_sha256, "text": text,
+                         "score": sum(a * b for a, b in zip(vector, query_vector))})
+        return {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
+                "generation_id": request.generation_id, "profile_sha256": profile.sha256, "hits": hits}
+
+    def _under_lease(self, request, action):
         dependencies = list(self.source_policy.dependency_receipts())
         dependencies += [self.query.receipt, *self.provider.profile_artifact_receipts.values()]
         by_id = {}
@@ -58,7 +123,7 @@ class _FencedRetriever(HybridContextRetriever):
                     or lease.get("target_sha256") != context_identity_sha256("authority_target", target)
                     or not self.provider.check_operation_lease(lease)):
                 raise AuthorityError("The host did not hold the exact query lease.")
-            result = self.inner.search(request, cancellation=cancellation)
+            result = action()
             if not self.provider.check_operation_lease(lease):
                 raise AuthorityError("The query lease expired before result delivery.")
             return result
