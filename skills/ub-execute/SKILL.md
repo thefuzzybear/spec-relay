@@ -78,6 +78,13 @@ Keep the main context focused on requirements, decisions, task dependencies, and
 
 Give each worker one complete task packet before implementation starts.
 Include acceptance criteria, ownership, baseline evidence, check commands, runtime location, and completion conditions.
+Before dispatch, include the task's applicable quality checks, source selection, thresholds, and test commands in that packet.
+State which rules come from the saved bundle and which are guidance. Do not change a saved check or threshold.
+For Crapper, tell the worker to keep functions focused and test each meaningful branch. The default gate requires each score below 10.
+For Dryer, tell the worker to inspect related code before adding similar logic. The default gate rejects duplicate candidates at or above 0.8.
+For Mutator, tell the worker to test observable behavior and its important failure cases. The default gate requires a kill for every selected mutation.
+Tell the worker to use the configured focused checks during implementation when useful. Run the required full checks on the stable candidate.
+Do not add tests solely to satisfy a metric. Do not remove behavior, change scope, or weaken a check to make it pass.
 Let that worker complete the change and prepare the review evidence.
 Avoid intermediate handoffs for routine implementation decisions.
 Use helpers only when independent work can reduce elapsed time without duplicate ownership or repeated analysis.
