@@ -89,8 +89,11 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                                                    self.query_modes, 100)
         self.query_scope = "retrieval:query:" + self.query_digest
         from ub_execute.context_bundle.advisory_index import advisory_build_digest
+        advisory_wire_model = (os.environ["SPEC_RELAY_LIVE_MLX_WIRE_MODEL_ID"]
+                               if self._testMethodName == "test_live_mlx_with_signed_host_and_lexical_generation"
+                               else "fixture-model")
         self.advisory_digest = advisory_build_digest(self.request, self.profile,
-            source_generation_id=self.generation_id, wire_model_id="fixture-model")
+            source_generation_id=self.generation_id, wire_model_id=advisory_wire_model)
         self.advisory_scope = "retrieval:index:" + self.advisory_digest
         self.engine_spec = EngineLaunchSpec("/fixture/rapid-mlx", sha("cli"), 4096,
             "/fixture/runtime.lock", sha("runtime"), 4096, "/fixture/model", "/fixture/scratch",
@@ -343,6 +346,51 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.assertEqual([self.item.ref.id], [row["record_id"] for row in result["hits"]])
         self.assertEqual(self.item.text, result["hits"][0]["text"])
         self.assertTrue(-1.0001 <= result["hits"][0]["score"] <= 1.0001)
+        with self.assertRaises(AuthorityError):
+            runtime.context_retrieve({**request, "require_semantic": True})
+
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ub_execute.context_bundle.advisory_index import AdvisoryIndexAuthority, AdvisoryIndexBuilder, AdvisorySQLiteIndex
+        loader.source_budget = SimpleNamespace(max_sources=10)
+        target = {"action": "retrieval_index_build", "workflow_stream": "host:live-advisory-index",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.advisory_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "index_request_sha256": self.advisory_digest,
+            "dependency_receipts_sha256": index_dependency_digest(authority.source_policy.dependency_receipts())}
+        build_receipt = self.provider.issue_authority_receipt(target, operation_id="live-advisory-build",
+                                                               operation_sha256=sha("live-advisory"))
+        advisory_path = Path(self.temp.name) / "live-advisory.sqlite"
+        advisory_index = AdvisorySQLiteIndex(advisory_path)
+        advisory_index.build_receipt = build_receipt
+        locks = Path(self.temp.name) / "live-advisory-locks"
+        locks.mkdir(mode=0o700)
+        build_authority = AdvisoryIndexAuthority(self.provider, advisory_index, authority.source_policy,
+            build_receipt, locks, source_generation_id=self.generation_id, wire_model_id=wire_model_id)
+        runtime.context_advisory_index_builder = AdvisoryIndexBuilder(profile=self.profile,
+            client=runtime.context_user_managed_mlx, admission=admission, loader=loader, authority=build_authority,
+            source_index=index, source_generation_id=self.generation_id)
+        build_request = {"namespace": self.namespace.__dict__, "source_refs": [self.item.ref.to_mapping()],
+                         "expected_active_generation": None}
+        with patch.object(runtime.context_user_managed_mlx, "embed_batch",
+                          wraps=runtime.context_user_managed_mlx.embed_batch) as embedding:
+            built = call(runtime, "context_index_build_user_managed", {"request": build_request})
+            self.assertFalse(built["evidence_eligible"])
+            self.assertEqual(1, embedding.call_count)
+            self.assertEqual([self.item.text], embedding.call_args.args[0])
+            # Reopen the database before the query to prove that vectors persist.
+            runtime.context_advisory_index = AdvisorySQLiteIndex(advisory_path)
+            runtime.context_advisory_index.build_receipt = build_receipt
+            result = call(runtime, "context_retrieve_user_managed", {"request": request})
+            self.assertEqual(2, embedding.call_count)
+            self.assertEqual([request["query"]], embedding.call_args.args[0])
+            self.assertEqual([self.item.ref.id], [row["record_id"] for row in result["hits"]])
+            self.assertEqual("unsandboxed_unqualified", result["qualification"])
+            self.assertFalse(result["evidence_eligible"])
+            self.assertTrue(-1.0001 <= result["hits"][0]["score"] <= 1.0001)
+        with closing(advisory_index._connect()) as db:
+            self.assertEqual("unavailable", db.execute("SELECT semantic_state FROM retrieval_generations").fetchone()[0])
         with self.assertRaises(AuthorityError):
             runtime.context_retrieve({**request, "require_semantic": True})
 
