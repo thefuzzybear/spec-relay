@@ -18,7 +18,8 @@ import shutil
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
 from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.host_daemon_lease import (
-    HostDaemonLeaseClient, HostDaemonSupervisor, _RemoteDaemonLease, _check_group_socket_parent,
+    HostDaemonLeaseClient, HostDaemonSupervisor, _DaemonLeaseBase, _RemoteDaemonLease,
+    _check_group_socket_parent,
     _receive, _send, _socket_node_identity,
 )
 from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
@@ -69,6 +70,33 @@ class HostDaemonLeaseTests(unittest.TestCase):
                     "request_sha256": "a" * 64,
                 })
             self.assertFalse(os.path.lexists(supervisor._marker))
+
+    def test_malformed_stage_success_marks_lease_uncertain_and_retains_fence(self):
+        class MalformedResponseSocket:
+            def __init__(self):
+                self.closed = False
+
+            def sendall(self, _value):
+                pass
+
+            def recv(self, _count):
+                return b'{"ok":true,"result":null}\n'
+
+            def close(self):
+                self.closed = True
+
+        lease = object.__new__(_DaemonLeaseBase)
+        lease._token = "a" * 64
+        lease._active = True
+        lease._uncertain = False
+        lease._stage_attempt = None
+        lease.operation_id = "check-" + "a" * 32
+        lease._connection = MalformedResponseSocket()
+        with self.assertRaisesRegex(AuthorityError, "exact check result"):
+            lease.stage_result("b" * 64, {"body": {}, "signature": "c" * 64})
+        self.assertTrue(lease._uncertain)
+        self.assertFalse(lease._active)
+        self.assertTrue(lease._connection.closed)
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires the qualified macOS process identity adapter.")
     def test_signed_result_transfer_is_authenticated_bound_and_idempotent(self):
@@ -167,14 +195,39 @@ class HostDaemonLeaseTests(unittest.TestCase):
                 supervisor._result_store.stage(
                     operation_record, sha256_bytes(canonical_json(oversized)),
                     {"body": oversized, "signature": oversized_signature})
+
+            class DropOneResponse:
+                def __init__(self, underlying):
+                    self.underlying = underlying
+                    self.drop = True
+
+                def sendall(self, value):
+                    return self.underlying.sendall(value)
+
+                def recv(self, count):
+                    value = self.underlying.recv(count)
+                    if self.drop:
+                        self.drop = False
+                        raise ConnectionResetError("injected lost stage acknowledgement")
+                    return value
+
+                def close(self):
+                    return self.underlying.close()
+
+            with self.assertRaisesRegex(ValidationError, "frame limit"):
+                lease.stage_result(result_sha, {"body": "x" * 20_000, "signature": ""})
+            self.assertIsNone(lease._stage_attempt)
+            lease._connection = DropOneResponse(lease._connection)
             first = lease.stage_result(result_sha, envelope)
-            self.assertFalse(first["replayed"])
+            self.assertTrue(first["replayed"])
             retry = lease.stage_result(result_sha, envelope)
             self.assertTrue(retry["replayed"])
 
             changed = dict(body, outcome="failed", exit_code=1)
             changed_signature = base64.b64encode(signer.sign(canonical_json(changed))).decode("ascii")
             changed_envelope = {"body": changed, "signature": changed_signature}
+            with self.assertRaisesRegex(AuthorityError, "identical signed envelope"):
+                lease.stage_result(sha256_bytes(canonical_json(changed)), changed_envelope)
             with self.assertRaisesRegex(AuthorityError, "changed retry"):
                 supervisor._result_store.stage(operation_record,
                                                sha256_bytes(canonical_json(changed)), changed_envelope)
@@ -188,6 +241,61 @@ class HostDaemonLeaseTests(unittest.TestCase):
             provisional = result_directory / (operation_id + ".json")
             self.assertTrue(provisional.is_file())
             lease.release()
+
+            # If the same operation's endpoint identity changes after a lost
+            # response, the client must stop and retain the durable fence.
+            operation_id_2 = "check-" + "d" * 32
+            lease_2 = supervisor.acquire(operation_id_2, request_sha, request_binding=binding)
+            self.addCleanup(lambda: lease_2.release() if lease_2._active else None)
+            body_2 = dict(body, operation_id="check-" + "e" * 32,
+                          daemon_operation_id=operation_id_2)
+            signature_2 = base64.b64encode(signer.sign(canonical_json(body_2))).decode("ascii")
+            envelope_2 = {"body": body_2, "signature": signature_2}
+            lease_2._connection = DropOneResponse(lease_2._connection)
+            lease_2._lease_socket_identity = (0,)
+            with self.assertRaisesRegex(AuthorityError, "socket identity changed"):
+                lease_2.stage_result(sha256_bytes(canonical_json(body_2)), envelope_2)
+            self.assertTrue(lease_2._uncertain)
+            self.assertTrue((supervisor.state_directory / ".daemon-operation-lease.json").exists())
+            with self.assertRaisesRegex(AuthorityError, "outcome is uncertain"):
+                lease_2.release()
+            self.assertTrue((supervisor.state_directory / ".daemon-operation-lease.json").exists())
+            supervisor._marker.unlink()  # Test-only fixture cleanup after proving the held fence.
+
+            operation_id_3 = "check-" + "f" * 32
+            lease_3 = supervisor.acquire(operation_id_3, request_sha, request_binding=binding)
+            body_3 = dict(body, operation_id="check-" + "1" * 32,
+                          daemon_operation_id=operation_id_3)
+            signature_3 = base64.b64encode(signer.sign(canonical_json(body_3))).decode("ascii")
+            lease_3._token = "0" * 64  # Simulate a stale or changed lease token.
+            with self.assertRaisesRegex(AuthorityError, "does not belong"):
+                lease_3.stage_result(sha256_bytes(canonical_json(body_3)),
+                                     {"body": body_3, "signature": signature_3})
+            self.assertTrue(lease_3._uncertain)
+            self.assertTrue((supervisor.state_directory / ".daemon-operation-lease.json").exists())
+            supervisor._marker.unlink()  # Test-only fixture cleanup after proving the held fence.
+
+            operation_id_4 = "check-" + "2" * 32
+            lease_4 = supervisor.acquire(operation_id_4, request_sha, request_binding=binding)
+            self.addCleanup(lambda: lease_4.release() if lease_4._active else None)
+            body_4 = dict(body, operation_id="check-" + "3" * 32,
+                          daemon_operation_id=operation_id_4)
+            signature_4 = base64.b64encode(signer.sign(canonical_json(body_4))).decode("ascii")
+            envelope_4 = {"body": body_4, "signature": signature_4}
+            lease_4._connection = DropOneResponse(lease_4._connection)
+            reconnect = lease_4._reconnect_same_supervisor
+
+            def lose_retry_reply():
+                reconnect()
+                lease_4._connection = DropOneResponse(lease_4._connection)
+
+            lease_4._reconnect_same_supervisor = lose_retry_reply
+            with self.assertRaisesRegex(AuthorityError, "remains uncertain after one exact"):
+                lease_4.stage_result(sha256_bytes(canonical_json(body_4)), envelope_4)
+            self.assertTrue(lease_4._uncertain)
+            self.assertFalse(lease_4._active)
+            self.assertTrue((supervisor.state_directory / ".daemon-operation-lease.json").exists())
+            supervisor._marker.unlink()  # Test-only fixture cleanup after proving the held fence.
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires the qualified macOS process identity adapter.")
     def test_real_child_socket_lease_serializes_restart_and_is_not_production_qualification(self):

@@ -29,6 +29,7 @@ from .identity import canonical_json, sha256_bytes
 
 _MAX_FRAME = 16 * 1024
 _MAX_OPERATION_ID = 128
+_LOCAL_SOCKET_TIMEOUT_SECONDS = 5.0
 
 
 class HostDaemonSupervisor:
@@ -527,7 +528,9 @@ class HostDaemonSupervisor:
 
 class _DaemonLeaseBase:
     def __init__(self, connection, token, operation_id, request_sha256, daemon_pid, daemon_uid,
-                 socket_identity, daemon_config_sha256):
+                 socket_identity, daemon_config_sha256, *, lease_socket_path,
+                 lease_socket_owner_uid, lease_socket_group_gid, lease_socket_identity,
+                 supervisor_pid):
         self._connection = connection
         self._token = token
         self.operation_id = operation_id
@@ -536,6 +539,13 @@ class _DaemonLeaseBase:
         self.daemon_uid = daemon_uid
         self.socket_identity = socket_identity
         self.daemon_config_sha256 = daemon_config_sha256
+        self._lease_socket_path = Path(lease_socket_path)
+        self._lease_socket_owner_uid = lease_socket_owner_uid
+        self._lease_socket_group_gid = lease_socket_group_gid
+        self._lease_socket_identity = lease_socket_identity
+        self._supervisor_pid = supervisor_pid
+        self._stage_attempt = None
+        self._uncertain = False
         self._active = True
 
     def current(self):
@@ -551,6 +561,9 @@ class _DaemonLeaseBase:
     def release(self):
         if not self._active:
             return
+        if self._uncertain:
+            self.abandon()
+            raise AuthorityError("The daemon operation outcome is uncertain; its durable fence remains held.")
         try:
             _send(self._connection, {"operation": "release", "token": self._token})
             response = _receive(self._connection)
@@ -572,17 +585,80 @@ class _DaemonLeaseBase:
         if (not isinstance(result_sha256, str) or len(result_sha256) != 64
                 or not isinstance(envelope, dict)):
             raise ValidationError("The provisional result transfer is invalid.")
-        _send(self._connection, {"operation": "stage_result", "token": self._token,
-                                 "result_sha256": result_sha256, "envelope": envelope})
-        response = _receive(self._connection)
+        request = {"operation": "stage_result", "token": self._token,
+                   "result_sha256": result_sha256, "envelope": envelope}
+        encoded_envelope = canonical_json(envelope)
+        attempt = (result_sha256, encoded_envelope)
+        # Freeze the request payload so a caller mutation cannot change the
+        # single permitted transport retry.
+        request = json.loads(canonical_json(request))
+        if len(canonical_json(request)) + 1 > _MAX_FRAME:
+            raise ValidationError("The provisional result transfer exceeds the supervisor frame limit.")
+        if self._stage_attempt is None:
+            self._stage_attempt = attempt
+        elif self._stage_attempt != attempt:
+            raise AuthorityError("A stage retry must use the identical signed envelope.")
+        try:
+            _send(self._connection, request)
+            response = _receive(self._connection)
+        except (OSError, AuthorityError, ValueError, TypeError) as first_error:
+            self._reconnect_same_supervisor()
+            try:
+                _send(self._connection, request)
+                response = _receive(self._connection)
+            except (OSError, AuthorityError, ValueError, TypeError) as second_error:
+                self._uncertain = True
+                self.abandon()
+                raise AuthorityError(
+                    "The provisional result stage remains uncertain after one exact same-process retry.") from second_error
         if response.get("ok") is not True:
-            raise AuthorityError(response.get("error", "The supervisor rejected the provisional result."))
-        if (response.get("result", {}).get("result_sha256") != result_sha256
-                or response.get("result", {}).get("operation_id") != self.operation_id
-                or response.get("result", {}).get("envelope_sha256")
+            self._uncertain = True
+            self.abandon()
+            error = response.get("error")
+            if not isinstance(error, str):
+                error = "The supervisor rejected the provisional result."
+            raise AuthorityError(error)
+        result = response.get("result")
+        if (not isinstance(result, dict)
+                or result.get("result_sha256") != result_sha256
+                or result.get("operation_id") != self.operation_id
+                or result.get("envelope_sha256")
                    != sha256_bytes(canonical_json(envelope))):
+            self._uncertain = True
+            self.abandon()
             raise AuthorityError("The supervisor did not stage the exact check result.")
-        return response["result"]
+        return result
+
+    def _reconnect_same_supervisor(self):
+        old_connection = self._connection
+        connection = None
+        try:
+            old_connection.close()
+        except OSError:
+            pass
+        try:
+            before = _socket_node_identity(self._lease_socket_path, self._lease_socket_owner_uid,
+                                           self._lease_socket_group_gid)
+            if before != self._lease_socket_identity:
+                raise AuthorityError("The supervisor lease socket identity changed after stage loss.")
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(_LOCAL_SOCKET_TIMEOUT_SECONDS)
+            connection.connect(str(self._lease_socket_path))
+            peer_uid, peer_pid = _peer_identity(connection)
+            after = _socket_node_identity(self._lease_socket_path, self._lease_socket_owner_uid,
+                                          self._lease_socket_group_gid)
+            if (peer_uid != self._lease_socket_owner_uid or peer_pid != self._supervisor_pid
+                    or after != before or after != self._lease_socket_identity):
+                raise AuthorityError("The stage retry reached a different supervisor identity.")
+            self._connection = connection
+        except BaseException:
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+            self._uncertain = True
+            raise
 
     def __enter__(self):
         if self.current() is not True:
@@ -645,6 +721,7 @@ class HostDaemonLeaseClient:
             raise AuthorityError("The configured daemon lease endpoint changed.")
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
+            connection.settimeout(_LOCAL_SOCKET_TIMEOUT_SECONDS)
             connection.connect(str(self.socket_path))
             peer_uid, peer_pid = _peer_identity(connection)
             after = _socket_node_identity(self.socket_path, self.service_uid, self.host_service_gid
@@ -688,7 +765,13 @@ class HostDaemonLeaseClient:
                           else _RemoteDaemonLease)
             return lease_type(connection, result["token"], operation_id, request_sha256,
                               result["daemon_pid"], result["daemon_uid"],
-                              tuple(result["socket_identity"]), result["daemon_config_sha256"])
+                              tuple(result["socket_identity"]), result["daemon_config_sha256"],
+                              lease_socket_path=self.socket_path,
+                              lease_socket_owner_uid=self.service_uid,
+                              lease_socket_group_gid=(self.host_service_gid
+                                                      if self.host_service_uid != self.service_uid else None),
+                              lease_socket_identity=after,
+                              supervisor_pid=self.expected_supervisor_pid)
         except BaseException:
             connection.close()
             raise
