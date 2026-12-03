@@ -292,6 +292,71 @@ def publish_task_map_amendment(current: TaskMapRevisionV1, amendment: TaskMapAme
         )
 
 
+def replay_task_map(initial: TaskMapRevisionV1, *, store: BundleStore, stream: str):
+    """Rebuild a map from SHA-linked history in a host-protected store.
+
+    This validates the recorded transition chain. The host must separately
+    authenticate the store and the authority for each recorded amendment.
+    """
+    from .history import RuntimeHistory
+
+    if not isinstance(initial, TaskMapRevisionV1) or not isinstance(store, BundleStore) or not _text(stream):
+        raise ValidationError("Task map replay needs an initial map and exact history stream.")
+    if initial.revision != 0 or initial.parent_sha256 is not None:
+        raise ValidationError("Task map replay needs the original map revision.")
+    head = store.read_head(stream)
+    if head is None:
+        from .storage import EventCursor
+        page = store.read_event_page(EventCursor(stream, 0, None), limit=1)
+        if page.events or store.read_head(stream) is not None:
+            raise ConcurrentWriteError("Task map history changed during replay.")
+        return initial, None
+    traversal = RuntimeHistory(store, stream).traverse(target_sha256=head.digest)
+    if traversal.head != head:
+        raise ConcurrentWriteError("Task map history changed during replay.")
+    current = initial
+    fields = {"schema", "prior_map_sha256", "candidate_map_sha256", "amendment_sha256",
+              "principal_id", "issuer", "amendment", "candidate"}
+    for event in traversal.events:
+        if event.event_type != "task_map_amended":
+            raise ValidationError("Task map history contains an unsupported event.")
+        body = event.payload
+        if (not isinstance(body, dict) or set(body) != fields or body.get("schema") != "task-map-amendment-v1"
+                or body.get("prior_map_sha256") != current.map_sha256 or not _text(body.get("issuer"))):
+            raise ValidationError("Task map history does not bind the current map.")
+        amendment = _amendment_from_body(body.get("amendment"))
+        if (body.get("principal_id") != amendment.proposer_id
+                or body.get("amendment_sha256") != amendment.amendment_sha256):
+            raise ValidationError("Task map history does not bind the recorded amendment.")
+        candidate = current.propose(amendment)
+        if (body.get("candidate_map_sha256") != candidate.map_sha256
+                or body.get("candidate") != _task_map_body(candidate)):
+            raise ValidationError("Task map history does not bind the exact successor map.")
+        current = candidate
+    return current, traversal.head
+
+
+def _amendment_from_body(body):
+    fields = {"expected_revision", "expected_sha256", "proposer_id", "task_id", "requirement_ids",
+              "criterion_ids", "reason", "necessity_evidence", "added_paths", "operation_types",
+              "updated_tasks", "new_tasks", "independent_review_ref", "independent_reviewer_id",
+              "security_review_ref", "data_review_ref", "amendment_sha256"}
+    if not isinstance(body, dict) or set(body) != fields:
+        raise ValidationError("Task map history needs the exact amendment fields.")
+    try:
+        values = {key: value for key, value in body.items() if key != "amendment_sha256"}
+        for field in ("updated_tasks", "new_tasks"):
+            if not isinstance(values[field], list):
+                raise ValidationError("Task map history needs exact task entries.")
+            values[field] = tuple(TaskMapTaskV1(**item) for item in values[field])
+        amendment = TaskMapAmendmentV1.create(**values)
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValidationError("Task map history contains an invalid amendment.") from exc
+    if _amendment_body(amendment) != body:
+        raise ValidationError("Task map history amendment does not match its identity.")
+    return amendment
+
+
 def _validate_amendment_shape(value):
     if (type(value.expected_revision) is not int or value.expected_revision < 0
             or not _digest(value.expected_sha256) or not _text(value.proposer_id) or not _text(value.task_id)

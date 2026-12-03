@@ -28,6 +28,7 @@ from ub_execute.context_bundle.task_map import (
     TaskMapRevisionV1,
     TaskMapTaskV1,
     publish_task_map_amendment,
+    replay_task_map,
 )
 from ub_execute.context_bundle.context import (
     ContextDeliveryPolicyV1,
@@ -414,6 +415,40 @@ class TaskMapTests(unittest.TestCase):
         self.assertEqual(amendment.amendment_sha256, event["payload"]["amendment_sha256"])
         self.assertEqual("finding:F-1", event["payload"]["amendment"]["necessity_evidence"][0])
         self.assertEqual(candidate.map_sha256, event["payload"]["candidate_map_sha256"])
+        replayed, head = replay_task_map(self.task_map, store=store, stream="task-map:test")
+        self.assertEqual(candidate, replayed)
+        self.assertEqual(1, head.revision)
+        next_amendment = TaskMapAmendmentV1.create(
+            expected_revision=candidate.revision, expected_sha256=candidate.map_sha256,
+            proposer_id="orchestrator-1", task_id="TASK-P3", requirement_ids=("REQ-P3",),
+            criterion_ids=("AC-P3",), reason="Add another test.", necessity_evidence=("finding:F-2",),
+            added_paths=("tests/test_other.py",), operation_types=("add_test",))
+        next_map = candidate.propose(next_amendment)
+        publish_task_map_amendment(candidate, next_amendment, next_map, store=store, stream="task-map:test",
+                                   expected_event_revision=1, authority=_TaskMapAuthority(next_amendment),
+                                   idempotency_key="map-amendment-2")
+        replayed, head = replay_task_map(self.task_map, store=store, stream="task-map:test")
+        self.assertEqual(next_map, replayed)
+        self.assertEqual(2, head.revision)
+        self.assertEqual((self.task_map, None), replay_task_map(
+            self.task_map, store=store, stream="task-map:empty"))
+        RuntimeHistory(store, "task-map:unknown").append(
+            "runtime_initialized", {}, expected_revision=0, idempotency_key="unknown-map-event")
+        with self.assertRaisesRegex(ValidationError, "unsupported event"):
+            replay_task_map(self.task_map, store=store, stream="task-map:unknown")
+        import copy
+        altered = copy.deepcopy(event["payload"])
+        altered["amendment"]["reason"] = "A different reason."
+        RuntimeHistory(store, "task-map:altered").append(
+            "task_map_amended", altered, expected_revision=0, idempotency_key="altered-amendment")
+        with self.assertRaisesRegex(ValidationError, "does not match its identity"):
+            replay_task_map(self.task_map, store=store, stream="task-map:altered")
+        bad = dict(event["payload"])
+        bad["prior_map_sha256"] = "0" * 64
+        RuntimeHistory(store, "task-map:test").append(
+            "task_map_amended", bad, expected_revision=2, idempotency_key="corrupt-successor")
+        with self.assertRaisesRegex(ValidationError, "current map"):
+            replay_task_map(self.task_map, store=store, stream="task-map:test")
 
 
 class BoundedWorkerTests(unittest.TestCase):
