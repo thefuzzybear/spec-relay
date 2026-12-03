@@ -122,13 +122,16 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             "openssl_path": str(openssl), "openssl_sha256": hashlib.sha256(openssl.read_bytes()).hexdigest(),
             "check_catalog": [], "check_catalog_sha256": catalog.content_sha256,
             "planning_authority": {"policy_sha256": self.policy.policy_sha256,
-                                   "classification_contexts": {source.id: context.to_mapping()}}}
+                                   "classification_contexts": {source.id: context.to_mapping()}},
+            "source_artifact_budget": {"budget_id": "local-source", "policy_sha256": self.policy.policy_sha256,
+                                       "byte_ceiling": 65536, "profile_scope": "context-profile"}}
         config_path = self.root / "planning-host.json"
         config_path.write_text(json.dumps(config))
         config_path.chmod(0o600)
         composed = compose_host_runtime(state_root, False, config_path=config_path,
             config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
         self.assertIsNone(composed.context_retriever)
+        self.assertEqual(composed.context_source_artifact_budget.byte_ceiling, 65536)
         validation = validate_graph_bundle((source,), (), mode="canonical", target_inputs={},
                                            **composed._context_planning_inputs())
         self.assertTrue(validation.authority_resolved, validation.findings)

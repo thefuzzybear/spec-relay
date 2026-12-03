@@ -315,6 +315,12 @@ class Runtime(AgentPolicy, Lifecycle):
         return {**identity, "total_pages": packet.total_pages, "content": json_value(page.content),
                 "continuation_token": page.continuation_token, "byte_length": page.byte_length}
 
+    def context_source_read(self, request):
+        """Read one host-authorized source from the exact frozen plan."""
+        from .context_bundle.public_source import read_source
+
+        return read_source(self, request)
+
     def context_task_delivery(self, request):
         from .context_bundle.public_delivery import deliver
         return deliver(self, request)

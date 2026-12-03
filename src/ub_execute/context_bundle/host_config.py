@@ -120,7 +120,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
@@ -193,6 +193,12 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                        principal_grant))
     native_host = None
     try:
+        if config.get("source_artifact_budget") is not None:
+            from .storage import ProfileArtifactBudgetV1
+            try:
+                runtime.context_source_artifact_budget = ProfileArtifactBudgetV1(**config["source_artifact_budget"])
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("Source artifact budget has invalid fields.") from exc
         if config.get("planning_authority") is not None:
             if config.get("source_retrieval") is not None:
                 raise ValidationError("Select one planning authority configuration.")

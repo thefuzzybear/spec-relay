@@ -6,6 +6,8 @@ The first 50 tool definitions remain pinned to the 0.6.0 compatibility fixture. 
 
 `context_bundle_validate` accepts draft records through `tools/call` or `ub-execute call`. It returns structural and obligation findings. Draft source labels do not establish authority, and draft validation never marks a bundle freeze-ready.
 
+`context_source_read` reads one UTF-8 source artifact from an exact frozen plan. It requires a current host receipt, a configured planning authority, an exact artifact capability, and a host-configured `source_artifact_budget`. Each read is limited to 64 KiB and is checked again after the read. The source remains unavailable when any authority or artifact check fails. This tool does not attest delivery to an agent.
+
 The planning, baseline, budget, task map, retrieval, and walkthrough contracts are versioned Python interfaces. Current runtime wiring is partial:
 
 - Existing run tools remain the supported run lifecycle.

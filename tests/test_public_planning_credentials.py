@@ -10,6 +10,7 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer
 import unittest
 from dataclasses import replace
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import test_bundle_core  # noqa: F401
@@ -35,6 +36,12 @@ class KeyedTestProvider(core_authority.HostVerifier):
                      for name in ["host:user-42"] + [f"host:reviewer-{i}" for i in range(5)]}
         self.leases = {}
         self.actors = {}
+
+    @contextmanager
+    def admit_profile_artifact_access(self, request):
+        from ub_execute.context_bundle.storage import ProfileArtifactAdmissionV1
+        yield ProfileArtifactAdmissionV1(request=request, lease_id="fixture-artifact-lease",
+                                          expires_at=time.time() + 60, lease_guarantee="through_operation")
 
     def sign(self, receipt, actor, operation_id, operation_sha):
         value = {**receipt, "credential_id": actor, "operation_id": operation_id,
@@ -263,6 +270,53 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         from ub_execute.context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing
         state = runtime._context_planning_state(stream)
         frozen_sha = state["event_head_sha256"]
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+        runtime.context_planning_authority_policy = policy
+        runtime.context_source_artifact_budget = ProfileArtifactBudgetV1("source-budget", policy, 65536, "context-profile")
+        source_identity = {"stream": stream, "source_ref": source.reference().to_mapping(),
+                           "revision_sha256": frozen_sha, "artifact_ref": json_value(source.body["raw_artifact_ref"])}
+        source_scope = "context:source:" + hashlib.sha256(canonical_json(source_identity)).hexdigest()
+        source_context_current = ClassificationContext((raw_identity,), target_snapshot_sha256({}), catalog.content_sha256,
+                                                       {}, state["event_revision"], frozen_sha)
+        source_read_target = AuthorityTarget("context_source_read", stream, source.reference(), (), review,
+            classification_target_sha256_for(source.reference(), (), graph, policy, prior,
+                                              source_context_current),
+            graph, prior, checkpoint.report_set_sha256, policy, (source_scope,), state["event_revision"], frozen_sha,
+            "delegation-1", 7, source_context_current)
+        source_op = "read-frozen-source"
+        source_read_sha = authority_operation_sha256(source_read_target, "context_source_read", source_identity)
+        source_read_receipt = provider.sign(fixture._receipt(source_read_target, "read-source-receipt"),
+                                            "host:user-42", source_op, source_read_sha)
+        source_request = {"stream": stream, "source_id": source.id, "revision_sha256": frozen_sha,
+                          "target": source_read_target.to_claim(), "operation_id": source_op, "receipt": source_read_receipt}
+        source_result = call(runtime, "context_source_read", {"request": source_request})
+        self.assertEqual(raw.decode(), source_result["content"])
+        import io
+        from ub_execute.mcp import serve
+        source_rpc = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                      "params": {"name": "context_source_read", "arguments": {"request": source_request}}}
+        initialize_rpc = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        source_sink = io.StringIO()
+        serve(runtime, io.StringIO(json.dumps(initialize_rpc) + "\n" + json.dumps(source_rpc) + "\n"), source_sink)
+        self.assertEqual(raw.decode(), json.loads(source_sink.getvalue().splitlines()[1])["result"]["structuredContent"]["content"])
+        with self.assertRaises(Exception):
+            call(runtime, "context_source_read", {"request": {**source_request, "source_id": "other"}})
+        with patch.object(verifier, "read_profile_artifact", return_value=b"tampered"):
+            with self.assertRaises(Exception):
+                call(runtime, "context_source_read", {"request": source_request})
+        with patch.object(verifier, "read_profile_artifact", side_effect=PermissionError("denied")):
+            with self.assertRaises(Exception):
+                call(runtime, "context_source_read", {"request": source_request})
+        original_read = verifier.read_profile_artifact
+
+        def revoke_during_source_read(*args, **kwargs):
+            content = original_read(*args, **kwargs)
+            fixture.store.revoke_authority_receipt("read-source-receipt")
+            return content
+
+        with patch.object(verifier, "read_profile_artifact", side_effect=revoke_during_source_read):
+            with self.assertRaises(Exception):
+                call(runtime, "context_source_read", {"request": source_request})
         packet = build_task_briefing(snapshot, task.id, revision_sha256=frozen_sha,
             policy=ContextDeliveryPolicyV1(page_bytes=1024, max_pages=1024))
         self.assertGreater(packet.total_pages, 1)
