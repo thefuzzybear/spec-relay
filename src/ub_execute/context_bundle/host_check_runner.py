@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import ctypes
+import errno
 import hashlib
 import fcntl
 import json
@@ -906,15 +908,17 @@ def _verify_docker_socket(path, service_uid):
         if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != service_uid
                 or stat.S_IMODE(info.st_mode) & 0o077):
             raise AuthorityError("The Docker socket must be private to the host service UID.")
+        _require_socket_no_acl(libc, path)
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.connect(str(path))
         from .local_authority import _peer_uid
         peer_uid = _peer_uid(connection)
+        _require_socket_no_acl(libc, path)
         path_after = os.stat(path.name, dir_fd=descriptors[-1], follow_symlinks=False)
-        if ((path_after.st_dev, path_after.st_ino) != (info.st_dev, info.st_ino)
+        if ((path_after.st_dev, path_after.st_ino, path_after.st_uid, path_after.st_mode, path_after.st_ctime_ns)
+                != (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_ctime_ns)
                 or peer_uid != service_uid):
             raise AuthorityError("The Docker daemon socket identity or peer UID changed.")
-        library._require_no_acl(libc, connection.fileno())
         return (info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode), peer_uid)
     except OSError as exc:
         raise AuthorityError("The protected Docker daemon socket is unavailable.") from exc
@@ -923,6 +927,22 @@ def _verify_docker_socket(path, service_uid):
             connection.close()
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+def _require_socket_no_acl(library, path):
+    """Inspect the socket filesystem entry without following a symbolic link."""
+    get_acl = getattr(library, "acl_get_link_np", None)
+    if get_acl is None:
+        raise AuthorityError("The host cannot inspect Docker socket ACLs.")
+    get_acl.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    get_acl.restype = ctypes.c_void_p
+    ctypes.set_errno(0)
+    acl = get_acl(os.fsencode(path), 0x100)
+    if acl:
+        library.acl_free(acl)
+        raise AuthorityError("The Docker socket cannot have an extended ACL.")
+    if ctypes.get_errno() != errno.ENOENT:
+        raise AuthorityError("The host could not inspect the Docker socket ACL.")
 
 
 def _hash_file(path):

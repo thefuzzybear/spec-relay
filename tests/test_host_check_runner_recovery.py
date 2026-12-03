@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import json
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +16,12 @@ from ub_execute.context_bundle.host_check_runner import HostIsolatedCheckRunner
 
 
 class HostCheckRunnerRecoveryTests(unittest.TestCase):
+    def test_socket_acl_inspection_fails_closed_if_platform_api_is_missing(self):
+        from ub_execute.context_bundle.host_check_runner import _require_socket_no_acl
+
+        with self.assertRaisesRegex(AuthorityError, "cannot inspect Docker socket ACLs"):
+            _require_socket_no_acl(SimpleNamespace(), Path("/tmp/socket"))
+
     @unittest.skipUnless(sys.platform == "darwin", "Requires Darwin Unix peer credentials.")
     def test_socket_peer_uses_supported_darwin_credentials(self):
         from ub_execute.context_bundle.host_check_runner import _verify_docker_socket
@@ -39,6 +46,11 @@ class HostCheckRunnerRecoveryTests(unittest.TestCase):
                 with patch("ub_execute.context_bundle.local_authority._peer_uid", return_value=os.geteuid() + 1):
                     with self.assertRaises(AuthorityError):
                         _verify_docker_socket(path, os.geteuid())
+                result = subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(path)],
+                                        capture_output=True, check=False)
+                self.assertEqual(0, result.returncode)
+                with self.assertRaisesRegex(AuthorityError, "socket cannot have an extended ACL"):
+                    _verify_docker_socket(path, os.geteuid())
             self.assertEqual(os.geteuid(), identity[2])
 
     def test_runner_does_not_execute_or_sign_without_host_daemon_admission(self):
