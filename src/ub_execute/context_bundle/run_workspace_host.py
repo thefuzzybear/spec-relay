@@ -8,11 +8,15 @@ boundaries.
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
+import stat
+import sys
 import time
 
-from .baseline_git_index import _PinnedGitReader, _check_git_storage, _verify_git_executable
+from .baseline_git_index import (_GIT_OPTIONS, _PinnedGitReader, _bounded_output,
+                                 _check_git_storage, _verify_git_executable)
 from .errors import AuthorityError, ValidationError
 from .identity import canonical_json, sha256_bytes
 from .protected_workspace import ProtectedWorkspace
@@ -40,6 +44,7 @@ class RunWorkspaceSpec:
         if (not isinstance(self.project_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", self.project_id)
                 or not isinstance(self.repository_root, str) or not Path(self.repository_root).is_absolute()
                 or not isinstance(self.git_executable, str) or not Path(self.git_executable).is_absolute()
+                or (sys.platform == "darwin" and os.path.realpath(self.git_executable) == "/usr/bin/git")
                 or type(self.host_uid) is not int or self.host_uid <= 0
                 or not isinstance(self.approved_volumes, tuple) or not 1 <= len(self.approved_volumes) <= 8
                 or any(not isinstance(volume, tuple) or len(volume) != 3
@@ -61,8 +66,10 @@ class _RunGitReader(_PinnedGitReader):
         self._digest = digest
 
     def _read(self, root, args, maximum):
+        _require_private_git_config(root)
         _verify_git_executable(self.git, self._digest)
-        result = super()._read(root, args, maximum)
+        result = _bounded_output([str(self.git), *_GIT_OPTIONS, "-c", "core.excludesFile=/dev/null",
+                                  "-C", str(root), *args], maximum, self.remaining())
         _verify_git_executable(self.git, self._digest)
         return result
 
@@ -72,6 +79,68 @@ class _RunGitReader(_PinnedGitReader):
         _check_git_storage(self, root, None)
         _verify_git_executable(self.git, self._digest)
         return root
+
+
+def _require_private_git_config(root):
+    """Allow only the local settings needed by a host-managed Git directory."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    root_fd = git_fd = config_fd = None
+    try:
+        root_fd = os.open(root, directory_flags)
+        git_fd = os.open(".git", directory_flags, dir_fd=root_fd)
+        try:
+            os.stat("config.worktree", dir_fd=git_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AuthorityError("The host Git directory cannot use worktree configuration.")
+        config_fd = os.open("config", file_flags, dir_fd=git_fd)
+        before = os.fstat(config_fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > 65536:
+            raise AuthorityError("The host Git configuration is invalid.")
+        data = bytearray()
+        while len(data) <= 65536:
+            chunk = os.read(config_fd, min(8192, 65537 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        after = os.fstat(config_fd)
+        if (len(data) > 65536 or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise AuthorityError("The host Git configuration changed during inspection.")
+        if any((value < 32 and value not in (9, 10, 13)) or value == 127 for value in data):
+            raise AuthorityError("The host Git configuration has unsupported text.")
+        try:
+            lines = data.decode("ascii").splitlines()
+        except UnicodeDecodeError as exc:
+            raise AuthorityError("The host Git configuration has unsupported text.") from exc
+        allowed = {"core.repositoryformatversion": {"0", "1"}, "core.filemode": {"true", "false"},
+                   "core.bare": {"false"}, "core.logallrefupdates": {"true", "false"},
+                   "core.ignorecase": {"true", "false"}, "core.precomposeunicode": {"true", "false"},
+                   "extensions.objectformat": {"sha1", "sha256"}}
+        section, seen = None, set()
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            header = re.fullmatch(r"\[(core|extensions)\]", line, re.IGNORECASE)
+            if header:
+                section = header.group(1).lower()
+                continue
+            item = re.fullmatch(r"([A-Za-z][A-Za-z0-9]*)\s*=\s*([A-Za-z0-9]+)", line)
+            key = None if item is None or section is None else section + "." + item.group(1).lower()
+            if key not in allowed or key in seen or item.group(2).lower() not in allowed[key]:
+                raise AuthorityError("The host Git configuration contains an unsupported setting.")
+            seen.add(key)
+        if not {"core.repositoryformatversion", "core.bare"}.issubset(seen):
+            raise AuthorityError("The host Git configuration is incomplete.")
+    except OSError as exc:
+        raise AuthorityError("The host Git configuration is unavailable.") from exc
+    finally:
+        for fd in (config_fd, git_fd, root_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 class _RunStartLease:

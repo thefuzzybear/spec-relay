@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -59,7 +60,7 @@ class RunWorkspaceHostTests(unittest.TestCase):
         self.authority = _WriterAuthority()
         self.spec = RunWorkspaceSpec("project", "/host/workspace", 1234, ((1, 2, 3),),
             SimpleNamespace(baseline_sha256="a" * 64), object(), object(), object(), 100, 1024,
-            "/usr/bin/git", "b" * 64)
+            "/opt/host/bin/git", "b" * 64)
         self.host = ProtectedRunWorkspaceHost([self.spec], self.authority)
         self.envelope = {"identity": {"derived_envelope_sha256": "c" * 64}}
 
@@ -97,7 +98,11 @@ class RunWorkspaceHostTests(unittest.TestCase):
                 self.fail("An unknown project must not be admitted")
 
     def test_git_reader_checks_real_repository_and_executable_pin(self):
-        executable = Path("/usr/bin/git")
+        if sys.platform == "darwin":
+            result = subprocess.run(["/usr/bin/xcrun", "--find", "git"], capture_output=True, text=True)
+            executable = Path(result.stdout.strip()) if result.returncode == 0 else Path("/missing")
+        else:
+            executable = Path("/usr/bin/git")
         if not executable.is_file():
             self.skipTest("The test needs the system Git executable")
         digest = hashlib.sha256(executable.read_bytes()).hexdigest()
@@ -109,6 +114,15 @@ class RunWorkspaceHostTests(unittest.TestCase):
             bad_reader = _RunGitReader(executable, "0" * 64, time.monotonic() + 30)
             with self.assertRaises(AuthorityError):
                 bad_reader.repository_root(root)
+            (root / ".git" / "config.worktree").write_text("[core]\n", encoding="ascii")
+            with self.assertRaisesRegex(AuthorityError, "worktree configuration"):
+                reader.repository_root(root)
+            # Restore the fixture to test an external include separately.
+            (root / ".git" / "config.worktree").rename(root / "worktree-config-fixture")
+            with (root / ".git" / "config").open("a", encoding="ascii") as config:
+                config.write("\n[include]\n path = /tmp/external-config\n")
+            with self.assertRaisesRegex(AuthorityError, "unsupported setting"):
+                reader.repository_root(root)
 
 
 if __name__ == "__main__":
