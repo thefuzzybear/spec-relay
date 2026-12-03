@@ -110,6 +110,44 @@ class PublicRunTest(unittest.TestCase):
             create_run(self.runtime, self.request)
         self.assertEqual([reader, reader], inspections)
 
+    def test_remote_commit_acquires_the_exclusive_workspace_between_client_checks(self):
+        held = {"value": False, "acquisitions": 0}
+
+        @contextmanager
+        def admit(*args):
+            if held["value"]:
+                raise AuthorityError("Another writer holds this workspace.")
+            held["value"] = True
+            held["acquisitions"] += 1
+            try:
+                yield self.lease
+            finally:
+                held["value"] = False
+
+        def remote_commit(receipt, target, *, idempotency_key, event_type, payload, operation_receipts):
+            with admit():
+                self.assertEqual(self.payload, payload)
+                self.assertEqual(("host-receipt",), operation_receipts)
+                self.events.append((event_type, payload))
+                return SimpleNamespace(event=SimpleNamespace(event_sha256="2" * 64), replayed=False)
+
+        self.runtime.context_run_host = SimpleNamespace(admit_run_start=admit)
+        self.runtime.context_host_event_ipc = SimpleNamespace(commit_transition=remote_commit)
+        with self.patches():
+            result = create_run(self.runtime, self.request)
+        self.assertEqual(self.payload, result["identity"])
+        self.assertEqual(3, held["acquisitions"])
+        self.assertFalse(held["value"])
+
+    def test_remote_run_rejects_a_changed_workspace_after_commit(self):
+        def remote_commit(*args, **kwargs):
+            self.baseline = {**self.baseline, "head_commit": "3" * 40}
+            return SimpleNamespace(event=SimpleNamespace(event_sha256="2" * 64), replayed=False)
+
+        self.runtime.context_host_event_ipc = SimpleNamespace(commit_transition=remote_commit)
+        with self.patches(), self.assertRaisesRegex(AuthorityError, "repository changed"):
+            create_run(self.runtime, self.request)
+
     def test_replay_requires_a_current_lease_after_inspection(self):
         checks = iter((True, False))
         self.lease.current = lambda: next(checks)
