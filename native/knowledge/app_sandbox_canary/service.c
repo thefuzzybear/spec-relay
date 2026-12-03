@@ -26,12 +26,14 @@ static int denied_socket_action(int outbound) {
 static int check_listener(int fd) {
     struct sockaddr_in address = {0};
     socklen_t size = sizeof(address);
-    int accepting = 0;
-    socklen_t accepting_size = sizeof(accepting);
-    if (fd < 0 || getsockname(fd, (struct sockaddr *)&address, &size) != 0 ||
-        address.sin_family != AF_INET || ntohl(address.sin_addr.s_addr) != INADDR_LOOPBACK ||
-        address.sin_port == 0 || getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_size) != 0 ||
-        !accepting) return 1;
+    int socket_type = 0;
+    socklen_t socket_type_size = sizeof(socket_type);
+    if (fd < 0) return 10;
+    if (getsockname(fd, (struct sockaddr *)&address, &size) != 0) return 11;
+    if (address.sin_family != AF_INET || ntohl(address.sin_addr.s_addr) != INADDR_LOOPBACK ||
+        address.sin_port == 0) return 12;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_size) != 0) return 13;
+    if (socket_type != SOCK_STREAM) return 14;
     struct pollfd ready = {.fd = fd, .events = POLLIN};
     if (poll(&ready, 1, 3000) != 1) return 2;
     int client = accept(fd, NULL, NULL);

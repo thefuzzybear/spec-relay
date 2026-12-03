@@ -12,4 +12,4 @@ python3 native/knowledge/app_sandbox_canary/build.py
 
 The script places unsigned and signed copies under the repository's `.state` directory. It signs with `-`, uses a private temporary home, and verifies the sandbox entitlement. It writes a SHA-bound receipt. It does not read Keychain or invoke the bundle.
 
-The user has not authorized writes outside the project. macOS may create an App Sandbox container and operating-system records on first launch. Resolve that write boundary before launching the signed canary. Preserve all failed builds and test evidence.
+The user approved macOS-managed sandbox containers, XPC records, and diagnostics for the synthetic canary. Preserve all failed builds and test evidence. This approval does not admit an engine or authorize other outside-project changes.

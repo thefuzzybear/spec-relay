@@ -47,11 +47,15 @@ int main(int argc, char **argv) {
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
         connect(client, (struct sockaddr *)&address, size) != 0 || send(client, "Q", 1, 0) != 1) return 5;
     char response = 0;
-    if (recv(client, &response, 1, 0) != 1 || response != 'R') return 6;
+    int exchange_ok = recv(client, &response, 1, 0) == 1 && response == 'R';
     close(client);
     close(listener);
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 ||
-        status != 0 || bind_denial != 0 || connect_denial != 0) return 7;
+    int timed_out = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0;
+    if (!exchange_ok || timed_out || status != 0 || bind_denial != 0 || connect_denial != 0) {
+        fprintf(stderr, "exchange=%d timeout=%d status=%lld bind_denial=%lld connect_denial=%lld\n",
+                exchange_ok, timed_out, (long long)status, (long long)bind_denial, (long long)connect_denial);
+        return 7;
+    }
     xpc_connection_cancel(service);
     xpc_release(service);
     puts("Synthetic listener transfer succeeded.");

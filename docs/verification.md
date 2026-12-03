@@ -14,7 +14,15 @@ result does not establish complete repository coverage. Cross-partition queries
 and repository-chunk delivery in task packets are not complete.
 
 The ad-hoc XPC canary built and passed its static signature and entitlement
-check. It was not launched and does not include an engine. Model qualification,
+check. With the user's permission, the synthetic canary passed a loopback listener
+transfer and one-byte exchange. It denied a new bind and an outbound connection.
+The service checked the loopback address and stream socket type and accepted the
+test connection. macOS returned `ENOPROTOOPT` for `SO_ACCEPTCONN` on both the
+sandboxed and unsandboxed test sockets. The passing build receipt SHA-256 is
+`ab9ba49cb027e20aad1d87eefd1c0d0fbae3be83c3c0d3f7fa806db938aec985`;
+the launch result SHA-256 is
+`cc14414c7695c08a9de58cc2a37e3440b784870eedb4c084013c15a4e04ab692`.
+The canary does not authenticate callers or include an engine. Model qualification,
 the Spark application walkthrough, and installation remain open.
 
 A full regression run executed 1,018 tests in 783 seconds. It failed with one

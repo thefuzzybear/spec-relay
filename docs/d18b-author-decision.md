@@ -8,4 +8,4 @@ This decision does not admit the model, authorize a weaker gate, or establish th
 
 The current engine environment uses an interpreter outside its virtual environment. Its Mach-O executable names an absolute Homebrew framework path. A packaged candidate must resolve and verify its complete runtime closure without an unapproved external dependency or loader environment override.
 
-The repository instructions still prohibit modifications outside the project. App Sandbox may create a container and operating-system records outside that directory. Do not launch an App Sandbox candidate until the permitted write boundary is explicit. Project-local source, build, and ad-hoc signing remain in scope.
+The user approved launching the synthetic canary and its macOS-managed sandbox container, XPC, and diagnostic records outside the project. This approval does not admit the model or authorize other outside-project changes. Project-local source, build, and ad-hoc signing remain in scope.
