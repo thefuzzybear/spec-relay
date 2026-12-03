@@ -116,8 +116,9 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
     or replace the service's event-specific lifecycle gate.
     """
 
-    daemon_threads = True
-    block_on_close = False
+    # Keep the store and admission leases alive until each request completes.
+    daemon_threads = False
+    block_on_close = True
     request_queue_size = 32
 
     def __init__(self, socket_path, service, client_keys, *, socket_gid, admit_request, admit_history=None,

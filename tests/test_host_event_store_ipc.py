@@ -7,6 +7,7 @@ import errno
 import importlib
 import json
 import os
+import socket
 from pathlib import Path
 import struct
 import threading
@@ -595,6 +596,40 @@ class HostEventStoreIPCTests(unittest.TestCase):
                 self.server._dispatch("context_history.binding", {
                     "run_id": run_id, "receipt": receipt, "target": {}, "operation_id": "read-bind",
                 })
+
+    def test_close_waits_for_active_request_before_closing_owned_service(self):
+        socket_dir = Path(self.fixture.root / "close-ipc")
+        socket_dir.mkdir(mode=0o710)
+        os.chown(socket_dir, -1, os.getegid())
+        socket_dir.chmod(0o710)
+        server = HostEventStoreIPCServer(
+            socket_dir / "events.sock", self.service, {os.geteuid(): self.key},
+            socket_gid=os.getegid(), admit_request=self._admit_request,
+        )
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        server._owns_service = True
+
+        def hold_request(_connection):
+            entered.set()
+            release.wait(5)
+
+        with patch.object(server, "_handle_connection", side_effect=hold_request), \
+             patch.object(self.service, "close", side_effect=closed.set):
+            server.start()
+            with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as connection:
+                connection.connect(str(server.path))
+                self.assertTrue(entered.wait(3))
+                closer = threading.Thread(target=server.close)
+                closer.start()
+                try:
+                    self.assertFalse(closed.wait(1))
+                    self.assertTrue(closer.is_alive())
+                finally:
+                    release.set()
+                    closer.join(5)
+                self.assertFalse(closer.is_alive())
+                self.assertTrue(closed.is_set())
 
     def test_real_unix_socket_commits_retries_and_reads_scoped_history(self):
         socket_dir = Path(self.fixture.root / "ipc")
