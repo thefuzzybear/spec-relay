@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import time
 
 from .errors import AuthorityError, ValidationError
 from .host_planning_runtime import _check_private_directory, _check_private_file
@@ -55,7 +56,7 @@ class CryptoKitEd25519Key:
                 or any(character not in "0123456789abcdef" for character in public_key_sha256)):
             raise ValidationError("The host public key needs an exact SHA-256 pin.")
         try:
-            fd = os.open(public_key_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            fd = os.open(public_key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 content = stream.read(4097)
@@ -78,7 +79,7 @@ class CryptoKitEd25519Key:
     def _check_executable(self):
         _check_private_directory(self.executable.parent, self._executable_parent, require_private_leaf=False)
         try:
-            fd = os.open(self.executable, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            fd = os.open(self.executable, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
             with os.fdopen(fd, "rb") as stream:
                 before = os.fstat(stream.fileno())
                 _require_no_acl(_libc(), stream.fileno())
@@ -106,7 +107,7 @@ class CryptoKitEd25519Key:
         _check_private_directory(self.private_key_path.parent, self._key_parent)
         _check_private_file(self.private_key_path, self._key_identity)
         try:
-            fd = os.open(self.private_key_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            fd = os.open(self.private_key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
             with os.fdopen(fd, "rb") as stream:
                 key = _pem_key(stream.read(4097), b"PRIVATE KEY", _PRIVATE_PREFIX)
         except OSError as exc:
@@ -131,13 +132,14 @@ class CryptoKitEd25519Key:
     def _call(self, operation, key, message, signature=None):
         if not isinstance(message, bytes) or len(message) > _MAX_MESSAGE:
             raise ValidationError("The signing message is invalid or too large.")
-        self._check_executable()
         request = {"version": 1, "operation": operation, "key": base64.b64encode(key).decode(),
                    "message": base64.b64encode(message).decode()}
         if signature is not None:
             request["signature"] = base64.b64encode(signature).decode()
+        encoded = json.dumps(request).encode()
+        self._check_executable()
         try:
-            result = subprocess.run([str(self.executable)], input=json.dumps(request).encode(),
+            result = subprocess.run([str(self.executable)], input=encoded,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False,
                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
             if result.returncode != 0 or len(result.stdout) > 1024:
@@ -148,3 +150,54 @@ class CryptoKitEd25519Key:
         if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
             raise AuthorityError("The CryptoKit helper returned an invalid response.")
         return value
+
+
+class QualifiedCryptoKitEd25519Key(CryptoKitEd25519Key):
+    """Use the helper only while an independent qualification remains current.
+
+    Trusted host composition must pin the verifier and its provisioning key.
+    """
+
+    def __init__(self, *, qualification_record, qualification_verifier, admit_qualification, **kwargs):
+        from .cryptokit_qualification import _DOMAIN, verify_qualification
+        from .identity import canonical_json
+
+        claims = verify_qualification(qualification_record, executable=kwargs["executable"],
+                                      verifier=qualification_verifier)
+        if claims["image"]["sha256"] != kwargs["executable_sha256"]:
+            raise AuthorityError("The signing helper pin differs from its qualification.")
+        if not callable(admit_qualification):
+            raise AuthorityError("The signing helper needs a current qualification lease.")
+        self._qualification_claims = canonical_json(claims)
+        self._qualification_signature = base64.b64decode(qualification_record["signature"], validate=True)
+        self._qualification_message = _DOMAIN + self._qualification_claims
+        self._qualification_verifier = qualification_verifier
+        self._qualification_issued = claims["issued_at"]
+        self._qualification_expires = claims["expires_at"]
+        self._qualification_build = {key: claims["platform"][key] for key in ("product_version", "build_version")}
+        self._qualification_sha256 = hashlib.sha256(canonical_json(qualification_record)).hexdigest()
+        self._admit_qualification = admit_qualification
+        super().__init__(**kwargs)
+
+    def _check_executable(self):
+        from .cryptokit_qualification import current_build
+
+        super()._check_executable()
+        now = time.time()
+        if (not self._qualification_issued <= now < self._qualification_expires
+                or self._qualification_verifier.verify(self._qualification_message, self._qualification_signature) is not True
+                or current_build() != self._qualification_build
+                or not self._qualification_issued <= time.time() < self._qualification_expires):
+            raise AuthorityError("The signing helper qualification is no longer current.")
+
+    def _call(self, operation, key, message, signature=None):
+        with self._admit_qualification(self._qualification_sha256) as lease:
+            if (getattr(lease, "guarantee", None) != "through_operation"
+                    or getattr(lease, "qualification_sha256", None) != self._qualification_sha256
+                    or not callable(getattr(lease, "current", None)) or lease.current() is not True):
+                raise AuthorityError("The signing helper qualification lease is not current.")
+            result = super()._call(operation, key, message, signature)
+            if (lease.current() is not True
+                    or not self._qualification_issued <= time.time() < self._qualification_expires):
+                raise AuthorityError("The signing helper qualification lease changed during the operation.")
+            return result

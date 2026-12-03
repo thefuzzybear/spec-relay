@@ -1,21 +1,62 @@
 """Exercise the native CryptoKit adapter with disposable host keys."""
 
 import hashlib
+import base64
+import hmac
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_bundle_core  # noqa: F401
-from ub_execute.context_bundle.cryptokit_signer import CryptoKitEd25519Key
+from ub_execute.context_bundle.cryptokit_signer import CryptoKitEd25519Key, QualifiedCryptoKitEd25519Key
+from ub_execute.context_bundle.cryptokit_qualification import (
+    _DOMAIN, current_platform, inspect_helper_image, verify_qualification,
+)
 from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.identity import canonical_json
 from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
 
 
 class CryptoKitSignerTests(unittest.TestCase):
+    def test_platform_requires_a_sealed_read_only_snapshot(self):
+        volume = {"Sealed": "Broken", "APFSSnapshot": True, "WritableVolume": False,
+                  "APFSSnapshotUUID": "snapshot-1"}
+        snapshot_seal = {"value": "Yes"}
+
+        def run(args, **_kwargs):
+            if args[0] == "/usr/sbin/diskutil":
+                if args[1:] == ("apfs", "list"):
+                    output = ("| Snapshot: snapshot-1\n| Snapshot Disk: disk1s1s1\n"
+                              "| Snapshot Mount Point: /\n| Snapshot Sealed: "
+                              + snapshot_seal["value"] + "\n").encode()
+                else:
+                    output = plistlib.dumps(volume)
+            elif args[1:] == ("-productVersion",):
+                output = b"26.0\n"
+            elif args[1:] == ("-buildVersion",):
+                output = b"25A1\n"
+            elif args[1:] == ("status",):
+                output = b"System Integrity Protection status: enabled.\n"
+            else:
+                output = b"Authenticated Root status: enabled\n"
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        with patch("ub_execute.context_bundle.cryptokit_qualification.platform.system", return_value="Darwin"), \
+                patch("ub_execute.context_bundle.cryptokit_qualification.platform.machine", return_value="arm64"), \
+                patch("ub_execute.context_bundle.cryptokit_qualification.subprocess.run", side_effect=run):
+            self.assertEqual("snapshot-1", current_platform()["snapshot_uuid"])
+            snapshot_seal["value"] = "Broken"
+            with self.assertRaises(AuthorityError):
+                current_platform()
+
     def test_native_signatures_interoperate_and_reject_changed_helper(self):
         swiftc, openssl, otool = (shutil.which(name) for name in ("swiftc", "openssl", "otool"))
         if not all((swiftc, openssl, otool)):
@@ -32,6 +73,45 @@ class CryptoKitSignerTests(unittest.TestCase):
             for dependency in dependencies:
                 path = dependency.strip().split(" (", 1)[0]
                 self.assertTrue(path.startswith(("/usr/lib/", "/System/Library/")), path)
+            image = inspect_helper_image(executable.read_bytes())
+            platform_identity = {"product_version": "test", "build_version": "test", "snapshot_uuid": "test"}
+            platform_patch = patch("ub_execute.context_bundle.cryptokit_qualification.current_platform",
+                                   return_value=platform_identity)
+            platform_patch.start()
+            self.addCleanup(platform_patch.stop)
+            claims = {"version": 1, "status": "passed", "image": image, "platform": platform_identity,
+                      "issued_at": time.time() - 10, "expires_at": time.time() + 3600}
+            qualification_key = b"independent-test-provisioning-key"
+            signature = hmac.new(qualification_key, _DOMAIN + canonical_json(claims), hashlib.sha256).digest()
+            record = {"claims": claims, "signature": base64.b64encode(signature).decode()}
+
+            class TestProvisioningVerifier:
+                def verify(self, message, signature):
+                    return hmac.compare_digest(signature, hmac.new(qualification_key, message, hashlib.sha256).digest())
+
+            lease_state = {"current": True}
+
+            @contextmanager
+            def admit_qualification(digest):
+                yield SimpleNamespace(guarantee="through_operation", qualification_sha256=digest,
+                                      current=lambda: lease_state["current"])
+
+            self.assertEqual(claims, verify_qualification(record, executable=executable,
+                                                           verifier=TestProvisioningVerifier()))
+            with self.assertRaises(AuthorityError):
+                verify_qualification({**record, "claims": {**claims, "status": "failed"}},
+                                     executable=executable, verifier=TestProvisioningVerifier())
+            with self.assertRaises(AuthorityError):
+                verify_qualification({**record, "claims": {**claims, "platform": {**platform_identity, "build_version": "other"}}},
+                                     executable=executable, verifier=TestProvisioningVerifier())
+            with self.assertRaises(AuthorityError):
+                verify_qualification(record, executable=executable, verifier=TestProvisioningVerifier(),
+                                     now=claims["expires_at"])
+            with self.assertRaises(AuthorityError):
+                inspect_helper_image(executable.read_bytes()[:100])
+            bad_image = executable.read_bytes().replace(b"/usr/lib/libobjc.A.dylib", b"/tmp/lib/libobjc.A.dylib", 1)
+            with self.assertRaises(AuthorityError):
+                inspect_helper_image(bad_image)
             subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             private.chmod(0o600)
@@ -39,12 +119,27 @@ class CryptoKitSignerTests(unittest.TestCase):
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             original = OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
             with patch("ub_execute.context_bundle.host_planning_runtime._require_no_acl"), \
-                    patch("ub_execute.context_bundle.cryptokit_signer._require_no_acl"):
+                    patch("ub_execute.context_bundle.cryptokit_signer._require_no_acl"), \
+                    patch("ub_execute.context_bundle.cryptokit_qualification.current_build",
+                          return_value={"product_version": "test", "build_version": "test"}):
                 key = CryptoKitEd25519Key(public_key_path=public, public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(), private_key_path=private,
+                    executable=executable, executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
+                qualified = QualifiedCryptoKitEd25519Key(qualification_record=record,
+                    qualification_verifier=TestProvisioningVerifier(), admit_qualification=admit_qualification,
+                    public_key_path=public,
+                    public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(), private_key_path=private,
                     executable=executable, executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
                 signature = key.sign(b"exact signed data")
                 self.assertTrue(original.verify(b"exact signed data", signature))
                 self.assertTrue(key.verify(b"exact signed data", original.sign(b"exact signed data")))
+                self.assertTrue(original.verify(b"qualified data", qualified.sign(b"qualified data")))
+                with patch("ub_execute.context_bundle.cryptokit_signer.time.time", return_value=claims["expires_at"]):
+                    with self.assertRaises(AuthorityError):
+                        qualified.sign(b"expired qualification")
+                lease_state["current"] = False
+                with self.assertRaises(AuthorityError):
+                    qualified.sign(b"revoked qualification")
+                lease_state["current"] = True
                 self.assertFalse(key.verify(b"different data", signature))
                 with self.assertRaises(AuthorityError):
                     CryptoKitEd25519Key(public_key_path=public, public_key_sha256="0" * 64,
