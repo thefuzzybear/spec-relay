@@ -189,7 +189,7 @@ def validate_run_start_baseline(plan, baseline, snapshot, inspection):
             "capture_gaps": list(inspection.drift.gaps)}
 
 
-def inspect_starting_tree(repo_root, snapshot, budget, policy, *, max_paths, max_inventory_bytes):
+def inspect_starting_tree(repo_root, snapshot, budget, policy, *, max_paths, max_inventory_bytes, git_reader=None):
     """Compare current repository bytes with a previously verified baseline.
 
     This inspection does not authorize a run. The caller must verify the
@@ -206,11 +206,13 @@ def inspect_starting_tree(repo_root, snapshot, budget, policy, *, max_paths, max
     if snapshot.manifest.get("capture_policy") != {
             "policy_id": identity.policy_id, "version": identity.version, "policy_sha256": identity.policy_sha256}:
         raise AuthorityError("Starting tree policy differs from the baseline policy.")
-    root = _repository_root(repo_root)
-    object_format, head = _git_identity(root)
+    root = _repository_root(repo_root) if git_reader is None else git_reader.repository_root(repo_root)
+    identity_read = _git_identity if git_reader is None else git_reader.identity
+    inventory_read = _bounded_git_inventory if git_reader is None else git_reader.inventory
+    object_format, head = identity_read(root)
     if snapshot.manifest.get("object_format") != object_format:
         raise AuthorityError("Starting tree Git format differs from the baseline.")
-    inventory = _bounded_git_inventory(root, max_paths, max_inventory_bytes)
+    inventory = inventory_read(root, max_paths, max_inventory_bytes)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root_fd = os.open(root, flags)
     try:
@@ -230,8 +232,8 @@ def inspect_starting_tree(repo_root, snapshot, budget, policy, *, max_paths, max
         entries.extend(BaselineEntry(path, "excluded", None, exclusion_reason="git_ignored") for path in inventory[1])
         entries.sort(key=lambda entry: entry.path)
         _require_stable_policy(policy, identity)
-        if (_git_identity(root) != (object_format, head)
-                or _bounded_git_inventory(root, max_paths, max_inventory_bytes) != inventory
+        if (identity_read(root) != (object_format, head)
+                or inventory_read(root, max_paths, max_inventory_bytes) != inventory
                 or _stat_signature(root.lstat()) != root_signature):
             raise ConcurrentWriteError("The repository changed during starting tree inspection.")
         for path, signature in signatures.items():

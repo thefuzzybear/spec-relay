@@ -5,6 +5,7 @@ import os
 from dataclasses import replace
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -320,6 +321,136 @@ class RepositoryBaselineTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             stage_baseline_sources(conflicting, altered, root, max_paths=100, max_bytes=2000000)
         self.assertEqual([], list(root.iterdir()))
+
+    def test_git_index_attachment_retains_staged_bytes_and_deletion(self):
+        from ub_execute.context_bundle.baseline_git_index import capture_git_index_attachment
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        (self.root / "tracked.txt").write_bytes(b"staged version")
+        self._git("add", "tracked.txt")
+        (self.root / "tracked.txt").write_bytes(b"later working version")
+        self._git("rm", "--cached", "private.txt")
+        (self.root / "untracked.txt").write_bytes(b"untracked content")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="index-baseline", operation_id="capture-index-base", idempotency_key="capture-index-base")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-index-base")
+        git = Path(shutil.which("git")).resolve(strict=True)
+        result = capture_git_index_attachment(self.root.resolve(), baseline, snapshot, self.writer, self.budget, policy,
+            git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-index",
+            max_paths=100, max_inventory_bytes=65536)
+        manifest = json.loads(self.store.read_artifact_reference(result.manifest))
+        rows = []
+        for shard in manifest["shards"]:
+            rows.extend(json.loads(self.store.read_artifact_reference(ArtifactReference(**shard)))["entries"])
+        by_path = {row["path"]: row for row in rows}
+        self.assertEqual(baseline.baseline_sha256, manifest["baseline_sha256"])
+        self.assertEqual("sha1", manifest["object_format"])
+        self.assertNotIn("private.txt", by_path)
+        self.assertNotIn("untracked.txt", by_path)
+        self.assertEqual(b"staged version", self.store.read_artifact_reference(ArtifactReference(**by_path["tracked.txt"]["blob"])))
+        self.assertEqual(b"later working version", snapshot.raw_artifacts["tracked.txt"])
+        self.assertEqual(1, len(self.store.events("repository-baseline:index-baseline")))
+
+    def test_git_index_attachment_denies_restricted_staged_bytes_before_writes(self):
+        from ub_execute.context_bundle.baseline_git_index import capture_git_index_attachment
+        class ContentPolicy(TestCapturePolicy):
+            def admit_file(self, path, content):
+                return content != b"restricted fixture content"
+        (self.root / "tracked.txt").write_bytes(b"restricted fixture content")
+        self._git("add", "tracked.txt")
+        (self.root / "tracked.txt").write_bytes(b"approved working content")
+        policy = ContentPolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="index-policy", operation_id="capture-policy-base", idempotency_key="capture-policy-base")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-policy-base")
+        before = tuple(self.writer.operations)
+        git = Path(shutil.which("git")).resolve(strict=True)
+        with self.assertRaises(CapturePolicyDenied):
+            capture_git_index_attachment(self.root.resolve(), baseline, snapshot, self.writer, self.budget, policy,
+                git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-policy-index",
+                max_paths=100, max_inventory_bytes=65536)
+        self.assertEqual(before, tuple(self.writer.operations))
+
+    def test_git_index_attachment_rejects_intent_to_add_and_skip_worktree(self):
+        from ub_execute.context_bundle.baseline_git_index import capture_git_index_attachment
+        git = Path(shutil.which("git")).resolve(strict=True)
+        (self.root / "intent.txt").write_bytes(b"not staged")
+        self._git("add", "-N", "intent.txt")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="index-flags", operation_id="capture-flags-base", idempotency_key="capture-flags-base")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-flags-base")
+        before = tuple(self.writer.operations)
+        with self.assertRaisesRegex(ValidationError, "unsupported entry flags"):
+            capture_git_index_attachment(self.root.resolve(), baseline, snapshot, self.writer, self.budget, policy,
+                git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-flags-index",
+                max_paths=100, max_inventory_bytes=65536)
+        self.assertEqual(before, tuple(self.writer.operations))
+        self._git("reset", "-q", "--", "intent.txt")
+        self._git("update-index", "--skip-worktree", "tracked.txt")
+        with self.assertRaisesRegex(ValidationError, "unsupported entry flags"):
+            capture_git_index_attachment(self.root.resolve(), baseline, snapshot, self.writer, self.budget, policy,
+                git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-skip-index",
+                max_paths=100, max_inventory_bytes=65536)
+        self.assertEqual(before, tuple(self.writer.operations))
+
+    def test_git_index_attachment_rejects_alternate_object_stores(self):
+        from ub_execute.context_bundle.baseline_git_index import capture_git_index_attachment
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="index-alternate", operation_id="capture-alt-base", idempotency_key="capture-alt-base")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-alt-base")
+        before = tuple(self.writer.operations)
+        (self.root / ".git" / "objects" / "info" / "alternates").write_text("/unapproved/objects\n")
+        git = Path(shutil.which("git")).resolve(strict=True)
+        with self.assertRaisesRegex(AuthorityError, "alternate object stores"):
+            capture_git_index_attachment(self.root.resolve(), baseline, snapshot, self.writer, self.budget, policy,
+                git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-alt-index",
+                max_paths=100, max_inventory_bytes=65536)
+        self.assertEqual(before, tuple(self.writer.operations))
+
+    def test_git_index_attachment_rechecks_worktree_after_artifact_writes(self):
+        from ub_execute.context_bundle.baseline_git_index import capture_git_index_attachment
+        from ub_execute.context_bundle.errors import ConcurrentWriteError
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="index-race", operation_id="capture-race-base", idempotency_key="capture-race-base")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-race-base")
+        writer = self.writer
+
+        class RacingWriter:
+            def write_profile_artifact(inner_self, content, media_type, budget, *, operation_id):
+                result = writer.write_profile_artifact(content, media_type, budget, operation_id=operation_id)
+                if ":blob:" in operation_id:
+                    (self.root / "tracked.txt").write_bytes(b"changed during artifact publication")
+                return result
+
+        git = Path(shutil.which("git")).resolve(strict=True)
+        with self.assertRaises(ConcurrentWriteError):
+            capture_git_index_attachment(self.root.resolve(), baseline, snapshot, RacingWriter(), self.budget, policy,
+                git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-race-index",
+                max_paths=100, max_inventory_bytes=65536)
+
+    def test_git_index_attachment_rejects_symlink_in_object_store(self):
+        from ub_execute.context_bundle.baseline_git_index import capture_git_index_attachment
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="index-object-link", operation_id="capture-link-base", idempotency_key="capture-link-base")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-link-base")
+        before = tuple(self.writer.operations)
+        (self.root / ".git" / "objects" / "pack" / "outside.idx").symlink_to("/unapproved/objects.idx")
+        git = Path(shutil.which("git")).resolve(strict=True)
+        with self.assertRaisesRegex(AuthorityError, "unsupported symlink"):
+            capture_git_index_attachment(self.root.resolve(), baseline, snapshot, self.writer, self.budget, policy,
+                git_executable=git, git_sha256=sha256_bytes(git.read_bytes()), operation_id="capture-link-index",
+                max_paths=100, max_inventory_bytes=65536)
+        self.assertEqual(before, tuple(self.writer.operations))
 
     def test_partition_verifies_full_inventory_but_reads_only_selected_files(self):
         (self.root / "private.txt").write_bytes(b"x" * 16000)
