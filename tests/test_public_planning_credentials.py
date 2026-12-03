@@ -10,6 +10,7 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 import test_bundle_core  # noqa: F401
 import test_bundle_core_authority as core_authority
@@ -283,6 +284,55 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
             request.update({"target": target_page.to_claim(), "operation_id": op, "receipt": receipt})
             result = call(runtime, "context_task_page", {"request": request})
             self.assertEqual(page.content_sha256, json.loads(json.dumps(result))["page_sha256"])
+            if page.index == 0:
+                from types import SimpleNamespace
+                from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+                from ub_execute.context_bundle.partition_retrieval import PartitionedAdvisoryRetriever
+                from ub_execute.context_bundle.retrieval import RetrievalNamespaceV1
+                from ub_execute.context_bundle.host_index import _FencedRetriever
+
+                namespace = RetrievalNamespaceV1("project", "bundle", "run", "a" * 64)
+                profile = SimpleNamespace(sha256="c" * 64)
+                client = SimpleNamespace(profile=profile)
+                loader = object.__new__(RepositoryIndexSourceLoader)
+                loader.planning = SimpleNamespace(stream=stream)
+                loader.store = fixture.store
+                loader.namespace = namespace
+                child = object.__new__(_FencedRetriever)
+                child.partition_sha256 = "d" * 64
+                child.query = SimpleNamespace(namespace=namespace, generation_id="synthetic-generation")
+                child.inner = SimpleNamespace(profile=profile, source_is_current=loader.source_is_current)
+                runtime.context_partition_retriever = PartitionedAdvisoryRetriever(((child, object()),), client)
+                advisory = {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
+                    "repository_complete": False, "hits": [{"record_id": "ADVISORY-1", "text": "extra context"}]}
+                combined_request = {"page": request, "query": {"namespace": namespace.__dict__,
+                    "query": "extra context", "query_kind": "document"}}
+                with patch.object(runtime, "context_retrieve_partitions_user_managed", return_value=advisory) as query_call:
+                    combined = call(runtime, "context_task_page_with_advisory", {"request": combined_request})
+                self.assertEqual(result, combined["task_page"])
+                self.assertEqual(advisory, combined["advisory_context"])
+                self.assertEqual(page.content_sha256, combined["task_page"]["page_sha256"])
+                self.assertFalse(combined["evidence_eligible"])
+                self.assertEqual("mixed_authorized_page_unqualified_advisory", combined["qualification"])
+                self.assertEqual(64, len(combined["combined_content_sha256"]))
+                query_call.assert_called_once_with(combined_request["query"])
+
+                loader.planning.stream = stream + ":other"
+                with patch.object(runtime, "context_retrieve_partitions_user_managed", return_value=advisory) as query_call:
+                    with self.assertRaises(Exception):
+                        call(runtime, "context_task_page_with_advisory", {"request": combined_request})
+                    query_call.assert_not_called()
+                loader.planning.stream = stream
+
+                frozen_state = runtime._context_planning_state(stream)
+                stale_state = {**frozen_state, "event_revision": frozen_state["event_revision"] + 1,
+                               "event_head_sha256": "e" * 64}
+                with patch.object(runtime, "_context_planning_state",
+                                  side_effect=(frozen_state, frozen_state, stale_state)), \
+                     patch.object(runtime, "context_retrieve_partitions_user_managed", return_value=advisory) as query_call:
+                    with self.assertRaises(Exception):
+                        call(runtime, "context_task_page_with_advisory", {"request": combined_request})
+                    query_call.assert_called_once_with(combined_request["query"])
             with self.assertRaises(Exception):
                 runtime.context_task_page({**request, "packet_sha256": "0" * 64})
             with self.assertRaises(Exception):
