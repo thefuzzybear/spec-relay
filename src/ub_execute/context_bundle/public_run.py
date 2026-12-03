@@ -165,6 +165,8 @@ def _create_remote_run(runtime, request, host, event_ipc, plan, envelope, receip
         if inspect(lease) != baseline:
             raise AuthorityError("The run start lease or repository changed.")
         check_envelope()
+        if lease.current() is not True:
+            raise AuthorityError("The run start lease or repository changed.")
 
     payload = {"schema": "context-run-initialized-v1", "project_id": request["project_id"],
                "run_id": request["run_id"], "baseline_sha256": baseline["baseline_sha256"],

@@ -148,6 +148,21 @@ class PublicRunTest(unittest.TestCase):
         with self.patches(), self.assertRaisesRegex(AuthorityError, "repository changed"):
             create_run(self.runtime, self.request)
 
+    def test_remote_run_rechecks_lease_after_envelope_read(self):
+        calls = {"count": 0}
+
+        def read(*args):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                self.lease.current = lambda: False
+            return self.envelope
+
+        self.runtime.context_host_event_ipc = SimpleNamespace(
+            commit_transition=lambda *args, **kwargs: self.fail("Lost lease must prevent commit"))
+        with self.patches(), patch("ub_execute.context_bundle.public_run.read_published_envelope", read):
+            with self.assertRaisesRegex(AuthorityError, "repository changed"):
+                create_run(self.runtime, self.request)
+
     def test_replay_requires_a_current_lease_after_inspection(self):
         checks = iter((True, False))
         self.lease.current = lambda: next(checks)
