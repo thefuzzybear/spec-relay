@@ -309,6 +309,42 @@ class Runtime(AgentPolicy, Lifecycle):
         from .context_bundle.public_delivery import deliver
         return deliver(self, request)
 
+    def context_task_page_with_advisory(self, request):
+        """Return an authorized task page with separately labeled advisory context."""
+        from .context_bundle.identity import _canonical_json_with_limit, sha256_bytes
+        from .context_bundle.index_sources import RepositoryIndexSourceLoader
+        from .context_bundle.partition_retrieval import PartitionedAdvisoryRetriever
+        need(isinstance(request, dict) and set(request) == {"page", "query"}
+             and isinstance(request["page"], dict) and isinstance(request["query"], dict),
+             "Provide exact task page and advisory query requests.")
+        page_request, query = request["page"], request["query"]
+        page = self.context_task_page(page_request)
+        retriever = getattr(self, "context_partition_retriever", None)
+        need(isinstance(retriever, PartitionedAdvisoryRetriever),
+             "Task advisory context needs configured partition hosts.")
+        stream = page_request["stream"]
+        before = self._context_planning_state(stream)
+        need(before["frozen"] and before["event_head_sha256"] == page_request["revision_sha256"],
+             "Task advisory context needs the current frozen plan.")
+        store_path = self._context_planning_store()._store.path
+        for entry, _ in retriever.entries:
+            loader = getattr(entry.inner.source_is_current, "__self__", None)
+            need(isinstance(loader, RepositoryIndexSourceLoader) and loader.planning.stream == stream
+                 and loader.store.path == store_path and loader.namespace == retriever.namespace,
+                 "Task advisory sources must use the same plan stream, store, and namespace.")
+        advisory = self.context_retrieve_partitions_user_managed(query)
+        need(isinstance(advisory, dict) and advisory.get("qualification") == "unsandboxed_unqualified"
+             and advisory.get("evidence_eligible") is False and advisory.get("repository_complete") is False,
+             "Task advisory context must remain unqualified and incomplete.")
+        after = self._context_planning_state(stream)
+        need(after["frozen"] and after["event_revision"] == before["event_revision"]
+             and after["event_head_sha256"] == before["event_head_sha256"]
+             and self.context_task_page(page_request) == page,
+             "The task page changed during advisory retrieval.")
+        result = {"task_page": page, "advisory_context": advisory,
+                  "qualification": "mixed_authorized_page_unqualified_advisory", "evidence_eligible": False}
+        return {**result, "combined_content_sha256": sha256_bytes(_canonical_json_with_limit(result, 4 * 1024 * 1024))}
+
     def context_task_readiness(self, request):
         from .context_bundle.public_delivery import readiness
         return readiness(self, request)

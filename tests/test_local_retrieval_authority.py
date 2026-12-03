@@ -340,6 +340,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.assertEqual([("approved text",), ("approved",)], client.calls)
         self.assertEqual([self.item.ref.id], [hit["record_id"] for hit in result["hits"]])
         self.assertEqual("unsandboxed_unqualified", result["qualification"])
+        self.assertNotIn("source_anchor", result["hits"][0])
         with closing(index._connect()) as db:
             state = db.execute("SELECT semantic_state FROM retrieval_generations WHERE generation_id=?",
                                (result.get("generation_id"),)).fetchone()
@@ -360,6 +361,8 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         combined = call(runtime, "context_retrieve_partitions_user_managed", {"request": {
             "namespace": self.namespace.__dict__, "query": "approved", "query_kind": "document"}})
         self.assertEqual([self.item.ref.id], [hit["record_id"] for hit in combined["hits"]])
+        self.assertEqual(self.item.source_anchor, combined["hits"][0]["source_anchor"])
+        self.assertEqual(self.item.ref.to_mapping(), combined["hits"][0]["record_ref"])
         self.assertFalse(combined["evidence_eligible"])
         self.assertEqual(2, len(combined["partitions"]))
         self.assertEqual(calls_before + 1, len(client.calls))

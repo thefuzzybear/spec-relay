@@ -70,7 +70,8 @@ class PartitionedAdvisoryRetriever:
                 for (retriever, advisory), request in zip(self.entries, requests):
                     check_active()
                     result = retriever._search_user_managed(request, self.client, advisory,
-                        lambda: time.monotonic() < deadline and all(c() for c in active), query_vector=vectors[0])
+                        lambda: time.monotonic() < deadline and all(c() for c in active),
+                        query_vector=vectors[0], include_source=True)
                     results.append((retriever.partition_sha256, request.generation_id, result))
                 check_active()
                 return self._merge(results, limit)
@@ -104,11 +105,17 @@ class PartitionedAdvisoryRetriever:
             truncated = truncated or result["truncated"]
             for hit in result["hits"]:
                 score = hit.get("score")
-                if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score):
-                    raise ValidationError("A partition returned an invalid score.")
+                if (not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score)
+                        or not isinstance(hit.get("source_anchor"), str)
+                        or not isinstance(hit.get("source_revision"), str)
+                        or not isinstance(hit.get("source_authority"), str)
+                        or not isinstance(hit.get("record_ref"), dict)):
+                    raise ValidationError("A partition returned an invalid score or source identity.")
                 previous = hits.get(hit["record_id"])
                 if previous is not None and (previous["record_revision"] != hit["record_revision"]
                         or previous["content_sha256"] != hit["content_sha256"]
+                        or any(previous[name] != hit[name] for name in
+                               ("source_anchor", "source_revision", "source_authority", "record_ref"))
                         or abs(previous["score"] - score) > 1e-6):
                     raise AuthorityError("Partitions returned conflicting versions of a source.")
                 if previous is not None and previous["text"] != hit["text"]:

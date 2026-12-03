@@ -39,7 +39,7 @@ class _FencedRetriever(HybridContextRetriever):
                                  extra_dependencies=dependencies)
 
     def _search_user_managed(self, request, client, advisory_index=None, lease_is_current=lambda: False,
-                             query_vector=None):
+                             query_vector=None, include_source=False):
         profile = self.inner.profile
         permit = self.inner.authorizer.authorize(request)
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
@@ -111,11 +111,15 @@ class _FencedRetriever(HybridContextRetriever):
             text_truncated = len(text) != len(record.text)
             truncated = truncated or text_truncated
             budget -= len(text)
-            hits.append({"record_id": record.ref.id, "record_revision": record.ref.revision,
+            hit = {"record_id": record.ref.id, "record_revision": record.ref.revision,
                          "content_sha256": record.content_sha256, "text": text,
                          "returned_text_sha256": sha256_bytes(text.encode("utf-8")),
                          "text_truncated": text_truncated,
-                         "score": sum(a * b for a, b in zip(vector, query_vector))})
+                         "score": sum(a * b for a, b in zip(vector, query_vector))}
+            if include_source:
+                hit.update(source_anchor=record.source_anchor, source_revision=record.source_revision,
+                           source_authority=record.authority, record_ref=record.ref.to_mapping())
+            hits.append(hit)
         result = {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
                 "generation_id": request.generation_id, "profile_sha256": profile.sha256, "hits": hits,
                 "truncated": truncated,

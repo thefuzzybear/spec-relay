@@ -41,9 +41,10 @@ class PartitionRetrievalTests(unittest.TestCase):
                 return result
             finally:
                 self.active.remove(letter)
-        def search(request, client, index, current, *, query_vector):
+        def search(request, client, index, current, *, query_vector, include_source):
             self.assertEqual({"c", "d"}, self.active)
             self.assertTrue(current())
+            self.assertTrue(include_source)
             self.assertEqual((1.0, 0.0, 0.0), query_vector)
             return {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
                     "profile_sha256": self.profile.sha256, "generation_id": generation,
@@ -54,7 +55,8 @@ class PartitionRetrievalTests(unittest.TestCase):
 
     def hit(self, name, score):
         return {"record_id": name, "record_revision": 1, "content_sha256": name * 64,
-                "text": name, "score": score}
+                "text": name, "score": score, "source_anchor": "src/" + name,
+                "source_revision": "a" * 64, "source_authority": "fixture", "record_ref": {"id": name}}
 
     def search(self, entries):
         return PartitionedAdvisoryRetriever(tuple(entries), self.client()).search(
@@ -131,7 +133,7 @@ class PartitionRetrievalTests(unittest.TestCase):
         clock = [0.0]
         first = self.entry("c", "one", [self.hit("a", 0.9)])
         second = self.entry("d", "two", [self.hit("b", 0.8)])
-        def late(request, client, index, current, *, query_vector):
+        def late(request, client, index, current, *, query_vector, include_source):
             clock[0] = 11.0
             self.assertFalse(current())
             raise TimeoutError("Cancelled by the shared deadline.")
@@ -191,6 +193,49 @@ class PartitionRetrievalTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     compose_host_runtime("/private/state", False, config_path="/private/config",
                                          config_sha256="d" * 64, _allow_partition_hosts=False)
+
+    def test_task_page_advisory_is_separate_and_requires_the_same_plan(self):
+        from pathlib import Path
+        from unittest.mock import Mock
+        from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
+        from ub_execute.runtime import Runtime
+        from ub_execute.tools import call
+
+        with tempfile.TemporaryDirectory() as state:
+            runtime = Runtime(state)
+            entries = (self.entry("c", "one", []), self.entry("d", "two", []))
+            store_path = Path(state) / "context.sqlite"
+            for entry, _ in entries:
+                loader = object.__new__(RepositoryIndexSourceLoader)
+                loader.planning = SimpleNamespace(stream="plan")
+                loader.store = SimpleNamespace(path=store_path)
+                loader.namespace = self.namespace
+                entry.inner.source_is_current = loader.source_is_current
+            runtime.context_partition_retriever = PartitionedAdvisoryRetriever(entries, self.client())
+            runtime._context_planning_store = Mock(return_value=SimpleNamespace(_store=SimpleNamespace(path=store_path)))
+            state_value = {"frozen": True, "event_head_sha256": "a" * 64, "event_revision": 3}
+            runtime._context_planning_state = Mock(return_value=state_value)
+            page = {"page_sha256": "b" * 64, "content": {"task": "do work"}}
+            runtime.context_task_page = Mock(return_value=page)
+            advisory = {"qualification": "unsandboxed_unqualified", "evidence_eligible": False,
+                        "repository_complete": False, "hits": []}
+            runtime.context_retrieve_partitions_user_managed = Mock(return_value=advisory)
+            request = {"page": {"stream": "plan", "revision_sha256": "a" * 64}, "query": {}}
+            result = call(runtime, "context_task_page_with_advisory", {"request": request})
+            self.assertEqual(page, result["task_page"])
+            self.assertEqual(advisory, result["advisory_context"])
+            self.assertEqual(64, len(result["combined_content_sha256"]))
+            self.assertFalse(result["evidence_eligible"])
+            self.assertEqual("mixed_authorized_page_unqualified_advisory", result["qualification"])
+            entries[1][0].inner.source_is_current.__self__.planning.stream = "another-plan"
+            runtime.context_retrieve_partitions_user_managed.reset_mock()
+            with self.assertRaises(Exception):
+                call(runtime, "context_task_page_with_advisory", {"request": request})
+            runtime.context_retrieve_partitions_user_managed.assert_not_called()
+            entries[1][0].inner.source_is_current.__self__.planning.stream = "plan"
+            runtime._context_planning_state = Mock(side_effect=[state_value, {**state_value, "event_revision": 4}])
+            with self.assertRaises(Exception):
+                call(runtime, "context_task_page_with_advisory", {"request": request})
 
 
 if __name__ == "__main__":
