@@ -1,0 +1,82 @@
+"""Initialize a context-profile history behind a trusted host fence."""
+
+import re
+from dataclasses import replace
+
+from .authority import authority_operation_sha256
+from .baseline import inspect_starting_tree, validate_run_start_baseline
+from .errors import AuthorityError, ValidationError
+from .identity import canonical_json, json_value, sha256_bytes
+from .public_frozen import read_published_envelope
+from .public_planning import _closed, _target
+
+
+def create_run(runtime, request):
+    """Record run genesis only while the host holds all start dependencies.
+
+    The host lease must fence the workspace and every baseline, freeze, source,
+    and publication authority through commit. It must prevent independent
+    writes and revocations, not merely report that they were absent earlier.
+    """
+    request = json_value(request)
+    _closed(request, {"run_id", "project_id", "envelope_read", "target", "operation_id", "receipt"})
+    for field in ("run_id", "project_id"):
+        if not isinstance(request[field], str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request[field]):
+            raise ValidationError("Run and project IDs must use bounded identifier characters.")
+    host = getattr(runtime, "context_run_host", None)
+    if not callable(getattr(host, "admit_run_start", None)):
+        raise AuthorityError("Run creation needs a trusted host start lease.")
+    envelope = read_published_envelope(runtime, request["envelope_read"])
+    identity = envelope["identity"]
+    plan = runtime._context_planning_snapshot(identity["stream"])
+    if plan.review_content_sha256 != identity["review_content_sha256"]:
+        raise AuthorityError("Run creation needs the exact reviewed plan.")
+    verifier = runtime._context_planning_store()
+    with host.admit_run_start(request["run_id"], request["project_id"], envelope) as lease:
+        if (getattr(lease, "guarantee", None) != "through_commit"
+                or not callable(getattr(lease, "current", None)) or lease.current() is not True):
+            raise AuthorityError("The host did not hold the complete run start lease.")
+
+        def inspect():
+            actual = inspect_starting_tree(lease.repository_root, lease.snapshot, lease.budget, lease.policy,
+                                           max_paths=lease.max_paths, max_inventory_bytes=lease.max_inventory_bytes)
+            return validate_run_start_baseline(plan, lease.baseline, lease.snapshot, actual)
+
+        baseline = inspect()
+        payload = {"schema": "context-run-initialized-v1", "project_id": request["project_id"],
+                   "run_id": request["run_id"], "baseline_sha256": baseline["baseline_sha256"],
+                   "starting_tree_sha256": baseline["starting_tree_sha256"],
+                   "baseline_git_sha": baseline["head_commit"], "git_object_format": baseline["object_format"],
+                   "capture_gaps": baseline["capture_gaps"],
+                   "approved_bundle_sha256": identity["review_content_sha256"],
+                   "frozen_bundle_sha256": identity["derived_envelope_sha256"],
+                   "freeze_event_sha256": identity["freeze_event_sha256"],
+                   "publication_event_sha256": envelope["publication_event_sha256"]}
+        payload_sha = sha256_bytes(canonical_json(payload))
+        stream = "context-run:" + request["run_id"]
+        source_target = _target(request["envelope_read"]["target"])
+        expected = replace(source_target, action="context_run_create", workflow_stream=stream,
+                           scope=("context:run-create:" + payload_sha,),
+                           expected_parent_revision=0, expected_state_head_sha256=None)
+        target = _target(request["target"])
+        if target != expected:
+            raise AuthorityError("Run target does not bind the exact start state.")
+        receipt = request["receipt"]
+        if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
+                != authority_operation_sha256(target, "runtime_initialized", payload)):
+            raise AuthorityError("Run receipt does not bind the exact start state.")
+
+        def check_current():
+            if lease.current() is not True or inspect() != baseline:
+                raise AuthorityError("The run start lease or repository changed.")
+            if read_published_envelope(runtime, request["envelope_read"]) != envelope:
+                raise AuthorityError("The approved bundle changed during run creation.")
+            return lease.current() is True
+
+        result = verifier.commit_transition(receipt, target, idempotency_key=request["operation_id"],
+            event_type="runtime_initialized", payload=payload, precommit_check=check_current)
+        if result.replayed:
+            check_current()
+        return {"run_id": request["run_id"], "stream": stream, "event_sha256": result.event.event_sha256,
+                "replayed": result.replayed, "dispatch_ready": False,
+                "blockers": ["task_lifecycle_not_admitted"], "identity": payload}

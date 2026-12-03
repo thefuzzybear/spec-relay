@@ -339,6 +339,12 @@ class Runtime(AgentPolicy, Lifecycle):
 
         return read_published_envelope(self, request)
 
+    def context_run_create(self, request):
+        """Initialize a context run under an exclusive host start lease."""
+        from .context_bundle.public_run import create_run
+
+        return create_run(self, request)
+
     def context_task_source_delivery(self, request):
         """Record a host-witnessed delivery of one required task source."""
         from .context_bundle.public_source_delivery import deliver

@@ -147,6 +147,48 @@ class StartingTreeInspection:
     unsupported_capabilities: tuple[str, ...]
 
 
+def validate_run_start_baseline(plan, baseline, snapshot, inspection):
+    """Check the baseline bindings for an unchanged starting tree.
+
+    The caller must obtain the inputs from the trusted host. This function
+    does not admit a run, lock a workspace, or verify host authority.
+    """
+    from .identity import RecordRef
+    from .planning import PlanningSnapshot
+
+    if (not isinstance(plan, PlanningSnapshot) or not isinstance(baseline, RepositoryBaseline)
+            or not isinstance(snapshot, RepositoryBaselineSnapshot)
+            or not isinstance(inspection, StartingTreeInspection)):
+        raise ValidationError("Run start needs a plan, baseline, snapshot, and inspection.")
+    ref = RecordRef.from_value(plan.target_inputs.get("repository_baseline"))
+    if ref != baseline.record.reference() or ref.kind != "repository_baseline":
+        raise AuthorityError("The plan does not bind the exact repository baseline.")
+    manifest = snapshot.manifest
+    record = baseline.record.body
+    if (record.get("manifest") != _reference_mapping(baseline.manifest)
+            or record.get("repository_root") != baseline.repository_root
+            or record.get("object_format") != baseline.object_format
+            or record.get("head_commit") != baseline.head_commit
+            or record.get("tree_sha256") != baseline.tree_sha256
+            or manifest.get("baseline_id") != baseline.record.id
+            or manifest.get("object_format") != baseline.object_format
+            or manifest.get("head_commit") != baseline.head_commit
+            or manifest.get("tree_sha256") != baseline.tree_sha256
+            or manifest.get("capture_policy", {}).get("policy_sha256") != record.get("capture_policy_sha256")
+            or manifest.get("entry_count") != baseline.entry_count
+            or manifest.get("complete") is not True or manifest.get("unsupported_capabilities")
+            or baseline.unsupported_capabilities):
+        raise AuthorityError("The baseline record and verified manifest do not match.")
+    if (inspection.object_format != baseline.object_format or inspection.head_commit != baseline.head_commit
+            or not inspection.head_matches_baseline or inspection.tree_sha256 != baseline.tree_sha256
+            or inspection.drift.added or inspection.drift.removed or inspection.drift.changed
+            or inspection.unsupported_capabilities):
+        raise AuthorityError("The starting tree differs from the approved baseline.")
+    return {"baseline_sha256": baseline.baseline_sha256, "starting_tree_sha256": inspection.tree_sha256,
+            "object_format": inspection.object_format, "head_commit": inspection.head_commit,
+            "capture_gaps": list(inspection.drift.gaps)}
+
+
 def inspect_starting_tree(repo_root, snapshot, budget, policy, *, max_paths, max_inventory_bytes):
     """Compare current repository bytes with a previously verified baseline.
 

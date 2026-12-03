@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from ub_execute.context_bundle.baseline import (capture_repository_baseline, read_repository_baseline,
                                                 read_repository_baseline_inventory, read_repository_baseline_partition,
-                                                inspect_starting_tree)
+                                                inspect_starting_tree, validate_run_start_baseline)
 from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity
 from ub_execute.context_bundle.errors import AuthorityError, DigestMismatchError, ValidationError
 from ub_execute.context_bundle.identity import sha256_bytes
@@ -160,6 +160,29 @@ class RepositoryBaselineTests(unittest.TestCase):
         folder.symlink_to(outside, target_is_directory=True)
         with self.assertRaises(AuthorityError):
             inspect_starting_tree(self.root, snapshot, self.budget, policy, max_paths=100, max_inventory_bytes=65536)
+
+    def test_run_start_checks_exact_plan_baseline_and_current_tree(self):
+        from ub_execute.context_bundle.planning import compile_planning_snapshot
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="run-baseline", operation_id="capture-run", idempotency_key="capture-run")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-run")
+        inspection = inspect_starting_tree(self.root, snapshot, self.budget, policy,
+                                           max_paths=100, max_inventory_bytes=65536)
+        plan = compile_planning_snapshot((), (), target_inputs={"repository_baseline": baseline.record.reference().to_mapping()})
+        result = validate_run_start_baseline(plan, baseline, snapshot, inspection)
+        self.assertEqual(baseline.baseline_sha256, result["baseline_sha256"])
+        self.assertEqual(baseline.tree_sha256, result["starting_tree_sha256"])
+        other = compile_planning_snapshot((), (), target_inputs={"repository_baseline": {
+            **baseline.record.reference().to_mapping(), "content_sha256": "c" * 64}})
+        with self.assertRaises(AuthorityError):
+            validate_run_start_baseline(other, baseline, snapshot, inspection)
+        (self.root / "tracked.txt").write_bytes(b"unreviewed change")
+        changed = inspect_starting_tree(self.root, snapshot, self.budget, policy,
+                                        max_paths=100, max_inventory_bytes=65536)
+        with self.assertRaises(AuthorityError):
+            validate_run_start_baseline(plan, baseline, snapshot, changed)
 
     def test_partition_verifies_full_inventory_but_reads_only_selected_files(self):
         (self.root / "private.txt").write_bytes(b"x" * 16000)
