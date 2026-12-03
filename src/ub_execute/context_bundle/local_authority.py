@@ -727,17 +727,22 @@ class UnixAuthorityService:
         """Fence every retained event receipt until a history response is sent."""
         required = {"run_id", "history_sha256", "receipts", "operation", "operation_id"}
         recipient_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_recipient.binding"
+        task_map_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_task_map.binding"
         if recipient_binding:
             required |= {"identity_sha256", "thread_id", "recipient_receipt", "recipient_principal_id", "recipient_issuer"}
+        if task_map_binding:
+            required |= {"map_stream"}
         if (not isinstance(peer_uid, _KeyPeer)
                 or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
                 or not isinstance(payload, Mapping) or set(payload) != required
                 or not _text(payload["run_id"]) or len(payload["run_id"]) > 128
                 or not _is_sha(payload["history_sha256"])
-                or payload["operation"] not in {"context_history.binding", "context_history.read", "context_recipient.binding"}
+                or payload["operation"] not in {"context_history.binding", "context_history.read", "context_recipient.binding", "context_task_map.binding"}
                 or not _text(payload["operation_id"]) or len(payload["operation_id"]) > 128
                 or not isinstance(payload["receipts"], list) or not 1 <= len(payload["receipts"]) <= 4096
                 or any(not isinstance(item, Mapping) for item in payload["receipts"])
+                or (task_map_binding and (re.fullmatch(r"[A-Za-z0-9._-]{1,128}", payload["run_id"]) is None
+                    or payload.get("map_stream") != "context-task-map:" + payload["run_id"]))
                 or (recipient_binding and (not _is_sha(payload["identity_sha256"])
                     or not _text(payload["thread_id"]) or len(payload["thread_id"]) > 256
                     or not isinstance(payload["recipient_receipt"], Mapping)
@@ -766,16 +771,33 @@ class UnixAuthorityService:
                 if row is None:
                     raise AuthorityError("A history event receipt is absent from the host ledger.")
                 receipt = json.loads(row["receipt_json"])
+                action = receipt.get("action")
+                allowed_actions = ({"context_run_create", "context_task_map_amend"} if task_map_binding else
+                                   {"context_run_create", "context_task_claim", "context_task_submit", "context_task_accept"})
+                expected_stream = (payload["map_stream"] if task_map_binding and action == "context_task_map_amend"
+                                   else "context-run:" + payload["run_id"])
                 if (sha256_bytes(canonical_json(receipt)) != descriptor["receipt_sha256"]
-                        or receipt.get("action") not in {"context_run_create", "context_task_claim", "context_task_submit", "context_task_accept"}
-                        or not isinstance(receipt.get("target"), Mapping)
-                        or receipt["target"].get("workflow_stream") != "context-run:" + payload["run_id"]):
+                        or action not in allowed_actions or not isinstance(receipt.get("target"), Mapping)
+                        or receipt["target"].get("workflow_stream") != expected_stream):
                     raise AuthorityError("History disclosure receipts do not match the exact run.")
                 self._verified_receipt(db, peer_uid, receipt,
                     {**receipt["target"], "operation_sha256": receipt.get("operation_sha256")},
                     "read", receipt.get("operation_id"))
                 if receipt["action"] == "context_run_create":
                     genesis.append(receipt)
+                if task_map_binding and action == "context_task_map_amend":
+                    operation = db.execute("SELECT status,receipt_id,event_sha256,lease_json FROM local_authority_operations "
+                                           "WHERE operation_id=?", (receipt.get("operation_id"),)).fetchone()
+                    if operation is None or operation["status"] != "committed" or operation["receipt_id"] != receipt["receipt_id"]:
+                        raise AuthorityError("Task map binding needs committed map receipts.")
+                    retained = json.loads(operation["lease_json"])
+                    if (not _signed_object_valid(self.signer, retained)
+                            or retained.get("operation_id") != receipt.get("operation_id")
+                            or retained.get("receipt_id") != receipt["receipt_id"]
+                            or retained.get("operation_sha256") != receipt.get("operation_sha256")
+                            or retained.get("target_sha256") != _target_sha(receipt["target"])
+                            or not _is_sha(operation["event_sha256"])):
+                        raise AuthorityError("A retained task map authority is invalid.")
             dependency_ids = []
             recipient_receipt_id = None
             if recipient_binding:
@@ -795,6 +817,10 @@ class UnixAuthorityService:
                         or principal["principal_id"] == _principal_id(peer_uid)):
                     raise AuthorityError("Recipient binding needs the exact separate read principal.")
                 recipient_receipt_id = recipient["receipt_id"]
+            if task_map_binding:
+                if len(genesis) != 1:
+                    raise AuthorityError("Task map binding needs one committed run genesis.")
+                dependency_ids = self._recipient_run_dependencies(db, peer_uid, genesis[0])
             lease = {"version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
                      "operation_kind": "host_history_disclosure", "principal_id": _principal_id(peer_uid),
                      "issuer": self.policy.issuer, "receipt_id": ids[0], "operation_sha256": request_sha,
@@ -806,6 +832,8 @@ class UnixAuthorityService:
                               "run_dependency_receipt_ids": dependency_ids, "recipient_receipt_id": recipient_receipt_id,
                               "recipient_principal_id": payload["recipient_principal_id"],
                               "recipient_issuer": payload["recipient_issuer"]})
+            if task_map_binding:
+                lease.update({"map_stream": payload["map_stream"], "run_dependency_receipt_ids": dependency_ids})
             _sign_object(self.signer, lease)
             db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
                        (operation_id, ids[0], request_sha, payload["history_sha256"],
@@ -1395,6 +1423,21 @@ class UnixAuthorityService:
             raise AuthorityError("The operation lease belongs to another principal.")
         with self._connect() as db:
             matches = self._engine_lease_matches(db, saved, lease)
+            if matches and saved.get("operation_kind") == "host_history_disclosure" and "map_stream" in saved:
+                rows = db.execute("SELECT r.receipt_id,r.receipt_json FROM local_authority_operation_dependencies d "
+                                  "JOIN local_authority_receipts r ON r.receipt_id=d.receipt_id "
+                                  "WHERE d.operation_id=? ORDER BY d.receipt_id", (lease["operation_id"],)).fetchall()
+                try:
+                    expected_ids = sorted(set(saved["receipt_ids"]) | set(saved["run_dependency_receipt_ids"]))
+                    if [row["receipt_id"] for row in rows] != expected_ids:
+                        return False
+                    for row in rows:
+                        receipt = json.loads(row["receipt_json"])
+                        self._verified_receipt(db, peer_uid, receipt,
+                            {**receipt["target"], "operation_sha256": receipt.get("operation_sha256")},
+                            "read", receipt.get("operation_id"))
+                except (AuthorityError, KeyError, TypeError, ValueError):
+                    return False
         return (matches and _signed_object_valid(self.signer, lease)
                 and (lease.get("operation_kind") in {"context_observed_read", "host_event_request", "host_history_disclosure"}
                      and lease.get("deadline_semantics") == "recovery_alert_only"
@@ -2312,6 +2355,15 @@ class UnixSocketPlanningFreezeProvider:
             "identity_sha256": identity_sha256, "thread_id": thread_id,
             "recipient_receipt": json_value(recipient_receipt), "recipient_principal_id": recipient_principal_id,
             "recipient_issuer": recipient_issuer,
+        })
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def acquire_host_task_map_binding(self, *, run_id, map_stream, history_sha256, receipts, operation_id):
+        """Fence committed map and genesis receipts selected by the trusted host."""
+        lease = self._call("host_history_disclosure.acquire", {
+            "run_id": run_id, "map_stream": map_stream, "history_sha256": history_sha256,
+            "receipts": list(receipts), "operation": "context_task_map.binding", "operation_id": operation_id,
         })
         _verify_signed_object(self.verifier, lease)
         return lease

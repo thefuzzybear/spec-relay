@@ -206,6 +206,139 @@ class LocalAuthorityHostHistoryAdmission:
                 self.provider.release_operation_lease(token, status="released", event_sha256=None)
 
 
+class _TaskMapHistoryLease:
+    guarantee = "through_commit"
+
+    def __init__(self, owner, token, task_map, plan_stream, plan_head, run_id, run_head, map_head):
+        self.owner, self.token, self.task_map = owner, token, task_map
+        self.plan_stream, self.plan_head, self.run_id, self.run_head, self.map_head = (
+            plan_stream, plan_head, run_id, run_head, map_head)
+        self._active = True
+
+    def current(self):
+        if not self._active:
+            return False
+        self.owner.planning._check_state()
+        self.owner.event_service._check_store_protection()
+        store = self.owner.planning.authority._store
+        return (self.owner.provider.check_operation_lease(self.token) is True
+                and store.read_head(self.plan_stream) == self.plan_head
+                and store.read_head("context-run:" + self.run_id) == self.run_head
+                and store.read_head("context-task-map:" + self.run_id) == self.map_head)
+
+
+class LocalTaskMapHistoryAdmission:
+    """Fence a run's authenticated task-map history and current heads."""
+
+    def __init__(self, planning, event_service):
+        from .host_event_commit import HostContextEventCommitService
+        from .host_planning_runtime import HostPlanningRuntimeComposition
+
+        if (not isinstance(planning, HostPlanningRuntimeComposition)
+                or not isinstance(event_service, HostContextEventCommitService)
+                or event_service.authority_verifier is not planning.authority):
+            raise AuthorityError("Task map admission needs the exact protected planning and event hosts.")
+        provider = planning.runtime.context_authority_provider
+        grant = getattr(provider, "principal_grant", None)
+        if (planning.authority._host_verifier is not provider or grant is None
+                or not all(callable(getattr(provider, name, None)) for name in (
+                    "acquire_host_task_map_binding", "check_operation_lease", "release_operation_lease",
+                    "recover_operation_lease"))):
+            raise AuthorityError("Task map admission needs the protected host authority principal.")
+        self.planning, self.event_service, self.provider = planning, event_service, provider
+        self.host_principal_id = grant.principal_id
+
+    @contextmanager
+    def admit(self, run_id, plan_stream, *, implementation_area_paths):
+        from .task_map import TaskMapRevisionV1, replay_authenticated_task_map
+
+        if (not isinstance(run_id, str) or not run_id or len(run_id) > 128
+                or not isinstance(plan_stream, str) or not plan_stream.strip()
+                or not isinstance(implementation_area_paths, tuple) or not implementation_area_paths):
+            raise ValidationError("Task map admission needs a run, plan stream, and host-selected implementation area.")
+        self.planning._check_state()
+        history = self.event_service._history_snapshot(run_id, "context-run:" + run_id)
+        events, proofs = history.get("events"), history.get("proofs")
+        if (not isinstance(events, list) or not events or events[0].get("event_type") != "runtime_initialized"
+                or not isinstance(proofs, list)):
+            raise AuthorityError("Task map admission needs an authenticated run genesis.")
+        genesis = events[0]
+        payload = genesis.get("payload", {})
+        proof = next((item for item in proofs if item.get("event_sha256") == genesis.get("event_sha256")), None)
+        if not isinstance(proof, Mapping) or not isinstance(proof.get("receipt"), Mapping):
+            raise AuthorityError("Task map admission needs the exact genesis receipt.")
+        runtime = self.planning.runtime
+        state = runtime._context_planning_state(plan_stream)
+        snapshot = runtime._context_planning_snapshot(plan_stream)
+        if (payload.get("run_id") != run_id or state.get("frozen") is not True
+                or state.get("event_head_sha256") != payload.get("freeze_event_sha256")
+                or snapshot.review_content_sha256 != payload.get("approved_bundle_sha256")):
+            raise AuthorityError("Task map admission needs the run's exact frozen plan.")
+        initial = TaskMapRevisionV1.from_snapshot(snapshot, implementation_area_paths=implementation_area_paths)
+        stream = "context-task-map:" + run_id
+        task_map, map_head = replay_authenticated_task_map(initial, verifier=self.planning.authority, stream=stream)
+        store = self.planning.authority._store
+        rows = store.bounded_authority_transitions(stream, max_rows=4096, max_bytes=64 * 1024 * 1024)
+        receipts = [json_value(proof["receipt"])] + [json_value(row["receipt"]) for row in rows]
+        receipts.sort(key=lambda item: item["receipt_id"])
+        ids = tuple(item["receipt_id"] for item in receipts)
+        if len(ids) != len(set(ids)):
+            raise AuthorityError("Task map admission needs unique event receipts.")
+        descriptors = [{"receipt_id": item["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(item))}
+                       for item in receipts]
+        plan_head = store.read_head(plan_stream)
+        run_head = store.read_head("context-run:" + run_id)
+        if (plan_head is None or plan_head.digest != payload["freeze_event_sha256"] or run_head is None
+                or history.get("head") != {"revision": run_head.revision, "event_sha256": run_head.digest}):
+            raise AuthorityError("The plan or run changed during task map admission.")
+        identity = {"run_id": run_id, "plan_stream": plan_stream, "plan_head": plan_head.digest,
+                    "run_head": run_head.digest, "map_head": None if map_head is None else map_head.digest,
+                    "initial_map_sha256": initial.map_sha256, "task_map_sha256": task_map.map_sha256}
+        digest = sha256_bytes(canonical_json(identity))
+        operation_id = "task-map-binding-" + uuid.uuid4().hex
+        request = {"run_id": run_id, "map_stream": stream, "history_sha256": digest,
+                   "receipts": descriptors, "operation": "context_task_map.binding", "operation_id": operation_id}
+        token = None
+        try:
+            token = self.provider.acquire_host_task_map_binding(
+                run_id=run_id, map_stream=stream, history_sha256=digest,
+                receipts=descriptors, operation_id=operation_id)
+            if (not isinstance(token, Mapping) or token.get("operation_kind") != "host_history_disclosure"
+                    or token.get("deadline_semantics") != "recovery_alert_only"
+                    or token.get("operation_id") != operation_id or token.get("run_id") != run_id
+                    or token.get("map_stream") != stream or token.get("history_sha256") != digest
+                    or token.get("target_sha256") != digest or token.get("operation_sha256") != sha256_bytes(canonical_json(request))
+                    or token.get("principal_id") != self.host_principal_id or tuple(token.get("receipt_ids", ())) != ids
+                    or not isinstance(token.get("run_dependency_receipt_ids"), list)
+                    or len(token["run_dependency_receipt_ids"]) < 2):
+                raise AuthorityError("The host did not fence the exact task map receipt set.")
+            lease = _TaskMapHistoryLease(self, token, task_map, plan_stream, plan_head, run_id, run_head, map_head)
+            if lease.current() is not True:
+                raise AuthorityError("The task map history changed during admission.")
+            try:
+                yield lease
+                if lease.current() is not True:
+                    raise AuthorityError("The task map history changed during the operation.")
+            finally:
+                lease._active = False
+        except BaseException:
+            if token is None:
+                try:
+                    recovered = self.provider.recover_operation_lease(operation_id)
+                    candidate = recovered.get("lease") if recovered.get("status") == "held" else None
+                    if (isinstance(candidate, Mapping) and candidate.get("operation_id") == operation_id
+                            and candidate.get("history_sha256") == digest and candidate.get("map_stream") == stream
+                            and candidate.get("operation_sha256") == sha256_bytes(canonical_json(request))
+                            and candidate.get("principal_id") == self.host_principal_id):
+                        token = candidate
+                except Exception:
+                    pass
+            raise
+        finally:
+            if isinstance(token, Mapping):
+                self.provider.release_operation_lease(token, status="released", event_sha256=None)
+
+
 class LocalRecipientBindingAdmission:
     """Bind a Codex recipient to a verified run, frozen plan, and exact context.
 

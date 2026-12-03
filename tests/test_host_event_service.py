@@ -24,6 +24,7 @@ from ub_execute.context_bundle.cryptokit_signer import QualifiedCryptoKitEd25519
 from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.host_event_admission import (
     LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission, LocalRecipientBindingAdmission,
+    LocalTaskMapHistoryAdmission,
 )
 from ub_execute.context_bundle.host_event_service import (
     HostRecipientReadRegistry, compose_host_delivery_observer, compose_host_event_server,
@@ -312,6 +313,52 @@ class HostEventServiceCompositionTests(unittest.TestCase):
                 with self.assertRaises(AuthorityError):
                     with admission.admit_binding(identity, "thread-1"):
                         self.fail("A changed plan head cannot be admitted.")
+
+    def test_task_map_history_admission_fences_plan_run_and_map_heads(self):
+        from test_bundle_execution import _snapshot
+        from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+
+        snapshot = _snapshot()
+        plan_head = SimpleNamespace(revision=1, digest="a" * 64)
+        run_head = SimpleNamespace(revision=1, digest="b" * 64)
+        heads = {"plan": plan_head, "context-run:run-1": run_head, "context-task-map:run-1": None}
+        history = {"head": {"revision": 1, "event_sha256": run_head.digest}, "events": [{
+            "event_type": "runtime_initialized", "event_sha256": "c" * 64,
+            "payload": {"run_id": "run-1", "freeze_event_sha256": plan_head.digest,
+                        "approved_bundle_sha256": snapshot.review_content_sha256}}],
+            "proofs": [{"event_sha256": "c" * 64, "receipt": {"receipt_id": "genesis"}}]}
+        service = object.__new__(HostContextEventCommitService)
+        service.authority_verifier = self.planning.authority
+        service._history_snapshot = lambda *_args: history
+        service._check_store_protection = lambda: None
+
+        def acquire(**request):
+            full = {**request, "operation": "context_task_map.binding"}
+            return {"operation_kind": "host_history_disclosure", "deadline_semantics": "recovery_alert_only",
+                    "operation_id": request["operation_id"], "run_id": request["run_id"],
+                    "map_stream": request["map_stream"], "history_sha256": request["history_sha256"],
+                    "target_sha256": request["history_sha256"], "operation_sha256": sha256_bytes(canonical_json(full)),
+                    "principal_id": self.grant.principal_id, "receipt_ids": ["genesis"],
+                    "run_dependency_receipt_ids": ["freeze", "publication"]}
+
+        with patch.object(self.planning.runtime, "_context_planning_state",
+                          return_value={"frozen": True, "event_head_sha256": plan_head.digest}), \
+             patch.object(self.planning.runtime, "_context_planning_snapshot", return_value=snapshot), \
+             patch.object(self.planning.authority._store, "read_head", side_effect=lambda stream: heads[stream]), \
+             patch.object(self.provider, "acquire_host_task_map_binding", side_effect=acquire), \
+             patch.object(self.provider, "check_operation_lease", return_value=True), \
+             patch.object(self.provider, "release_operation_lease") as release:
+            admission = LocalTaskMapHistoryAdmission(self.planning, service)
+            with admission.admit("run-1", "plan", implementation_area_paths=("tests",)) as lease:
+                self.assertTrue(lease.current())
+                self.assertEqual(snapshot.review_content_sha256, lease.task_map.source_plan_sha256)
+            self.assertFalse(lease.current())
+            release.assert_called_once()
+            with self.assertRaisesRegex(AuthorityError, "changed during the operation"):
+                with admission.admit("run-1", "plan", implementation_area_paths=("tests",)) as changing:
+                    heads["context-task-map:run-1"] = SimpleNamespace(revision=1, digest="d" * 64)
+                    self.assertFalse(changing.current())
 
     def test_recipient_binding_checks_required_source_reference(self):
         from test_bundle_execution import _snapshot

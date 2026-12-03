@@ -17,6 +17,7 @@ import unittest
 from dataclasses import replace
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
 from ub_execute.context_bundle.authority import AuthorityVerifier, authority_operation_sha256
@@ -42,6 +43,18 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             raise unittest.SkipTest("OpenSSL is required for Ed25519 socket fixtures.")
 
     def setUp(self):
+        from test_bundle_execution import _snapshot
+        from ub_execute.context_bundle.task_map import TaskMapAmendmentV1, TaskMapRevisionV1
+
+        self.map_snapshot = _snapshot()
+        self.task_map = TaskMapRevisionV1.from_snapshot(
+            self.map_snapshot, implementation_area_paths=("tests",))
+        self.map_amendment_fields = dict(expected_revision=0, expected_sha256=self.task_map.map_sha256,
+            task_id="TASK-P3", requirement_ids=("REQ-P3",), criterion_ids=("AC-P3",),
+            reason="Add a test.", necessity_evidence=("finding:F-1",),
+            added_paths=("tests/example.py",), operation_types=("add_test",))
+        sample = TaskMapAmendmentV1.create(proposer_id="sample", **self.map_amendment_fields)
+        self.map_scope = "context:task-map:" + self.task_map.propose(sample).map_sha256
         self.authority_temp = tempfile.TemporaryDirectory(prefix="key-event-authority-", dir="/private/tmp")
         self.root = Path(self.authority_temp.name)
         self.bootstrap = self._key("bootstrap")
@@ -53,16 +66,19 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         )
         actions = (
             "context_task_claim", "context_run_history_binding", "context_run_history_read", "authority_receipt_revoke",
+            "authority_delegation_revoke",
             "planning_freeze", "context_frozen_bundle_publish", "context_run_create", "source_approval", "context_page_read",
             "host_event_request.admit", "host_event_request.acquire", "operation.check",
-            "operation.release", "receipt.issue", "receipt.verify",
+            "operation.release", "receipt.issue", "receipt.verify", "context_task_map_amend",
         )
         scopes = (
             "task:claim:task-1", "context:run-history-binding:run-1",
             "context:run-history-run:run-1", "host-event-ipc:context_event.commit",
             "host-event-ipc:context_history.binding", "host-event-ipc:context_history.read",
-            "host-event-ipc:receipt.status", "host-event-ipc:context_recipient.binding", "authority:revoke",
+            "host-event-ipc:receipt.status", "host-event-ipc:context_recipient.binding",
+            "host-event-ipc:context_task_map.binding", "authority:revoke",
             "planning:freeze", "feature:example", "source:approve", "context:page:" + "f" * 64,
+            self.map_scope,
         )
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="key-event-ipc-test",
@@ -74,7 +90,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             public_key_path=self.principal_signer.public_key_path,
             principal_uid=os.geteuid(), parent_policy_sha256=self.policy.policy_sha256,
             allowed_actions=actions, allowed_scopes=scopes,
-            expires_at=self.policy.expires_at - 1, bootstrap_signer=self.bootstrap,
+            expires_at=min(self.policy.expires_at - 1, time.time() + 300), bootstrap_signer=self.bootstrap,
         )
         self.host_grant = PrincipalKeyGrantV1.issue(
             public_key_path=self.host_principal_signer.public_key_path,
@@ -115,6 +131,36 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         os.chown(self.socket_dir, -1, os.getegid())
         self.socket_dir.chmod(0o710)
         self.client_key = b"real-key-principal-ipc-test-key-32b"
+
+    def test_signed_task_map_amendment_replays_and_revocation_invalidates_it(self):
+        from ub_execute.context_bundle.task_map import (TaskMapAmendmentV1, _amendment_body, _task_map_body,
+            publish_authenticated_task_map_amendment, replay_authenticated_task_map)
+
+        amendment = TaskMapAmendmentV1.create(proposer_id=self.grant.principal_id, **self.map_amendment_fields)
+        candidate = self.task_map.propose(amendment)
+        ref = next(record for record in self.map_snapshot.records if record.id == "TASK-P3").reference()
+        base = self._target("context_task_map_amend", self.map_scope, revision=0, head=None)
+        target = replace(base, workflow_stream="context-task-map:run-1", target_record_ref=ref,
+            classification_target_sha256=classification_target_sha256_for(
+                ref, base.source_record_refs, base.graph_binding_sha256, base.policy_sha256,
+                base.prior_manifest_sha256, base.classification_context))
+        payload = {"schema": "task-map-amendment-v1", "prior_map_sha256": self.task_map.map_sha256,
+                   "candidate_map_sha256": candidate.map_sha256, "amendment_sha256": amendment.amendment_sha256,
+                   "principal_id": self.grant.principal_id, "issuer": self.policy.issuer,
+                   "amendment": _amendment_body(amendment), "candidate": _task_map_body(candidate)}
+        receipt = self.provider.issue_authority_receipt(target.to_claim(), operation_id="real-map-amendment",
+            operation_sha256=authority_operation_sha256(target, "task_map_amended", payload))
+        verifier = AuthorityVerifier(self.provider, self.fixture.store)
+        actual, result = publish_authenticated_task_map_amendment(self.task_map, amendment,
+            verifier=verifier, stream=target.workflow_stream, target=target, receipt=receipt,
+            idempotency_key="real-map-amendment", active_leases=(), precommit_check=lambda: True)
+        self.assertEqual(candidate, actual)
+        self.assertEqual(1, result.event.revision)
+        self.assertEqual(candidate, replay_authenticated_task_map(
+            self.task_map, verifier=verifier, stream=target.workflow_stream)[0])
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-real-map")
+        with self.assertRaises(AuthorityError):
+            replay_authenticated_task_map(self.task_map, verifier=verifier, stream=target.workflow_stream)
 
     def tearDown(self):
         self.authority_temp.cleanup()
@@ -269,6 +315,38 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
                 self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-binding-" + receipt["receipt_id"])
         self.host_provider.release_operation_lease(binding, status="released", event_sha256=None)
+        map_target = {**base, "action": "context_task_map_amend", "workflow_stream": "context-task-map:run-1",
+                      "scope": [self.map_scope]}
+        map_receipt = self.provider.issue_authority_receipt(
+            map_target, operation_id="binding-map-event", operation_sha256="1" * 64)
+        map_lease = self.provider.acquire_operation_lease(map_receipt,
+            {**map_target, "operation_sha256": "1" * 64}, operation_id="binding-map-event")
+        map_receipts = sorted([run, map_receipt], key=lambda item: item["receipt_id"])
+        descriptors = [{"receipt_id": item["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(item))}
+                       for item in map_receipts]
+        args = dict(run_id="run-1", map_stream="context-task-map:run-1", history_sha256="2" * 64,
+                    receipts=descriptors)
+        with self.assertRaisesRegex(AuthorityError, "committed map"):
+            self.host_provider.acquire_host_task_map_binding(**args, operation_id="uncommitted-map-binding")
+        self.provider.release_operation_lease(map_lease, status="committed", event_sha256="3" * 64)
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_task_map_binding(
+                **{**args, "map_stream": "context-task-map:other"}, operation_id="other-map-binding")
+        map_binding = self.host_provider.acquire_host_task_map_binding(**args, operation_id="map-binding")
+        self.assertEqual("context-task-map:run-1", map_binding["map_stream"])
+        self.assertTrue(self.host_provider.check_operation_lease(map_binding))
+        with self.assertRaisesRegex(AuthorityError, "prevents delegation revocation"):
+            self.provider.revoke_delegation(self.policy, operation_id="revoke-policy-during-map")
+        with patch("ub_execute.context_bundle.local_authority.time.time", return_value=self.grant.expires_at + 1):
+            self.assertFalse(self.host_provider.check_operation_lease(map_binding))
+        self.assertTrue(self.host_provider.check_operation_lease(map_binding))
+        for item in (run, freeze, source, publication, map_receipt):
+            with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
+                self.provider.revoke_receipt(item["receipt_id"], operation_id="revoke-map-" + item["receipt_id"])
+        self.host_provider.release_operation_lease(map_binding, status="released", event_sha256=None)
+        self.provider.revoke_receipt(map_receipt["receipt_id"], operation_id="revoke-map-after-release")
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_task_map_binding(**args, operation_id="revoked-map-binding")
         self.provider.revoke_receipt(source["receipt_id"], operation_id="revoke-after-binding")
         with self.assertRaises(AuthorityError):
             self.host_provider.acquire_host_recipient_binding(
