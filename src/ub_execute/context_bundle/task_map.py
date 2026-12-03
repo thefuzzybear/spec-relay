@@ -412,12 +412,21 @@ def _ids(value):
     if isinstance(value, str):
         return (value,) if value.strip() else ()
     if isinstance(value, (tuple, list)):
-        return tuple(str(item) for item in value if isinstance(item, str) and item.strip())
+        result = []
+        for item in value:
+            identifier = item.get("id") if isinstance(item, Mapping) else item
+            if isinstance(identifier, str) and identifier.strip():
+                result.append(identifier)
+        return tuple(result)
     return ()
 
 
 def _paths(value):
-    return _ids(value)
+    if isinstance(value, str):
+        return (value,) if value.strip() else ()
+    if isinstance(value, (tuple, list)):
+        return tuple(item for item in value if isinstance(item, str) and item.strip())
+    return ()
 
 
 def _safe_relative_path(value):

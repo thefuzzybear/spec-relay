@@ -275,6 +275,28 @@ class TaskMapTests(unittest.TestCase):
             self.snapshot, implementation_area_paths=("src/ub_execute/context_bundle", "tests"),
         )
 
+    def test_task_map_preserves_compact_and_exact_reference_ids(self):
+        from ub_execute.context_bundle.identity import json_value
+
+        criterion = next(record for record in self.snapshot.records if record.id == "AC-P3")
+        records = []
+        for record in self.snapshot.records:
+            if record.kind == "task":
+                body = json_value(record.body)
+                body.update(requirement_ids=[{"id": "REQ-P3", "revision": 1}],
+                            criterion_ids=[criterion.reference().to_mapping()],
+                            checks=[{"id": "unit"}],
+                            change_paths=[{"id": "not-a-path"}, "tests/test_context.py"])
+                record = CanonicalRecord(record.id, record.revision, record.kind, record.schema_version, body)
+            records.append(record)
+        snapshot = compile_planning_snapshot(records, (), target_inputs={})
+        task_map = TaskMapRevisionV1.from_snapshot(snapshot, implementation_area_paths=("tests",))
+        task = task_map.tasks[0]
+        self.assertEqual(("REQ-P3",), task.requirement_ids)
+        self.assertEqual(("AC-P3",), task.criterion_ids)
+        self.assertEqual(("unit",), task.checks)
+        self.assertEqual(("tests/test_context.py",), task.paths)
+
     def test_task_map_amendment_preserves_criteria_lineage_and_publishes_sha_link(self):
         amendment = TaskMapAmendmentV1.create(
             expected_revision=self.task_map.revision,
