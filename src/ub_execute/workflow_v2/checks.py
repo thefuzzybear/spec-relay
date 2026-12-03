@@ -44,8 +44,53 @@ def _hash_path(path, allowed_root=None):
 
 
 def _runtime_paths(root):
-    package = Path(__file__).resolve().parent
-    return package
+    return {'workflow_v2': Path(__file__).resolve().parent, 'quality_policy': _quality_policy_path()}
+
+
+def _quality_policy_path():
+    return Path(__file__).resolve().parents[1] / 'quality.py'
+
+
+def _runtime_digest(root):
+    return {name: _hash_path(path, path.resolve()) for name, path in _runtime_paths(root).items()}
+
+
+def _effective_environment(check):
+    values = {'PATH': check['environment'].get('PATH', os.environ.get('PATH', os.defpath)), 'LC_ALL': 'C'}
+    values.update(check['environment'])
+    return values
+
+
+def _resolve_executable(check, root):
+    environment = _effective_environment(check)
+    cwd = root if check['cwd'] == '.' else (root / check['cwd']).resolve()
+    command = check['argv'][0]
+    if os.sep in command or (os.altsep and os.altsep in command):
+        candidate = Path(command)
+        if not candidate.is_absolute():
+            candidate = cwd / candidate
+    else:
+        search_path = environment.get('PATH', os.defpath)
+        search_dirs = []
+        for directory in search_path.split(os.pathsep):
+            path_entry = Path(directory) if directory else Path('.')
+            if not path_entry.is_absolute():
+                path_entry = cwd / path_entry
+            search_dirs.append(str(path_entry))
+        found = shutil.which(command, path=os.pathsep.join(search_dirs))
+        if not found:
+            raise WorkflowError("Declared check executable is unavailable in its effective PATH")
+        candidate = Path(found)
+    invocation = Path(os.path.abspath(candidate))
+    target = invocation.resolve()
+    if not invocation.is_file() or not target.is_file() or not os.access(invocation, os.X_OK):
+        raise WorkflowError("Declared check executable is not executable")
+    if 'PATH' not in check['environment']:
+        current_path = environment.get('PATH', os.defpath)
+        entries = current_path.split(os.pathsep)
+        if str(invocation.parent) not in entries:
+            environment['PATH'] = str(invocation.parent) + os.pathsep + current_path
+    return invocation, target, environment
 
 
 def candidate_fingerprint(workflow, repository_root='.'):
@@ -63,31 +108,25 @@ def candidate_fingerprint(workflow, repository_root='.'):
     paths.add(workflow['spec_path'])
     paths.update(context['path'] for context in inp['context'])
     parts = {path: _hash_path(root / path, root) for path in sorted(paths)}
-    runtime = _runtime_paths(root)
-    runtime_digest = _hash_path(runtime, runtime.resolve())
-    return digest_json({'workflow_hash': workflow['workflow_hash'], 'files': parts, 'runtime': runtime_digest, 'python': sys.version, 'platform': platform.platform()})
+    executable_bindings = {}
+    for check in inp['checks']:
+        invocation, target, _environment = _resolve_executable(check, root)
+        executable_bindings[check['id']] = {'invocation_path': str(invocation), 'target_path': str(target), 'target_sha256': _hash_path(target)}
+    return digest_json({'workflow_hash': workflow['workflow_hash'], 'files': parts, 'runtime': _runtime_digest(root),
+                        'executables': executable_bindings, 'python': sys.version, 'platform': platform.platform()})
 
 
 def _fingerprints(workflow, check, root):
     paths = {path: _hash_path(root / path, root) for path in sorted(set(check['inputs']))}
-    runtime_path = _runtime_paths(root)
-    runtime = _hash_path(runtime_path, runtime_path.resolve())
-    executable = shutil.which(check['argv'][0]) or check['argv'][0]
-    executable_path = Path(executable).resolve()
-    executable_digest = _hash_path(executable_path) if executable_path.is_file() else 'unresolved'
+    runtime = _runtime_digest(root)
+    invocation_path, executable_path, environment = _resolve_executable(check, root)
+    executable_digest = _hash_path(executable_path)
     return {
         'inputs': digest_json(paths),
-        'runtime': digest_json({'digest': runtime, 'python': sys.version, 'platform': platform.platform()}),
-        'command': digest_json({'argv': check['argv'], 'cwd': check['cwd'], 'check': check, 'executable': str(executable_path), 'executable_sha256': executable_digest, 'workflow_hash': workflow['workflow_hash']}),
-        'environment': digest_json(_effective_environment(check)),
+        'runtime': digest_json({'digests': runtime, 'python': sys.version, 'platform': platform.platform()}),
+        'command': digest_json({'argv': check['argv'], 'cwd': check['cwd'], 'check': check, 'invocation_path': str(invocation_path), 'target_path': str(executable_path), 'target_sha256': executable_digest, 'workflow_hash': workflow['workflow_hash']}),
+        'environment': digest_json(environment),
     }
-
-
-def _effective_environment(check):
-    executable = shutil.which(check['argv'][0]) or check['argv'][0]
-    values = {'PATH': str(Path(executable).resolve().parent), 'LC_ALL': 'C'}
-    values.update(check['environment'])
-    return values
 
 
 def _parse_report(check, output, exit_code):
@@ -129,14 +168,18 @@ def run_check(workflow, check_id, repository_root='.', log_dir=None):
     check = next((item for item in workflow['input']['checks'] if item['id'] == check_id), None)
     if check is None:
         raise WorkflowError("Unknown check id")
+    compiled_root = validate_compiled_workflow(workflow)
     root = Path(repository_root).resolve()
+    if root != compiled_root:
+        raise WorkflowError("Check root does not match the compiled repository")
     before = _fingerprints(workflow, check, root)
     candidate_before = candidate_fingerprint(workflow, root)
     cwd = root if check['cwd'] == '.' else (root / check['cwd']).resolve()
     if root not in cwd.parents and cwd != root:
         raise WorkflowError("Check working directory escapes the repository")
-    env = _effective_environment(check)
-    proc = subprocess.Popen(check['argv'], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    invocation_path, _target_path, env = _resolve_executable(check, root)
+    proc = subprocess.Popen(check['argv'], executable=str(invocation_path), cwd=cwd, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     captured = bytearray()
     raw = bytearray()
     def drain():
@@ -197,11 +240,24 @@ def run_check(workflow, check_id, repository_root='.', log_dir=None):
         raise WorkflowError("Private log directory must stay inside the repository")
     directory.chmod(0o700)
     log_hash = sha256(raw)
-    log = directory / f'{check_id}-{digest_json({"candidate": candidate_before, "check": check_id, "log": log_hash})[:24]}.log'
-    descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL if not log.exists() else os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'wb') as stream:
-        stream.write(raw)
-    log.chmod(0o600)
+    log = directory / f'{digest_json({"candidate": candidate_before, "check": check_id, "log": log_hash})}.log'
+    resolved_log = log.resolve()
+    if directory.resolve() not in resolved_log.parents or log.is_symlink():
+        raise WorkflowError("Private log path is unsafe")
+    if log.exists():
+        if log.is_symlink():
+            raise WorkflowError("Existing private log path cannot be a symlink")
+        data = log.read_bytes()
+        mode = log.stat().st_mode
+        if data != raw or mode & 0o277 or sha256(data) != log_hash:
+            raise WorkflowError("Existing private log content does not match its digest")
+    else:
+        descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        log.chmod(0o400)
     log_path, log_hash = str(log), sha256(raw)
     evidence = {
         'schema': 'workflow-v2-check-evidence', 'version': 1, 'check_id': check_id,

@@ -69,6 +69,8 @@ def build_repair_packet(workflow, task_id, candidate_revision, state_path, findi
         raise WorkflowError("Repair must use the recorded owner and current candidate")
     if not isinstance(findings, list):
         raise WorkflowError("Findings must be a list")
+    if not findings:
+        raise WorkflowError("Repair packet needs at least one actionable finding")
     normalized = []
     seen = set()
     for finding in findings:
@@ -83,7 +85,7 @@ def build_repair_packet(workflow, task_id, candidate_revision, state_path, findi
         for field in ('requirement_ids', 'test_ids', 'prior_failed_approaches', 'decision_refs'):
             if not isinstance(finding[field], list) or any(not isinstance(item, str) or not item for item in finding[field]):
                 raise WorkflowError("Finding references and prior approaches must be string lists")
-        if not set(finding['requirement_ids']) <= set(task['requirement_ids']) or not set(finding['test_ids']) <= set(task['test_ids']):
+        if not finding['requirement_ids'] or not finding['test_ids'] or not set(finding['requirement_ids']) <= set(task['requirement_ids']) or not set(finding['test_ids']) <= set(task['test_ids']):
             raise WorkflowError("Finding references are outside this task")
         if not isinstance(finding['evidence_ref'], str) or not finding['evidence_ref']:
             raise WorkflowError("Finding needs a private evidence reference")

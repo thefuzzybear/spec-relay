@@ -42,15 +42,23 @@ def _acyclic(tasks):
 def _validate_check(check):
     exact_keys(check, {'id', 'kind', 'argv', 'cwd', 'environment', 'prerequisites', 'inputs', 'report', 'timeout_seconds', 'runner'}, 'check')
     string(check['id'], 'check id')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', check['id']):
+        raise WorkflowError("Check id has unsafe characters")
     if not isinstance(check['kind'], str) or check['kind'] not in ('unittest', 'command', 'quality-suite'):
         raise WorkflowError("Unsupported check kind")
     if not isinstance(check['runner'], str) or check['runner'] != check['kind']:
         raise WorkflowError("Check runner must match its result kind")
     if not isinstance(check['argv'], list) or not check['argv'] or any(not isinstance(x, str) or not x or '\x00' in x for x in check['argv']):
         raise WorkflowError("Check argv must be a non-empty string array")
+    for index, argument in enumerate(check['argv']):
+        option = argument[2:] if argument.startswith('--') else argument
+        sensitive = re.search(r'(?:^|[-_])(api[-_]?key|access[-_]?token|client[-_]?secret|password|passwd|secret|credential|authorization|auth)(?:$|[-_=])', option, re.I)
+        token_value = re.match(r'(?i)^(?:sk-[A-Za-z0-9_-]{12,}|gh[oprsu]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})$', argument)
+        if sensitive or token_value or (index > 0 and re.search(r'(?:^|[-_])(api[-_]?key|access[-_]?token|client[-_]?secret|password|passwd|secret|credential|authorization|auth)$', check['argv'][index - 1].lstrip('-'), re.I)):
+            raise WorkflowError("Check argv cannot contain credential flags or values")
     if check['cwd'] != '.':
         normalized_repo_path(check['cwd'], 'check cwd')
-    if not isinstance(check['environment'], dict) or any(not isinstance(k, str) or not k or '=' in k or '\x00' in k or not isinstance(v, str) or '\x00' in v or any(word in k.lower() for word in ('password', 'secret', 'token', 'credential', 'api_key', 'authorization')) for k, v in check['environment'].items()):
+    if not isinstance(check['environment'], dict) or any(not isinstance(k, str) or not k or '=' in k or '\x00' in k or not isinstance(v, str) or '\x00' in v or any(word in k.lower() for word in ('password', 'secret', 'token', 'credential', 'api_key', 'authorization')) or re.match(r'(?i)^(?:sk-[A-Za-z0-9_-]{12,}|gh[oprsu]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})$', v) for k, v in check['environment'].items()):
         raise WorkflowError("Check environment must map strings to strings")
     string_list(check['prerequisites'], 'check prerequisites')
     if not isinstance(check['inputs'], list) or not check['inputs']:
@@ -221,39 +229,12 @@ def validate_compiled_workflow(workflow):
     if workflow.get('schema') != 'spec-relay-workflow-v2-compiled' or workflow.get('version') != 2:
         raise WorkflowError("Compiled workflow envelope is invalid")
     value = workflow.get('input')
-    if digest_json(value) != workflow.get('workflow_hash'):
-        raise WorkflowError("Compiled workflow input changed after validation")
     root = Path(workflow.get('repository_root', '')).resolve()
-    if not root.is_absolute() or Path(value['repository']['root']).resolve() != root:
-        raise WorkflowError("Compiled workflow repository binding changed")
-    for path, expected in [(workflow['spec_path'], value['spec']['sha256'])] + [(item['path'], item['sha256']) for item in value['context']]:
-        target = (root / path).resolve()
-        if target != root and root not in target.parents:
-            raise WorkflowError("Frozen context path escapes the repository")
-        if not target.is_file() or sha256(target.read_bytes()) != expected:
-            raise WorkflowError("Frozen spec or context changed after compilation")
-    expected_context = []
-    for item in value['context']:
-        target = root / item['path']
-        expected_context.append({'id': item['id'], 'path': item['path'], 'sha256': item['sha256'], 'required': item['required'], 'content': target.read_text(encoding='utf-8')})
-    if workflow.get('context_contents') != expected_context:
-        raise WorkflowError("Compiled mandatory context changed after compilation")
-    approval_digest = value['spec']['approval_ref'].removeprefix('sha256:')
-    approval_found = False
-    state_dir = root / '.state'
-    for candidate in sorted(state_dir.glob('*.json')) if state_dir.is_dir() else []:
-        if candidate.is_symlink() or root not in candidate.resolve().parents:
-            continue
-        try:
-            if sha256(candidate.read_bytes()) != approval_digest:
-                continue
-            record = strict_loads(candidate.read_text(encoding='utf-8'))
-        except (OSError, WorkflowError):
-            continue
-        binding = record.get('reviewed_artifacts', {}).get('spec', {}) if isinstance(record, dict) else {}
-        if isinstance(record, dict) and record.get('decision') == 'approved' and binding.get('path') == workflow['spec_path'] and binding.get('sha256') == value['spec']['sha256']:
-            approval_found = True
-            break
-    if not approval_found:
-        raise WorkflowError("Approved spec review changed after compilation")
+    if not root.is_absolute():
+        raise WorkflowError("Compiled workflow repository root is invalid")
+    fresh = compile_workflow(value, root)
+    derived = {'workflow_id': fresh['workflow_id'], 'revision': fresh['revision'], 'workflow_hash': fresh['workflow_hash'],
+               'spec_path': fresh['spec_path'], 'context_contents': fresh['context_contents']}
+    if any(workflow.get(key) != expected for key, expected in derived.items()) or Path(value['repository']['root']).resolve() != root:
+        raise WorkflowError("Compiled workflow fields do not match strict input validation")
     return root

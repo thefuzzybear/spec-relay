@@ -31,6 +31,21 @@ class PacketTests(unittest.TestCase):
         packet = build_task_packet(self.workflow, 'A', candidate_fingerprint(self.workflow, self.root), evidence=[{'status': 'passed', 'candidate_hash': 'old'}])
         self.assertTrue(packet['blockers'])
 
+    def test_repair_packet_rejects_empty_findings_for_a_valid_owner(self):
+        with self.assertRaises(WorkflowError):
+            build_repair_packet(self.workflow, 'A', self.candidate, self.state, [])
+
+    def test_repair_packet_requires_requirement_and_test_links_per_finding(self):
+        finding = {'id': 'F1', 'severity': 'high', 'summary': 'Fix it.', 'reproducer': 'Run the test.',
+                   'expected_behavior': 'The test passes.', 'requirement_ids': [], 'test_ids': ['T1'],
+                   'evidence_ref': 'private://report/1', 'prior_failed_approaches': [], 'decision_refs': []}
+        with self.assertRaises(WorkflowError):
+            build_repair_packet(self.workflow, 'A', self.candidate, self.state, [finding])
+        finding['requirement_ids'] = ['R1']
+        finding['test_ids'] = []
+        with self.assertRaises(WorkflowError):
+            build_repair_packet(self.workflow, 'A', self.candidate, self.state, [finding])
+
     def test_repair_packet_routes_same_owner_and_references_findings(self):
         packet = build_repair_packet(self.workflow, 'A', self.candidate, self.state, [
             {'id': 'F1', 'severity': 'high', 'summary': 'Fix behavior.', 'reproducer': 'Run test.', 'expected_behavior': 'Pass.', 'requirement_ids': ['R1'], 'test_ids': ['T1'], 'evidence_ref': 'private://log/1', 'prior_failed_approaches': [], 'decision_refs': []}

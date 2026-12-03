@@ -136,6 +136,27 @@ class WorkflowContractTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             compile_workflow(value, self.root)
 
+    def test_rejects_credential_args_and_unsafe_check_ids(self):
+        for argv in (['python3', '--api-key=example-secret'], ['python3', '--password', 'example-secret']):
+            value = fixture(self.root)
+            value['checks'][0]['argv'] = argv
+            with self.assertRaises(WorkflowError):
+                compile_workflow(value, self.root)
+        value = fixture(self.root)
+        value['checks'][0]['id'] = '../../escape'
+        with self.assertRaises(WorkflowError):
+            compile_workflow(value, self.root)
+
+    def test_public_packet_revalidates_self_hashed_compiled_input(self):
+        from copy import deepcopy
+        from ub_execute.workflow_v2 import build_task_packet, digest_json
+        compiled = compile_workflow(self.value, self.root)
+        forged = deepcopy(compiled)
+        forged['input']['tasks'][0]['retry_limit'] = 99
+        forged['workflow_hash'] = digest_json(forged['input'])
+        with self.assertRaises(WorkflowError):
+            build_task_packet(forged, 'A', '0' * 64)
+
     def test_rejects_shell_command_and_missing_prerequisite(self):
         value = fixture(self.root)
         value['checks'][0]['argv'] = 'python -m unittest'

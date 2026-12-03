@@ -56,7 +56,7 @@ def _check_evidence(workflow, evidence, root, candidate):
         mode = log_path.stat().st_mode
     except OSError:
         return False
-    if root not in resolved_log.parents or log_path.is_symlink() or mode & 0o077:
+    if root not in resolved_log.parents or log_path.is_symlink() or mode & 0o277:
         return False
     try:
         raw_log = log_path.read_bytes()
@@ -122,7 +122,7 @@ def _state_view(workflow, path, records, root):
             continue
         if event.get('type') == 'check':
             evidence = event.get('evidence')
-            if _check_evidence(workflow, evidence, root, current) and evidence.get('status') == 'passed' and evidence.get('evidence_valid') is True:
+            if _check_evidence(workflow, evidence, root, current):
                 checks[evidence['check_id']] = evidence
         elif event.get('type') == 'luna_review':
             if _review_artifact(event, root):
@@ -139,8 +139,12 @@ def _state_view(workflow, path, records, root):
     elif not candidate_is_current:
         blockers.append("The recorded candidate is stale because owned inputs changed.")
     required_checks = {item['id'] for item in workflow['input']['checks']}
-    for check_id in sorted(required_checks - checks.keys()):
-        blockers.append(f"Required check {check_id} lacks fresh passing evidence.")
+    passing_checks = {check_id for check_id, item in checks.items() if item.get('status') == 'passed' and item.get('evidence_valid') is True}
+    for check_id in sorted(required_checks - passing_checks):
+        if check_id in checks:
+            blockers.append(f"Latest evidence for check {check_id} is blocked.")
+        else:
+            blockers.append(f"Required check {check_id} lacks fresh passing evidence.")
     roles = workflow['input']['routing']['luna_review_roles']
     for role in roles:
         if role not in reviews or not reviews[role].get('passed'):
@@ -156,9 +160,20 @@ def _state_view(workflow, path, records, root):
         blockers.append("Terra identity must differ from the owner and all Luna reviewers.")
     if workflow['input']['walkthrough']['required'] and (walkthrough is None or walkthrough.get('passed') is not True):
         blockers.append("Required app walkthrough lacks passing current evidence.")
+    failed_luna = [reviews[role] for role in roles if role in reviews and reviews[role].get('passed') is False]
+    failed_checks = [item for item in checks.values() if item.get('status') == 'blocked']
+    failed_terra = terra if terra is not None and terra.get('passed') is False else None
+    repair_findings = []
+    for item in failed_luna:
+        repair_findings.append({'source': 'luna_review', 'id': item['role'], 'finding_ids': item.get('finding_ids', []), 'evidence_ref': item['report_ref']})
+    for item in failed_checks:
+        repair_findings.append({'source': 'check', 'id': item['check_id'], 'finding_ids': item.get('finding_ids') or [f"CHECK-{item['check_id']}"],
+                                'reason': item.get('report', {}).get('reason'), 'evidence_ref': item['raw_log'], 'evidence_hash': item['evidence_hash']})
+    if failed_terra:
+        repair_findings.append({'source': 'terra_review', 'id': 'terra_adversarial', 'finding_ids': failed_terra.get('finding_ids', []), 'evidence_ref': failed_terra['report_ref']})
     gates = {
         'candidate_current': candidate_is_current,
-        'required_checks_pass': required_checks <= checks.keys(),
+        'required_checks_pass': required_checks <= passing_checks,
         'five_luna_reviews_pass': len(roles) == len(reviews) and all(reviews.get(role, {}).get('passed') for role in roles),
         'terra_review_pass': bool(terra and terra.get('passed')),
         'walkthrough_pass': not workflow['input']['walkthrough']['required'] or bool(walkthrough and walkthrough.get('passed')),
@@ -166,13 +181,17 @@ def _state_view(workflow, path, records, root):
     complete = all(gates.values()) and not blockers
     next_action = ('record_candidate' if not candidate_event else
                    'refresh_candidate' if not candidate_is_current else
+                   'repair' if failed_checks or failed_luna or failed_terra else
                    'run_required_checks' if not gates['required_checks_pass'] else
-                   'obtain_luna_reviews' if not gates['five_luna_reviews_pass'] else
+                   'obtain_luna_reviews' if roles and any(role not in reviews for role in roles) else
                    'record_walkthrough' if not gates['walkthrough_pass'] else
                    'obtain_terra_review' if not gates['terra_review_pass'] else 'complete')
     return {'schema': 'workflow-v2-status', 'version': 1, 'workflow_id': workflow['workflow_id'], 'head': _head(records),
             'candidate': current, 'recorded_candidate': candidate_event.get('candidate_hash') if candidate_event else None,
-            'owner_agent_id': owner, 'blockers': blockers, 'required_gates': gates, 'evidence_freshness': {'checks': {key: 'fresh' for key in checks}, 'candidate_current': candidate_is_current},
+            'owner_agent_id': owner, 'blockers': blockers, 'required_gates': gates,
+            'evidence_freshness': {'checks': {key: item['status'] for key, item in checks.items()}, 'candidate_current': candidate_is_current},
+            'missing_luna_roles': [role for role in roles if role not in reviews],
+            'failed_luna_roles': [event['role'] for event in failed_luna], 'repair_findings': repair_findings,
             'complete': complete, 'repair_owner_agent_id': owner, 'next_permitted_action': next_action}
 
 
@@ -210,7 +229,7 @@ def _validate_transition(workflow, event, records, root):
         fields = {'type', 'candidate_hash', 'role', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'}
         if set(event) != fields or event['candidate_hash'] != current or event['role'] not in workflow['input']['routing']['luna_review_roles'] or not isinstance(event['agent_id'], str) or not event['agent_id'] or type(event['passed']) is not bool:
             raise WorkflowError("Luna report fields or candidate binding are invalid")
-        if event['requested_model'] != workflow['input']['routing']['luna_review_model'] or event['report_source'] not in {'agent', 'host'} or not (event['cost'] == 'unknown' or type(event['cost']) is int and event['cost'] >= 0) or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)) or not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) for item in event['finding_ids']) or not _review_artifact(event, root):
+        if event['requested_model'] != workflow['input']['routing']['luna_review_model'] or event['report_source'] not in {'agent', 'host'} or not (event['cost'] == 'unknown' or type(event['cost']) is int and event['cost'] >= 0) or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)) or not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) for item in event['finding_ids']) or (not event['passed'] and not event['finding_ids']) or not _review_artifact(event, root):
             raise WorkflowError("Luna report provenance is invalid")
         if not owner or event['agent_id'] == owner:
             raise WorkflowError("Implementation owner cannot review its own candidate")
@@ -225,7 +244,7 @@ def _validate_transition(workflow, event, records, root):
         status = _state_view(workflow, Path(''), records, root)
         if not status['required_gates']['required_checks_pass'] or not status['required_gates']['five_luna_reviews_pass']:
             raise WorkflowError("Terra review cannot start before checks and five Luna reviews pass")
-        if event['requested_model'] != workflow['input']['routing']['terra_adversarial_model'] or event['report_source'] not in {'agent', 'host'} or not (event['cost'] == 'unknown' or type(event['cost']) is int and event['cost'] >= 0) or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)) or not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) for item in event['finding_ids']) or not _review_artifact(event, root):
+        if event['requested_model'] != workflow['input']['routing']['terra_adversarial_model'] or event['report_source'] not in {'agent', 'host'} or not (event['cost'] == 'unknown' or type(event['cost']) is int and event['cost'] >= 0) or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)) or not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) for item in event['finding_ids']) or (not event['passed'] and not event['finding_ids']) or not _review_artifact(event, root):
             raise WorkflowError("Terra report provenance is invalid")
         identities = {r['event']['agent_id'] for r in records if r['event'].get('type') == 'luna_review' and r['event'].get('candidate_hash') == current}
         if not owner or event['agent_id'] == owner or event['agent_id'] in identities:

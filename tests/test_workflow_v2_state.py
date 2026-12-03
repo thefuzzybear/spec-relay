@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 from test_workflow_v2_contracts import fixture
-from ub_execute.workflow_v2 import WorkflowError, candidate_fingerprint, canonical_bytes, compile_workflow, record_transition, run_check, sha256, workflow_status
+from ub_execute.workflow_v2.contracts import sha256
+from ub_execute.workflow_v2 import WorkflowError, candidate_fingerprint, canonical_bytes, compile_workflow, record_transition, run_check, workflow_status
 
 
 class StateTests(unittest.TestCase):
@@ -102,6 +103,58 @@ class StateTests(unittest.TestCase):
         result = record_transition(self.workflow, self.state, workflow_status(self.workflow, self.state)['head'], 'changed-after-repair',
                                   {'type': 'candidate', 'candidate_hash': changed, 'owner_agent_id': 'owner'})
         self.assertEqual(result['sequence'], 3)
+
+    def test_latest_blocked_check_supersedes_an_earlier_pass(self):
+        value = fixture(self.root)
+        value['checks'][0]['argv'] = ['python3', '-c', 'from pathlib import Path; p=Path(".state/fail-check"); print("Ran 1 test in 0.001s\\n\\nFAILED (failures=1)" if p.exists() else "Ran 1 test in 0.001s\\n\\nOK"); raise SystemExit(1 if p.exists() else 0)']
+        workflow = compile_workflow(value, self.root)
+        state = self.root / 'latest-check.jsonl'
+        candidate = candidate_fingerprint(workflow, self.root)
+        record_transition(workflow, state, None, 'candidate', {'type': 'candidate', 'candidate_hash': candidate, 'owner_agent_id': 'owner'})
+        first = run_check(workflow, 'core', self.root, log_dir=self.root / 'latest-logs')
+        record_transition(workflow, state, workflow_status(workflow, state)['head'], 'pass', {'type': 'check', 'evidence': first})
+        self.assertTrue(workflow_status(workflow, state)['required_gates']['required_checks_pass'])
+        marker = self.root / '.state/fail-check'
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text('fail')
+        second = run_check(workflow, 'core', self.root, log_dir=self.root / 'latest-logs')
+        self.assertEqual(second['candidate_hash'], first['candidate_hash'])
+        self.assertEqual(second['status'], 'blocked')
+        record_transition(workflow, state, workflow_status(workflow, state)['head'], 'fail', {'type': 'check', 'evidence': second})
+        blocked_status = workflow_status(workflow, state)
+        self.assertFalse(blocked_status['required_gates']['required_checks_pass'])
+        self.assertEqual(blocked_status['next_permitted_action'], 'repair')
+        self.assertTrue(any(item.get('id') == 'core' and item.get('finding_ids') for item in blocked_status['repair_findings']))
+
+    def test_completed_failed_luna_and_terra_reports_route_repair(self):
+        for role in self.workflow['input']['routing']['luna_review_roles']:
+            report = {'type': 'luna_review', 'candidate_hash': self.candidate, 'role': role,
+                      'agent_id': 'luna-' + role, 'passed': role != 'intent_requirements',
+                      'requested_model': 'gpt-6-luna', 'reported_model': None, 'report_source': 'agent', 'cost': 'unknown',
+                      'finding_ids': ['F-INTENT'] if role == 'intent_requirements' else []}
+            self.add(self.bind_report(report, 'failed-' + role), 'failed-' + role)
+        status = workflow_status(self.workflow, self.state)
+        self.assertEqual(status['next_permitted_action'], 'repair')
+        self.assertEqual(status['missing_luna_roles'], [])
+        self.assertEqual(status['failed_luna_roles'], ['intent_requirements'])
+        self.assertTrue(any(item.get('finding_ids') == ['F-INTENT'] for item in status['repair_findings']))
+
+
+    def test_failed_terra_report_routes_to_owner_repair(self):
+        self.add_check()
+        for role in self.workflow['input']['routing']['luna_review_roles']:
+            report = {'type': 'luna_review', 'candidate_hash': self.candidate, 'role': role,
+                      'agent_id': 'luna-' + role, 'passed': True,
+                      'requested_model': 'gpt-6-luna', 'reported_model': None, 'report_source': 'agent', 'cost': 'unknown',
+                      'finding_ids': []}
+            self.add(self.bind_report(report, 'passed-' + role), 'passed-' + role)
+        terra = {'type': 'terra_review', 'candidate_hash': self.candidate, 'agent_id': 'terra', 'passed': False,
+                 'requested_model': 'gpt-6.1-terra', 'reported_model': None, 'report_source': 'agent', 'cost': 'unknown',
+                 'finding_ids': ['F-TERRA']}
+        self.add(self.bind_report(terra, 'failed-terra'), 'failed-terra')
+        status = workflow_status(self.workflow, self.state)
+        self.assertEqual(status['next_permitted_action'], 'repair')
+        self.assertEqual(status['repair_findings'][0]['finding_ids'], ['F-TERRA'])
 
     def test_status_is_read_only_and_checks_candidate_content_not_labels(self):
         before = self.state.read_bytes()
