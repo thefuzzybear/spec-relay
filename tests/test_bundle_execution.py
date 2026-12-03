@@ -285,7 +285,7 @@ class TaskMapTests(unittest.TestCase):
                 body = json_value(record.body)
                 body.update(requirement_ids=[{"id": "REQ-P3", "revision": 1}],
                             criterion_ids=[criterion.reference().to_mapping()],
-                            checks=[{"id": "unit"}],
+                            checks=["unit", {"id": "untrusted", "extra": "unreviewed"}],
                             change_paths=[{"id": "not-a-path"}, "tests/test_context.py"])
                 record = CanonicalRecord(record.id, record.revision, record.kind, record.schema_version, body)
             records.append(record)

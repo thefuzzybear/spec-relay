@@ -113,7 +113,7 @@ class TaskMapRevisionV1:
                 tuple(_ids(body.get("criterion_ids", ()))),
                 tuple(_ids(body.get("depends_on", ()))),
                 tuple(_paths(body.get("change_paths", ()))),
-                tuple(_ids(body.get("checks", ()))),
+                tuple(_literal_strings(body.get("checks", ()))),
             ))
         return _make_task_map(
             0, snapshot.review_content_sha256, None, implementation_area_paths,
@@ -422,6 +422,10 @@ def _ids(value):
 
 
 def _paths(value):
+    return _literal_strings(value)
+
+
+def _literal_strings(value):
     if isinstance(value, str):
         return (value,) if value.strip() else ()
     if isinstance(value, (tuple, list)):
