@@ -87,7 +87,8 @@ class Runtime(AgentPolicy, Lifecycle):
                  context_retrieval_embedder=None, context_retrieval_admission=None,
                  context_retrieval_source_is_current=None,
                  context_planning_validation_inputs=None, context_index_builder=None,
-                 context_delivery_verifier=None, context_run_host=None):
+                 context_delivery_verifier=None, context_run_host=None,
+                 context_recipient_authority=None, context_observed_read_host=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
@@ -95,6 +96,8 @@ class Runtime(AgentPolicy, Lifecycle):
         self.context_authority_provider = context_authority_provider
         self.context_delivery_verifier = context_delivery_verifier
         self.context_run_host = context_run_host
+        self.context_recipient_authority = context_recipient_authority
+        self.context_observed_read_host = context_observed_read_host
         self.context_index_builder = context_index_builder
         self.context_planning_validation_inputs = dict(context_planning_validation_inputs or {})
         self.context_retrieval_profile = context_retrieval_profile
@@ -315,6 +318,16 @@ class Runtime(AgentPolicy, Lifecycle):
         self._context_planning_store().verify(receipt, target, idempotency_key=request["operation_id"])
         return {**identity, "total_pages": packet.total_pages, "content": json_value(page.content),
                 "continuation_token": page.continuation_token, "byte_length": page.byte_length}
+
+    def context_observe_page(self, request):
+        """Deliver an authorized page through the host-owned recipient channel."""
+        from .context_bundle.public_observer import observe_page
+        return observe_page(self, request)
+
+    def context_observe_source(self, request):
+        """Deliver an authorized required source through the recipient channel."""
+        from .context_bundle.public_observer import observe_source
+        return observe_source(self, request)
 
     def context_source_read(self, request):
         """Read one host-authorized source from the exact frozen plan."""

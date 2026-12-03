@@ -93,6 +93,8 @@ DESCRIPTIONS = {
     "context_frozen_bundle_get": "Read a published envelope with current host authority.",
     "context_authoring_compile_with_baseline": "Compile a draft with an exact proposed repository baseline.",
     "context_run_create": "Initialize a context run under an exclusive host start lease.",
+    "context_observe_page": "Deliver an authorized task page to its host-bound recipient.",
+    "context_observe_source": "Deliver an authorized required source to its host-bound recipient.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
@@ -155,6 +157,27 @@ def _build_definition(name):
     if name == "context_run_create":
         fields = {key: {"type": "string"} for key in ("run_id", "project_id", "operation_id")}
         fields.update({key: {"type": "object"} for key in ("envelope_read", "target", "receipt")})
+        properties["request"] = {"type": "object", "properties": fields,
+                                 "required": list(fields), "additionalProperties": False}
+    if name == "context_observe_page":
+        page_fields = {key: {"type": "string"} for key in
+                       ("stream", "task_id", "revision_sha256", "packet_sha256", "operation_id")}
+        page_fields.update({"page_index": {"type": "integer", "minimum": 0},
+                            "page_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536},
+                            "target": {"type": "object"}, "receipt": {"type": "object"}})
+        page = {"type": "object", "properties": page_fields, "required": list(page_fields),
+                "additionalProperties": False}
+        properties["request"] = {"type": "object", "properties": {"run_id": {"type": "string"},
+                                  "page": page}, "required": ["run_id", "page"],
+                                 "additionalProperties": False}
+    if name == "context_observe_source":
+        source_fields = {key: {"type": "string"} for key in ("stream", "source_id", "revision_sha256", "operation_id")}
+        source_fields.update({"target": {"type": "object"}, "receipt": {"type": "object"}})
+        source = {"type": "object", "properties": source_fields, "required": list(source_fields),
+                  "additionalProperties": False}
+        fields = {key: {"type": "string"} for key in ("run_id", "task_id", "packet_sha256")}
+        fields.update({"page_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536},
+                       "source": source})
         properties["request"] = {"type": "object", "properties": fields,
                                  "required": list(fields), "additionalProperties": False}
     if name in {"context_task_source_delivery", "context_task_delivery_readiness"}:

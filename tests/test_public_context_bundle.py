@@ -19,6 +19,40 @@ ROOT = Path(__file__).parent
 
 
 class PublicContextBundleTest(unittest.TestCase):
+    def test_observed_delivery_fails_closed_without_a_host(self):
+        from ub_execute.context_bundle.errors import AuthorityError
+        from ub_execute.tools import call
+        page = {"stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                "packet_sha256": "b" * 64, "page_index": 0, "page_bytes": 1024,
+                "target": {}, "operation_id": "read", "receipt": {}}
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(temporary)
+            with self.assertRaises(AuthorityError):
+                call(runtime, "context_observe_page", {"request": {"run_id": "run", "page": page}})
+
+    def test_observed_page_closes_channel_if_read_lease_release_fails(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.errors import AuthorityError
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+        from ub_execute.context_bundle.public_observer import observe_page
+        closed = []
+        authority = SimpleNamespace(close_channel=lambda digest: closed.append(digest))
+        identity = {"page": "identity"}
+        request = {"run_id": "run", "page": {"stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                   "packet_sha256": "b" * 64, "page_index": 0, "page_bytes": 1024, "target": {},
+                   "operation_id": "read", "receipt": {}}}
+        @contextmanager
+        def lease(*args):
+            yield object()
+            raise AuthorityError("Read lease release failed.")
+        with patch.multiple("ub_execute.context_bundle.public_observer", _authority=lambda runtime: authority,
+                            _read_lease=lease, _check_read_lease=lambda *args: None,
+                            _observe_page=lambda *args: {"identity": identity, "witness": {}}):
+            with self.assertRaises(AuthorityError):
+                observe_page(object(), request)
+        self.assertEqual([sha256_bytes(canonical_json(identity))], closed)
+
     def test_thread_bound_source_delivery_fences_recipient_at_commit(self):
         from contextlib import contextmanager
         from types import SimpleNamespace
@@ -415,6 +449,7 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_frozen_bundle_get",
             "context_authoring_compile_with_baseline",
             "context_run_create",
+            "context_observe_page", "context_observe_source",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

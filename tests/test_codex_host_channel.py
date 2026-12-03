@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import test_bundle_core  # noqa: F401
 from ub_execute.context_bundle.codex_host_channel import CodexHostChannel
-from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
 from ub_execute.context_bundle.codex_delivery_observer import CodexDeliveryObserver
 from ub_execute.context_bundle.delivery_witness import HostBoundDeliveryWitnessVerifier, SignedHostDeliveryWitnessVerifier
@@ -425,7 +425,13 @@ for line in sys.stdin:
                 raise AssertionError("No delivery is expected.")
         signer = SimpleNamespace(sign=lambda message: b"x" * 64, verify=lambda message, signature: True)
         authority = CodexRecipientAuthority(Dependencies(), signer, max_witnesses=1)
-        authority.bind(identity, page, Channel(), "thread-test")
+        channel = Channel()
+        state.fail_release = True
+        with self.assertRaises(AuthorityError):
+            authority.bind(identity, page, channel, "thread-test")
+        self.assertEqual({}, authority._bindings)
+        state.fail_release = False
+        authority.bind(identity, page, channel, "thread-test")
         state.fail_release = True
         with self.assertRaises(AuthorityError):
             with authority.admit_delivery(digest) as lease:
@@ -474,6 +480,104 @@ for line in sys.stdin:
         self.assertEqual("spec-relay-injected-source-v1", envelope["schema"])
         self.assertEqual({"encoding": "utf-8", "text": raw.decode()}, envelope["content"])
         self.assertEqual(identity, envelope["identity"])
+
+    def test_mcp_observes_authorized_pages_and_sources_through_host_bindings(self):
+        from unittest.mock import patch
+        from ub_execute.context_bundle.authority import VerifiedPrincipal
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        from ub_execute.runtime import Runtime
+        from ub_execute.tools import call
+        executable, digest = self.server()
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        content, raw = {"text": "task context"}, b"required source"
+        base = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent", "issuer": "host"}
+        page_identity = {**base, "page_index": 0, "page_sha256": sha256_bytes(canonical_json(content))}
+        source_ref = {"id": "source-1", "revision": 1, "kind": "source", "schema_version": 1,
+                      "content_sha256": "c" * 64}
+        artifact_ref = {"digest": sha256_bytes(raw), "media_type": "text/plain", "byte_length": len(raw)}
+        source_identity = {**base, "source_ref": source_ref, "artifact_ref": artifact_ref}
+        class Dependencies:
+            @contextmanager
+            def admit_binding(inner_self, supplied, thread):
+                yield SimpleNamespace(guarantee="through_operation", identity_sha256=sha256_bytes(canonical_json(supplied)),
+                                      thread_id=thread, current=lambda: True)
+        class Signer:
+            def sign(self, message):
+                return hmac.digest(b"test-only-key", message, "sha512")
+            def verify(self, message, signature):
+                return hmac.compare_digest(signature, hmac.digest(b"test-only-key", message, "sha512"))
+        class ReadHost:
+            current = True
+            @contextmanager
+            def admit_observed_read(inner_self, kind, request):
+                yield SimpleNamespace(guarantee="logical_token_through_delivery",
+                    request_sha256=sha256_bytes(canonical_json({"kind": kind, "request": request})),
+                    current=lambda: inner_self.current)
+        signer, reads = Signer(), ReadHost()
+        authority = CodexRecipientAuthority(Dependencies(), signer)
+        authority.bind(page_identity, content, channel, "thread-test")
+        authority.bind_source(source_identity, raw, channel, "thread-test")
+        witness_verifier = HostBoundDeliveryWitnessVerifier(signer, authority, max_age_seconds=300)
+        runtime = Runtime(self.root / "runtime", context_delivery_verifier=witness_verifier,
+                          context_recipient_authority=authority, context_observed_read_host=reads)
+        principal = VerifiedPrincipal("agent", "host")
+        provider = SimpleNamespace(verify_receipt=lambda receipt: principal)
+        verifier = SimpleNamespace(_host_verifier=provider)
+        packet = SimpleNamespace(task_id="task")
+        source = SimpleNamespace(reference=lambda: SimpleNamespace(to_mapping=lambda: source_ref))
+        page_request = {"stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                        "packet_sha256": "b" * 64, "page_index": 0, "page_bytes": 1024,
+                        "target": {}, "operation_id": "page-read", "receipt": {}}
+        source_request = {"stream": "plan", "source_id": "source-1", "revision_sha256": "a" * 64,
+                          "target": {}, "operation_id": "source-read", "receipt": {}}
+        page_result = {**page_identity, "content": content}
+        source_result = {"source_ref": source_ref, "artifact_ref": artifact_ref,
+                         "revision_sha256": "a" * 64, "content": raw.decode()}
+        page_call = {"run_id": "run", "page": page_request}
+        source_call = {"run_id": "run", "task_id": "task", "packet_sha256": "b" * 64,
+                       "page_bytes": 1024, "source": source_request}
+        with patch("ub_execute.context_bundle.public_observer._base",
+                   return_value=(verifier, principal, base, "stream", object(), packet, object(), object())), \
+             patch("ub_execute.context_bundle.public_observer._source_records", return_value={"source-1": source}), \
+             patch.object(runtime, "context_task_page", return_value=page_result), \
+             patch.object(runtime, "context_source_read", return_value=source_result):
+            page_witness = call(runtime, "context_observe_page", {"request": page_call})
+            self.assertEqual(principal, witness_verifier.verify_delivery(page_witness["witness"], page_identity))
+            source_witness = call(runtime, "context_observe_source", {"request": source_call})
+            self.assertEqual(principal, witness_verifier.verify_delivery(source_witness["witness"], source_identity))
+            reads.current = False
+            self.log.write_text("no delivery")
+            with self.assertRaises(AuthorityError):
+                call(runtime, "context_observe_page", {"request": page_call})
+            self.assertEqual("no delivery", self.log.read_text())
+            reads.current = True
+            def expire_during_read(_request):
+                reads.current = False
+                return page_result
+            with patch.object(runtime, "context_task_page", side_effect=expire_during_read):
+                with self.assertRaises(AuthorityError):
+                    call(runtime, "context_observe_page", {"request": page_call})
+            self.assertEqual("no delivery", self.log.read_text())
+            reads.current = True
+            with patch("ub_execute.context_bundle.public_observer._source_records", return_value={}), \
+                 patch.object(runtime, "context_source_read") as source_read:
+                with self.assertRaises(ValidationError):
+                    call(runtime, "context_observe_source", {"request": source_call})
+                source_read.assert_not_called()
+            original_inject = channel.inject_context_for_thread
+            def expire_after_insertion(*args):
+                observation = original_inject(*args)
+                reads.current = False
+                return observation
+            with patch.object(channel, "inject_context_for_thread", side_effect=expire_after_insertion):
+                with self.assertRaises(AuthorityError):
+                    call(runtime, "context_observe_page", {"request": page_call})
+            self.assertFalse(channel.thread_is_current("thread-test"))
+            with self.assertRaises(AuthorityError):
+                witness_verifier.verify_delivery(page_witness["witness"], page_identity)
 
     def test_binary_source_payload_is_rejected_before_delivery(self):
         from ub_execute.context_bundle.codex_source_payload import source_content

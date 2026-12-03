@@ -132,21 +132,30 @@ class CodexRecipientAuthority:
             return self._bind_locked(identity, digest, channel, thread_id)
 
     def _bind_locked(self, identity, digest, channel, thread_id):
-        with self._authority.admit_binding(json_value(identity), thread_id) as dependency:
-            self._check_dependency(dependency, digest, thread_id)
-            if channel.thread_is_current(thread_id) is not True:
-                raise AuthorityError("The host channel does not own the recipient thread.")
-            old = self._bindings.get(digest)
-            if old is not None:
-                if old.thread_id != thread_id or old.channel is not channel:
-                    raise AuthorityError("The page is already bound to another recipient thread.")
-                return
-            if (digest, thread_id) in self._retired:
-                raise AuthorityError("A retired recipient binding cannot be reused.")
-            if len(self._bindings) + len(self._retired) >= self._max_bindings:
-                raise AuthorityError("The host recipient authority reached its binding limit.")
-            self._generation += 1
-            self._bindings[digest] = _Binding(identity, digest, thread_id, channel, self._generation)
+        created = None
+        try:
+            with self._authority.admit_binding(json_value(identity), thread_id) as dependency:
+                self._check_dependency(dependency, digest, thread_id)
+                if channel.thread_is_current(thread_id) is not True:
+                    raise AuthorityError("The host channel does not own the recipient thread.")
+                old = self._bindings.get(digest)
+                if old is not None:
+                    if old.thread_id != thread_id or old.channel is not channel:
+                        raise AuthorityError("The page is already bound to another recipient thread.")
+                    return
+                if (digest, thread_id) in self._retired:
+                    raise AuthorityError("A retired recipient binding cannot be reused.")
+                if len(self._bindings) + len(self._retired) >= self._max_bindings:
+                    raise AuthorityError("The host recipient authority reached its binding limit.")
+                self._generation += 1
+                created = _Binding(identity, digest, thread_id, channel, self._generation)
+                self._bindings[digest] = created
+            if created is None or self._bindings.get(digest) is not created:
+                raise AuthorityError("The host recipient binding was not established.")
+        except BaseException:
+            if created is not None and self._bindings.get(digest) is created:
+                del self._bindings[digest]
+            raise
 
     def revoke(self, identity_sha256):
         """Retire a binding after any active recipient operation finishes."""

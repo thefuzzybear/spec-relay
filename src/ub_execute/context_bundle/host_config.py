@@ -113,9 +113,15 @@ class _PinnedHostVerifier:
 
 
 def compose_host_runtime(state, performance_details, *, config_path, config_sha256, _allow_partition_hosts=True,
-                         host_delivery_recipient_verifier=None, context_run_host=None):
+                         host_delivery_recipient_verifier=None, context_run_host=None,
+                         context_recipient_authority=None, context_observed_read_host=None):
     """Compose an existing local service with exact pinned public trust material."""
     from ..runtime import Runtime
+    if ((context_recipient_authority is not None or context_observed_read_host is not None)
+            and (context_recipient_authority is None
+                 or context_recipient_authority is not host_delivery_recipient_verifier
+                 or not callable(getattr(context_observed_read_host, "admit_observed_read", None)))):
+        raise AuthorityError("Observed delivery needs the exact recipient and read-authority hosts.")
     raw = _pinned(config_path, config_sha256, 256 * 1024, private=True)
     config = parse_json_strict(raw)
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
@@ -187,6 +193,8 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     walkthrough = _compose_walkthrough(config.get("walkthrough"), config["openssl_path"])
     runtime = Runtime(state, performance_details, context_authority_provider=provider,
                    context_run_host=context_run_host,
+                   context_recipient_authority=context_recipient_authority,
+                   context_observed_read_host=context_observed_read_host,
                    context_planning_validation_inputs={"check_catalog": catalog},
                    context_retrieval_profile=profile, context_retrieval_authorizer=authorizer,
                    walkthrough_evidence_verifier=walkthrough,
