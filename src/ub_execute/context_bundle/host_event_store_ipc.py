@@ -506,6 +506,28 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
                     or any(not isinstance(item, Mapping) for item in payload["operation_receipts"])):
                 raise AuthorityError("The host event commit request has invalid exact bindings.")
             target = _target(payload["target"])
+            if payload["event_type"] == "task_map_amended":
+                from .host_event_commit import _event_mapping
+                from .task_map import _amendment_from_body
+                prefix = "context-task-map:"
+                run_id = target.workflow_stream.removeprefix(prefix)
+                bindings = getattr(self, "_task_map_runs", {})
+                admission = getattr(self, "_task_map_admission", None)
+                selected = bindings.get(run_id) if target.workflow_stream.startswith(prefix) else None
+                if (selected is None or not callable(getattr(admission, "publish_amendment", None))
+                        or payload["operation_receipts"] != []
+                        or payload["payload"].get("schema") != "task-map-amendment-v1"):
+                    raise AuthorityError("The host has not configured this task map operation.")
+                amendment = _amendment_from_body(payload["payload"].get("amendment"))
+                _candidate, result = admission.publish_amendment(
+                    run_id, selected[0], implementation_area_paths=selected[1], amendment=amendment,
+                    target=target, receipt=payload["receipt"], operation_id=payload["operation_id"])
+                if json_value(result.event.payload) != json_value(payload["payload"]):
+                    raise AuthorityError("The host task map result differs from the requested event.")
+                proof = self.service._proof_from_committed_transition(
+                    payload["operation_id"], payload["receipt"], target, result.event)
+                self.service._persist_proof(payload["operation_id"], proof)
+                return {"event": _event_mapping(result.event), "proof": proof, "replayed": result.replayed}
             return self.service.commit_context_event(
                 payload["receipt"], target, operation_id=payload["operation_id"],
                 event_type=payload["event_type"], payload=payload["payload"],

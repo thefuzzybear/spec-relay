@@ -17,6 +17,7 @@ _EVENT_ACTIONS = {
     "context_task_claimed": "context_task_claim",
     "context_task_submitted": "context_task_submit",
     "context_task_accepted": "context_task_accept",
+    "task_map_amended": "context_task_map_amend",
 }
 
 
@@ -632,15 +633,24 @@ def _request_receipt(operation, payload):
         target_mapping = payload["target"]
         target = _target(target_mapping)
         event_type = payload["event_type"]
+        if event_type == "task_map_amended":
+            import re
+            prefix = "context-task-map:"
+            run_id = target.workflow_stream.removeprefix(prefix)
+            valid_stream = (target.workflow_stream.startswith(prefix)
+                            and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id) is not None
+                            and payload["operation_receipts"] == [])
+        else:
+            run_id = payload["payload"].get("run_id", "")
+            valid_stream = isinstance(run_id, str) and target.workflow_stream == "context-run:" + run_id
         if (event_type not in _EVENT_ACTIONS or target.action != _EVENT_ACTIONS[event_type]
-                or target.workflow_stream != "context-run:" + payload["payload"].get("run_id", "")
-                or not isinstance(payload["operation_id"], str)):
+                or not valid_stream or not isinstance(payload["operation_id"], str)):
             raise AuthorityError("Context event IPC admission does not match the exact event target.")
         operation_sha = authority_operation_sha256(target, event_type, payload["payload"])
         if payload["receipt"].get("operation_sha256") != operation_sha:
             raise AuthorityError("Context event IPC receipt does not bind the exact payload.")
         return (payload["receipt"], target_mapping, payload["operation_id"], "write",
-                event_type, payload["payload"]["run_id"])
+                event_type, run_id)
     if operation in {"context_history.binding", "context_history.read"}:
         if set(payload) != {"run_id", "receipt", "target", "operation_id"}:
             raise AuthorityError("Context history IPC admission needs the exact signed read request.")

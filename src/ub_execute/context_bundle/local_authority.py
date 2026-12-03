@@ -667,9 +667,16 @@ class UnixAuthorityService:
             raise AuthorityError("Host-mediated writes need the exact signed event request.")
         target = _target(event_request["target"])
         actions = {"runtime_initialized": "context_run_create", "context_task_claimed": "context_task_claim",
-                   "context_task_submitted": "context_task_submit", "context_task_accepted": "context_task_accept"}
-        run_id = event_request["payload"].get("run_id")
-        if (not isinstance(run_id, str) or not run_id or target.workflow_stream != "context-run:" + run_id
+                   "context_task_submitted": "context_task_submit", "context_task_accepted": "context_task_accept",
+                   "task_map_amended": "context_task_map_amend"}
+        is_map = event_request["event_type"] == "task_map_amended"
+        run_id = (target.workflow_stream.removeprefix("context-task-map:") if is_map
+                  else event_request["payload"].get("run_id"))
+        expected_stream = ("context-task-map:" if is_map else "context-run:")
+        if (not isinstance(run_id, str) or not run_id
+                or (is_map and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id) is None)
+                or target.workflow_stream != expected_stream + run_id
+                or (is_map and event_request["operation_receipts"] != [])
                 or actions.get(event_request["event_type"]) != target.action
                 or receipt.get("operation_sha256") != authority_operation_sha256(
                     target, event_request["event_type"], event_request["payload"])):
@@ -970,6 +977,7 @@ class UnixAuthorityService:
             "context_task_claimed": "context_task_claim",
             "context_task_submitted": "context_task_submit",
             "context_task_accepted": "context_task_accept",
+            "task_map_amended": "context_task_map_amend",
         }
         if payload["operation"] == "context_event.commit":
             if (payload["permission"] != "write"
@@ -991,7 +999,11 @@ class UnixAuthorityService:
                     or target_type.action != payload["event_type"]
                     or not (digest_scope or run_scope)):
                 raise AuthorityError("The host history read request lacks its exact read action and scope.")
-        if target_type.workflow_stream != "context-run:" + payload["run_id"]:
+        stream_prefix = ("context-task-map:" if payload["operation"] == "context_event.commit"
+                         and payload["event_type"] == "task_map_amended" else "context-run:")
+        if ((stream_prefix == "context-task-map:" and re.fullmatch(
+                r"[A-Za-z0-9._-]{1,128}", payload["run_id"]) is None)
+                or target_type.workflow_stream != stream_prefix + payload["run_id"]):
             raise AuthorityError("Host event request run ID differs from its bound target stream.")
         expected_scope = ("host-event-ipc:" + payload["operation"],)
         if (receipt.get("target") != target

@@ -337,7 +337,10 @@ def compose_configured_host_event_server(config_path, config_sha256):
         principal_ids_by_uid=principals, proof_signer=proof_signer, proof_verifier=proof_verifier)
     try:
         if task_map_runs is not None:
-            if not isinstance(getattr(server, "_task_map_admission", None), LocalTaskMapHistoryAdmission):
+            admission = getattr(server, "_task_map_admission", None)
+            grant = getattr(getattr(admission, "provider", None), "principal_grant", None)
+            if (not isinstance(admission, LocalTaskMapHistoryAdmission) or grant is None
+                    or "context_task_map_amend" not in grant.allowed_actions):
                 raise AuthorityError("Task map runs need host task-map admission permissions.")
             server._task_map_runs = task_map_runs
         if observer_signer is not None:

@@ -142,6 +142,21 @@ class HostEventRuntimeIPC:
                                  idempotency_key, event_type, payload)
         return RemoteTransitionResult(event, result["replayed"] is True)
 
+    def commit_task_map_amendment(self, receipt, target: AuthorityTarget, *, run_id, idempotency_key, payload):
+        """Submit one exact map event to the independently admitting host."""
+        if (not isinstance(target, AuthorityTarget) or not isinstance(run_id, str)
+                or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id) is None
+                or target.action != "context_task_map_amend"
+                or target.workflow_stream != "context-task-map:" + run_id):
+            raise AuthorityError("Task map IPC needs an exact run and amendment target.")
+        result = self.client.commit_context_event(
+            receipt, target.to_claim(), operation_id=idempotency_key,
+            event_type="task_map_amended", payload=payload, operation_receipts=(),
+        )
+        event = _verified_commit(result, self.proof_verifier, receipt, target,
+                                 idempotency_key, "task_map_amended", payload)
+        return RemoteTransitionResult(event, result["replayed"] is True)
+
     def replay_transition(self, receipt, target, *, idempotency_key, event_type, event):
         if (not isinstance(event, BundleEvent) or event.idempotency_key != idempotency_key
                 or event.event_type != event_type or event.stream != target.workflow_stream

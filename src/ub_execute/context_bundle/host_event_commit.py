@@ -541,15 +541,26 @@ def verify_host_event_commit_proof(verifier, proof):
             }) != proof["operation_sha256"]):
         raise AuthorityError("The host event proof does not match its signed authority intent.")
     receipt = proof["receipt"]
+    is_map = proof["event_type"] == "task_map_amended"
+    expected_action = "context_task_map_amend" if is_map else _EVENT_ACTIONS.get(proof["event_type"])
+    if is_map:
+        import re
+        prefix = "context-task-map:"
+        run_id = proof["stream"].removeprefix(prefix)
+        valid_stream = (proof["stream"].startswith(prefix)
+                        and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id) is not None
+                        and isinstance(proof["payload"], Mapping)
+                        and proof["payload"].get("schema") == "task-map-amendment-v1")
+    else:
+        valid_stream = (isinstance(proof["payload"], Mapping)
+                        and proof["payload"].get("run_id") == proof["stream"].removeprefix("context-run:"))
     if (not isinstance(receipt, Mapping)
             or receipt.get("receipt_id") != proof["receipt_id"]
             or receipt.get("operation_id") != proof["operation_id"]
             or receipt.get("operation_sha256") != proof["operation_sha256"]
             or receipt.get("target") != target
             or target.get("workflow_stream") != proof["stream"]
-            or target.get("action") != _EVENT_ACTIONS.get(proof["event_type"])
-            or not isinstance(proof["payload"], Mapping)
-            or proof["payload"].get("run_id") != proof["stream"].removeprefix("context-run:")):
+            or target.get("action") != expected_action or not valid_stream):
         raise AuthorityError("The host event proof receipt or target binding is invalid.")
     transition = _transition_body_from_proof(proof)
     if sha256_bytes(canonical_json(transition)) != proof["transition_sha256"]:

@@ -561,8 +561,10 @@ class HostEventServiceCompositionTests(unittest.TestCase):
         path.chmod(0o600)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         signing_key = SimpleNamespace(sign=lambda data: data, verify=lambda data, signature: data == signature)
-        server = SimpleNamespace(service=object(), close=Mock(),
-                                 _task_map_admission=object.__new__(LocalTaskMapHistoryAdmission))
+        task_map_admission = object.__new__(LocalTaskMapHistoryAdmission)
+        task_map_admission.provider = SimpleNamespace(
+            principal_grant=SimpleNamespace(allowed_actions=("context_task_map_amend",)))
+        server = SimpleNamespace(service=object(), close=Mock(), _task_map_admission=task_map_admission)
         recipients, registry = object(), object()
         with patch("ub_execute.context_bundle.workspace_writer_service._require_no_acl"), \
              patch("ub_execute.context_bundle.qualified_host_crypto.compose_qualified_host_crypto",

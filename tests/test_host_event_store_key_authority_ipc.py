@@ -54,7 +54,13 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             reason="Add a test.", necessity_evidence=("finding:F-1",),
             added_paths=("tests/example.py",), operation_types=("add_test",))
         sample = TaskMapAmendmentV1.create(proposer_id="sample", **self.map_amendment_fields)
-        self.map_scope = "context:task-map:" + self.task_map.propose(sample).map_sha256
+        first_map = self.task_map.propose(sample)
+        self.map_scope = "context:task-map:" + first_map.map_sha256
+        self.second_map_fields = {**self.map_amendment_fields, "expected_revision": 1,
+                                  "expected_sha256": first_map.map_sha256,
+                                  "added_paths": ("tests/second.py",)}
+        second = TaskMapAmendmentV1.create(proposer_id="sample", **self.second_map_fields)
+        self.map_scope2 = "context:task-map:" + first_map.propose(second).map_sha256
         self.authority_temp = tempfile.TemporaryDirectory(prefix="key-event-authority-", dir="/private/tmp")
         self.root = Path(self.authority_temp.name)
         self.bootstrap = self._key("bootstrap")
@@ -78,7 +84,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             "host-event-ipc:receipt.status", "host-event-ipc:context_recipient.binding",
             "host-event-ipc:context_task_map.binding", "authority:revoke",
             "planning:freeze", "feature:example", "source:approve", "context:page:" + "f" * 64,
-            self.map_scope,
+            self.map_scope, self.map_scope2,
         )
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="key-event-ipc-test",
@@ -351,6 +357,58 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
                 self.assertTrue(current.current())
             self.assertEqual(candidate, replay_authenticated_task_map(
                 self.task_map, verifier=verifier, stream="context-task-map:run-1")[0])
+            second = TaskMapAmendmentV1.create(proposer_id=self.grant.principal_id, **self.second_map_fields)
+            second_candidate = candidate.propose(second)
+            second_target = replace(map_target, scope=(self.map_scope2,), expected_parent_revision=1,
+                                    expected_state_head_sha256=published.event.event_sha256)
+            second_payload = {"schema": "task-map-amendment-v1", "prior_map_sha256": candidate.map_sha256,
+                "candidate_map_sha256": second_candidate.map_sha256, "amendment_sha256": second.amendment_sha256,
+                "principal_id": self.grant.principal_id, "issuer": self.policy.issuer,
+                "amendment": _amendment_body(second), "candidate": _task_map_body(second_candidate)}
+            second_receipt = self.provider.issue_authority_receipt(second_target.to_claim(),
+                operation_id="client-map-publish", operation_sha256=authority_operation_sha256(
+                    second_target, "task_map_amended", second_payload))
+            service = self.fixture.service
+            service.authority_verifier = verifier
+            service._history_snapshot = event_host._history_snapshot
+            event_server = HostEventStoreIPCServer(
+                self.socket_dir / "map-events.sock", service, {os.geteuid(): self.client_key},
+                socket_gid=os.getegid(), admit_request=LocalAuthorityHostEventRequestAdmission(
+                    {os.geteuid(): self.host_provider}, {os.geteuid(): self.grant.principal_id}))
+            event_server._task_map_admission = LocalTaskMapHistoryAdmission(planning, service)
+            event_server._task_map_runs = {}
+            event_server.start()
+            try:
+                client = HostEventStoreIPCClient(event_server.path, key=self.client_key, server_uid=os.geteuid())
+                adapter = HostEventRuntimeIPC(client, service.verifier,
+                    authorize_history_binding=lambda _run: None, authorize_history_read=lambda _binding: None)
+                with self.assertRaises(AuthorityError):
+                    adapter.commit_task_map_amendment(second_receipt, second_target, run_id="run-1",
+                        idempotency_key="client-map-publish", payload=second_payload)
+                self.assertEqual(1, self.fixture.store.read_head("context-task-map:run-1").revision)
+                event_server._task_map_runs = {"run-1": ("plan", ("tests",))}
+                with self.assertRaises(AuthorityError):
+                    adapter.commit_task_map_amendment(committed_receipt, map_target, run_id="run-1",
+                        idempotency_key="host-map-publish", payload=map_payload)
+                with self.assertRaises(AuthorityError):
+                    adapter.commit_task_map_amendment(second_receipt, second_target, run_id="run-1",
+                        idempotency_key="client-map-publish", payload={**second_payload, "issuer": "changed"})
+                result = adapter.commit_task_map_amendment(second_receipt, second_target, run_id="run-1",
+                    idempotency_key="client-map-publish", payload=second_payload)
+                self.assertFalse(result.replayed)
+                self.assertEqual(2, result.event.revision)
+                from ub_execute.context_bundle.host_event_commit import verify_host_event_commit_proof
+                response = client.commit_context_event(second_receipt, second_target.to_claim(),
+                    operation_id="client-map-publish", event_type="task_map_amended", payload=second_payload)
+                with self.assertRaises(AuthorityError):
+                    verify_host_event_commit_proof(service.verifier, {**response["proof"], "signature": "invalid"})
+                retry = adapter.commit_task_map_amendment(second_receipt, second_target, run_id="run-1",
+                    idempotency_key="client-map-publish", payload=second_payload)
+                self.assertTrue(retry.replayed)
+                self.assertEqual(second_candidate, replay_authenticated_task_map(
+                    self.task_map, verifier=verifier, stream="context-task-map:run-1")[0])
+            finally:
+                event_server.close()
         with self.assertRaises(AuthorityError):
             self.host_provider.acquire_host_recipient_binding(
                 run_id="other-run", history_sha256="c" * 64, receipts=descriptors,
@@ -378,7 +436,8 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             {**map_target, "operation_sha256": "1" * 64}, operation_id="binding-map-event")
         claim_target = self._target("context_task_claim", "task:claim:task-1", revision=1, head="b" * 64)
         claim_receipt = self._receipt(claim_target, "context_task_claimed", {"task_id": "task-1"}, "map-claim")
-        map_receipts = sorted([run, committed_receipt, map_receipt, claim_receipt], key=lambda item: item["receipt_id"])
+        map_receipts = sorted([run, committed_receipt, second_receipt, map_receipt, claim_receipt],
+                              key=lambda item: item["receipt_id"])
         descriptors = [{"receipt_id": item["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(item))}
                        for item in map_receipts]
         args = dict(run_id="run-1", map_stream="context-task-map:run-1", history_sha256="2" * 64,
@@ -397,7 +456,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         with patch("ub_execute.context_bundle.local_authority.time.time", return_value=self.grant.expires_at + 1):
             self.assertFalse(self.host_provider.check_operation_lease(map_binding))
         self.assertTrue(self.host_provider.check_operation_lease(map_binding))
-        for item in (run, freeze, source, publication, committed_receipt, map_receipt, claim_receipt):
+        for item in (run, freeze, source, publication, committed_receipt, second_receipt, map_receipt, claim_receipt):
             with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
                 self.provider.revoke_receipt(item["receipt_id"], operation_id="revoke-map-" + item["receipt_id"])
         self.host_provider.release_operation_lease(map_binding, status="released", event_sha256=None)
