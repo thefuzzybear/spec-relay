@@ -1,0 +1,150 @@
+"""Ed25519 operations through a pinned host-owned CryptoKit helper.
+
+The operator must independently qualify the helper binary and its platform
+libraries. This adapter does not provision a host or establish process isolation.
+"""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+
+from .errors import AuthorityError, ValidationError
+from .host_planning_runtime import _check_private_directory, _check_private_file
+from .protected_workspace import _libc, _require_no_acl
+
+
+_PUBLIC_PREFIX = bytes.fromhex("302a300506032b6570032100")
+_PRIVATE_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+_MAX_MESSAGE = 2 * 1024 * 1024
+
+
+def _pem_key(content, label, prefix):
+    if not isinstance(content, bytes) or len(content) > 4096:
+        raise AuthorityError("The host signing key is invalid or too large.")
+    lines = content.strip().splitlines()
+    if (len(lines) < 3 or lines[0] != b"-----BEGIN " + label + b"-----"
+            or lines[-1] != b"-----END " + label + b"-----"):
+        raise AuthorityError("The host signing key has an invalid PEM format.")
+    try:
+        der = base64.b64decode(b"".join(lines[1:-1]), validate=True)
+    except ValueError as exc:
+        raise AuthorityError("The host signing key has an invalid encoding.") from exc
+    if len(der) != len(prefix) + 32 or not der.startswith(prefix):
+        raise AuthorityError("The host signing key is not an Ed25519 key.")
+    return der[len(prefix):]
+
+
+class CryptoKitEd25519Key:
+    """Use an explicitly pinned native helper and protected private key."""
+
+    def __init__(self, *, public_key_path, public_key_sha256, private_key_path=None, executable, executable_sha256):
+        executable = Path(executable)
+        if (not executable.is_absolute() or ".." in executable.parts or executable.resolve() != executable
+                or not isinstance(executable_sha256, str) or len(executable_sha256) != 64
+                or any(character not in "0123456789abcdef" for character in executable_sha256)):
+            raise ValidationError("The CryptoKit helper needs an absolute path and exact SHA-256 pin.")
+        self.executable, self.executable_sha256 = executable, executable_sha256
+        self._executable_parent = _check_private_directory(executable.parent, require_private_leaf=False)
+        self._executable_identity = None
+        self._check_executable()
+        if (not isinstance(public_key_sha256, str) or len(public_key_sha256) != 64
+                or any(character not in "0123456789abcdef" for character in public_key_sha256)):
+            raise ValidationError("The host public key needs an exact SHA-256 pin.")
+        try:
+            fd = os.open(public_key_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                content = stream.read(4097)
+                if not stat.S_ISREG(info.st_mode) or hashlib.sha256(content).hexdigest() != public_key_sha256:
+                    raise AuthorityError("The host public key differs from its pinned identity.")
+                self.public_key = _pem_key(content, b"PUBLIC KEY", _PUBLIC_PREFIX)
+        except OSError as exc:
+            raise AuthorityError("The host public key is unavailable.") from exc
+        self.private_key_path = None if private_key_path is None else Path(private_key_path)
+        if self.private_key_path is not None:
+            if (not self.private_key_path.is_absolute() or ".." in self.private_key_path.parts
+                    or self.private_key_path.resolve() != self.private_key_path):
+                raise AuthorityError("The host private key must use a protected absolute path.")
+            self._key_parent = _check_private_directory(self.private_key_path.parent)
+            self._key_identity = _check_private_file(self.private_key_path)
+            challenge = b"spec-relay/cryptokit-key-match/v1"
+            if not self.verify(challenge, self.sign(challenge)):
+                raise AuthorityError("The host private key does not match its pinned public key.")
+
+    def _check_executable(self):
+        _check_private_directory(self.executable.parent, self._executable_parent, require_private_leaf=False)
+        try:
+            fd = os.open(self.executable, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                _require_no_acl(_libc(), stream.fileno())
+                identity = (before.st_dev, before.st_ino, before.st_uid, stat.S_IMODE(before.st_mode))
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid not in {0, os.geteuid()}
+                        or before.st_nlink != 1 or before.st_mode & 0o022 or not before.st_mode & 0o111
+                        or before.st_size > 64 * 1024 * 1024
+                        or self._executable_identity is not None and self._executable_identity != identity):
+                    raise AuthorityError("The CryptoKit helper is not protected.")
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                after = os.fstat(stream.fileno())
+                if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                        or digest.hexdigest() != self.executable_sha256):
+                    raise AuthorityError("The CryptoKit helper differs from its pinned identity.")
+                self._executable_identity = identity
+        except OSError as exc:
+            raise AuthorityError("The CryptoKit helper is unavailable.") from exc
+
+    def sign(self, message):
+        if self.private_key_path is None:
+            raise AuthorityError("No host signing key is configured.")
+        _check_private_directory(self.private_key_path.parent, self._key_parent)
+        _check_private_file(self.private_key_path, self._key_identity)
+        try:
+            fd = os.open(self.private_key_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            with os.fdopen(fd, "rb") as stream:
+                key = _pem_key(stream.read(4097), b"PRIVATE KEY", _PRIVATE_PREFIX)
+        except OSError as exc:
+            raise AuthorityError("The host private key is unavailable.") from exc
+        result = self._call("sign", key, message)
+        try:
+            signature = base64.b64decode(result["signature"], validate=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuthorityError("The CryptoKit helper returned an invalid signature.") from exc
+        if set(result) != {"version", "signature"} or len(signature) != 64:
+            raise AuthorityError("The CryptoKit helper returned an invalid signature.")
+        return signature
+
+    def verify(self, message, signature):
+        if not isinstance(signature, bytes) or len(signature) != 64:
+            return False
+        result = self._call("verify", self.public_key, message, signature)
+        if set(result) != {"version", "valid"} or type(result["valid"]) is not bool:
+            raise AuthorityError("The CryptoKit helper returned an invalid verification result.")
+        return result["valid"]
+
+    def _call(self, operation, key, message, signature=None):
+        if not isinstance(message, bytes) or len(message) > _MAX_MESSAGE:
+            raise ValidationError("The signing message is invalid or too large.")
+        self._check_executable()
+        request = {"version": 1, "operation": operation, "key": base64.b64encode(key).decode(),
+                   "message": base64.b64encode(message).decode()}
+        if signature is not None:
+            request["signature"] = base64.b64encode(signature).decode()
+        try:
+            result = subprocess.run([str(self.executable)], input=json.dumps(request).encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+            if result.returncode != 0 or len(result.stdout) > 1024:
+                raise AuthorityError("The CryptoKit helper rejected the operation.")
+            value = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise AuthorityError("The CryptoKit helper is unavailable.") from exc
+        if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+            raise AuthorityError("The CryptoKit helper returned an invalid response.")
+        return value
