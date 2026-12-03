@@ -735,21 +735,29 @@ class UnixAuthorityService:
         required = {"run_id", "history_sha256", "receipts", "operation", "operation_id"}
         recipient_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_recipient.binding"
         task_map_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_task_map.binding"
+        delivery_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_delivery_set.binding"
         if recipient_binding:
             required |= {"identity_sha256", "thread_id", "recipient_receipt", "recipient_principal_id", "recipient_issuer"}
         if task_map_binding:
             required |= {"map_stream"}
+        if delivery_binding:
+            required |= {"delivery_stream", "genesis_receipt", "base"}
         if (not isinstance(peer_uid, _KeyPeer)
                 or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
                 or not isinstance(payload, Mapping) or set(payload) != required
                 or not _text(payload["run_id"]) or len(payload["run_id"]) > 128
                 or not _is_sha(payload["history_sha256"])
-                or payload["operation"] not in {"context_history.binding", "context_history.read", "context_recipient.binding", "context_task_map.binding"}
+                or payload["operation"] not in {"context_history.binding", "context_history.read", "context_recipient.binding", "context_task_map.binding", "context_delivery_set.binding"}
                 or not _text(payload["operation_id"]) or len(payload["operation_id"]) > 128
                 or not isinstance(payload["receipts"], list) or not 1 <= len(payload["receipts"]) <= 4096
                 or any(not isinstance(item, Mapping) for item in payload["receipts"])
                 or (task_map_binding and (re.fullmatch(r"[A-Za-z0-9._-]{1,128}", payload["run_id"]) is None
                     or payload.get("map_stream") != "context-task-map:" + payload["run_id"]))
+                or (delivery_binding and (re.fullmatch(r"[A-Za-z0-9._-]{1,128}", payload["run_id"]) is None
+                    or not isinstance(payload.get("delivery_stream"), str)
+                    or re.fullmatch(r"context-(?:source-)?delivery:[0-9a-f]{64}", payload["delivery_stream"]) is None
+                    or not isinstance(payload.get("genesis_receipt"), Mapping)
+                    or not isinstance(payload.get("base"), Mapping)))
                 or (recipient_binding and (not _is_sha(payload["identity_sha256"])
                     or not _text(payload["thread_id"]) or len(payload["thread_id"]) > 256
                     or not isinstance(payload["recipient_receipt"], Mapping)
@@ -757,8 +765,10 @@ class UnixAuthorityService:
             raise AuthorityError("History disclosure needs an exact host-authorized receipt set.")
         receipts = payload["receipts"]
         ids = [item.get("receipt_id") for item in receipts]
+        descriptor_fields = ({"receipt_id", "receipt_sha256", "identity"} if delivery_binding
+                             else {"receipt_id", "receipt_sha256"})
         if (any(not _text(item) for item in ids) or ids != sorted(set(ids))
-                or any(set(item) != {"receipt_id", "receipt_sha256"} or not _is_sha(item.get("receipt_sha256"))
+                or any(set(item) != descriptor_fields or not _is_sha(item.get("receipt_sha256"))
                        for item in receipts)):
             raise AuthorityError("History disclosure receipts do not match the exact run.")
         request_sha = sha256_bytes(canonical_json(payload))
@@ -779,11 +789,15 @@ class UnixAuthorityService:
                     raise AuthorityError("A history event receipt is absent from the host ledger.")
                 receipt = json.loads(row["receipt_json"])
                 action = receipt.get("action")
-                allowed_actions = ({"context_run_create", "context_task_map_amend", "context_task_claim",
-                                    "context_task_submit", "context_task_accept"} if task_map_binding else
-                                   {"context_run_create", "context_task_claim", "context_task_submit", "context_task_accept"})
-                expected_stream = (payload["map_stream"] if task_map_binding and action == "context_task_map_amend"
-                                   else "context-run:" + payload["run_id"])
+                if delivery_binding:
+                    allowed_actions = {"context_delivery", "context_source_delivery"}
+                    expected_stream = payload["delivery_stream"]
+                else:
+                    allowed_actions = ({"context_run_create", "context_task_map_amend", "context_task_claim",
+                                        "context_task_submit", "context_task_accept"} if task_map_binding else
+                                       {"context_run_create", "context_task_claim", "context_task_submit", "context_task_accept"})
+                    expected_stream = (payload["map_stream"] if task_map_binding and action == "context_task_map_amend"
+                                       else "context-run:" + payload["run_id"])
                 if (sha256_bytes(canonical_json(receipt)) != descriptor["receipt_sha256"]
                         or action not in allowed_actions or not isinstance(receipt.get("target"), Mapping)
                         or receipt["target"].get("workflow_stream") != expected_stream):
@@ -825,6 +839,143 @@ class UnixAuthorityService:
                         or principal["principal_id"] == _principal_id(peer_uid)):
                     raise AuthorityError("Recipient binding needs the exact separate read principal.")
                 recipient_receipt_id = recipient["receipt_id"]
+            if delivery_binding:
+                base = payload["base"]
+                base_fields = {"run_id", "stream", "task_id", "revision_sha256", "packet_sha256",
+                               "page_bytes", "principal_id", "issuer"}
+                if (set(base) != base_fields or base.get("run_id") != payload["run_id"]
+                        or not _text(base.get("stream")) or not _text(base.get("task_id"))
+                        or not _is_sha(base.get("revision_sha256")) or not _is_sha(base.get("packet_sha256"))
+                        or type(base.get("page_bytes")) is not int or not 1024 <= base["page_bytes"] <= 65536
+                        or not _text(base.get("principal_id")) or not _text(base.get("issuer"))):
+                    raise AuthorityError("Delivery binding needs the exact task delivery base.")
+                delivery_prefix = ("context-source-delivery:" if payload["delivery_stream"].startswith(
+                    "context-source-delivery:") else "context-delivery:")
+                expected_stream = delivery_prefix + sha256_bytes(canonical_json(base))
+                if payload["delivery_stream"] != expected_stream:
+                    raise AuthorityError("Delivery binding stream does not match its exact task base.")
+                genesis_receipt = payload["genesis_receipt"]
+                if (genesis_receipt.get("action") != "context_run_create"
+                        or not isinstance(genesis_receipt.get("target"), Mapping)
+                        or genesis_receipt["target"].get("workflow_stream") != "context-run:" + payload["run_id"]
+                        or not _text(genesis_receipt.get("operation_id"))
+                        or not _is_sha(genesis_receipt.get("operation_sha256"))):
+                    raise AuthorityError("Delivery binding needs the exact committed run genesis.")
+                self._verified_receipt(db, peer_uid, genesis_receipt,
+                    {**genesis_receipt["target"], "operation_sha256": genesis_receipt["operation_sha256"]},
+                    "read", genesis_receipt["operation_id"])
+                genesis_operation = db.execute(
+                    "SELECT status,receipt_id,event_sha256,lease_json FROM local_authority_operations WHERE operation_id=?",
+                    (genesis_receipt["operation_id"],)).fetchone()
+                if (genesis_operation is None or genesis_operation["status"] != "committed"
+                        or genesis_operation["receipt_id"] != genesis_receipt["receipt_id"]
+                        or not _is_sha(genesis_operation["event_sha256"])):
+                    raise AuthorityError("Delivery binding needs a committed run genesis.")
+                genesis_lease = json.loads(genesis_operation["lease_json"])
+                if (not _signed_object_valid(self.signer, genesis_lease)
+                        or genesis_lease.get("operation_id") != genesis_receipt["operation_id"]
+                        or genesis_lease.get("receipt_id") != genesis_receipt["receipt_id"]
+                        or genesis_lease.get("operation_sha256") != genesis_receipt["operation_sha256"]
+                        or genesis_lease.get("target_sha256") != _target_sha(genesis_receipt["target"])):
+                    raise AuthorityError("The retained run genesis authority is invalid.")
+                run_dependencies = self._recipient_run_dependencies(db, peer_uid, genesis_receipt)
+                freeze_receipts = []
+                for receipt_id in run_dependencies:
+                    freeze_row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
+                                            (receipt_id,)).fetchone()
+                    if freeze_row is not None:
+                        candidate = json.loads(freeze_row["receipt_json"])
+                        if candidate.get("action") == "planning_freeze":
+                            freeze_receipts.append(candidate)
+                if len(freeze_receipts) != 1 or freeze_receipts[0].get("target", {}).get("workflow_stream") != base["stream"]:
+                    raise AuthorityError("Delivery task base does not match the run freeze stream.")
+                freeze_receipt = freeze_receipts[0]
+                freeze_operation = db.execute(
+                    "SELECT * FROM local_authority_freezes WHERE operation_id=?",
+                    (freeze_receipt.get("operation_id"),)).fetchone()
+                if freeze_operation is None or (freeze_operation["status"], freeze_operation["receipt_id"],
+                        freeze_operation["event_sha256"]) != (
+                            "committed", freeze_receipt["receipt_id"], base["revision_sha256"]):
+                    raise AuthorityError("Delivery task revision does not match the committed freeze event.")
+                freeze_inventory = json.loads(freeze_operation["dependencies_json"])
+                freeze_lease = json.loads(freeze_operation["lease_json"])
+                if (not _signed_object_valid(self.signer, freeze_lease)
+                        or freeze_lease.get("operation_id") != freeze_receipt["operation_id"]
+                        or freeze_lease.get("request_sha256") != freeze_operation["request_sha256"]
+                        or freeze_lease.get("dependency_set_sha256") != freeze_operation["dependency_set_sha256"]
+                        or context_identity_sha256("freeze_dependencies", {"dependencies": freeze_inventory})
+                           != freeze_operation["dependency_set_sha256"]
+                        or not any(isinstance(ref, list) and len(ref) == 4
+                                   and ref[0] == freeze_receipt["receipt_id"]
+                                   and ref[1] == freeze_receipt["operation_id"]
+                                   for ref in freeze_lease.get("delegation_refs", ()) )):
+                    raise AuthorityError("The committed plan freeze authority is invalid.")
+                for descriptor in receipts:
+                    row = db.execute("SELECT receipt_json,revoked_at FROM local_authority_receipts WHERE receipt_id=?",
+                                     (descriptor["receipt_id"],)).fetchone()
+                    if row is None or row["revoked_at"] is not None:
+                        raise AuthorityError("A delivery event receipt is absent or revoked.")
+                    delivery_receipt = json.loads(row["receipt_json"])
+                    action = delivery_receipt.get("action")
+                    expected_action = ("context_source_delivery" if payload["delivery_stream"].startswith("context-source-delivery:")
+                                       else "context_delivery")
+                    identity = descriptor["identity"]
+                    identity_fields = (base_fields | ({"source_ref", "artifact_ref"} if expected_action == "context_source_delivery"
+                                                      else {"page_index", "page_sha256"}))
+                    expected_scope_prefix = ("context:source-delivery:" if expected_action == "context_source_delivery"
+                                             else "context:delivery:")
+                    if (not isinstance(identity, Mapping) or set(identity) != identity_fields
+                            or any(identity.get(key) != base.get(key) for key in base_fields)
+                            or (expected_action == "context_delivery" and (
+                                type(identity.get("page_index")) is not int or identity["page_index"] < 0
+                                or not _is_sha(identity.get("page_sha256"))))
+                            or (expected_action == "context_source_delivery" and (
+                                not isinstance(identity.get("source_ref"), Mapping)
+                                or set(identity["source_ref"]) != {"id", "revision", "kind", "schema_version", "content_sha256"}
+                                or not isinstance(identity.get("artifact_ref"), Mapping)
+                                or set(identity["artifact_ref"]) != {"digest", "media_type", "byte_length"}
+                                or not _is_sha(identity["source_ref"].get("content_sha256"))
+                                or not _is_sha(identity["artifact_ref"].get("digest"))
+                                or type(identity["artifact_ref"].get("byte_length")) is not int
+                                or identity["artifact_ref"]["byte_length"] < 0))):
+                        raise AuthorityError("Delivery receipt does not bind one exact page or source identity.")
+                    if expected_action == "context_source_delivery":
+                        from .contracts import ArtifactReference
+                        from .identity import RecordRef
+                        try:
+                            RecordRef.from_value(identity["source_ref"])
+                            ArtifactReference(**identity["artifact_ref"])
+                        except ValidationError as exc:
+                            raise AuthorityError("Delivery source identity is invalid.") from exc
+                    if (sha256_bytes(canonical_json(delivery_receipt)) != descriptor["receipt_sha256"]
+                            or action != expected_action
+                            or not isinstance(delivery_receipt.get("target"), Mapping)
+                            or delivery_receipt["target"].get("workflow_stream") != payload["delivery_stream"]
+                            or not isinstance(delivery_receipt["target"].get("target_record_ref"), Mapping)
+                            or delivery_receipt["target"]["target_record_ref"].get("id") != base["task_id"]
+                            or delivery_receipt["target"].get("scope") != [expected_scope_prefix + sha256_bytes(canonical_json(identity))]):
+                        raise AuthorityError("Delivery receipts do not match the exact delivery stream.")
+                    delivery_principal = self._verified_receipt(db, peer_uid, delivery_receipt,
+                        {**delivery_receipt["target"], "operation_sha256": delivery_receipt["operation_sha256"]},
+                        "read", delivery_receipt["operation_id"])
+                    if (delivery_principal["principal_id"], delivery_principal["issuer"]) != (
+                            base["principal_id"], base["issuer"]):
+                        raise AuthorityError("Delivery receipt differs from the signed recipient identity.")
+                    operation = db.execute(
+                        "SELECT status,receipt_id,event_sha256,lease_json FROM local_authority_operations WHERE operation_id=?",
+                        (delivery_receipt["operation_id"],)).fetchone()
+                    if (operation is None or operation["status"] != "committed"
+                            or operation["receipt_id"] != delivery_receipt["receipt_id"]
+                            or not _is_sha(operation["event_sha256"])):
+                        raise AuthorityError("A delivery receipt does not name a committed event.")
+                    retained = json.loads(operation["lease_json"])
+                    if (not _signed_object_valid(self.signer, retained)
+                            or retained.get("operation_id") != delivery_receipt["operation_id"]
+                            or retained.get("receipt_id") != delivery_receipt["receipt_id"]
+                            or retained.get("operation_sha256") != delivery_receipt["operation_sha256"]
+                            or retained.get("target_sha256") != _target_sha(delivery_receipt["target"])):
+                        raise AuthorityError("A retained delivery event authority is invalid.")
+                dependency_ids = run_dependencies + [genesis_receipt["receipt_id"]]
             if task_map_binding:
                 if len(genesis) != 1:
                     raise AuthorityError("Task map binding needs one committed run genesis.")
@@ -842,6 +993,15 @@ class UnixAuthorityService:
                               "recipient_issuer": payload["recipient_issuer"]})
             if task_map_binding:
                 lease.update({"map_stream": payload["map_stream"], "run_dependency_receipt_ids": dependency_ids})
+            if delivery_binding:
+                lease.update({"delivery_stream": payload["delivery_stream"],
+                              "delivery_base": json_value(payload["base"]),
+                              "delivery_identities": [{"receipt_id": item["receipt_id"],
+                                                       "identity": json_value(item["identity"])}
+                                                      for item in receipts],
+                              "run_dependency_receipt_ids": [item for item in dependency_ids
+                                                             if item != payload["genesis_receipt"]["receipt_id"]],
+                              "run_genesis_receipt_id": payload["genesis_receipt"]["receipt_id"]})
             _sign_object(self.signer, lease)
             db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
                        (operation_id, ids[0], request_sha, payload["history_sha256"],
@@ -1436,12 +1596,15 @@ class UnixAuthorityService:
             raise AuthorityError("The operation lease belongs to another principal.")
         with self._connect() as db:
             matches = self._engine_lease_matches(db, saved, lease)
-            if matches and saved.get("operation_kind") == "host_history_disclosure" and "map_stream" in saved:
+            if (matches and saved.get("operation_kind") == "host_history_disclosure"
+                    and ("map_stream" in saved or "delivery_stream" in saved)):
                 rows = db.execute("SELECT r.receipt_id,r.receipt_json FROM local_authority_operation_dependencies d "
                                   "JOIN local_authority_receipts r ON r.receipt_id=d.receipt_id "
                                   "WHERE d.operation_id=? ORDER BY d.receipt_id", (lease["operation_id"],)).fetchall()
                 try:
                     expected_ids = sorted(set(saved["receipt_ids"]) | set(saved["run_dependency_receipt_ids"]))
+                    if "delivery_stream" in saved:
+                        expected_ids = sorted(set(expected_ids) | {saved["run_genesis_receipt_id"]})
                     if [row["receipt_id"] for row in rows] != expected_ids:
                         return False
                     for row in rows:
@@ -1449,6 +1612,54 @@ class UnixAuthorityService:
                         self._verified_receipt(db, peer_uid, receipt,
                             {**receipt["target"], "operation_sha256": receipt.get("operation_sha256")},
                             "read", receipt.get("operation_id"))
+                        if "delivery_stream" in saved and receipt["receipt_id"] in saved["receipt_ids"]:
+                            base = saved.get("delivery_base")
+                            identities = saved.get("delivery_identities")
+                            prefix = ("context-source-delivery:" if saved["delivery_stream"].startswith(
+                                "context-source-delivery:") else "context-delivery:")
+                            if (not isinstance(base, Mapping) or not isinstance(identities, list)
+                                    or saved["delivery_stream"] != prefix + sha256_bytes(canonical_json(base))):
+                                return False
+                            identity_rows = [item for item in identities
+                                             if isinstance(item, Mapping) and item.get("receipt_id") == receipt["receipt_id"]]
+                            if len(identity_rows) != 1 or not isinstance(identity_rows[0].get("identity"), Mapping):
+                                return False
+                            identity = identity_rows[0]["identity"]
+                            scope_prefix = ("context:source-delivery:" if prefix == "context-source-delivery:"
+                                            else "context:delivery:")
+                            if (any(identity.get(key) != base.get(key) for key in base)
+                                    or receipt.get("target", {}).get("scope") != [
+                                        scope_prefix + sha256_bytes(canonical_json(identity))]):
+                                return False
+                            expected_action = ("context_source_delivery"
+                                if saved["delivery_stream"].startswith("context-source-delivery:")
+                                else "context_delivery")
+                            operation = db.execute(
+                                "SELECT status,receipt_id,event_sha256,lease_json FROM local_authority_operations "
+                                "WHERE operation_id=?", (receipt["operation_id"],)).fetchone()
+                            if (receipt.get("action") != expected_action
+                                    or receipt.get("target", {}).get("workflow_stream") != saved["delivery_stream"]
+                                    or operation is None or operation["status"] != "committed"
+                                    or operation["receipt_id"] != receipt["receipt_id"]
+                                    or not _is_sha(operation["event_sha256"])):
+                                return False
+                            retained = json.loads(operation["lease_json"])
+                            if (not _signed_object_valid(self.signer, retained)
+                                    or retained.get("operation_id") != receipt["operation_id"]
+                                    or retained.get("receipt_id") != receipt["receipt_id"]
+                                    or retained.get("operation_sha256") != receipt["operation_sha256"]
+                                    or retained.get("target_sha256") != _target_sha(receipt["target"])):
+                                return False
+                        if ("delivery_stream" in saved
+                                and receipt["receipt_id"] == saved["run_genesis_receipt_id"]
+                                and (receipt.get("action") != "context_run_create"
+                                    or receipt.get("target", {}).get("workflow_stream") != "context-run:" + saved["run_id"])):
+                            return False
+                        if ("delivery_stream" in saved
+                                and receipt["receipt_id"] == saved["run_genesis_receipt_id"]):
+                            if sorted(self._recipient_run_dependencies(db, peer_uid, receipt)) != sorted(
+                                    saved["run_dependency_receipt_ids"]):
+                                return False
                 except (AuthorityError, KeyError, TypeError, ValueError):
                     return False
         return (matches and _signed_object_valid(self.signer, lease)
@@ -2377,6 +2588,18 @@ class UnixSocketPlanningFreezeProvider:
         lease = self._call("host_history_disclosure.acquire", {
             "run_id": run_id, "map_stream": map_stream, "history_sha256": history_sha256,
             "receipts": list(receipts), "operation": "context_task_map.binding", "operation_id": operation_id,
+        })
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def acquire_host_delivery_set_binding(self, *, run_id, delivery_stream, history_sha256, receipts,
+                                          genesis_receipt, base, operation_id):
+        """Fence committed page or source delivery receipts for one exact run history."""
+        lease = self._call("host_history_disclosure.acquire", {
+            "run_id": run_id, "delivery_stream": delivery_stream, "history_sha256": history_sha256,
+            "receipts": list(receipts), "genesis_receipt": json_value(genesis_receipt),
+            "base": json_value(base),
+            "operation": "context_delivery_set.binding", "operation_id": operation_id,
         })
         _verify_signed_object(self.verifier, lease)
         return lease

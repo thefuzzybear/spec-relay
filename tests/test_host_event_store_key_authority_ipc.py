@@ -70,10 +70,25 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         self.principal_verifier = OpenSSLEd25519Key(
             public_key_path=self.principal_signer.public_key_path, openssl=self.openssl,
         )
+        from ub_execute.context_bundle.principal import principal_public_key_sha256
+        from ub_execute.context_bundle.identity import RecordRef
+        self.delivery_base = {"run_id": "run-1", "stream": "workflow:socket-fixture", "task_id": "TASK-P3",
+            "revision_sha256": "7" * 64, "packet_sha256": "2" * 64, "page_bytes": 4096,
+            "principal_id": "local-key:" + principal_public_key_sha256(self.principal_signer.public_key_path),
+            "issuer": "key-event-ipc-test"}
+        self.delivery_page_identity = {**self.delivery_base, "page_index": 0, "page_sha256": "3" * 64}
+        self.delivery_source_identity = {**self.delivery_base,
+            "source_ref": RecordRef("SOURCE-BINDING", 1, "source", 1, "e" * 64).to_mapping(),
+            "artifact_ref": {"digest": "b" * 64, "media_type": "text/plain", "byte_length": 1}}
+        page_delivery_scope = "context:delivery:" + sha256_bytes(canonical_json(self.delivery_page_identity))
+        source_delivery_scope = "context:source-delivery:" + sha256_bytes(canonical_json(self.delivery_source_identity))
+        self.delivery_task_ref = next(record for record in self.map_snapshot.records
+                                      if record.id == "TASK-P3").reference()
         actions = (
             "context_task_claim", "context_run_history_binding", "context_run_history_read", "authority_receipt_revoke",
             "authority_delegation_revoke",
             "planning_freeze", "context_frozen_bundle_publish", "context_run_create", "source_approval", "context_page_read",
+            "context_delivery", "context_source_delivery",
             "host_event_request.admit", "host_event_request.acquire", "operation.check",
             "operation.release", "receipt.issue", "receipt.verify", "context_task_map_amend",
         )
@@ -82,8 +97,9 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             "context:run-history-run:run-1", "host-event-ipc:context_event.commit",
             "host-event-ipc:context_history.binding", "host-event-ipc:context_history.read",
             "host-event-ipc:receipt.status", "host-event-ipc:context_recipient.binding",
-            "host-event-ipc:context_task_map.binding", "authority:revoke",
+            "host-event-ipc:context_task_map.binding", "host-event-ipc:context_delivery_set.binding", "authority:revoke",
             "planning:freeze", "feature:example", "source:approve", "context:page:" + "f" * 64,
+            page_delivery_scope, source_delivery_scope,
             self.map_scope, self.map_scope2,
         )
         self.policy = DelegationPolicyV1.approved(
@@ -302,6 +318,88 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
                 run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
                 identity_sha256="d" * 64, thread_id="thread-1", operation_id="uncommitted-binding", **recipient)
         self.provider.release_operation_lease(run_lease, status="committed", event_sha256="b" * 64)
+        # The authority service fences exact committed delivery receipts here.
+        # The host event service must still verify the complete event histories.
+        delivery_base = self.delivery_base
+        page_identity = self.delivery_page_identity
+        source_identity = self.delivery_source_identity
+        page_stream = "context-delivery:" + sha256_bytes(canonical_json(delivery_base))
+        source_stream = "context-source-delivery:" + sha256_bytes(canonical_json(delivery_base))
+        page_scope = "context:delivery:" + sha256_bytes(canonical_json(page_identity))
+        source_scope = "context:source-delivery:" + sha256_bytes(canonical_json(source_identity))
+        delivery_receipts = []
+        for index, (action, stream, scope, operation_id) in enumerate((
+                ("context_delivery", page_stream, page_scope, "binding-page-event"),
+                ("context_source_delivery", source_stream, source_scope,
+                 "binding-source-event"))):
+            delivery_target = self._target(action, scope, revision=0, head=None)
+            delivery_target = replace(delivery_target, workflow_stream=stream,
+                target_record_ref=self.delivery_task_ref,
+                classification_target_sha256=classification_target_sha256_for(
+                    self.delivery_task_ref, delivery_target.source_record_refs, delivery_target.graph_binding_sha256,
+                    delivery_target.policy_sha256, delivery_target.prior_manifest_sha256,
+                    delivery_target.classification_context))
+            delivery_payload = {"schema": "fixture-delivery-v1", "index": index}
+            delivery_receipt = self._receipt(delivery_target, action + "_supplied", delivery_payload, operation_id)
+            delivery_lease = self.provider.acquire_operation_lease(
+                delivery_receipt,
+                {**delivery_target.to_claim(), "operation_sha256": delivery_receipt["operation_sha256"]},
+                operation_id=operation_id)
+            self.provider.release_operation_lease(delivery_lease, status="committed",
+                                                  event_sha256=("c" if index == 0 else "d") * 64)
+            delivery_receipts.append(delivery_receipt)
+        page_descriptors = [{"receipt_id": delivery_receipts[0]["receipt_id"],
+                            "receipt_sha256": sha256_bytes(canonical_json(delivery_receipts[0])),
+                            "identity": page_identity}]
+        source_descriptors = [{"receipt_id": delivery_receipts[1]["receipt_id"],
+                              "receipt_sha256": sha256_bytes(canonical_json(delivery_receipts[1])),
+                              "identity": source_identity}]
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_delivery_set_binding(
+                run_id="run-1", delivery_stream=source_stream, history_sha256="e" * 64,
+                receipts=page_descriptors, genesis_receipt=run, base=delivery_base, operation_id="wrong-delivery-action")
+        changed_base = {**delivery_base, "task_id": "TASK-P4"}
+        changed_identity = {**page_identity, "task_id": "TASK-P4"}
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_delivery_set_binding(
+                run_id="run-1", delivery_stream="context-delivery:" + sha256_bytes(canonical_json(changed_base)),
+                history_sha256="e" * 64,
+                receipts=[{**page_descriptors[0], "identity": changed_identity}], genesis_receipt=run,
+                base=changed_base, operation_id="wrong-task-delivery")
+        changed_plan = {**delivery_base, "stream": "workflow:other-plan"}
+        changed_plan_identity = {**page_identity, "stream": changed_plan["stream"]}
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_delivery_set_binding(
+                run_id="run-1", delivery_stream="context-delivery:" + sha256_bytes(canonical_json(changed_plan)),
+                history_sha256="e" * 64,
+                receipts=[{**page_descriptors[0], "identity": changed_plan_identity}], genesis_receipt=run,
+                base=changed_plan, operation_id="wrong-plan-delivery")
+        page_binding = self.host_provider.acquire_host_delivery_set_binding(
+            run_id="run-1", delivery_stream=page_stream, history_sha256="e" * 64,
+            receipts=page_descriptors, genesis_receipt=run, base=delivery_base, operation_id="page-delivery-binding")
+        self.assertEqual(page_stream, page_binding["delivery_stream"])
+        self.assertEqual(run["receipt_id"], page_binding["run_genesis_receipt_id"])
+        self.assertTrue(self.host_provider.check_operation_lease(page_binding))
+        for receipt_id in (delivery_receipts[0]["receipt_id"], run["receipt_id"]):
+            with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
+                self.provider.revoke_receipt(receipt_id, operation_id="revoke-held-delivery-" + receipt_id)
+        self.host_provider.release_operation_lease(page_binding, status="released", event_sha256=None)
+        self.provider.revoke_receipt(delivery_receipts[0]["receipt_id"],
+                                     operation_id="revoke-released-page-delivery")
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_delivery_set_binding(
+                run_id="run-1", delivery_stream=page_stream, history_sha256="e" * 64,
+                receipts=page_descriptors, genesis_receipt=run, base=delivery_base, operation_id="revoked-delivery-binding")
+        source_binding = self.host_provider.acquire_host_delivery_set_binding(
+            run_id="run-1", delivery_stream=source_stream, history_sha256="f" * 64,
+            receipts=source_descriptors, genesis_receipt=run, base=delivery_base, operation_id="source-delivery-binding")
+        self.assertTrue(self.host_provider.check_operation_lease(source_binding))
+        with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
+            self.provider.revoke_receipt(delivery_receipts[1]["receipt_id"],
+                                         operation_id="revoke-held-source-delivery")
+        self.host_provider.release_operation_lease(source_binding, status="released", event_sha256=None)
+        self.provider.revoke_receipt(delivery_receipts[1]["receipt_id"],
+                                     operation_id="revoke-released-source-delivery")
         from ub_execute.context_bundle.host_event_admission import LocalTaskMapHistoryAdmission
         from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
         from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
