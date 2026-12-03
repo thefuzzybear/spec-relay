@@ -634,8 +634,12 @@ class HostIsolatedCheckRunner:
         result = self._docker_raw(["inspect", container_id], timeout=5, maximum=4096)
         if result.returncode == 0:
             raise AuthorityError("Docker did not remove the check container and its descendants.")
-        diagnostic = (result.stderr + result.stdout).decode("utf-8", errors="replace").lower()
-        if "no such container" not in diagnostic:
+        diagnostic = result.stderr.decode("utf-8", errors="replace").strip().lower()
+        expected = re.escape(container_id)
+        missing = (r"(?:error:|error response from daemon:) no such (?:container|object): "
+                   + expected)
+        if (result.returncode != 1 or result.stdout.strip() not in (b"", b"[]")
+                or re.fullmatch(missing, diagnostic) is None):
             raise AuthorityError("Docker could not prove that the check container was removed.")
 
     def _save_result(self, body):

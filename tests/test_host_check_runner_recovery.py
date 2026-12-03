@@ -51,6 +51,16 @@ class HostCheckRunnerRecoveryTests(unittest.TestCase):
         runner._docker_raw = lambda *_args, **_kwargs: SimpleNamespace(
             returncode=1, stderr=b"Error: No such container: " + b"a" * 64, stdout=b"")
         runner._assert_container_absent("a" * 64)
+        runner._docker_raw = lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=1, stderr=b"error: no such object: " + b"a" * 64 + b"\n", stdout=b"[]\n")
+        runner._assert_container_absent("a" * 64)
+        for stderr, stdout in ((b"error: no such object: " + b"b" * 64, b"[]"),
+                               (b"error: no such object: " + b"a" * 64, b"unexpected"),
+                               (b"daemon failure; no such container", b"")):
+            runner._docker_raw = lambda *_args, **_kwargs: SimpleNamespace(
+                returncode=1, stderr=stderr, stdout=stdout)
+            with self.assertRaises(AuthorityError):
+                runner._assert_container_absent("a" * 64)
 
     def test_container_inspection_rejects_added_capability_and_persistent_log_driver(self):
         runner = object.__new__(HostIsolatedCheckRunner)
