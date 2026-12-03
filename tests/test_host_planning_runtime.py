@@ -95,6 +95,22 @@ class HostPlanningRuntimeTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 composition._check_state()
 
+    def test_database_with_an_extra_hard_link_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="host-planning-", dir=Path.cwd()) as directory:
+            state = Path(directory) / "private-state"
+            composition = self._composition(state)
+            os.link(state / "context-bundles.sqlite3", Path(directory) / "database-alias")
+            with self.assertRaises(AuthorityError):
+                composition._check_state()
+
+    def test_journal_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="host-planning-", dir=Path.cwd()) as directory:
+            state = Path(directory) / "private-state"
+            composition = self._composition(state)
+            (state / "context-bundles.sqlite3-journal").symlink_to(state / "state.sqlite3")
+            with self.assertRaises(AuthorityError):
+                composition._check_state()
+
 
 if __name__ == "__main__":
     unittest.main()

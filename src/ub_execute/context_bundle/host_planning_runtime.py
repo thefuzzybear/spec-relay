@@ -443,11 +443,11 @@ def _check_private_file(path, expected=None):
         info = os.fstat(fd)
         _require_no_acl(_libc(), fd)
         identity = (info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode))
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o600
                 or expected is not None and identity != expected):
             raise AuthorityError("Host planning database ownership or identity changed.")
-        for suffix in ("-wal", "-shm"):
+        for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(path) + suffix)
             try:
                 side = sidecar.lstat()
@@ -459,7 +459,8 @@ def _check_private_file(path, expected=None):
             try:
                 side_info = os.fstat(side_fd)
                 _require_no_acl(_libc(), side_fd)
-                if side_info.st_uid != os.geteuid() or stat.S_IMODE(side_info.st_mode) & 0o077:
+                if (side_info.st_uid != os.geteuid() or side_info.st_nlink != 1
+                        or stat.S_IMODE(side_info.st_mode) & 0o077):
                     raise AuthorityError("Host planning database sidecar permissions are invalid.")
             finally:
                 os.close(side_fd)
