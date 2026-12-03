@@ -1,6 +1,10 @@
 """Typed validation for canonical context records and mandatory coverage."""
 
 from dataclasses import dataclass, field
+import ipaddress
+import os
+from pathlib import PurePosixPath
+import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -2599,14 +2603,19 @@ class CheckDefinition:
     criterion_ids: tuple[str, ...]
     profile: str
     applicability: Mapping[str, Any]
+    execution_config: Mapping[str, Any] | None = None
 
     @classmethod
-    def create(cls, *, id, revision, check_type, owner, requirement_ids, criterion_ids, profile, applicability):
+    def create(cls, *, id, revision, check_type, owner, requirement_ids, criterion_ids, profile, applicability,
+               execution_config=None):
         requirements = _unique_nonblank_ids(requirement_ids, "Check requirements")
         criteria = _unique_nonblank_ids(criterion_ids, "Check criteria")
         frozen_applicability = freeze_json(applicability)
-        digest = _check_definition_digest(id, revision, check_type, owner, requirements, criteria, profile, frozen_applicability)
-        return cls(id, revision, digest, check_type, owner, requirements, criteria, profile, frozen_applicability)
+        frozen_execution = _validate_check_execution_config(execution_config)
+        digest = _check_definition_digest(id, revision, check_type, owner, requirements, criteria,
+                                          profile, frozen_applicability, frozen_execution)
+        return cls(id, revision, digest, check_type, owner, requirements, criteria, profile,
+                   frozen_applicability, frozen_execution)
 
     def __post_init__(self):
         requirements = _unique_nonblank_ids(self.requirement_ids, "Check requirements")
@@ -2621,6 +2630,8 @@ class CheckDefinition:
         if not isinstance(applicability, Mapping):
             raise ValidationError("Check applicability must be an immutable object.")
         object.__setattr__(self, "applicability", applicability)
+        execution_config = _validate_check_execution_config(self.execution_config)
+        object.__setattr__(self, "execution_config", execution_config)
         if not _is_digest_text(self.content_sha256) or self.content_sha256 != check_definition_sha256(self):
             raise ValidationError("Check definition SHA does not match its immutable content.")
 
@@ -2697,7 +2708,7 @@ def check_definition_sha256(definition):
     return _check_definition_digest(
         definition.id, definition.revision, definition.check_type, definition.owner,
         definition.requirement_ids, definition.criterion_ids, definition.profile,
-        definition.applicability,
+        definition.applicability, definition.execution_config,
     )
 
 
@@ -2715,14 +2726,127 @@ def _require_digest_values(values, message):
         raise ValidationError(message)
 
 
-def _check_definition_digest(check_id, revision, check_type, owner, requirements, criteria, profile, applicability):
-    return context_identity_sha256("check_definition", {
-        "identity_version": "check-definition-v3", "id": check_id,
-        "revision": revision, "check_type": check_type,
+def _check_definition_digest(check_id, revision, check_type, owner, requirements, criteria, profile,
+                             applicability, execution_config=None):
+    value = {
+        "identity_version": "check-definition-v3" if execution_config is None else "check-definition-v4",
+        "id": check_id, "revision": revision, "check_type": check_type,
         "owner": owner, "requirement_ids": requirements,
         "criterion_ids": criteria, "profile": profile,
         "applicability": applicability,
+    }
+    if execution_config is not None:
+        value["execution_config"] = execution_config
+    return context_identity_sha256("check_definition", value)
+
+
+def _validate_check_execution_config(value):
+    """Validate an immutable command plan without claiming to run it."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {
+            "schema", "executable", "executable_sha256", "argv", "working_directory",
+            "environment", "timeout_seconds", "isolation_policy"}:
+        raise ValidationError("Check execution configuration needs the exact supported fields.")
+    executable = value["executable"]
+    if (value["schema"] != "context-check-execution-v1"
+            or not isinstance(executable, str) or not executable.startswith("/")
+            or "\0" in executable or PurePosixPath(executable).as_posix() != executable
+            or ".." in PurePosixPath(executable).parts
+            or not _is_digest_text(value["executable_sha256"])):
+        raise ValidationError("Check execution configuration needs an exact absolute executable pin.")
+    argv = value["argv"]
+    if (not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)) or len(argv) > 128
+            or any(not isinstance(item, str) or "\0" in item or len(item.encode("utf-8")) > 4096 for item in argv)
+            or sum(len(item.encode("utf-8")) for item in argv) > 65536):
+        raise ValidationError("Check execution arguments must be a bounded exact argument list.")
+    cwd = value["working_directory"]
+    if (not isinstance(cwd, str) or not cwd or "\0" in cwd or "\\" in cwd
+            or cwd.startswith("/") or any(part in {"", ".", ".."} for part in cwd.split("/"))
+            and cwd != "."):
+        raise ValidationError("Check working directory must be a safe path inside the candidate.")
+    environment = value["environment"]
+    safe_environment = {
+        "CI", "LANG", "LC_ALL", "TZ", "PATH", "NO_COLOR", "TERM",
+        "PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGSSLMODE",
+    }
+    if (not isinstance(environment, Mapping) or len(environment) > 128
+            or any(not isinstance(key, str) for key in environment)
+            or any(key not in safe_environment for key in environment)
+            or any(not isinstance(key, str) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key) is None
+                   or not isinstance(item, str) or "\0" in item or len(item.encode("utf-8")) > 8192
+                   for key, item in environment.items())
+            or sum(len(key.encode("utf-8")) + len(item.encode("utf-8")) for key, item in environment.items()) > 65536):
+        raise ValidationError("Check environment must use the safe exact key set and bounded string values.")
+    path_value = environment.get("PATH")
+    if path_value is not None and any(
+            not item.startswith("/") or os.path.normpath(item) != item or item == "/"
+            for item in path_value.split(":")):
+        raise ValidationError("Check PATH entries must use normalized absolute directories.")
+    timeout = value["timeout_seconds"]
+    if type(timeout) is not int or not 1 <= timeout <= 3600:
+        raise ValidationError("Check timeout must be an integer from 1 to 3600 seconds.")
+    policy = _validate_check_isolation_policy(value["isolation_policy"])
+    return freeze_json({
+        "schema": "context-check-execution-v1", "executable": executable,
+        "executable_sha256": value["executable_sha256"], "argv": list(argv),
+        "working_directory": cwd, "environment": dict(environment),
+        "timeout_seconds": timeout, "isolation_policy": json_value(policy),
     })
+
+
+def _validate_check_isolation_policy(value):
+    if (not isinstance(value, Mapping) or set(value) != {
+            "schema", "profile", "network", "candidate_access", "scratch_access",
+            "credential_access", "child_processes"}
+            or value.get("schema") != "context-check-isolation-v1"
+            or value.get("profile") not in {"darwin_seatbelt_v1", "linux_namespace_v1"}
+            or value.get("candidate_access") != "read_only"
+            or value.get("scratch_access") != "private"
+            or value.get("credential_access") != "deny"
+            or value.get("child_processes") != "contained"):
+        raise ValidationError("Check isolation policy needs a supported closed profile and exact controls.")
+    network = value["network"]
+    if (not isinstance(network, Mapping) or set(network) != {"mode", "endpoints"}
+            or network.get("mode") not in {"none", "allowlist"}
+            or not isinstance(network.get("endpoints"), Sequence)
+            or isinstance(network.get("endpoints"), (str, bytes))):
+        raise ValidationError("Check network policy needs an explicit mode and endpoint list.")
+    endpoints = tuple(network["endpoints"])
+    if (len(endpoints) > 64 or any(not isinstance(item, str) for item in endpoints)
+            or len(set(endpoints)) != len(endpoints)
+            or network["mode"] == "none" and endpoints
+            or network["mode"] == "allowlist" and not endpoints):
+        raise ValidationError("Check network endpoints must match the explicit network mode.")
+    for endpoint in endpoints:
+        _validate_check_network_endpoint(endpoint)
+    return freeze_json({
+        "schema": "context-check-isolation-v1", "profile": value["profile"],
+        "network": {"mode": network["mode"], "endpoints": sorted(endpoints)},
+        "candidate_access": "read_only", "scratch_access": "private",
+        "credential_access": "deny", "child_processes": "contained",
+    })
+
+
+def _validate_check_network_endpoint(value):
+    if not isinstance(value, str) or len(value) > 512 or "\0" in value:
+        raise ValidationError("Check network endpoints must use an exact supported address form.")
+    if value.startswith("unix:"):
+        path = value[5:]
+        if (not path.startswith("/") or PurePosixPath(path).as_posix() != path
+                or ".." in PurePosixPath(path).parts):
+            raise ValidationError("Unix check endpoints need a normalized absolute socket path.")
+        return
+    match = re.fullmatch(r"tcp://(\[[0-9a-fA-F:]+\]|[0-9.]+):([0-9]{1,5})", value)
+    if match is None:
+        raise ValidationError("TCP check endpoints must use a numeric IP address and port.")
+    address = match.group(1).strip("[]")
+    try:
+        ipaddress.ip_address(address)
+    except ValueError as exc:
+        raise ValidationError("TCP check endpoints must use a numeric IP address.") from exc
+    if not 1 <= int(match.group(2)) <= 65535:
+        raise ValidationError("TCP check endpoint port is outside its supported range.")
 
 
 def _verified_check_coverage(catalog, planned, observed, by_id, targets, stage):
