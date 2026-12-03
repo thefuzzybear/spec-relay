@@ -195,12 +195,16 @@ class CryptoKitSignerTests(unittest.TestCase):
 
         bootstrap, client_key, user_key = generate("bootstrap"), generate("client"), generate("user")
         policy = DelegationPolicyV1.approved(principal_uid=os.geteuid(), issuer="fixture",
-            delegation_id="delegation-1", delegation_version=1, allowed_actions=("source_approval",),
-            allowed_scopes=("source:approve",), expires_at=time.time() + 600, bootstrap_signer=bootstrap)
+            delegation_id="delegation-1", delegation_version=1,
+            allowed_actions=("source_approval", "host_event_request.admit", "context_run_create", "context_task_claim",
+                "context_task_submit", "context_task_accept", "context_run_history_binding", "context_run_history_read"),
+            allowed_scopes=("source:approve", "host-event-ipc:context_event.commit",
+                "host-event-ipc:context_history.binding", "host-event-ipc:context_history.read",
+                "host-event-ipc:receipt.status"), expires_at=time.time() + 600, bootstrap_signer=bootstrap)
         foreign_uid = os.geteuid() + 10000
         grant = PrincipalKeyGrantV1.issue(public_key_path=client_key.public_key_path, principal_uid=foreign_uid,
-            parent_policy_sha256=policy.policy_sha256, allowed_actions=policy.allowed_actions,
-            allowed_scopes=policy.allowed_scopes, expires_at=policy.expires_at - 1, bootstrap_signer=bootstrap)
+            parent_policy_sha256=policy.policy_sha256, allowed_actions=("source_approval",),
+            allowed_scopes=("source:approve",), expires_at=policy.expires_at - 1, bootstrap_signer=bootstrap)
         user_grant = PrincipalKeyGrantV1.issue(public_key_path=user_key.public_key_path, principal_uid=os.geteuid(),
             parent_policy_sha256=policy.policy_sha256, allowed_actions=policy.allowed_actions,
             allowed_scopes=policy.allowed_scopes, expires_at=policy.expires_at - 1, bootstrap_signer=bootstrap)
@@ -230,6 +234,17 @@ class CryptoKitSignerTests(unittest.TestCase):
         with patch("ub_execute.context_bundle.protected_workspace._require_no_acl"):
             service = compose_authority_service(config_path=config_path, config_sha256=digest(config_path)).start()
         try:
+            unsafe_grant = PrincipalKeyGrantV1.issue(public_key_path=client_key.public_key_path,
+                principal_uid=foreign_uid, parent_policy_sha256=policy.policy_sha256,
+                allowed_actions=policy.allowed_actions, allowed_scopes=policy.allowed_scopes,
+                expires_at=policy.expires_at - 1, bootstrap_signer=bootstrap)
+            unsafe_config = {**config, "principal_grants": [
+                {**config["principal_grants"][0], "grant": asdict(unsafe_grant)}, config["principal_grants"][1]]}
+            unsafe_path = work / "unsafe-service-config.json"
+            unsafe_path.write_text(json.dumps(unsafe_config))
+            unsafe_path.chmod(0o600)
+            with self.assertRaisesRegex(AuthorityError, "host-only authority actions"):
+                compose_authority_service(config_path=unsafe_path, config_sha256=digest(unsafe_path))
             host_verifier = OpenSSLEd25519Key(public_key_path=host_public, openssl=openssl)
             provider = UnixSocketPlanningFreezeProvider(socket_path, host_verifier,
                 principal_grant=grant, principal_signer=client_key,
@@ -285,6 +300,37 @@ class CryptoKitSignerTests(unittest.TestCase):
                     target, operation_id="qualified-host-client", operation_sha256="f" * 64)
                 self.assertEqual(user_grant.principal_id,
                     protected_runtime.context_authority_provider.verify_receipt(protected).principal_id)
+                from ub_execute.context_bundle.host_event_service import compose_host_event_server
+                from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
+                from ub_execute.context_bundle.qualified_host_crypto import compose_qualified_host_crypto
+                from ub_execute.context_bundle.run_workspace_host import ProtectedRunWorkspaceHost, RunWorkspaceSpec
+                from ub_execute.context_bundle.workspace_writer_ipc import WorkspaceWriterIPCClient
+                state_root = protected_runtime.store.root
+                state_root.chmod(0o700)
+                Path(protected_runtime.store.path).chmod(0o600)
+                writer = WorkspaceWriterIPCClient(work / "writer.sock", b"w" * 32, server_uid=os.geteuid())
+                spec = RunWorkspaceSpec("project", str(work), os.geteuid(), ((1, 2, 3),),
+                    SimpleNamespace(baseline_sha256="a" * 64), object(), object(), object(), 100, 4096,
+                    "/usr/bin/false", "b" * 64)
+                planning = HostPlanningRuntimeComposition(protected_runtime, ProtectedRunWorkspaceHost((spec,), writer))
+                make_key, _qualification = compose_qualified_host_crypto(config["cryptokit"])
+                proof_verifier = make_key(user_key.public_key_path, digest(user_key.public_key_path))
+                event_dir = work / "events"
+                event_dir.mkdir(mode=0o710)
+                event_dir.chmod(0o710)
+                with patch("ub_execute.context_bundle.protected_workspace._require_no_acl"), \
+                        patch("ub_execute.context_bundle.host_event_commit._require_no_acl"), \
+                        patch("ub_execute.context_bundle.host_event_store_ipc._require_no_acl"):
+                    event_server = compose_host_event_server(planning, socket_path=event_dir / "events.sock",
+                        socket_gid=os.getgid(), client_keys={foreign_uid: b"c" * 32},
+                        principal_ids_by_uid={foreign_uid: grant.principal_id},
+                        proof_signer=protected_runtime.context_authority_provider.principal_signer,
+                        proof_verifier=proof_verifier)
+                    try:
+                        event_server.start()
+                        self.assertFalse(event_server.service.receipt_revoked(protected["receipt_id"]))
+                    finally:
+                        event_server.close()
             client_config["native_mlx"] = {}
             client_config_path.write_text(json.dumps(client_config))
             with self.assertRaisesRegex(Exception, "cannot start browser, engine, or partition"):

@@ -206,6 +206,9 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
             self._server_thread = None
         self.server_close()
         self._unlink_owned_socket()
+        if getattr(self, "_owns_service", False):
+            self._owns_service = False
+            self.service.close()
 
     def process_request(self, request, client_address):
         if not self._connection_slots.acquire(blocking=False):
@@ -360,7 +363,14 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
                          if request["operation"] in {"context_history.binding", "context_history.read"}
                          else nullcontext())
                 with fence as history_lease:
-                    result = self._dispatch(request["operation"], request["payload"])
+                    provider = self.service.authority_verifier._host_verifier
+                    host_context = getattr(provider, "host_event_write_context", None)
+                    token = getattr(lease, "token", None)
+                    mediation = (host_context(token, request["payload"])
+                                 if request["operation"] == "context_event.commit"
+                                 and token is not None and callable(host_context) else nullcontext())
+                    with mediation:
+                        result = self._dispatch(request["operation"], request["payload"])
                     if lease.current() is not True:
                         raise AuthorityError("The host request authorization lease changed during dispatch.")
                     if history_lease is not None:

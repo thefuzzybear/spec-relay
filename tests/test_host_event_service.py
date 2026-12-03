@@ -1,0 +1,263 @@
+"""Validation and wiring tests for the protected host event service composition.
+
+The CryptoKit key instances below are inert, test-only type markers. They let
+the composer exercise its qualification type gates without invoking a signing
+helper or claiming that its external qualification has been tested. The server
+factory is patched only to avoid binding a Unix socket in this composition test.
+"""
+
+import base64
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
+from ub_execute.context_bundle.cryptokit_signer import QualifiedCryptoKitEd25519Key
+from ub_execute.context_bundle.errors import AuthorityError, ValidationError
+from ub_execute.context_bundle.host_event_admission import (
+    LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission,
+)
+from ub_execute.context_bundle.host_event_service import compose_host_event_server
+from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
+from ub_execute.context_bundle.local_authority import (
+    OpenSSLEd25519Key, UnixSocketPlanningFreezeProvider,
+)
+from ub_execute.context_bundle.principal import PrincipalKeyGrantV1
+from ub_execute.context_bundle.run_workspace_host import ProtectedRunWorkspaceHost, RunWorkspaceSpec
+from ub_execute.context_bundle.workspace_writer_ipc import WorkspaceWriterIPCClient
+from ub_execute.runtime import Runtime
+
+
+_EVENT_SCOPES = (
+    "host-event-ipc:context_event.commit",
+    "host-event-ipc:context_history.binding",
+    "host-event-ipc:context_history.read",
+    "host-event-ipc:receipt.status",
+)
+
+
+class HostEventServiceCompositionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.openssl = shutil.which("openssl")
+        if cls.openssl is None:
+            raise unittest.SkipTest("OpenSSL is required for the test principal grant.")
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("The protected host composition requires a non-root UID.")
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="host-event-composition-", dir=Path.cwd())
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.bootstrap = self._openssl_key("bootstrap")
+        self.principal_private, self.principal_public = self._key_files("principal")
+        _host_private, self.host_public = self._key_files("authority-host")
+        self.proof_private, self.proof_public = self._key_files("event-proof")
+        self.principal_signer = self._qualified_marker(self.principal_public, self.principal_private)
+        self.authority_verifier = self._qualified_marker(self.host_public, None)
+        self.proof_signer = self._qualified_marker(self.proof_public, self.proof_private)
+        self.proof_verifier = self._qualified_marker(self.proof_public, None)
+        self.host_uid = os.geteuid()
+        self.client_uid = self.host_uid + 1000
+        self.scopes = list(_EVENT_SCOPES)
+        self.actions = ["host_event_request.admit", "context_run_create", "context_task_claim", "context_task_submit",
+                        "context_task_accept", "context_run_history_binding", "context_run_history_read"]
+        self.policy_sha = "a" * 64
+        self.grant = self._grant(self.actions, self.scopes)
+        self.provider = self._provider(self.grant)
+        self.planning = self._planning(self.provider)
+        self.client_keys = {self.client_uid: b"client IPC test key, 32 bytes long"}
+        self.client_principals = {self.client_uid: "local-key:" + "b" * 64}
+
+    def _key_files(self, name):
+        private = self.root / (name + ".private.pem")
+        public = self.root / (name + ".public.pem")
+        subprocess.run([self.openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+                       check=True, capture_output=True)
+        private.chmod(0o600)
+        subprocess.run([self.openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+                       check=True, capture_output=True)
+        return private, public
+
+    def _openssl_key(self, name):
+        private, public = self._key_files(name)
+        return OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=self.openssl)
+
+    @staticmethod
+    def _qualified_marker(public_path, private_path):
+        marker = object.__new__(QualifiedCryptoKitEd25519Key)
+        lines = Path(public_path).read_bytes().strip().splitlines()
+        marker.public_key_path = Path(public_path)
+        marker.private_key_path = None if private_path is None else Path(private_path)
+        marker.public_key = base64.b64decode(b"".join(lines[1:-1]))[-32:]
+        return marker
+
+    def _grant(self, actions, scopes):
+        return PrincipalKeyGrantV1.issue(
+            public_key_path=self.principal_public, principal_uid=self.host_uid,
+            parent_policy_sha256=self.policy_sha, allowed_actions=actions,
+            allowed_scopes=scopes, expires_at=time.time() + 3600,
+            bootstrap_signer=self.bootstrap,
+        )
+
+    def _provider(self, grant):
+        return UnixSocketPlanningFreezeProvider(
+            self.root / "authority.sock", self.authority_verifier,
+            principal_grant=grant, principal_signer=self.principal_signer,
+            socket_owner_uid=self.host_uid, socket_gid=os.getegid(),
+        )
+
+    def _planning(self, provider):
+        state = self.root / "planning-state"
+        repository = self.root / "project"
+        state.mkdir(mode=0o700)
+        repository.mkdir(mode=0o700)
+        writer = WorkspaceWriterIPCClient(
+            self.root / "workspace-writer.sock", b"w" * 32, server_uid=self.host_uid,
+        )
+        spec = RunWorkspaceSpec(
+            project_id="project", repository_root=str(repository), host_uid=self.host_uid,
+            approved_volumes=((1, 2, 3),),
+            baseline=SimpleNamespace(baseline_sha256="c" * 64),
+            snapshot=object(), budget=object(), policy=object(), max_paths=100,
+            max_inventory_bytes=4096, git_executable="/usr/bin/false", git_sha256="d" * 64,
+        )
+        run_host = ProtectedRunWorkspaceHost((spec,), writer)
+        runtime = Runtime(state, context_authority_provider=provider)
+        os.chmod(runtime.store.path, 0o600)
+        patches = (
+            patch("ub_execute.context_bundle.host_planning_runtime._libc", return_value=object()),
+            patch("ub_execute.context_bundle.host_planning_runtime._require_no_acl"),
+            patch("ub_execute.context_bundle.protected_workspace._libc", return_value=object()),
+            patch("ub_execute.context_bundle.protected_workspace._require_no_acl"),
+            patch("ub_execute.context_bundle.host_event_commit._libc", return_value=object()),
+            patch("ub_execute.context_bundle.host_event_commit._require_no_acl"),
+        )
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        return HostPlanningRuntimeComposition(runtime, run_host)
+
+    def _compose(self, **overrides):
+        args = {"planning": self.planning, "socket_path": self.root / "events.sock",
+                "socket_gid": os.getegid(), "client_keys": self.client_keys,
+                "principal_ids_by_uid": self.client_principals,
+                "proof_signer": self.proof_signer, "proof_verifier": self.proof_verifier}
+        args.update(overrides)
+        return compose_host_event_server(**args)
+
+    def test_rejects_non_host_planning_input_before_server_creation(self):
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaises(AuthorityError):
+                self._compose(planning=SimpleNamespace())
+        server.assert_not_called()
+
+    def test_rejects_planning_composition_without_protected_workspace_host(self):
+        fixture = object.__new__(HostPlanningRuntimeComposition)
+        fixture.run_host = SimpleNamespace()
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaises(AuthorityError):
+                self._compose(planning=fixture)
+        server.assert_not_called()
+
+    def test_rejects_unqualified_authority_or_proof_keys(self):
+        unqualified = OpenSSLEd25519Key(public_key_path=self.host_public, openssl=self.openssl)
+        self.planning.runtime.context_authority_provider = UnixSocketPlanningFreezeProvider(
+            self.root / "authority.sock", unqualified,
+        )
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaises(AuthorityError):
+                self._compose()
+        server.assert_not_called()
+
+    def test_rejects_provider_different_from_planning_authority(self):
+        self.planning.runtime.context_authority_provider = self._provider(self.grant)
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaises(AuthorityError):
+                self._compose()
+        server.assert_not_called()
+
+    def test_rejects_unpinned_authority_socket(self):
+        self.provider.socket_owner_uid = None
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaises(AuthorityError):
+                self._compose()
+        server.assert_not_called()
+
+    def test_rejects_incomplete_host_event_scope_set(self):
+        reduced_scopes = [scope for scope in self.scopes if scope != "host-event-ipc:context_history.read"]
+        reduced_grant = self._grant(self.actions, reduced_scopes)
+        self.planning.runtime.context_authority_provider = self._provider(reduced_grant)
+        self.planning.authority._host_verifier = self.planning.runtime.context_authority_provider
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaisesRegex(AuthorityError, "permissions"):
+                self._compose()
+        server.assert_not_called()
+
+    def test_rejects_missing_host_event_action(self):
+        reduced_grant = self._grant([action for action in self.actions if action != "context_task_accept"], self.scopes)
+        self.planning.runtime.context_authority_provider = self._provider(reduced_grant)
+        self.planning.authority._host_verifier = self.planning.runtime.context_authority_provider
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaisesRegex(AuthorityError, "permissions"):
+                self._compose()
+        server.assert_not_called()
+
+    def test_rejects_host_uid_client_and_duplicate_client_principal(self):
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaises(ValidationError):
+                self._compose(client_keys={self.host_uid: b"x" * 32},
+                              principal_ids_by_uid={self.host_uid: "local-key:" + "b" * 64})
+            with self.assertRaises(ValidationError):
+                self._compose(
+                    client_keys={self.client_uid: b"x" * 32, self.client_uid + 1: b"y" * 32},
+                    principal_ids_by_uid={self.client_uid: "local-key:" + "b" * 64,
+                                          self.client_uid + 1: "local-key:" + "b" * 64},
+                )
+        server.assert_not_called()
+
+    def test_rejects_mismatched_proof_key_pair(self):
+        other_private, other_public = self._key_files("other-proof")
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaisesRegex(AuthorityError, "proof key pair"):
+                self._compose(proof_verifier=self._qualified_marker(other_public, None))
+        server.assert_not_called()
+
+    def test_rejects_proof_key_used_as_client_principal(self):
+        principal = "local-key:" + hashlib.sha256(
+            bytes.fromhex("302a300506032b6570032100") + self.proof_signer.public_key).hexdigest()
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer") as server:
+            with self.assertRaisesRegex(AuthorityError, "proof key"):
+                self._compose(principal_ids_by_uid={self.client_uid: principal})
+        server.assert_not_called()
+
+    def test_valid_composition_wires_authenticated_admissions_and_stays_unstarted(self):
+        server_result = SimpleNamespace()
+        with patch("ub_execute.context_bundle.host_event_commit._libc", return_value=object()), \
+                patch("ub_execute.context_bundle.host_event_commit._require_no_acl"), \
+                patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer",
+                      return_value=server_result) as server_factory:
+            result = self._compose()
+        self.assertIs(server_result, result)
+        self.assertTrue(result._owns_service)
+        server_factory.assert_called_once()
+        positional, kwargs = server_factory.call_args
+        service = positional[1]
+        self.addCleanup(service.close)
+        self.assertIs(self.planning.authority, service.authority_verifier)
+        self.assertEqual(self.provider.receipt_revoked, service.receipt_revoked)
+        self.assertEqual(self.planning.admit_event, service.admit_event)
+        self.assertIsInstance(kwargs["admit_request"], LocalAuthorityHostEventRequestAdmission)
+        self.assertIsInstance(kwargs["admit_history"], LocalAuthorityHostHistoryAdmission)
+        self.assertEqual(self.client_keys, positional[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

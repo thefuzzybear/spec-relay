@@ -47,6 +47,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         self.bootstrap = self._key("bootstrap")
         self.host_signer = self._key("authority-host")
         self.principal_signer = self._key("request-principal")
+        self.host_principal_signer = self._key("host-principal")
         self.principal_verifier = OpenSSLEd25519Key(
             public_key_path=self.principal_signer.public_key_path, openssl=self.openssl,
         )
@@ -73,18 +74,30 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             allowed_actions=actions, allowed_scopes=scopes,
             expires_at=self.policy.expires_at - 1, bootstrap_signer=self.bootstrap,
         )
+        self.host_grant = PrincipalKeyGrantV1.issue(
+            public_key_path=self.host_principal_signer.public_key_path,
+            principal_uid=os.geteuid(), parent_policy_sha256=self.policy.policy_sha256,
+            allowed_actions=actions, allowed_scopes=scopes,
+            expires_at=self.policy.expires_at - 1, bootstrap_signer=self.bootstrap,
+        )
         self.authority_socket = self.root / "authority.sock"
         self.authority_database = self.root / "authority.sqlite"
         self.authority_service = UnixAuthorityService(
             self.authority_socket, self.authority_database,
             signer=self.host_signer, bootstrap_verifier=self.bootstrap,
             bootstrap_policy=self.policy,
-            principal_grants=((self.grant, self.principal_verifier),),
+            principal_grants=((self.grant, self.principal_verifier),
+                (self.host_grant, OpenSSLEd25519Key(public_key_path=self.host_principal_signer.public_key_path,
+                                                    openssl=self.openssl))),
         ).start()
         self.addCleanup(self.authority_service.close)
         self.provider = UnixSocketPlanningFreezeProvider(
             self.authority_socket, self.host_signer,
             principal_grant=self.grant, principal_signer=self.principal_signer,
+        )
+        self.host_provider = UnixSocketPlanningFreezeProvider(
+            self.authority_socket, self.host_signer,
+            principal_grant=self.host_grant, principal_signer=self.host_principal_signer,
         )
 
         fixture = importlib.import_module("test_host_event_commit").HostEventCommitTests("run")
@@ -178,6 +191,66 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             with host("run-1", history, "context_history.read"):
                 self.fail("Revoked event receipts cannot be disclosed.")
+
+    def test_distinct_host_principal_mediates_only_the_exact_client_commit(self):
+        uid = os.geteuid()
+        head = self.fixture.store.read_head("context-run:run-1")
+        target = self._target("context_task_claim", "task:claim:task-1", revision=head.revision, head=head.digest)
+        payload = {"run_id": "run-1", "task_id": "task-1", "actor": "client"}
+        operation_id = "distinct-client-claim"
+        receipt = self._receipt(target, "context_task_claimed", payload, operation_id)
+        expected = {**target.to_claim(), "operation_sha256": receipt["operation_sha256"]}
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_operation_lease(receipt, expected, operation_id=operation_id)
+        self.fixture.service.authority_verifier = AuthorityVerifier(self.host_provider, self.fixture.store)
+        admission = LocalAuthorityHostEventRequestAdmission({uid: self.host_provider}, {uid: self.grant.principal_id})
+        event_request = {"receipt": receipt, "target": target.to_claim(), "operation_id": operation_id,
+                         "event_type": "context_task_claimed", "payload": payload, "operation_receipts": []}
+        wrong_uid = LocalAuthorityHostEventRequestAdmission({uid + 1: self.host_provider},
+                                                             {uid + 1: self.grant.principal_id})
+        with self.assertRaises(AuthorityError):
+            with wrong_uid(peer_uid=uid + 1, request_id="e" * 64, nonce="f" * 32,
+                           operation="context_event.commit", payload_sha256=sha256_bytes(canonical_json(event_request)),
+                           payload=event_request):
+                self.fail("A client key cannot be used from a different UID.")
+        with admission(peer_uid=uid, request_id="a" * 64, nonce="b" * 32, operation="context_event.commit",
+                       payload_sha256=sha256_bytes(canonical_json(event_request)), payload=event_request) as request_lease:
+            saved_token = request_lease.token
+            altered = {**event_request, "payload": {**payload, "actor": "substituted"}}
+            with self.host_provider.host_event_write_context(saved_token, altered):
+                with self.assertRaises(AuthorityError):
+                    self.host_provider.acquire_operation_lease(receipt, expected, operation_id=operation_id)
+        with self.host_provider.host_event_write_context(saved_token, event_request):
+            with self.assertRaises(AuthorityError):
+                self.host_provider.acquire_operation_lease(receipt, expected, operation_id=operation_id)
+        held_operation = "host-owned-operation"
+        held_receipt = self._receipt(target, "context_task_claimed", payload, held_operation)
+        held_expected = {**target.to_claim(), "operation_sha256": held_receipt["operation_sha256"]}
+        held_request = {**event_request, "receipt": held_receipt, "operation_id": held_operation}
+        with admission(peer_uid=uid, request_id="c" * 64, nonce="d" * 32, operation="context_event.commit",
+                       payload_sha256=sha256_bytes(canonical_json(held_request)), payload=held_request) as request_lease:
+            with self.host_provider.host_event_write_context(request_lease.token, held_request):
+                held = self.host_provider.acquire_operation_lease(held_receipt, held_expected, operation_id=held_operation)
+                with self.assertRaises(AuthorityError):
+                    self.provider.recover_operation_lease(held_operation)
+                with self.assertRaises(AuthorityError):
+                    self.provider.check_operation_lease(held)
+                with self.assertRaises(AuthorityError):
+                    self.provider.release_operation_lease(held, status="aborted", event_sha256=None)
+                self.assertTrue(self.host_provider.check_operation_lease(held))
+                self.host_provider.release_operation_lease(held, status="aborted", event_sha256=None)
+        client = self._server("distinct-host", admission)
+        with self.assertRaises(AuthorityError):
+            client.commit_context_event(receipt, target.to_claim(), operation_id=operation_id,
+                event_type="context_task_claimed", payload={**payload, "actor": "substituted"})
+        result = client.commit_context_event(receipt, target.to_claim(), operation_id=operation_id,
+                                             event_type="context_task_claimed", payload=payload)
+        self.assertEqual(payload, result["event"]["payload"])
+        self.assertEqual(self.grant.principal_id, result["proof"]["principal_id"])
+        replay = client.commit_context_event(receipt, target.to_claim(), operation_id=operation_id,
+                                             event_type="context_task_claimed", payload=payload)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(result["event"]["event_sha256"], replay["event"]["event_sha256"])
 
     def test_real_key_principal_commit_retry_and_scoped_history_over_socket(self):
         uid = os.geteuid()
