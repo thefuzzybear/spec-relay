@@ -208,8 +208,18 @@ class Runtime(AgentPolicy, Lifecycle):
         if not state.frozen:
             raise WorkflowError("Planning snapshot requires an authenticated frozen stream.")
         return reconstruct_planning_snapshot(
-            planning.source_snapshot_payload(), **self.context_planning_validation_inputs,
+            planning.source_snapshot_payload(), **self._context_planning_inputs(),
         )
+
+    def _context_planning_inputs(self):
+        """Reload configured source authority before each planning operation."""
+        inputs = dict(self.context_planning_validation_inputs)
+        policy = getattr(self, "context_planning_authority_policy", None)
+        if policy is not None:
+            verifier = self._context_planning_store()
+            inputs["authority_index"] = verifier.load_verified_authority_index(policy_sha256=policy)
+            inputs["artifact_store"] = verifier._store
+        return inputs
 
     def context_planning_state(self, request):
         """Read one exact planning state with a current host-signed receipt."""
@@ -351,27 +361,27 @@ class Runtime(AgentPolicy, Lifecycle):
 
     def context_planning_revision(self, request):
         from .context_bundle.public_planning import transition
-        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "revision", request)
+        return transition(self._context_planning_store(), self._context_planning_inputs(), "revision", request)
 
     def context_planning_checkpoint(self, request):
         from .context_bundle.public_planning import transition
-        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "checkpoint", request)
+        return transition(self._context_planning_store(), self._context_planning_inputs(), "checkpoint", request)
 
     def context_planning_report(self, request):
         from .context_bundle.public_planning import transition
-        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "report", request)
+        return transition(self._context_planning_store(), self._context_planning_inputs(), "report", request)
 
     def context_planning_conflict(self, request):
         from .context_bundle.public_planning import transition
-        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "conflict", request)
+        return transition(self._context_planning_store(), self._context_planning_inputs(), "conflict", request)
 
     def context_planning_disposition(self, request):
         from .context_bundle.public_planning import transition
-        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "disposition", request)
+        return transition(self._context_planning_store(), self._context_planning_inputs(), "disposition", request)
 
     def context_planning_reopening(self, request):
         from .context_bundle.public_planning import transition
-        return transition(self._context_planning_store(), self.context_planning_validation_inputs, "reopening", request)
+        return transition(self._context_planning_store(), self._context_planning_inputs(), "reopening", request)
 
     def context_planning_recover(self, request):
         from .context_bundle.public_planning import recover
@@ -379,7 +389,7 @@ class Runtime(AgentPolicy, Lifecycle):
 
     def context_planning_freeze(self, request):
         from .context_bundle.public_planning import freeze
-        return freeze(self._context_planning_store(), self.context_planning_validation_inputs, request)
+        return freeze(self._context_planning_store(), self._context_planning_inputs(), request)
 
     def context_index_build(self, request):
         """Build an index only from sources loaded and authorized by the host."""
@@ -517,7 +527,7 @@ class Runtime(AgentPolicy, Lifecycle):
         """Compile explicit draft records without authorizing a plan."""
         from .context_bundle.authoring import compile_authoring_draft
 
-        return compile_authoring_draft(bundle)
+        return compile_authoring_draft(bundle, validation_inputs=self._context_planning_inputs())
 
     def context_authoring_inspect(self, bundle):
         """Project a supported authoring draft without granting authority."""

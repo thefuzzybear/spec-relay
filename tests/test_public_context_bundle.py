@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
 
@@ -18,6 +19,114 @@ ROOT = Path(__file__).parent
 
 
 class PublicContextBundleTest(unittest.TestCase):
+    def test_delivery_witness_rechecks_expiry_after_signature_verification(self):
+        import base64
+        from ub_execute.context_bundle.delivery_witness import SignedHostDeliveryWitnessVerifier
+        from ub_execute.context_bundle.errors import AuthorityError
+
+        class SignatureVerifier:
+            def verify(self, message, signature):
+                return True
+
+        times = iter((100, 106))
+        verifier = SignedHostDeliveryWitnessVerifier(SignatureVerifier(), max_age_seconds=30,
+                                                     clock=lambda: next(times))
+        identity = {"principal_id": "agent-1", "issuer": "host-1"}
+        witness = {"version": 1, "witness_id": "witness-1", "identity": identity,
+                   "issued_at": 99, "expires_at": 105,
+                   "signature": base64.b64encode(b"s" * 64).decode()}
+        with self.assertRaisesRegex(AuthorityError, "expired during"):
+            verifier.verify_delivery(witness, identity)
+
+    def test_planning_authority_reloads_without_retrieval_and_fails_closed(self):
+        from ub_execute.context_bundle.host_config import _compose_planning_authority
+        from ub_execute.context_bundle.errors import AuthorityError, ValidationError
+
+        class Verifier:
+            def __init__(self):
+                self._store = object()
+                self.calls = 0
+                self.revoked = False
+
+            def load_verified_authority_index(self, *, policy_sha256):
+                if self.revoked:
+                    raise AuthorityError("Authority is unavailable.")
+                self.calls += 1
+                return (policy_sha256, self.calls)
+
+        context = {"raw_source_artifacts": [], "target_snapshot_sha256": "a" * 64,
+                   "check_catalog_sha256": "b" * 64, "proposed_changes": {},
+                   "preparatory_parent_revision": 0, "preparatory_state_head_sha256": None}
+        config = {"policy_sha256": "c" * 64, "classification_contexts": {"SRC-1": context}}
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(temporary)
+            verifier = Verifier()
+            with patch.object(runtime, "_context_planning_store", return_value=verifier):
+                _compose_planning_authority(runtime, config)
+                first = runtime._context_planning_inputs()
+                second = runtime._context_planning_inputs()
+                self.assertNotEqual(first["authority_index"], second["authority_index"])
+                self.assertIs(first["artifact_store"], verifier._store)
+                self.assertIn("SRC-1", first["classification_contexts"])
+                self.assertIsNone(runtime.context_retriever)
+                verifier.revoked = True
+                with self.assertRaises(AuthorityError):
+                    runtime._context_planning_inputs()
+            with self.assertRaises(ValidationError):
+                _compose_planning_authority(runtime, {**config, "policy_sha256": "not-a-digest"})
+
+    def test_planning_authority_reloads_source_approval_and_revocation(self):
+        import test_bundle_core_authority as core_authority
+        from ub_execute.context_bundle.authority import AuthorityTarget
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
+        from ub_execute.context_bundle.host_config import _compose_planning_authority
+        from ub_execute.context_bundle.identity import (CanonicalRecord, ClassificationContext, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, json_value, target_snapshot_sha256)
+        from ub_execute.context_bundle.planning import reconstruct_planning_snapshot
+
+        fixture = core_authority.AtomicAuthorityTransitionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        raw = b"Reviewed source content."
+        digest = fixture.store.put_artifact(raw, "text/plain")
+        source = CanonicalRecord("SRC-RELOAD", 1, "source", 1, {
+            "raw_artifact_ref": {"digest": digest, "media_type": "text/plain", "byte_length": len(raw)},
+            "authority": {"decision_status": "draft"}, "locator": "spec.md",
+        })
+        review = CanonicalRecord("REV-RELOAD", 1, "review", 1, {"title": "Independent review"})
+        catalog = CheckCatalog(())
+        context = ClassificationContext((RawSourceIdentity(source.reference(), digest, "text/plain", len(raw)),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None)
+        graph = graph_binding_sha256((source,), ())
+        policy = "c" * 64
+        classification = classification_target_sha256_for(source.reference(), (), graph, policy, None, context)
+        target = AuthorityTarget("source_approval", "workflow:reload", source.reference(), (), review.reference(),
+            classification, graph, None, "d" * 64, policy, ("source:approve",), 0, None,
+            "delegation-1", 7, context)
+        payload = {"source_ref": source.reference().to_mapping(), "raw_source_sha256": digest,
+            "classification_target_sha256": classification, "policy_sha256": policy,
+            "scope": "source:approve", "independent_review_ref": review.reference().to_mapping()}
+        fixture._commit(fixture._receipt(target, "reload-receipt"), target,
+                        idempotency_key="reload-approval", event_type="source_approved", payload=payload)
+        runtime = Runtime(fixture.store.path.parent, context_planning_validation_inputs={"check_catalog": catalog})
+        with patch.object(runtime, "_context_planning_store", return_value=fixture.authority):
+            _compose_planning_authority(runtime, {"policy_sha256": policy,
+                                        "classification_contexts": {source.id: context.to_mapping()}})
+            result = validate_graph_bundle((source,), (), mode="canonical", target_inputs={},
+                                           **runtime._context_planning_inputs())
+            self.assertTrue(result.authority_resolved)
+            draft = {"format": "spec-relay-authoring-draft-example-v1", "planning_revision": 1,
+                     "records": [{"id": source.id, "revision": source.revision, "kind": source.kind,
+                                  "schema_version": source.schema_version, "body": json_value(source.body)}]}
+            compiled = runtime.context_authoring_compile(draft)
+            restored = reconstruct_planning_snapshot(compiled["snapshot"], **runtime._context_planning_inputs())
+            self.assertEqual(restored.review_content_sha256, compiled["snapshot"]["review_content_sha256"])
+            self.assertFalse(compiled["freeze_ready"])
+            fixture.authority.revoke("reload-receipt")
+            reloaded = validate_graph_bundle((source,), (), mode="canonical", target_inputs={},
+                                             **runtime._context_planning_inputs())
+            self.assertFalse(reloaded.authority_resolved)
+
     def test_authoring_projection_reports_missing_information_and_no_authority(self):
         draft = {
             "format": "spec-relay-authoring-draft-example-v1",
@@ -122,6 +231,10 @@ class PublicContextBundleTest(unittest.TestCase):
         self.assertEqual(len(result["snapshot"]["records"]), 17)
         self.assertGreater(len(result["snapshot"]["legacy_edges"]), 0)
         self.assertEqual(result, compile_authoring_draft(draft))
+        later = compile_authoring_draft({**draft, "planning_revision": 1})
+        self.assertEqual(later["snapshot"]["revision"], 1)
+        with self.assertRaisesRegex(ValidationError, "revision"):
+            compile_authoring_draft({**draft, "planning_revision": True})
         changed = json.loads(json.dumps(draft))
         requirement = next(item for item in changed["records"] if item["id"] == "REQ-QUEUE-01")
         requirement["body"]["criterion_ids"] = ["AC-MISSING"]

@@ -120,11 +120,11 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
-            ("advisory_partition_hosts", "native_mlx", "walkthrough")):
+            ("advisory_partition_hosts", "native_mlx", "walkthrough", "delivery_witness")):
         raise ValidationError("A partition host cannot start an engine or walkthrough, or contain partition hosts.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
         raise ValidationError("Host check catalog must use a bounded array.")
@@ -187,9 +187,16 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     runtime = Runtime(state, performance_details, context_authority_provider=provider,
                    context_planning_validation_inputs={"check_catalog": catalog},
                    context_retrieval_profile=profile, context_retrieval_authorizer=authorizer,
-                   walkthrough_evidence_verifier=walkthrough)
+                   walkthrough_evidence_verifier=walkthrough,
+                   context_delivery_verifier=_compose_delivery_witness(
+                       config.get("delivery_witness"), config["openssl_path"], config["openssl_sha256"],
+                       principal_grant))
     native_host = None
     try:
+        if config.get("planning_authority") is not None:
+            if config.get("source_retrieval") is not None:
+                raise ValidationError("Select one planning authority configuration.")
+            _compose_planning_authority(runtime, config["planning_authority"])
         native = config.get("native_mlx")
         if native is not None:
             from .native_mlx_host import NativeMlxHost
@@ -226,6 +233,44 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     except BaseException:
         if native_host is not None: native_host.close()
         raise
+
+
+def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant):
+    if config is None:
+        return None
+    from .delivery_witness import SignedHostDeliveryWitnessVerifier, delivery_public_key_sha256
+    fields = {"public_key_path", "public_key_sha256", "max_age_seconds"}
+    if not isinstance(config, dict) or set(config) != fields:
+        raise ValidationError("Delivery witness configuration needs exact host key and lifetime fields.")
+    if principal_grant is None:
+        raise AuthorityError("Delivery witness verification needs a separate caller credential.")
+    key = _pinned(config["public_key_path"], config["public_key_sha256"], 4096)
+    fingerprint = delivery_public_key_sha256(key)
+    if fingerprint == principal_grant.key_sha256:
+        raise AuthorityError("The delivery witness key must differ from the caller credential.")
+    return SignedHostDeliveryWitnessVerifier(_PinnedHostVerifier(key, openssl, openssl_sha256),
+                                             max_age_seconds=config["max_age_seconds"])
+
+
+def _compose_planning_authority(runtime, config):
+    """Use verified planning source proofs without enabling a retrieval index."""
+    from .host_index import _classification
+    fields = {"policy_sha256", "classification_contexts"}
+    if not isinstance(config, dict) or set(config) != fields:
+        raise ValidationError("Planning authority needs exact policy and classification fields.")
+    policy = config["policy_sha256"]
+    contexts = config["classification_contexts"]
+    if (not isinstance(policy, str) or len(policy) != 64
+            or any(char not in "0123456789abcdef" for char in policy)
+            or not isinstance(contexts, dict) or len(contexts) > 4096
+            or any(not isinstance(key, str) or not key.strip() for key in contexts)):
+        raise ValidationError("Planning authority needs a policy digest and bounded source contexts.")
+    parsed = {key: _classification(value) for key, value in contexts.items()}
+    verifier = runtime._context_planning_store()
+    # Verify the configured policy and ledger now, then reload it on every operation.
+    verifier.load_verified_authority_index(policy_sha256=policy)
+    runtime.context_planning_validation_inputs["classification_contexts"] = parsed
+    runtime.context_planning_authority_policy = policy
 
 
 def _compose_walkthrough(config, openssl):

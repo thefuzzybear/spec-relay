@@ -114,7 +114,7 @@ def _result(draft_sha256, records, missing):
                             "Consult the original draft for unmapped details. Its approval is not established."]}
 
 
-def compile_authoring_draft(draft):
+def compile_authoring_draft(draft, *, validation_inputs=None):
     """Compile explicit record links for inspection, without authorizing a plan."""
     from .contracts import _RELATIONS
     from .identity import CanonicalRecord, GraphEdge
@@ -123,6 +123,9 @@ def compile_authoring_draft(draft):
     if not isinstance(draft, dict) or "records" not in draft:
         raise ValidationError("Compile requires explicit authoring records.")
     projection = inspect_authoring_draft(draft)
+    revision = draft.get("planning_revision", 0)
+    if type(revision) is not int or revision < 0:
+        raise ValidationError("Planning revision must be a non-negative integer.")
     records = []
     for entry in draft["records"]:
         records.append(CanonicalRecord(entry["id"], entry["revision"], entry["kind"],
@@ -148,7 +151,7 @@ def compile_authoring_draft(draft):
                 edges.append(GraphEdge(relation, record.reference(), target.reference(), {}))
     records.sort(key=lambda item: item.id)
     edges.sort(key=lambda item: (item.relation_schema_id, item.source.id, item.target.id))
-    snapshot = compile_planning_snapshot(records, edges, revision=0)
+    snapshot = compile_planning_snapshot(records, edges, revision=revision, **(validation_inputs or {}))
     readiness = readiness_for(snapshot)
     dimensions = {name: {"ready": item.ready, "blockers": list(item.blockers)}
                   for name, item in readiness.dimensions.items()}

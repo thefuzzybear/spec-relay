@@ -95,12 +95,15 @@ class KeyPrincipalSocketTests(unittest.TestCase):
             "openssl_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "check_catalog": [],
             "check_catalog_sha256": CheckCatalog(()).content_sha256,
             "principal": {"grant": asdict(self.grants[0]), "public_key_path": str(self.keys[0].public_key_path),
-                          "private_key_path": str(self.keys[0].private_key_path)}}
+                          "private_key_path": str(self.keys[0].private_key_path)},
+            "delivery_witness": {"public_key_path": str(public),
+                "public_key_sha256": hashlib.sha256(public.read_bytes()).hexdigest(), "max_age_seconds": 120}}
         path = self.root / "principal-host.json"
         path.write_text(json.dumps(config))
         path.chmod(0o600)
         configured = compose_host_runtime(self.root / "configured-runtime", False, config_path=path,
                                           config_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertIsNotNone(configured.context_delivery_verifier)
         self.assertEqual(self.grants[0].principal_id, configured.context_authority_provider.verify_receipt(first).principal_id)
         with self.assertRaises(AuthorityError):
             self.providers[1].acquire_operation_lease(first, {**target, "operation_sha256": "a" * 64}, operation_id="key-op-0")

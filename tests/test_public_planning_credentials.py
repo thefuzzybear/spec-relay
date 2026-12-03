@@ -356,13 +356,20 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         witness_key = b"fixture-only-independent-delivery-key"
 
         class WitnessVerifier:
+            historical_calls = 0
+
             def verify_delivery(self, witness, identity):
                 signature = hmac.new(witness_key, canonical_json(identity), hashlib.sha256).hexdigest()
                 if not isinstance(witness, dict) or not hmac.compare_digest(witness.get("signature", ""), signature):
                     raise ValueError("Invalid delivery witness.")
                 return VerifiedPrincipal("host:user-42", "test-host")
 
-        runtime.context_delivery_verifier = WitnessVerifier()
+            def verify_historical_delivery(self, witness, identity):
+                self.historical_calls += 1
+                return self.verify_delivery(witness, identity)
+
+        witness_verifier = WitnessVerifier()
+        runtime.context_delivery_verifier = witness_verifier
         base = {"run_id": "run-public", "stream": stream, "task_id": task.id,
                 "revision_sha256": frozen_sha, "packet_sha256": packet.packet_sha256,
                 "page_bytes": 1024, "principal_id": "host:user-42", "issuer": "test-host"}
@@ -400,10 +407,58 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
                         "operation_id": op, "receipt": receipt, "witness": witness}
             with self.assertRaises(Exception):
                 runtime.context_task_delivery({**delivery, "witness": {"signature": "0" * 64}})
-            runtime.context_task_delivery(delivery)
+            if delivered.index == 0:
+                class ExpiresBeforeCommit(WitnessVerifier):
+                    calls = 0
+
+                    def verify_delivery(self, supplied, supplied_identity):
+                        self.calls += 1
+                        if self.calls > 1:
+                            raise ValueError("Witness expired before commit.")
+                        return super().verify_delivery(supplied, supplied_identity)
+
+                expired_op = "delivery-expired-before-commit"
+                expired_receipt = provider.sign(fixture._receipt(target_delivery, expired_op + "-receipt"),
+                    "host:user-42", expired_op, digest)
+                runtime.context_delivery_verifier = ExpiresBeforeCommit()
+                with self.assertRaises(Exception):
+                    runtime.context_task_delivery({**delivery, "operation_id": expired_op,
+                                                   "receipt": expired_receipt})
+                self.assertIsNone(fixture.store.read_head(history_stream))
+
+                lease_op = "delivery-lease-expires-during-witness"
+
+                class LeaseExpiresDuringWitness(WitnessVerifier):
+                    calls = 0
+
+                    def verify_delivery(self, supplied, supplied_identity):
+                        self.calls += 1
+                        if self.calls > 1:
+                            provider.leases[lease_op]["status"] = "expired"
+                        return super().verify_delivery(supplied, supplied_identity)
+
+                lease_receipt = provider.sign(fixture._receipt(target_delivery, lease_op + "-receipt"),
+                    "host:user-42", lease_op, digest)
+                runtime.context_delivery_verifier = LeaseExpiresDuringWitness()
+                with self.assertRaises(Exception):
+                    runtime.context_task_delivery({**delivery, "operation_id": lease_op, "receipt": lease_receipt})
+                self.assertIsNone(fixture.store.read_head(history_stream))
+                runtime.context_delivery_verifier = witness_verifier
+                mutable_delivery = {**delivery, "witness": dict(witness)}
+                acquire = provider.acquire_operation_lease
+
+                def mutate_after_payload_snapshot(*args, **kwargs):
+                    mutable_delivery["witness"]["signature"] = "0" * 64
+                    return acquire(*args, **kwargs)
+
+                with patch.object(provider, "acquire_operation_lease", side_effect=mutate_after_payload_snapshot):
+                    runtime.context_task_delivery(mutable_delivery)
+            else:
+                runtime.context_task_delivery(delivery)
             if delivered.index < packet.total_pages - 1:
                 self.assertFalse(readiness(f"ready-{delivered.index}")["ready"])
         self.assertTrue(readiness("ready-after")["ready"])
+        self.assertGreater(witness_verifier.historical_calls, 0)
         runtime.context_delivery_verifier = None
         with self.assertRaises(Exception):
             readiness("ready-without-host-witness")

@@ -816,6 +816,7 @@ class AuthorityVerifier:
         event_type: str, payload: Any, state_writes: Sequence[StateWrite] = (),
         validated_freeze: ValidatedPlanningFreeze | None = None,
         prepared_approval: PreparedPlanningFreezeApproval | None = None,
+        precommit_check=None,
     ) -> AuthorityTransitionResult:
         """Recheck host admission in the local transaction, then append one CAS event."""
         expected, frozen_receipt, frozen_payload, receipt_id, writes, admission_target = _transition_intent(
@@ -823,7 +824,7 @@ class AuthorityVerifier:
         )
         attempt = _AuthorityTransitionAttempt(
             self, target, idempotency_key, event_type, frozen_payload, frozen_receipt,
-            expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval,
+            expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval, precommit_check,
         )
         operation_intent = attempt.operation_intent()
         try:
@@ -847,7 +848,7 @@ class _AuthorityTransitionAttempt:
     """State for one commit call, including any provider fence acquired in its write callback."""
 
     def __init__(self, verifier, target, operation_id, event_type, payload, receipt,
-                 expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval):
+                 expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval, precommit_check=None):
         self.verifier = verifier
         self.target = target
         self.operation_id = operation_id
@@ -860,6 +861,7 @@ class _AuthorityTransitionAttempt:
         self.writes = writes
         self.validated_freeze = validated_freeze
         self.prepared_approval = prepared_approval
+        self.precommit_check = precommit_check
         self.freeze_lease = None
         self.operation_lease = None
         self.dependencies = validated_freeze.source_inventory if self._is_planning_freeze(target) and self._has_validated_freeze(validated_freeze) else ()
@@ -1014,11 +1016,15 @@ class _AuthorityTransitionAttempt:
     def validate_dependencies(self, db):
         if self.operation_lease is not None and not self.verifier._host_verifier.check_operation_lease(self.operation_lease):
             raise AuthorityError("The exact operation lease is not current.")
-        if not self.dependencies:
-            return
-        proofs = self.verifier._store.validate_freeze_dependencies(db, self.dependencies)
-        for evidence in proofs:
-            self._verify_source_principal(evidence)
+        if self.dependencies:
+            proofs = self.verifier._store.validate_freeze_dependencies(db, self.dependencies)
+            for evidence in proofs:
+                self._verify_source_principal(evidence)
+        if self.precommit_check is not None and self.precommit_check() is not True:
+            raise AuthorityError("The current operation dependency is no longer valid.")
+        if (self.precommit_check is not None and self.operation_lease is not None
+                and not self.verifier._host_verifier.check_operation_lease(self.operation_lease)):
+            raise AuthorityError("The exact operation lease expired during dependency validation.")
 
     def _verify_source_principal(self, evidence):
         try:

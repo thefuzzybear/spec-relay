@@ -79,6 +79,104 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_host_composes_planning_source_authority_without_retrieval(self):
+        from ub_execute.context_bundle.authority import AuthorityTarget, authority_operation_sha256
+        from ub_execute.context_bundle.contracts import CheckCatalog, validate_graph_bundle
+        from ub_execute.context_bundle.host_config import compose_host_runtime
+        from ub_execute.context_bundle.identity import (CanonicalRecord, ClassificationContext, RawSourceIdentity,
+            classification_target_sha256_for, graph_binding_sha256, target_snapshot_sha256)
+        from ub_execute.runtime import Runtime
+
+        state_root = self.root / "planning-runtime"
+        runtime = Runtime(state_root, context_authority_provider=self.provider)
+        verifier = runtime._context_planning_store()
+        raw = b"Reviewed source for local planning."
+        raw_sha = verifier._store.put_artifact(raw, "text/plain")
+        source = CanonicalRecord("SRC-LOCAL-PLAN", 1, "source", 1, {
+            "raw_artifact_ref": {"digest": raw_sha, "media_type": "text/plain", "byte_length": len(raw)},
+            "authority": {"decision_status": "draft"}, "locator": "spec.md",
+        })
+        review = CanonicalRecord("REV-LOCAL-PLAN", 1, "review", 1, {"title": "Independent review"})
+        catalog = CheckCatalog(())
+        context = ClassificationContext((RawSourceIdentity(source.reference(), raw_sha, "text/plain", len(raw)),),
+            target_snapshot_sha256({}), catalog.content_sha256, {}, 0, None)
+        graph = graph_binding_sha256((source,), ())
+        classification = classification_target_sha256_for(source.reference(), (), graph,
+            self.policy.policy_sha256, None, context)
+        target = AuthorityTarget("source_approval", "workflow:local-plan-source", source.reference(), (),
+            review.reference(), classification, graph, None, "d" * 64, self.policy.policy_sha256,
+            ("source:approve",), 0, None, self.policy.delegation_id, self.policy.delegation_version, context)
+        payload = {"source_ref": source.reference().to_mapping(), "raw_source_sha256": raw_sha,
+            "classification_target_sha256": classification, "policy_sha256": self.policy.policy_sha256,
+            "scope": "source:approve", "independent_review_ref": review.reference().to_mapping()}
+        operation_id = "local-plan-source"
+        operation_sha = authority_operation_sha256(target, "source_approved", payload)
+        receipt = self.provider.issue_authority_receipt(target.to_claim(), operation_id=operation_id,
+                                                         operation_sha256=operation_sha)
+        verifier.commit_transition(receipt, target, idempotency_key=operation_id,
+                                   event_type="source_approved", payload=payload)
+        openssl = Path(self.openssl).resolve()
+        config = {"version": 1, "socket_path": str(self.socket_path),
+            "host_public_key_path": str(self.host.public_key_path),
+            "host_public_key_sha256": hashlib.sha256(self.host.public_key_path.read_bytes()).hexdigest(),
+            "openssl_path": str(openssl), "openssl_sha256": hashlib.sha256(openssl.read_bytes()).hexdigest(),
+            "check_catalog": [], "check_catalog_sha256": catalog.content_sha256,
+            "planning_authority": {"policy_sha256": self.policy.policy_sha256,
+                                   "classification_contexts": {source.id: context.to_mapping()}}}
+        config_path = self.root / "planning-host.json"
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        composed = compose_host_runtime(state_root, False, config_path=config_path,
+            config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
+        self.assertIsNone(composed.context_retriever)
+        validation = validate_graph_bundle((source,), (), mode="canonical", target_inputs={},
+                                           **composed._context_planning_inputs())
+        self.assertTrue(validation.authority_resolved, validation.findings)
+
+    def test_configured_delivery_witness_checks_exact_host_record(self):
+        import base64
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.delivery_witness import _DOMAIN, delivery_public_key_sha256
+        from ub_execute.context_bundle.host_config import _compose_delivery_witness
+        from ub_execute.context_bundle.identity import canonical_json
+
+        openssl = Path(self.openssl).resolve()
+        config = {"public_key_path": str(self.host.public_key_path),
+                  "public_key_sha256": hashlib.sha256(self.host.public_key_path.read_bytes()).hexdigest(),
+                  "max_age_seconds": 120}
+        caller = SimpleNamespace(key_sha256=delivery_public_key_sha256(self.bootstrap.public_key_path.read_bytes()))
+        witness_verifier = _compose_delivery_witness(config, str(openssl),
+            hashlib.sha256(openssl.read_bytes()).hexdigest(), caller)
+        identity = {"run_id": "run-1", "stream": "stream-1", "task_id": "task-1",
+                    "revision_sha256": "a" * 64, "packet_sha256": "b" * 64,
+                    "page_bytes": 1024, "page_index": 0, "page_sha256": "c" * 64,
+                    "principal_id": "agent-1", "issuer": "host-1"}
+        now = time.time()
+        claims = {"version": 1, "witness_id": "observation-1", "identity": identity,
+                  "issued_at": now - 1, "expires_at": now + 60}
+        witness = {**claims, "signature": base64.b64encode(self.host.sign(_DOMAIN + canonical_json(claims))).decode()}
+        principal = witness_verifier.verify_delivery(witness, identity)
+        self.assertEqual((principal.principal_id, principal.issuer), ("agent-1", "host-1"))
+        with self.assertRaises(AuthorityError):
+            witness_verifier.verify_delivery(witness, {**identity, "page_sha256": "d" * 64})
+        with self.assertRaises(AuthorityError):
+            witness_verifier.verify_delivery({**witness, "signature": base64.b64encode(b"x" * 64).decode()}, identity)
+        expired = {**claims, "issued_at": now - 90, "expires_at": now - 1}
+        expired["signature"] = base64.b64encode(self.host.sign(_DOMAIN + canonical_json(expired))).decode()
+        with self.assertRaises(AuthorityError):
+            witness_verifier.verify_delivery(expired, identity)
+        historical = witness_verifier.verify_historical_delivery(expired, identity)
+        self.assertEqual((historical.principal_id, historical.issuer), ("agent-1", "host-1"))
+        with self.assertRaises(AuthorityError):
+            witness_verifier.verify_historical_delivery(expired, {**identity, "page_index": 1})
+        with self.assertRaises(AuthorityError):
+            witness_verifier.verify_historical_delivery({**expired, "signature": witness["signature"]}, identity)
+        same_key = SimpleNamespace(key_sha256=delivery_public_key_sha256(self.host.public_key_path.read_bytes()))
+        with self.assertRaises(AuthorityError):
+            _compose_delivery_witness(config, str(openssl), hashlib.sha256(openssl.read_bytes()).hexdigest(), same_key)
+        with self.assertRaises(AuthorityError):
+            _compose_delivery_witness(config, str(openssl), hashlib.sha256(openssl.read_bytes()).hexdigest(), None)
+
     def _target(self, action="source_approval", scope=("source:approve",)):
         return {
             "action": action,

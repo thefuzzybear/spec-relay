@@ -58,11 +58,13 @@ def _check_target(target, action, stream, task, snapshot, scope):
         raise AuthorityError("Context authority target does not match the exact task and delivery.")
 
 
-def _witness(runtime, witness, identity, principal):
+def _witness(runtime, witness, identity, principal, *, historical=False):
     adapter = runtime.context_delivery_verifier
     if adapter is None or not callable(getattr(adapter, "verify_delivery", None)):
         raise AuthorityError("Context delivery needs a trusted host delivery witness verifier.")
-    verified = adapter.verify_delivery(witness, identity)
+    historical_verify = getattr(adapter, "verify_historical_delivery", None)
+    verify = historical_verify if historical and callable(historical_verify) else adapter.verify_delivery
+    verified = verify(witness, identity)
     if not isinstance(verified, VerifiedPrincipal) or verified != principal:
         raise AuthorityError("The host delivery witness does not bind the authenticated recipient.")
 
@@ -88,8 +90,14 @@ def deliver(runtime, request):
                "delivery_identity": identity, "witness": json_value(request["witness"])}
     if request["receipt"].get("operation_sha256") != authority_operation_sha256(target, "context_packet_supplied", payload):
         raise AuthorityError("The host receipt does not bind the exact delivery witness.")
+
+    def current_witness():
+        _witness(runtime, payload["witness"], identity, principal)
+        return True
+
     result = verifier.commit_transition(request["receipt"], target, idempotency_key=request["operation_id"],
-                                        event_type="context_packet_supplied", payload=payload)
+                                        event_type="context_packet_supplied", payload=payload,
+                                        precommit_check=current_witness)
     if result.grant.principal_id != principal.principal_id:
         raise AuthorityError("The host delivery principal changed during admission.")
     return {"history_stream": stream, "event_sha256": result.event.event_sha256,
@@ -137,7 +145,7 @@ def readiness(runtime, request):
                                       "read", transition["idempotency_key"])
         if (admitted.principal_id, admitted.issuer) != (principal.principal_id, principal.issuer):
             raise AuthorityError("The delivery receipt names another recipient.")
-        _witness(runtime, payload.get("witness"), expected, principal)
+        _witness(runtime, payload.get("witness"), expected, principal, historical=True)
     result = context_readiness(packet, history=history)
     return {"ready": result.ready, "blockers": list(result.blockers),
             "delivered_page_indexes": list(result.delivered_page_indexes),
