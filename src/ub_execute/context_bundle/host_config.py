@@ -129,7 +129,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit", "host_event_ipc"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
@@ -249,6 +249,9 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         runtime.context_host_crypto_qualification = qualification
     native_host = None
     try:
+        if config.get("host_event_ipc") is not None:
+            _compose_host_event_ipc(runtime, config["host_event_ipc"], config["openssl_path"],
+                                    config["openssl_sha256"], principal_grant, qualified_key)
         if config.get("bundle_artifact_budget") is not None:
             from .storage import ProfileArtifactBudgetV1
             try:
@@ -301,6 +304,41 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     except BaseException:
         if native_host is not None: native_host.close()
         raise
+
+
+def _compose_host_event_ipc(runtime, config, openssl, openssl_sha256, principal_grant, qualified_key):
+    """Connect one run to a separately owned host event service."""
+    from .delivery_witness import delivery_public_key_sha256
+    from .host_event_runtime import HostHistoryAuthorizer, install_host_event_ipc
+    from .host_event_store_ipc import HostEventStoreIPCClient
+    from .public_planning import _target
+
+    fields = {"socket_path", "server_uid", "key_path", "key_sha256", "proof_public_key_path",
+              "proof_public_key_sha256", "history_target"}
+    if (not isinstance(config, dict) or set(config) != fields or principal_grant is None
+            or type(config["server_uid"]) is not int or config["server_uid"] <= 0
+            or config["server_uid"] == os.geteuid()
+            or not isinstance(config["socket_path"], str)
+            or not os.path.isabs(config["socket_path"])
+            or os.path.normpath(config["socket_path"]) != config["socket_path"]
+            or len(os.fsencode(config["socket_path"])) > 100):
+        raise ValidationError("Host event IPC needs exact socket, principal, and key settings.")
+    key = _pinned(config["key_path"], config["key_sha256"], 4096, private=True)
+    if len(key) < 32:
+        raise ValidationError("The host event IPC key must contain at least 32 bytes.")
+    proof_key = _pinned(config["proof_public_key_path"], config["proof_public_key_sha256"], 4096)
+    if delivery_public_key_sha256(proof_key) == principal_grant.key_sha256:
+        raise AuthorityError("The event proof key must differ from the client principal.")
+    target = _target(config["history_target"])
+    if target.policy_sha256 != principal_grant.parent_policy_sha256:
+        raise AuthorityError("The event history target differs from the client grant.")
+    verifier = (_PinnedHostVerifier(proof_key, openssl, openssl_sha256) if qualified_key is None
+                else qualified_key(config["proof_public_key_path"], config["proof_public_key_sha256"]))
+    history = HostHistoryAuthorizer(runtime.context_authority_provider, target)
+    client = HostEventStoreIPCClient(config["socket_path"], key=key, server_uid=config["server_uid"])
+    install_host_event_ipc(runtime, client, verifier,
+                           authorize_history_binding=history.authorize_binding,
+                           authorize_history_read=history.authorize_read)
 
 
 def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant, *, recipient_verifier=None,

@@ -104,6 +104,30 @@ class KeyPrincipalSocketTests(unittest.TestCase):
         configured = compose_host_runtime(self.root / "configured-runtime", False, config_path=path,
                                           config_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertIsNotNone(configured.context_delivery_verifier)
+        from dataclasses import replace
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+        event_target = AtomicAuthorityTransitionTests()._target("planning_freeze")
+        event_target = replace(event_target, workflow_stream="context-run:run-1", policy_sha256=self.policy.policy_sha256,
+                         classification_target_sha256=classification_target_sha256_for(
+                             event_target.target_record_ref, event_target.source_record_refs, event_target.graph_binding_sha256,
+                             self.policy.policy_sha256, event_target.prior_manifest_sha256, event_target.classification_context))
+        ipc_key = self.root / "event-client.key"
+        ipc_key.write_bytes(b"e" * 32)
+        ipc_key.chmod(0o600)
+        config["host_event_ipc"] = {
+            "socket_path": "/private/tmp/spec-relay-events.sock", "server_uid": self.policy.principal_uid + 1000,
+            "key_path": str(ipc_key), "key_sha256": hashlib.sha256(ipc_key.read_bytes()).hexdigest(),
+            "proof_public_key_path": str(public),
+            "proof_public_key_sha256": hashlib.sha256(public.read_bytes()).hexdigest(),
+            "history_target": event_target.to_claim(),
+        }
+        path.write_text(json.dumps(config))
+        routed = compose_host_runtime(self.root / "routed-runtime", False, config_path=path,
+                                      config_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(routed.context_host_event_ipc.client.server_uid, self.policy.principal_uid + 1000)
+        del config["host_event_ipc"]
+        path.write_text(json.dumps(config))
         from types import SimpleNamespace
         from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
         recipient = SimpleNamespace(verify_delivery_recipient=lambda *args, **kwargs: True,

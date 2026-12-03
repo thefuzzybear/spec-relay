@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,6 +26,8 @@ from ub_execute.context_bundle.host_event_admission import (
     LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission,
 )
 from ub_execute.context_bundle.host_event_service import compose_host_event_server
+from ub_execute.context_bundle.host_config import _compose_host_event_ipc
+from ub_execute.context_bundle.identity import classification_target_sha256_for
 from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
 from ub_execute.context_bundle.local_authority import (
     OpenSSLEd25519Key, UnixSocketPlanningFreezeProvider,
@@ -158,6 +161,33 @@ class HostEventServiceCompositionTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 self._compose(planning=SimpleNamespace())
         server.assert_not_called()
+
+    def test_configured_client_installs_run_scoped_event_adapter(self):
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        base = AtomicAuthorityTransitionTests()._target("planning_freeze")
+        target = replace(base, workflow_stream="context-run:run-1", policy_sha256=self.policy_sha,
+                         classification_target_sha256=classification_target_sha256_for(
+                             base.target_record_ref, base.source_record_refs, base.graph_binding_sha256,
+                             self.policy_sha, base.prior_manifest_sha256, base.classification_context))
+        key = self.root / "event-client.key"
+        key.write_bytes(b"k" * 32)
+        key.chmod(0o600)
+        config = {"socket_path": "/private/tmp/spec-relay-events.sock", "server_uid": self.client_uid,
+                  "key_path": str(key), "key_sha256": hashlib.sha256(key.read_bytes()).hexdigest(),
+                  "proof_public_key_path": str(self.proof_public),
+                  "proof_public_key_sha256": hashlib.sha256(self.proof_public.read_bytes()).hexdigest(),
+                  "history_target": target.to_claim()}
+        runtime = SimpleNamespace(context_authority_provider=self.provider)
+        _compose_host_event_ipc(runtime, config, self.openssl, "a" * 64, self.grant, None)
+        self.assertEqual(runtime.context_host_event_ipc.client.server_uid, self.client_uid)
+        with self.assertRaises(AuthorityError):
+            runtime.context_host_event_ipc.authorize_history_binding("another-run")
+        with self.assertRaises(ValidationError):
+            _compose_host_event_ipc(runtime, {**config, "server_uid": self.host_uid},
+                                    self.openssl, "a" * 64, self.grant, None)
+        key.chmod(0o644)
+        with self.assertRaises(AuthorityError):
+            _compose_host_event_ipc(runtime, config, self.openssl, "a" * 64, self.grant, None)
 
     def test_rejects_planning_composition_without_protected_workspace_host(self):
         fixture = object.__new__(HostPlanningRuntimeComposition)
