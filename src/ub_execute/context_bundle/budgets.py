@@ -249,6 +249,9 @@ class ExecutionBudgetLedger:
             raise ValidationError("Recovery cycle requires current independent host admission.")
         state = self.state()
         existing = self._event_by_key(idempotency_key)
+        ordinal = (existing.payload.get("recovery_cycle_ordinal") if existing is not None
+                   and isinstance(existing.payload, dict)
+                   else state.recovery_cycles_by_logical_task.get(admission.logical_task_id, 0) + 1)
         expected_payload = self._event_body(
             "recovery_cycle", logical_task_id=admission.logical_task_id,
             diagnosis_sha256=admission.diagnosis_sha256,
@@ -256,12 +259,12 @@ class ExecutionBudgetLedger:
             independent_reviewer_id=admission.independent_reviewer_id,
             candidate_author_id=admission.candidate_author_id,
             authorization_request_sha256=admission.request_sha256,
-            recovery_cycle_ordinal=state.recovery_cycles_by_logical_task.get(admission.logical_task_id, 0) + 1,
+            recovery_cycle_ordinal=ordinal,
             authorized_recovery_cycles=admission.authorized_recovery_cycles,
             candidate_sha256=candidate_sha256,
         )
         if existing is not None:
-            if existing.payload != expected_payload:
+            if existing.event_type != "execution_budget_changed" or existing.payload != expected_payload:
                 raise ConcurrentWriteError("Recovery cycle idempotency key was reused for changed inputs.")
             return existing.revision
         self._validate_recovery_capacity(state, admission.logical_task_id)
@@ -274,6 +277,10 @@ class ExecutionBudgetLedger:
                 raise ValidationError("Recovery authorization expired before its budget transition.")
             current = self.state()
             self._validate_recovery_capacity(current, admission.logical_task_id)
+            if current.recovery_cycles_by_logical_task.get(admission.logical_task_id, 0) + 1 != ordinal:
+                raise ConcurrentWriteError("The recovery cycle sequence changed during admission.")
+            if not lease.valid():
+                raise ValidationError("Recovery authorization expired before its budget transition.")
             return self._append(expected_payload, current.revision, idempotency_key)
 
     def _validate_recovery_capacity(self, state, logical_task_id):

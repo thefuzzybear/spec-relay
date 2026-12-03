@@ -212,6 +212,41 @@ class ExecutionBudgetTests(unittest.TestCase):
                 mutation_slots=2, embedding_workers=1, hard_memory_bytes=0,
             )
 
+    def test_recovery_retry_preserves_original_ordinal_after_later_cycles(self):
+        admission = RecoveryCycleAdmission(
+            logical_task_id="TASK-LINEAGE", diagnosis_sha256="d" * 64,
+            independent_diagnosis_ref="review:diagnosis-1", independent_reviewer_id="reviewer-1",
+            candidate_author_id="agent-1", authority_ref="authority:recovery-1",
+        )
+        first = self.ledger.consume_recovery_cycle(admission, candidate_sha256="4" * 64, idempotency_key="recovery-4")
+        self.ledger.consume_recovery_cycle(admission, candidate_sha256="5" * 64, idempotency_key="recovery-5")
+        self.assertEqual(first, self.ledger.consume_recovery_cycle(
+            admission, candidate_sha256="4" * 64, idempotency_key="recovery-4"))
+        self.assertEqual(2, self.ledger.state().recovery_cycles_by_logical_task["TASK-LINEAGE"])
+        with self.assertRaises(ConcurrentWriteError):
+            self.ledger.consume_recovery_cycle(admission, candidate_sha256="6" * 64, idempotency_key="recovery-4")
+
+    def test_concurrent_recovery_cannot_commit_a_stale_ordinal(self):
+        admission = RecoveryCycleAdmission(
+            logical_task_id="TASK-LINEAGE", diagnosis_sha256="d" * 64,
+            independent_diagnosis_ref="review:diagnosis-1", independent_reviewer_id="reviewer-1",
+            candidate_author_id="agent-1", authority_ref="authority:recovery-1",
+        )
+        other = ExecutionBudgetLedger(self.store, "execution:budget", self.policy, _RecoveryAuthority())
+
+        class RacingAuthority:
+            def admit_recovery_cycle(inner_self, request):
+                other.consume_recovery_cycle(request, candidate_sha256="4" * 64, idempotency_key="other-cycle")
+                return _RecoveryLease(request)
+
+        self.ledger.recovery_authority = RacingAuthority()
+        with self.assertRaisesRegex(ConcurrentWriteError, "sequence changed"):
+            self.ledger.consume_recovery_cycle(admission, candidate_sha256="5" * 64, idempotency_key="outer-cycle")
+        self.assertEqual(1, self.ledger.state().recovery_cycles_by_logical_task["TASK-LINEAGE"])
+        self.ledger.recovery_authority = _RecoveryAuthority()
+        self.ledger.consume_recovery_cycle(admission, candidate_sha256="5" * 64, idempotency_key="outer-cycle")
+        self.assertEqual(2, self.ledger.state().recovery_cycles_by_logical_task["TASK-LINEAGE"])
+
     def test_recovery_cycles_do_not_raise_the_existing_task_attempt_cap(self):
         capped = ExecutionBudgetLedger(
             self.store, "execution:existing-cap",
