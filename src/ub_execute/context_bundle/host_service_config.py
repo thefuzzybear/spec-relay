@@ -38,25 +38,11 @@ def compose_authority_service(*, config_path, config_sha256):
             return OpenSSLEd25519Key(public_key_path=public_path, private_key_path=private_path,
                                     openssl=config["openssl_path"])
     else:
-        from .cryptokit_provisioning_verifier import SystemSSHProvisioningVerifier
-        from .cryptokit_qualification_authority import LocalCryptoKitQualificationAuthority
-        from .cryptokit_signer import QualifiedCryptoKitEd25519Key
-        settings = config["cryptokit"]
-        required = {"helper_path", "helper_sha256", "qualification_path", "qualification_sha256",
-                    "allowed_signers_path", "allowed_signers_sha256", "scratch_directory", "qualification_database_path"}
-        if (not isinstance(settings, dict) or set(settings) != required or config["identity_mode"] != "keys"
+        from .qualified_host_crypto import compose_qualified_host_crypto
+        if (config["identity_mode"] != "keys"
                 or type(config["cross_uid_socket_gid"]) is not int or config["cross_uid_socket_gid"] < 0):
             raise ValidationError("Cross-user authority needs exact qualified signer settings and a socket group.")
-        record = parse_json_strict(_pinned(settings["qualification_path"], settings["qualification_sha256"],
-                                           256 * 1024, private=True))
-        provisioning = SystemSSHProvisioningVerifier(allowed_signers_path=settings["allowed_signers_path"],
-            allowed_signers_sha256=settings["allowed_signers_sha256"], scratch_directory=settings["scratch_directory"])
-        qualification = LocalCryptoKitQualificationAuthority(settings["qualification_database_path"],
-            qualification_record=record, executable=settings["helper_path"], verifier=provisioning)
-        def make_key(public_path, public_sha, private_path=None):
-            return QualifiedCryptoKitEd25519Key(public_key_path=public_path, public_key_sha256=public_sha,
-                private_key_path=private_path, executable=settings["helper_path"], executable_sha256=settings["helper_sha256"],
-                qualification_record=record, qualification_verifier=provisioning, admit_qualification=qualification.admit)
+        make_key, qualification = compose_qualified_host_crypto(config["cryptokit"])
     host = make_key(config["host_public_key_path"], config["host_public_key_sha256"], config["host_private_key_path"])
     bootstrap = make_key(config["bootstrap_public_key_path"], config["bootstrap_public_key_sha256"])
     check = b"spec-relay/authority-key-match/v1"

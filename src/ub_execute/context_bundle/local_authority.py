@@ -1941,9 +1941,10 @@ class UnixSocketPlanningFreezeProvider:
         self.timeout = timeout
         self._verified_recoveries: set[int] = set()
         from .principal import PrincipalKeyGrantV1, principal_public_key_sha256
+        from .cryptokit_signer import QualifiedCryptoKitEd25519Key
         if ((principal_grant is None) != (principal_signer is None)
                 or (principal_grant is not None and (not isinstance(principal_grant, PrincipalKeyGrantV1)
-                    or not isinstance(principal_signer, OpenSSLEd25519Key)
+                    or not isinstance(principal_signer, (OpenSSLEd25519Key, QualifiedCryptoKitEd25519Key))
                     or principal_signer.private_key_path is None
                     or principal_public_key_sha256(principal_signer.public_key_path) != principal_grant.key_sha256))):
             raise AuthorityError("The principal client needs its exact pinned signing key and grant.")

@@ -271,6 +271,26 @@ class CryptoKitSignerTests(unittest.TestCase):
                 target, operation_id="configured-user", operation_sha256="c" * 64)
             self.assertEqual(user_grant.principal_id,
                              runtime.context_authority_provider.verify_receipt(configured).principal_id)
+            client_config["authority_cryptokit"] = config["cryptokit"]
+            client_config["delivery_witness"] = {"public_key_path": str(host_public),
+                "public_key_sha256": digest(host_public), "max_age_seconds": 120}
+            client_config_path.write_text(json.dumps(client_config))
+            with patch.object(OpenSSLEd25519Key, "sign", side_effect=AssertionError("OpenSSL signing is not permitted")), \
+                    patch.object(OpenSSLEd25519Key, "verify", side_effect=AssertionError("OpenSSL verification is not permitted")):
+                protected_runtime = compose_host_runtime(work / "protected-client-state", False,
+                    config_path=client_config_path, config_sha256=digest(client_config_path))
+                self.assertIsInstance(protected_runtime.context_delivery_verifier.signature_verifier,
+                                      QualifiedCryptoKitEd25519Key)
+                protected = protected_runtime.context_authority_provider.issue_authority_receipt(
+                    target, operation_id="qualified-host-client", operation_sha256="f" * 64)
+                self.assertEqual(user_grant.principal_id,
+                    protected_runtime.context_authority_provider.verify_receipt(protected).principal_id)
+            client_config["native_mlx"] = {}
+            client_config_path.write_text(json.dumps(client_config))
+            with self.assertRaisesRegex(Exception, "cannot start browser, engine, or partition"):
+                compose_host_runtime(work / "unsafe-client-state", False, config_path=client_config_path,
+                                     config_sha256=digest(client_config_path))
+            del client_config["native_mlx"]
             client_config["authority_socket"]["socket_gid"] += 1
             client_config_path.write_text(json.dumps(client_config))
             with self.assertRaises(AuthorityError):

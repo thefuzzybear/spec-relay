@@ -129,7 +129,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
@@ -171,7 +171,18 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                 or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != socket_authority["owner_uid"]
                 or parent.st_gid != socket_authority["socket_gid"] or stat.S_IMODE(parent.st_mode) != 0o710):
             raise AuthorityError("The cross-user authority socket does not match its pinned owner and group.")
-    verifier = _PinnedHostVerifier(key, config["openssl_path"], config["openssl_sha256"])
+    host_crypto = config.get("authority_cryptokit")
+    qualified_key = qualification = None
+    if host_crypto is not None:
+        if socket_authority is None or config.get("principal") is None:
+            raise ValidationError("Qualified host authority needs a cross-user socket and key principal.")
+        if any(config.get(name) is not None for name in ("walkthrough", "native_mlx", "advisory_partition_hosts")):
+            raise ValidationError("The protected authority host cannot start browser, engine, or partition processes.")
+        from .qualified_host_crypto import compose_qualified_host_crypto
+        qualified_key, qualification = compose_qualified_host_crypto(host_crypto)
+        verifier = qualified_key(config["host_public_key_path"], config["host_public_key_sha256"])
+    else:
+        verifier = _PinnedHostVerifier(key, config["openssl_path"], config["openssl_sha256"])
     principal_grant = principal_signer = None
     principal = config.get("principal")
     if principal is not None:
@@ -185,8 +196,13 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         grant["allowed_actions"], grant["allowed_scopes"] = tuple(grant["allowed_actions"]), tuple(grant["allowed_scopes"])
         try:
             principal_grant = PrincipalKeyGrantV1(**grant)
-            principal_signer = OpenSSLEd25519Key(public_key_path=principal["public_key_path"],
-                private_key_path=principal["private_key_path"], openssl=config["openssl_path"])
+            if qualified_key is None:
+                principal_signer = OpenSSLEd25519Key(public_key_path=principal["public_key_path"],
+                    private_key_path=principal["private_key_path"], openssl=config["openssl_path"])
+            else:
+                public_sha = hashlib.sha256(_read_file(principal["public_key_path"], maximum=16384)).hexdigest()
+                principal_signer = qualified_key(principal["public_key_path"], public_sha,
+                                                 principal["private_key_path"])
         except (TypeError, ValueError) as exc:
             raise ValidationError("Principal grant or key configuration is invalid.") from exc
         if socket_authority is not None and principal_grant.principal_uid != os.geteuid():
@@ -227,7 +243,10 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                    walkthrough_evidence_verifier=walkthrough,
                    context_delivery_verifier=_compose_delivery_witness(
                        config.get("delivery_witness"), config["openssl_path"], config["openssl_sha256"],
-                       principal_grant, recipient_verifier=host_delivery_recipient_verifier))
+                       principal_grant, recipient_verifier=host_delivery_recipient_verifier,
+                       qualified_key=qualified_key))
+    if qualification is not None:
+        runtime.context_host_crypto_qualification = qualification
     native_host = None
     try:
         if config.get("bundle_artifact_budget") is not None:
@@ -284,7 +303,8 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         raise
 
 
-def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant, *, recipient_verifier=None):
+def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant, *, recipient_verifier=None,
+                              qualified_key=None):
     if config is None:
         if recipient_verifier is not None:
             raise AuthorityError("A host recipient binding needs a configured delivery witness key.")
@@ -299,7 +319,8 @@ def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant, 
     fingerprint = delivery_public_key_sha256(key)
     if fingerprint == principal_grant.key_sha256:
         raise AuthorityError("The delivery witness key must differ from the caller credential.")
-    signature_verifier = _PinnedHostVerifier(key, openssl, openssl_sha256)
+    signature_verifier = (_PinnedHostVerifier(key, openssl, openssl_sha256) if qualified_key is None
+                          else qualified_key(config["public_key_path"], config["public_key_sha256"]))
     if recipient_verifier is not None:
         return HostBoundDeliveryWitnessVerifier(signature_verifier, recipient_verifier,
                                                 max_age_seconds=config["max_age_seconds"])
