@@ -440,7 +440,7 @@ class BoundedWorkerTests(unittest.TestCase):
                 history=self.history, operation_sha256="a" * 64, admission=self.admission,
             )
         with self.assertRaises(CancellationRequested):
-            cancellation_states = iter((False, False, False, True))
+            cancellation_states = iter((False, False, False, False, True))
             run_bounded_worker(
                 "cancel-delay", lambda *_: (_ for _ in ()).throw(TransientWorkerFailure("busy")),
                 preflight=lambda: attempts.append("checked"), sleep=delays.append,
@@ -449,6 +449,43 @@ class BoundedWorkerTests(unittest.TestCase):
             )
         self.assertEqual([2], delays)
         self.assertEqual(["checked"], attempts)
+
+    def test_worker_cannot_pass_after_cancellation_or_deadline(self):
+        cancelled = {"value": False}
+
+        def cancel_during_work(*_args):
+            cancelled["value"] = True
+            return "late-result"
+
+        with self.assertRaises(CancellationRequested):
+            run_bounded_worker("cancel-after-start", cancel_during_work, preflight=lambda: None,
+                sleep=lambda _: None, cancelled=lambda: cancelled["value"], history=self.history,
+                operation_sha256="1" * 64, admission=self.admission)
+
+        clock = {"value": 0}
+
+        def finish_late(*_args):
+            clock["value"] = 10
+            return "late-result"
+
+        with self.assertRaises(PermanentWorkerFailure):
+            run_bounded_worker("deadline-after-start", finish_late, preflight=lambda: None,
+                sleep=lambda _: None, cancelled=lambda: False, history=self.history,
+                operation_sha256="2" * 64, admission=self.admission,
+                deadline_seconds=5, monotonic=lambda: clock["value"])
+        head = self.store.read_head(self.history.stream)
+        outcomes = [event.payload for event in self.history.traverse(target_revision=head.revision).events
+                    if event.event_type == "worker_execution_outcome"]
+        self.assertEqual(["cancelled", "failed"], [item["status"] for item in outcomes])
+
+    def test_cancelled_preflight_does_not_start_worker(self):
+        cancelled = {"value": False}
+        with self.assertRaises(CancellationRequested):
+            run_bounded_worker("cancel-preflight", lambda *_: self.fail("worker must not start"),
+                preflight=lambda: cancelled.update(value=True), sleep=lambda _: None,
+                cancelled=lambda: cancelled["value"], history=self.history,
+                operation_sha256="3" * 64, admission=self.admission)
+        self.assertIsNone(self.store.read_head(self.history.stream))
 
     def test_terminal_failure_replay_returns_events_and_nonfinite_deadlines_are_rejected(self):
         run_args = {

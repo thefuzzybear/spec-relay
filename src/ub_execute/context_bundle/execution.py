@@ -139,6 +139,7 @@ def _run_worker_loop(
         preflight_result = preflight()
         if preflight_result is False:
             raise ValidationError("Worker preflight rejected the current operation inputs.")
+        _check_before_attempt(cancelled, started, deadline_seconds, monotonic)
         if not lease.valid():
             raise ValidationError("Worker lease expired after preflight and before execution.")
         _append_worker_event(
@@ -147,6 +148,7 @@ def _run_worker_loop(
         )
         try:
             value = worker(operation_id, next_attempt)
+            _check_before_attempt(cancelled, started, deadline_seconds, monotonic)
             if not lease.valid():
                 raise ValidationError("Worker lease expired before the result could be accepted.")
             encoded_value = json_value(value)
