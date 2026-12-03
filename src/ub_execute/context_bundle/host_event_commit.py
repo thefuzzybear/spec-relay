@@ -67,8 +67,8 @@ class HostContextEventCommitService:
             raise AuthorityError("The host event store path must be normalized and absolute.")
         self.path = raw_path
         self.service_uid = os.geteuid() if service_uid is None else service_uid
-        if self.service_uid != os.geteuid():
-            raise AuthorityError("The host event service must run as its configured service UID.")
+        if type(self.service_uid) is not int or self.service_uid <= 0 or self.service_uid != os.geteuid():
+            raise AuthorityError("The host event service must run as its configured non-root service UID.")
         self._path_components = tuple(self.path.parts[1:-1])
         self._filename = self.path.name
         self._directory_fds = []
@@ -376,7 +376,7 @@ class HostContextEventCommitService:
                 current_fd = next_fd
                 self._check_directory_fd(next_fd, is_store_parent=(index == len(self._path_components) - 1))
             self._database_fd = os.open(
-                self._filename, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                self._filename, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                 dir_fd=current_fd,
             )
             self._check_database_fd(self._database_fd)
@@ -457,7 +457,7 @@ class HostContextEventCommitService:
             if stat.S_ISLNK(info.st_mode):
                 raise AuthorityError("SQLite sidecars cannot be symbolic links, including dangling links.")
             try:
-                fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
             except OSError as exc:
                 raise AuthorityError("A SQLite sidecar could not be pinned without following links.") from exc
             try:

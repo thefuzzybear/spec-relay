@@ -229,6 +229,15 @@ class HostEventCommitTests(unittest.TestCase):
             )
         self.assertEqual([], self.service.store.events("context-run:run-1"))
 
+    def test_root_service_identity_is_rejected(self):
+        with patch("ub_execute.context_bundle.host_event_commit.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(AuthorityError, "non-root"):
+                HostContextEventCommitService(
+                    self.store_path, self.authority, signer=self.key, verifier=self.key,
+                    receipt_revoked=lambda receipt_id: False, admit_event=self._admit_event,
+                    service_uid=0,
+                )
+
     def test_genesis_rejects_source_receipts_outside_the_exact_freeze_inventory(self):
         target = self._target()
         payload = {"run_id": "run-1", "schema": "context-run-genesis-v1"}
@@ -329,6 +338,12 @@ class HostEventCommitTests(unittest.TestCase):
         sidecar = Path(str(self.store_path) + "-wal")
         sidecar.symlink_to(self.root / "missing-wal")
         with self.assertRaisesRegex(AuthorityError, "symbolic links"):
+            self.service._check_store_protection()
+
+    def test_fifo_sidecar_is_rejected_without_waiting_for_a_writer(self):
+        sidecar = Path(str(self.store_path) + "-wal")
+        os.mkfifo(sidecar, 0o600)
+        with self.assertRaisesRegex(AuthorityError, "sidecar"):
             self.service._check_store_protection()
 
     def test_database_inode_replacement_is_rejected(self):
