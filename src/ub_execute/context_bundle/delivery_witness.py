@@ -102,6 +102,7 @@ class HostBoundDeliveryWitnessVerifier(SignedHostDeliveryWitnessVerifier):
     def __init__(self, signature_verifier, recipient_verifier, *, max_age_seconds, clock=time.time):
         super().__init__(signature_verifier, max_age_seconds=max_age_seconds, clock=clock)
         if (not callable(getattr(recipient_verifier, "verify_delivery_recipient", None))
+                or not callable(getattr(recipient_verifier, "verify_delivery_witness", None))
                 or not callable(getattr(recipient_verifier, "admit_delivery_verification", None))):
             raise ValidationError("Delivery witness verification needs a host recipient binding.")
         self.recipient_verifier = recipient_verifier
@@ -146,7 +147,9 @@ class HostBoundDeliveryWitnessVerifier(SignedHostDeliveryWitnessVerifier):
         claims = {key: witness[key] for key in fields if key != "signature"}
         if len(signature) != 64 or self.signature_verifier.verify(_DOMAIN_V2 + canonical_json(claims), signature) is not True:
             raise AuthorityError("The host delivery signature is invalid.")
-        if self.recipient_verifier.verify_delivery_recipient(identity, witness["thread_id"], historical=historical) is not True:
+        admitted = self.recipient_verifier.verify_delivery_witness(
+            identity, witness["thread_id"], witness["witness_id"], historical=historical)
+        if admitted is not True:
             raise AuthorityError("The host delivery record does not match the current recipient thread.")
         verified_at = self.clock()
         if (type(verified_at) not in (int, float) or not math.isfinite(verified_at)

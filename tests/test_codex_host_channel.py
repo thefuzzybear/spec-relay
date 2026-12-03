@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -138,7 +139,8 @@ for line in sys.stdin:
                     "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
                     "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
         lease = SimpleNamespace(guarantee="through_signature", identity_sha256=sha256_bytes(canonical_json(identity)),
-                                thread_id="thread-test", current=lambda: True)
+                                thread_id="thread-test", current=lambda: True, record_witness=lambda witness: None,
+                                discard_witness=lambda witness: None)
 
         @contextmanager
         def admit(identity_sha):
@@ -158,6 +160,7 @@ for line in sys.stdin:
         witness = observer.deliver(identity, page)
         recipient = SimpleNamespace(thread="thread-test")
         recipient.verify_delivery_recipient = lambda received, thread, historical: thread == recipient.thread
+        recipient.verify_delivery_witness = lambda received, thread, witness, historical: thread == recipient.thread
         @contextmanager
         def admit_verification(identity_sha, thread):
             yield SimpleNamespace(guarantee="through_commit", identity_sha256=identity_sha,
@@ -198,6 +201,16 @@ for line in sys.stdin:
         with self.assertRaises(AuthorityError):
             lost.deliver(identity, page)
         self.assertEqual(1, signer.calls)
+        retained = set()
+        lease.current = lambda: True
+        lease.record_witness = retained.add
+        lease.discard_witness = retained.discard
+        times = iter((1000, 1001, 1301))
+        expired = CodexDeliveryObserver(channel, SimpleNamespace(admit_delivery=admit), signer,
+                                        clock=lambda: next(times))
+        with self.assertRaisesRegex(AuthorityError, "expired"):
+            expired.deliver(identity, page)
+        self.assertEqual(set(), retained)
 
     def test_observer_does_not_sign_after_lease_loss_or_rejected_insertion(self):
         executable, digest = self.server(reject=True)
@@ -209,7 +222,8 @@ for line in sys.stdin:
                     "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
                     "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
         lease = SimpleNamespace(guarantee="through_signature", identity_sha256=sha256_bytes(canonical_json(identity)),
-                                thread_id="thread-test", current=lambda: False)
+                                thread_id="thread-test", current=lambda: False, record_witness=lambda witness: None,
+                                discard_witness=lambda witness: None)
 
         @contextmanager
         def admit(_):
@@ -254,11 +268,14 @@ for line in sys.stdin:
         @contextmanager
         def admit(digest):
             yield SimpleNamespace(guarantee="through_signature", identity_sha256=digest,
-                                  thread_id="thread-test", current=lambda: True)
+                                  thread_id="thread-test", current=lambda: True, record_witness=lambda witness: None,
+                                  discard_witness=lambda witness: None)
 
         witness = CodexDeliveryObserver(channel, SimpleNamespace(admit_delivery=admit), signer,
                                         clock=lambda: 1000).deliver(identity, page)
         recipients = SimpleNamespace(verify_delivery_recipient=lambda received, thread, historical:
+                                     received == identity and thread == "thread-test",
+                                     verify_delivery_witness=lambda received, thread, witness, historical:
                                      received == identity and thread == "thread-test")
         @contextmanager
         def admit_verification(identity_sha, thread):
@@ -276,6 +293,148 @@ for line in sys.stdin:
         self.assertEqual("agent", configured.verify_delivery(witness, identity).principal_id)
         with self.assertRaises(AuthorityError):
             _compose_delivery_witness(None, str(openssl_path), "0" * 64, None, recipient_verifier=recipients)
+
+    def test_recipient_authority_fences_delivery_and_serializes_revocation(self):
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        executable, digest = self.server()
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        page = {"text": "approved context"}
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
+                    "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
+        identity_sha = sha256_bytes(canonical_json(identity))
+        host_state = SimpleNamespace(current=True, active=False)
+
+        class Dependencies:
+            @contextmanager
+            def admit_binding(inner_self, supplied, thread_id):
+                self.assertFalse(host_state.active, "A nested dependency lease would deadlock a real host.")
+                host_state.active = True
+                try:
+                    yield SimpleNamespace(guarantee="through_operation", identity_sha256=sha256_bytes(canonical_json(supplied)),
+                                          thread_id=thread_id, current=lambda: host_state.current)
+                finally:
+                    host_state.active = False
+
+        class Signer:
+            def sign(self, message):
+                return hmac.digest(b"test-only-key", message, "sha512")
+            def verify(self, message, signature):
+                return hmac.compare_digest(signature, hmac.digest(b"test-only-key", message, "sha512"))
+
+        signer = Signer()
+        authority = CodexRecipientAuthority(Dependencies(), signer, max_bindings=1, max_witnesses=1,
+                                            max_witnesses_per_binding=1)
+        authority.bind(identity, page, channel, "thread-test")
+        observer = authority.observer(identity_sha, clock=lambda: 1000)
+        witness = observer.deliver(identity, page)
+        self.log.write_text("no second delivery")
+        with self.assertRaisesRegex(AuthorityError, "delivery limit"):
+            observer.deliver(identity, page)
+        self.assertEqual("no second delivery", self.log.read_text())
+        verifier = HostBoundDeliveryWitnessVerifier(signer, authority, max_age_seconds=300, clock=lambda: 1001)
+        attempted, completed = threading.Event(), threading.Event()
+        def revoke():
+            attempted.set()
+            authority.revoke(identity_sha)
+            completed.set()
+        with verifier.delivery_verification_lease(witness, identity) as lease:
+            self.assertTrue(lease.current())
+            self.assertEqual("agent", verifier.verify_delivery(witness, identity).principal_id)
+            with self.assertRaises(AuthorityError):
+                authority.revoke(identity_sha)
+            worker = threading.Thread(target=revoke)
+            worker.start()
+            self.assertTrue(attempted.wait(2))
+            self.assertFalse(completed.wait(0.1))
+        worker.join(timeout=2)
+        self.assertTrue(completed.is_set())
+        self.assertEqual({}, authority._witnesses)
+        self.assertEqual({}, authority._witnesses_by_generation)
+        self.assertFalse(lease.current())
+        with self.assertRaises(AuthorityError):
+            verifier.verify_delivery(witness, identity)
+        with self.assertRaises(AuthorityError):
+            verifier.verify_historical_delivery(witness, identity)
+        with self.assertRaises(AuthorityError):
+            authority.bind(identity, page, channel, "thread-test")
+        with self.assertRaisesRegex(AuthorityError, "binding limit"):
+            authority.bind({**identity, "task_id": "another-task"}, page, channel, "thread-test")
+        restarted = CodexRecipientAuthority(Dependencies(), signer)
+        restarted.bind(identity, page, channel, "thread-test")
+        restarted_verifier = HostBoundDeliveryWitnessVerifier(signer, restarted, max_age_seconds=300,
+                                                               clock=lambda: 1001)
+        with self.assertRaises(AuthorityError):
+            restarted_verifier.verify_delivery(witness, identity)
+
+    def test_recipient_authority_keeps_failed_channel_cleanup_fenced_and_retryable(self):
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        page = {"text": "context"}
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
+                    "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
+        identity_sha = sha256_bytes(canonical_json(identity))
+
+        class Dependencies:
+            @contextmanager
+            def admit_binding(inner_self, supplied, thread_id):
+                yield SimpleNamespace(guarantee="through_operation", identity_sha256=sha256_bytes(canonical_json(supplied)),
+                                      thread_id=thread_id, current=lambda: True)
+        class Channel:
+            calls = 0
+            def thread_is_current(self, thread):
+                return thread == "thread-test"
+            def inject_context_for_thread(self, *args):
+                raise AssertionError("No delivery is expected.")
+            def close(self):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("Cleanup failed.")
+        signer = SimpleNamespace(sign=lambda message: b"x" * 64, verify=lambda message, signature: True)
+        authority, channel = CodexRecipientAuthority(Dependencies(), signer), Channel()
+        authority.bind(identity, page, channel, "thread-test")
+        with self.assertRaises(RuntimeError):
+            authority.close_channel(identity_sha)
+        with self.assertRaises(AuthorityError):
+            with authority.admit_delivery(identity_sha):
+                pass
+        authority.close_channel(identity_sha)
+        self.assertEqual(2, channel.calls)
+
+    def test_recipient_authority_discards_witness_when_dependency_release_fails(self):
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        page = {"text": "context"}
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
+                    "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
+        digest = sha256_bytes(canonical_json(identity))
+        state = SimpleNamespace(fail_release=False)
+        class Dependencies:
+            @contextmanager
+            def admit_binding(inner_self, supplied, thread):
+                yield SimpleNamespace(guarantee="through_operation", identity_sha256=digest,
+                                      thread_id=thread, current=lambda: True)
+                if state.fail_release:
+                    raise AuthorityError("Dependency release failed.")
+        class Channel:
+            def thread_is_current(self, thread):
+                return thread == "thread-test"
+            def inject_context_for_thread(self, *args):
+                raise AssertionError("No delivery is expected.")
+        signer = SimpleNamespace(sign=lambda message: b"x" * 64, verify=lambda message, signature: True)
+        authority = CodexRecipientAuthority(Dependencies(), signer, max_witnesses=1)
+        authority.bind(identity, page, Channel(), "thread-test")
+        state.fail_release = True
+        with self.assertRaises(AuthorityError):
+            with authority.admit_delivery(digest) as lease:
+                lease.record_witness("witness-1")
+        self.assertEqual({}, authority._witnesses)
+        self.assertEqual({}, authority._witnesses_by_generation)
+        state.fail_release = False
+        with authority.admit_delivery(digest) as lease:
+            lease.record_witness("witness-2")
 
 
 if __name__ == "__main__":

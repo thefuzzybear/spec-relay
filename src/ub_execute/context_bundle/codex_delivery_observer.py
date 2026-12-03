@@ -77,6 +77,19 @@ class CodexDeliveryObserver:
             if (type(now) not in (int, float) or not math.isfinite(now)
                     or now < issued or now >= claims["expires_at"]):
                 raise AuthorityError("The host delivery witness expired before issuance.")
+            retain = getattr(lease, "record_witness", None)
+            if not callable(retain):
+                raise AuthorityError("The host cannot retain the delivery witness binding.")
+            try:
+                retain(claims["witness_id"])
+                _require_lease(lease, identity_sha, thread_id)
+                checked = self._clock()
+                if (type(checked) not in (int, float) or not math.isfinite(checked)
+                        or checked < issued or checked >= claims["expires_at"]):
+                    raise AuthorityError("The host delivery witness expired before issuance.")
+            except BaseException:
+                lease.discard_witness(claims["witness_id"])
+                raise
             return {**claims, "signature": base64.b64encode(signature).decode("ascii")}
 
 
@@ -86,6 +99,8 @@ def _require_lease(lease, identity_sha, expected_thread=None):
             or not isinstance(getattr(lease, "thread_id", None), str)
             or not lease.thread_id.strip() or len(lease.thread_id) > 256
             or expected_thread is not None and lease.thread_id != expected_thread
+            or not callable(getattr(lease, "record_witness", None))
+            or not callable(getattr(lease, "discard_witness", None))
             or not callable(getattr(lease, "current", None)) or lease.current() is not True):
         raise AuthorityError("The host did not hold the exact recipient delivery lease.")
 
