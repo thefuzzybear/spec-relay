@@ -254,21 +254,21 @@ class RepositoryIndexSourceLoader:
         partition = getattr(self, "repository_partition_paths", None)
         if partition is None and baseline.entry_count > self.source_budget.max_sources:
             raise ValidationError("Baseline inventory exceeds the index source limit.")
-        if partition is None:
-            snapshot = read_repository_baseline(self.store, self.artifact_reader, baseline.manifest,
-                self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex)
-        else:
-            snapshot = read_repository_baseline_partition(self.store, self.artifact_reader, baseline.manifest,
-                self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex, selected_paths=partition)
         partition_plan = getattr(self, "repository_partition_plan", None)
-        if partition_plan is not None:
+        def check_inventory(inventory):
             plans, reserved_sources, reserved_bytes = partition_plan
-            inventory = RepositoryBaselinePartition(snapshot.manifest, snapshot.entries, {}, ())
             verify_repository_partition_plan(inventory, plans, chunk_bytes=self.repository_chunk_bytes,
                 max_sources=self.source_budget.max_sources, max_bytes=self.source_budget.max_source_bytes,
                 reserved_sources=reserved_sources, reserved_bytes=reserved_bytes)
             if partition not in {plan.paths for plan in plans}:
                 raise AuthorityError("The selected partition is not in the verified partition plan.")
+        if partition is None:
+            snapshot = read_repository_baseline(self.store, self.artifact_reader, baseline.manifest,
+                self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex)
+        else:
+            snapshot = read_repository_baseline_partition(self.store, self.artifact_reader, baseline.manifest,
+                self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex, selected_paths=partition,
+                _inventory_check=check_inventory if partition_plan is not None else None)
         if (snapshot.manifest.get("tree_sha256") != baseline.record.body.get("tree_sha256")
                 or snapshot.manifest.get("head_commit") != baseline.record.body.get("head_commit")):
             raise AuthorityError("The baseline manifest differs from its retained record.")

@@ -321,6 +321,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             source_generation_id=self.generation_id, wire_model_id="fixture-model")
         class Client:
             wire_model_id = "fixture-model"
+            profile = self.profile
             calls = []
             def embed_batch(inner, texts, **kwargs):
                 inner.calls.append(tuple(texts))
@@ -349,9 +350,25 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             call(runtime, "context_retrieve_user_managed", {"request": request})
         self.assertEqual([("approved text",), ("approved",)], client.calls)
         client.wire_model_id = "fixture-model"
+        from ub_execute.context_bundle.partition_retrieval import PartitionedAdvisoryRetriever
+        first = runtime.context_retriever
+        first.partition_sha256 = "c" * 64
+        second = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+        second.partition_sha256 = "d" * 64
+        runtime.context_partition_retriever = PartitionedAdvisoryRetriever(((first, index), (second, index)), client)
+        calls_before = len(client.calls)
+        combined = call(runtime, "context_retrieve_partitions_user_managed", {"request": {
+            "namespace": self.namespace.__dict__, "query": "approved", "query_kind": "document"}})
+        self.assertEqual([self.item.ref.id], [hit["record_id"] for hit in combined["hits"]])
+        self.assertFalse(combined["evidence_eligible"])
+        self.assertEqual(2, len(combined["partitions"]))
+        self.assertEqual(calls_before + 1, len(client.calls))
         loader._verified_inputs = lambda: ()
         with self.assertRaises(AuthorityError):
             call(runtime, "context_retrieve_user_managed", {"request": request})
+        with self.assertRaises(AuthorityError):
+            call(runtime, "context_retrieve_partitions_user_managed", {"request": {
+                "namespace": self.namespace.__dict__, "query": "approved", "query_kind": "document"}})
         loader._verified_inputs = lambda: (self.item,)
         self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-advisory-build")
         with self.assertRaises(AuthorityError):

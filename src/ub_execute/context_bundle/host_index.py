@@ -38,7 +38,8 @@ class _FencedRetriever(HybridContextRetriever):
         return self._under_lease(request, lambda current: self._search_user_managed(request, client, advisory_index, current),
                                  extra_dependencies=dependencies)
 
-    def _search_user_managed(self, request, client, advisory_index=None, lease_is_current=lambda: False):
+    def _search_user_managed(self, request, client, advisory_index=None, lease_is_current=lambda: False,
+                             query_vector=None):
         profile = self.inner.profile
         permit = self.inner.authorizer.authorize(request)
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
@@ -85,8 +86,12 @@ class _FencedRetriever(HybridContextRetriever):
                 prefix=profile.document_prefix, max_tokens=profile.max_query_tokens,
                 timeout_ms=remaining(), cancellation=cancelled))
         prefix = profile.code_query_prefix if request.query_kind == "code" else profile.document_query_prefix
-        query_vector = client.embed_batch([request.query], prefix=prefix, max_tokens=profile.max_query_tokens,
-            timeout_ms=remaining(), cancellation=cancelled)[0]
+        if query_vector is None:
+            query_vector = client.embed_batch([request.query], prefix=prefix, max_tokens=profile.max_query_tokens,
+                timeout_ms=remaining(), cancellation=cancelled)[0]
+        else:
+            from .retrieval import _unit_vector
+            query_vector = _unit_vector(query_vector, profile.dimension)
         permit = self.inner.authorizer.authorize(request)
         if (permit.namespace != request.namespace or permit.generation_id != request.generation_id
                 or "dense" not in permit.allowed_modes or permit.expires_at_monotonic <= self.inner.clock()):
@@ -184,10 +189,22 @@ def _classification(value):
         value["proposed_changes"], value["preparatory_parent_revision"], value["preparatory_state_head_sha256"])
 
 
+def _partition_plan(config):
+    external = config.get("repository_partition_plan_file")
+    if external is None:
+        return config.get("repository_partition_plan")
+    if "repository_partition_plan" in config or not isinstance(external, dict) or set(external) != {"path", "sha256"}:
+        raise ValidationError("Select one exact repository partition plan source.")
+    from .host_config import _pinned
+    from .identity import _parse_json_strict_with_limit
+    limit = 8 * 1024 * 1024
+    return _parse_json_strict_with_limit(_pinned(external["path"], external["sha256"], limit, private=True), limit)
+
+
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
-    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets", "repository_partition_paths", "repository_partition_plan"}:
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets", "repository_partition_paths", "repository_partition_plan", "repository_partition_plan_file"}:
         raise ValidationError("Host source configuration must use the exact required fields.")
     authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
     if authorizer is None or profile is None:
@@ -236,7 +253,7 @@ def compose_source_retrieval(runtime, config):
         planning_stream=config["planning_stream"], planning_validation_inputs=runtime.context_planning_validation_inputs,
         runtime_history=RuntimeHistory(verifier._store, config["history_stream"]),
         source_budget=source_budget, source_policy=source_policy, repository_chunk_bytes=chunk_bytes,
-        repository_partition_paths=partition_paths, repository_partition_plan=config.get("repository_partition_plan"))
+        repository_partition_paths=partition_paths, repository_partition_plan=_partition_plan(config))
     partition_sha = None if partition_paths is None else repository_partition_sha256(
         baseline.baseline_sha256, profile.chunking_policy_sha256, partition_paths)
     index_name = "context-retrieval.sqlite3" if partition_sha is None else f"context-retrieval-{partition_sha}.sqlite3"

@@ -269,13 +269,14 @@ def read_repository_baseline(
 def read_repository_baseline_partition(
     store: BundleStore, artifact_reader: Any, manifest_ref: ArtifactReference,
     budget: ProfileArtifactBudgetV1, *, operation_id: str, selected_paths: tuple[str, ...],
-    _inventory_only: bool = False,
+    _inventory_only: bool = False, _inventory_check=None,
 ) -> RepositoryBaselinePartition:
     """Verify the complete inventory and read only exact selected file artifacts."""
     reader = getattr(artifact_reader, "read_profile_artifact", None)
     if not callable(reader):
         raise ValidationError("Baseline reads require a leased profile artifact reader.")
-    if (type(_inventory_only) is not bool or not isinstance(selected_paths, tuple)
+    if (type(_inventory_only) is not bool or (_inventory_check is not None and not callable(_inventory_check))
+            or not isinstance(selected_paths, tuple)
             or (not selected_paths and not _inventory_only) or (_inventory_only and selected_paths)
             or len(selected_paths) > 4096
             or any(not isinstance(path, str) for path in selected_paths)
@@ -290,7 +291,7 @@ def read_repository_baseline_partition(
     shards = value.get("shards")
     if not isinstance(shards, list) or len(shards) > 4096:
         raise DigestMismatchError("The baseline manifest does not list its immutable shards.")
-    entries, raw_artifacts, inventory_bytes, selected_bytes = {}, {}, 0, 0
+    entries, raw_artifacts, selected_entries, inventory_bytes, selected_bytes = {}, {}, {}, 0, 0
     metadata_bytes = manifest_ref.byte_length
     for index, item in enumerate(shards):
         ref = _parse_reference(item, _SHARD_MEDIA)
@@ -322,13 +323,16 @@ def read_repository_baseline_partition(
                 selected_bytes += reference.byte_length
                 if selected_bytes > budget.byte_ceiling:
                     raise ValidationError("Baseline partition exceeds the admitted byte ceiling.")
-                _, raw = _read_baseline_entry(raw_entry, reader, budget, operation_id)
-                raw_artifacts[entry.path] = raw
+                selected_entries[entry.path] = raw_entry
     if (len(entries) != value.get("entry_count") or inventory_bytes != value.get("captured_bytes")
-            or set(raw_artifacts) != selected):
+            or set(selected_entries) != selected):
         raise DigestMismatchError("The baseline manifest does not match its complete path inventory or byte total.")
     if _tree_identity(tuple(entries[path] for path in sorted(entries))) != value.get("tree_sha256"):
         raise DigestMismatchError("The baseline tree identity does not match its exact path records.")
+    if _inventory_check is not None:
+        _inventory_check(RepositoryBaselinePartition(value, entries, {}, ()))
+    for path in selected_paths:
+        _, raw_artifacts[path] = _read_baseline_entry(selected_entries[path], reader, budget, operation_id)
     return RepositoryBaselinePartition(value, entries, raw_artifacts, selected_paths)
 
 

@@ -61,6 +61,27 @@ def _artifact_receipts(config):
     return receipts
 
 
+def _compose_partition_hosts(runtime, state, performance_details, partition_hosts):
+    from .partition_retrieval import PartitionedAdvisoryRetriever
+    if (getattr(runtime, "context_user_managed_mlx", None) is None or not isinstance(partition_hosts, list)
+            or not 1 <= len(partition_hosts) <= 32):
+        raise ValidationError("Advisory partition hosts need a local server and a bounded host list.")
+    children, entries = [], []
+    for item in partition_hosts:
+        if not isinstance(item, dict) or set(item) != {"config_path", "config_sha256"}:
+            raise ValidationError("Each partition host needs an exact pinned configuration.")
+        child = compose_host_runtime(state, performance_details, config_path=item["config_path"],
+            config_sha256=item["config_sha256"], _allow_partition_hosts=False)
+        child_client = getattr(child, "context_user_managed_mlx", None)
+        if (child_client is None or child_client.wire_model_id != runtime.context_user_managed_mlx.wire_model_id
+                or child_client._api_key != runtime.context_user_managed_mlx._api_key):
+            raise AuthorityError("Every partition must use the same local model and credential.")
+        children.append(child)
+        entries.append((child.context_retriever, getattr(child, "context_advisory_index", None)))
+    runtime.context_partition_retriever = PartitionedAdvisoryRetriever(tuple(entries), runtime.context_user_managed_mlx)
+    runtime._context_partition_hosts = tuple(children)
+
+
 class _PinnedHostVerifier:
     """Verify with an in-memory pinned public key and an explicitly pinned executable."""
 
@@ -91,7 +112,7 @@ class _PinnedHostVerifier:
             return result.returncode == 0
 
 
-def compose_host_runtime(state, performance_details, *, config_path, config_sha256):
+def compose_host_runtime(state, performance_details, *, config_path, config_sha256, _allow_partition_hosts=True):
     """Compose an existing local service with exact pinned public trust material."""
     from ..runtime import Runtime
     raw = _pinned(config_path, config_sha256, 256 * 1024, private=True)
@@ -99,9 +120,12 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "principal", "walkthrough", "native_mlx", "user_managed_mlx"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
+    if not _allow_partition_hosts and any(config.get(name) is not None for name in
+            ("advisory_partition_hosts", "native_mlx", "walkthrough")):
+        raise ValidationError("A partition host cannot start an engine or walkthrough, or contain partition hosts.")
     if not isinstance(config["check_catalog"], list) or len(config["check_catalog"]) > 4096:
         raise ValidationError("Host check catalog must use a bounded array.")
     try:
@@ -195,6 +219,9 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         if config.get("source_retrieval") is not None:
             from .host_index import compose_source_retrieval
             compose_source_retrieval(runtime, config["source_retrieval"])
+        partition_hosts = config.get("advisory_partition_hosts")
+        if partition_hosts is not None:
+            _compose_partition_hosts(runtime, state, performance_details, partition_hosts)
         return runtime
     except BaseException:
         if native_host is not None: native_host.close()

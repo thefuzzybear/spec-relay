@@ -404,6 +404,23 @@ class Runtime(AgentPolicy, Lifecycle):
         return self.context_retriever.search_user_managed(typed, client,
             getattr(self, "context_advisory_index", None))
 
+    def context_retrieve_partitions_user_managed(self, request):
+        """Search configured partitions with an unqualified local server."""
+        from .context_bundle.partition_retrieval import PartitionedAdvisoryRetriever
+        from .context_bundle.retrieval import RetrievalNamespaceV1
+        retriever = getattr(self, "context_partition_retriever", None)
+        need(isinstance(retriever, PartitionedAdvisoryRetriever),
+             "Partition retrieval needs configured advisory partition hosts.")
+        need(isinstance(request, dict) and set(request) <= {"namespace", "query", "query_kind", "limit"}
+             and {"namespace", "query", "query_kind"} <= set(request),
+             "Partition retrieval needs the exact query fields.")
+        namespace = request["namespace"]
+        need(isinstance(namespace, dict) and set(namespace) == {
+            "project_id", "bundle_id", "run_id", "baseline_sha256", "overlay_sha256"},
+            "Retrieval namespace must use the exact versioned fields.")
+        return retriever.search(namespace=RetrievalNamespaceV1(**namespace), query=request["query"],
+            query_kind=request["query_kind"], limit=request.get("limit", 10))
+
     def context_retrieve(self, request):
         """Run a typed query only through an explicitly injected authorized retriever."""
         need(isinstance(request, dict), "Provide a typed context retrieval request object.")

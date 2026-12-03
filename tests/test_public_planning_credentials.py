@@ -503,8 +503,16 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
             repository_partition_paths=("module.txt",), repository_partition_plan=plan_config)
         self.assertEqual(partition_rows, checked_loader._verified_inputs())
         checked_loader.repository_partition_plan = (tuple(plans[:-1]), 252, 0)
+        artifact_access.operations.clear()
         with self.assertRaisesRegex(Exception, "does not match"):
             checked_loader._verified_inputs()
+        self.assertFalse(any(":raw:" in operation for operation in artifact_access.operations))
+        checked_loader.repository_partition_plan = (tuple(plans), 252, 0)
+        checked_loader.repository_partition_paths = ("extra.txt", "module.txt")
+        artifact_access.operations.clear()
+        with self.assertRaisesRegex(Exception, "not in the verified partition plan"):
+            checked_loader._verified_inputs()
+        self.assertFalse(any(":raw:" in operation for operation in artifact_access.operations))
         requests_before = len(mock_mlx.Handler.requests)
         tight_builder, _, _ = compose_repository_index(
             state_directory=Path(fixture._temporary.name) / "tight-index.sqlite", namespace=namespace,

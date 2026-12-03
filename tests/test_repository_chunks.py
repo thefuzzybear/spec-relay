@@ -15,7 +15,7 @@ from ub_execute.context_bundle.index_sources import (
 )
 from ub_execute.context_bundle.local_retrieval_authority import index_source_digest
 from ub_execute.context_bundle.retrieval import IndexBuildRequestV1, RetrievalNamespaceV1, _require_indexable_inputs
-from ub_execute.context_bundle.host_index import compose_source_retrieval
+from ub_execute.context_bundle.host_index import compose_source_retrieval, _partition_plan
 from ub_execute.context_bundle.host_config import _artifact_receipts
 
 
@@ -114,6 +114,26 @@ class RepositoryChunkTests(unittest.TestCase):
             path.chmod(0o644)
             with self.assertRaises(AuthorityError):
                 _artifact_receipts(config)
+
+    def test_partition_plan_file_is_private_pinned_and_exclusive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            value = {"partitions": [], "reserved_sources": 0, "reserved_bytes": 0}
+            payload = json.dumps(value).encode()
+            path.write_bytes(payload)
+            path.chmod(0o600)
+            config = {"repository_partition_plan_file": {"path": str(path),
+                      "sha256": hashlib.sha256(payload).hexdigest()}}
+            self.assertEqual(value, _partition_plan(config))
+            with self.assertRaises(ValidationError):
+                _partition_plan({**config, "repository_partition_plan": value})
+            path.write_bytes(payload + b" ")
+            with self.assertRaises(AuthorityError):
+                _partition_plan(config)
+            path.write_bytes(payload)
+            path.chmod(0o644)
+            with self.assertRaises(AuthorityError):
+                _partition_plan(config)
 
 
 if __name__ == "__main__":
