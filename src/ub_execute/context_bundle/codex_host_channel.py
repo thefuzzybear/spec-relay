@@ -139,8 +139,15 @@ class CodexHostChannel:
     def thread_is_current(self, thread_id):
         """Check whether this host channel still owns a live thread."""
         with self._lock:
-            return (isinstance(thread_id, str) and bool(thread_id.strip()) and thread_id == self._thread_id
-                    and self._process is not None and self._process.poll() is None)
+            if (not isinstance(thread_id, str) or not thread_id.strip() or thread_id != self._thread_id
+                    or self._process is None or self._process.poll() is not None):
+                return False
+            try:
+                self._drain_notifications()
+            except (AuthorityError, OSError):
+                self._close()
+                return False
+            return self._process.poll() is None
 
     def _inject_context(self, identity, content):
         if self._process is None or self._process.poll() is not None or self._thread_id is None:
@@ -207,7 +214,38 @@ class CodexHostChannel:
                 return request_id, message["result"]
             if "id" in message and "method" not in message:
                 raise AuthorityError("Codex returned an unexpected response ID.")
+            self._check_notification(message)
         raise AuthorityError("Codex sent too many events before the response.")
+
+    def _check_notification(self, message):
+        if message.get("method") in {"thread/closed", "thread/archived"}:
+            params = message.get("params")
+            if (not isinstance(params, dict) or not isinstance(params.get("threadId"), str)
+                    or self._thread_id is None or params["threadId"] == self._thread_id):
+                raise AuthorityError("The Codex recipient thread is no longer available.")
+
+    def _drain_notifications(self):
+        """Check buffered and available notifications before attesting liveness."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._process.stdout, selectors.EVENT_READ)
+            for _ in range(4096):
+                if b"\n" not in self._buffer:
+                    if not selector.select(0):
+                        if self._buffer:
+                            raise AuthorityError("The Codex channel has an incomplete notification.")
+                        return
+                    chunk = os.read(self._process.stdout.fileno(), min(65536, _MAX_FRAME + 1 - len(self._buffer)))
+                    if not chunk:
+                        raise AuthorityError("The Codex host channel closed.")
+                    self._buffer.extend(chunk)
+                    if len(self._buffer) > _MAX_FRAME:
+                        raise AuthorityError("Codex host response exceeds its frame limit.")
+                    continue
+                message = self._read_message(time.monotonic() + self.timeout_seconds)
+                if "id" in message or "method" not in message:
+                    raise AuthorityError("Codex returned an unexpected pending message.")
+                self._check_notification(message)
+        raise AuthorityError("Codex sent too many pending notifications.")
 
     def _read_message(self, deadline):
         while b"\n" not in self._buffer:

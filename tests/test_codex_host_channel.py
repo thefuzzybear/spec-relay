@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import select
 from pathlib import Path
 import shutil
 import subprocess
@@ -43,7 +44,7 @@ class CodexHostChannelTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.log = self.root / "input.json"
 
-    def server(self, *, reject=False):
+    def server(self, *, reject=False, close_during_insertion=False, close_after_insertion=False):
         script = self.root / ("reject-server" if reject else "fake-server")
         code = '''#!/usr/bin/python3
 import json,sys
@@ -64,6 +65,8 @@ for line in sys.stdin:
     elif method == "thread/inject_items":
         with open(LOG_PATH,"w",encoding="utf-8") as output:
             json.dump(value["params"],output)
+        if CLOSE_DURING_INSERTION:
+            print(json.dumps({"method":"thread/closed","params":{"threadId":"thread-test"}}),flush=True)
         if REJECT:
             print(json.dumps({"id":request_id,"error":{"code":-1}}),flush=True)
             continue
@@ -72,7 +75,11 @@ for line in sys.stdin:
         raise RuntimeError(method)
     print(json.dumps({"method":"fixture/notice","params":{}}),flush=True)
     print(json.dumps({"id":request_id,"result":result}),flush=True)
-'''.replace("LOG_PATH", repr(str(self.log))).replace("REJECT", repr(reject))
+    if method == "thread/inject_items" and CLOSE_AFTER_INSERTION:
+        print(json.dumps({"method":"thread/closed","params":{"threadId":"thread-test"}}),flush=True)
+'''.replace("LOG_PATH", repr(str(self.log))).replace("REJECT", repr(reject)).replace(
+            "CLOSE_DURING_INSERTION", repr(close_during_insertion)).replace(
+            "CLOSE_AFTER_INSERTION", repr(close_after_insertion))
         script.write_text(code, encoding="utf-8")
         os.chmod(script, 0o700)
         return script, hashlib.sha256(script.read_bytes()).hexdigest()
@@ -106,6 +113,29 @@ for line in sys.stdin:
             channel.inject_context({"page_sha256": sha256_bytes(canonical_json(page))}, page)
         with self.assertRaises(AuthorityError):
             channel.inject_context({"page_sha256": sha256_bytes(canonical_json(page))}, page)
+
+    def test_thread_closed_before_insertion_response_invalidates_observation(self):
+        executable, digest = self.server(close_during_insertion=True)
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        thread = channel.start()
+        page = {"text": "context"}
+        with self.assertRaisesRegex(AuthorityError, "recipient thread"):
+            channel.inject_context_for_thread(thread, {"page_sha256": sha256_bytes(canonical_json(page))}, page)
+        self.assertFalse(channel.thread_is_current(thread))
+        with self.assertRaises(AuthorityError):
+            channel.inject_context({"page_sha256": sha256_bytes(canonical_json(page))}, page)
+
+    def test_queued_thread_close_invalidates_liveness_after_insertion(self):
+        executable, digest = self.server(close_after_insertion=True)
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        thread = channel.start()
+        page = {"text": "context"}
+        channel.inject_context_for_thread(thread, {"page_sha256": sha256_bytes(canonical_json(page))}, page)
+        if b"\n" not in channel._buffer:
+            self.assertTrue(select.select([channel._process.stdout], [], [], 3)[0])
+        self.assertFalse(channel.thread_is_current(thread))
 
     def test_changed_executable_is_rejected_before_launch(self):
         executable, digest = self.server()
