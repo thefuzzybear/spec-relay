@@ -9,7 +9,8 @@ from typing import Mapping
 
 from .cryptokit_signer import QualifiedCryptoKitEd25519Key
 from .errors import AuthorityError, ValidationError
-from .host_event_admission import LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission
+from .host_event_admission import (LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission,
+                                   LocalRecipientBindingAdmission)
 from .host_event_store_ipc import HostEventStoreIPCServer
 from .host_planning_runtime import HostPlanningRuntimeComposition
 from .local_authority import UnixSocketPlanningFreezeProvider
@@ -76,6 +77,115 @@ def compose_host_event_server(planning, *, socket_path, socket_gid, client_keys,
     except BaseException:
         service.close()
         raise
+
+
+class HostRecipientReadRegistry:
+    """Retain immutable host-selected read requests for recipient bindings."""
+
+    def __init__(self, *, max_entries=65536, prohibited_principal_id=None, allowed_read_scopes=None):
+        if type(max_entries) is not int or not 1 <= max_entries <= 1000000:
+            raise ValidationError("Recipient read registry needs a bounded capacity.")
+        if prohibited_principal_id is not None and (not isinstance(prohibited_principal_id, str)
+                or not re.fullmatch(r"local-key:[0-9a-f]{64}", prohibited_principal_id)):
+            raise ValidationError("Recipient read registry needs an exact prohibited principal.")
+        self._max_entries = max_entries
+        self._prohibited_principal_id = prohibited_principal_id
+        if allowed_read_scopes is not None and (not isinstance(allowed_read_scopes, dict)
+                or set(allowed_read_scopes) != {"page", "source"}
+                or any(not isinstance(value, frozenset) for value in allowed_read_scopes.values())):
+            raise ValidationError("Recipient read registry needs exact host read scopes.")
+        self._allowed_read_scopes = None if allowed_read_scopes is None else dict(allowed_read_scopes)
+        self._entries = {}
+        self._lock = threading.Lock()
+
+    def register(self, identity, thread_id, kind, request):
+        from .identity import canonical_json, json_value, sha256_bytes
+        identity, request = json_value(identity), json_value(request)
+        if (not isinstance(identity, dict) or not isinstance(request, dict)
+                or not isinstance(thread_id, str) or not thread_id.strip() or len(thread_id) > 256
+                or kind not in {"page", "source"}):
+            raise ValidationError("Recipient registration needs an exact identity, thread, and read request.")
+        if self._prohibited_principal_id is not None and identity.get("principal_id") == self._prohibited_principal_id:
+            raise AuthorityError("The delivery signer cannot be the recipient principal.")
+        if self._allowed_read_scopes is not None:
+            target = request.get("target")
+            if (not isinstance(target, dict) or target.get("action") != "context_" + kind + "_read"
+                    or not isinstance(target.get("scope"), list) or len(target["scope"]) != 1
+                    or not isinstance(target["scope"][0], str)
+                    or target["scope"][0] not in self._allowed_read_scopes[kind]):
+                raise AuthorityError("The host grant does not authorize this recipient read.")
+        key = (sha256_bytes(canonical_json(identity)), thread_id)
+        value = {"kind": kind, "request": request}
+        with self._lock:
+            prior = self._entries.get(key)
+            if prior is not None:
+                if prior != value:
+                    raise AuthorityError("The recipient binding already names another read request.")
+                return
+            if len(self._entries) >= self._max_entries:
+                raise AuthorityError("The recipient read registry is full.")
+            self._entries[key] = value
+
+    def resolve(self, identity, thread_id):
+        from .identity import canonical_json, json_value, sha256_bytes
+        identity = json_value(identity)
+        if not isinstance(identity, dict) or not isinstance(thread_id, str):
+            raise AuthorityError("The host recipient read is unavailable.")
+        key = (sha256_bytes(canonical_json(identity)), thread_id)
+        with self._lock:
+            value = self._entries.get(key)
+            if value is None:
+                raise AuthorityError("The host recipient read is unavailable.")
+            return json_value(value)
+
+
+def compose_host_delivery_observer(planning, event_service, *, signer):
+    """Compose host-only recipient authority before the runtime serves requests."""
+    from .codex_recipient_authority import CodexRecipientAuthority
+    from .delivery_witness import HostBoundDeliveryWitnessVerifier, SignedHostDeliveryWitnessVerifier
+    from .local_observed_read import LocalObservedReadHost
+
+    if not isinstance(planning, HostPlanningRuntimeComposition):
+        raise AuthorityError("Delivery composition needs a protected planning host.")
+    runtime = planning.runtime
+    verifier = runtime.context_delivery_verifier
+    signature_verifier = getattr(verifier, "signature_verifier", None)
+    provider = runtime.context_authority_provider
+    grant = getattr(provider, "principal_grant", None)
+    read_scopes = {kind: frozenset(scope for scope in getattr(grant, "allowed_scopes", ())
+                                  if re.fullmatch("context:" + kind + r":[0-9a-f]{64}", scope))
+                   for kind in ("page", "source")}
+    if (not isinstance(signer, QualifiedCryptoKitEd25519Key) or signer.private_key_path is None
+            or not isinstance(verifier, SignedHostDeliveryWitnessVerifier)
+            or isinstance(verifier, HostBoundDeliveryWitnessVerifier)
+            or not isinstance(signature_verifier, QualifiedCryptoKitEd25519Key)
+            or signature_verifier.private_key_path is not None
+            or signer.public_key != signature_verifier.public_key
+            or not isinstance(provider, UnixSocketPlanningFreezeProvider)
+            or not isinstance(provider.principal_signer, QualifiedCryptoKitEd25519Key)
+            or provider.socket_owner_uid != os.geteuid() or provider.socket_gid is None
+            or grant is None or grant.principal_uid != os.geteuid()
+            or hashlib.sha256(bytes.fromhex("302a300506032b6570032100") + signer.public_key).hexdigest() == grant.key_sha256
+            or not (_REQUIRED_ACTIONS | {"context_observed_read_admit"}).issubset(grant.allowed_actions)
+            or not _REQUIRED_SCOPES.issubset(grant.allowed_scopes)
+            or not any(read_scopes[kind] and "context_" + kind + "_read" in grant.allowed_actions
+                       for kind in ("page", "source"))
+            or "host-event-ipc:context_recipient.binding" not in grant.allowed_scopes
+            or runtime.context_recipient_authority is not None or runtime.context_observed_read_host is not None):
+        raise AuthorityError("Delivery composition needs qualified keys and exact host permissions.")
+    signer_id = "local-key:" + hashlib.sha256(bytes.fromhex("302a300506032b6570032100") + signer.public_key).hexdigest()
+    allowed = {kind: read_scopes[kind] if "context_" + kind + "_read" in grant.allowed_actions else frozenset()
+               for kind in ("page", "source")}
+    registry = HostRecipientReadRegistry(prohibited_principal_id=signer_id, allowed_read_scopes=allowed)
+    admission = LocalRecipientBindingAdmission(planning, event_service, resolve_authorized_read=registry.resolve)
+    recipients = CodexRecipientAuthority(admission, signer)
+    read_host = LocalObservedReadHost(provider)
+    bound_verifier = HostBoundDeliveryWitnessVerifier(signature_verifier, recipients,
+        max_age_seconds=verifier.max_age_seconds, clock=verifier.clock)
+    runtime.context_recipient_authority = recipients
+    runtime.context_observed_read_host = read_host
+    runtime.context_delivery_verifier = bound_verifier
+    return recipients, registry
 
 
 def compose_configured_host_event_server(config_path, config_sha256):

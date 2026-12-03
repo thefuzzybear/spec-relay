@@ -25,7 +25,10 @@ from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.host_event_admission import (
     LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission, LocalRecipientBindingAdmission,
 )
-from ub_execute.context_bundle.host_event_service import compose_host_event_server, compose_configured_host_event_server
+from ub_execute.context_bundle.host_event_service import (
+    HostRecipientReadRegistry, compose_host_delivery_observer, compose_host_event_server,
+    compose_configured_host_event_server,
+)
 from ub_execute.context_bundle.host_config import _compose_host_event_ipc
 from ub_execute.context_bundle.identity import classification_target_sha256_for
 from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
@@ -161,6 +164,71 @@ class HostEventServiceCompositionTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 self._compose(planning=SimpleNamespace())
         server.assert_not_called()
+
+    def test_recipient_read_registry_keeps_exact_immutable_requests(self):
+        registry = HostRecipientReadRegistry(max_entries=1)
+        identity = {"run_id": "run-1"}
+        request = {"receipt": {"receipt_id": "read-1"}}
+        registry.register(identity, "thread-1", "page", request)
+        request["receipt"]["receipt_id"] = "changed"
+        resolved = registry.resolve(identity, "thread-1")
+        self.assertEqual("read-1", resolved["request"]["receipt"]["receipt_id"])
+        resolved["request"]["receipt"]["receipt_id"] = "changed-again"
+        self.assertEqual("read-1", registry.resolve(identity, "thread-1")["request"]["receipt"]["receipt_id"])
+        with self.assertRaises(AuthorityError):
+            registry.register(identity, "thread-1", "page", request)
+        with self.assertRaises(AuthorityError):
+            registry.register(identity, "thread-2", "page", request)
+        with self.assertRaises(AuthorityError):
+            registry.resolve(identity, "thread-2")
+        signer_id = "local-key:" + "a" * 64
+        protected = HostRecipientReadRegistry(prohibited_principal_id=signer_id)
+        with self.assertRaises(AuthorityError):
+            protected.register({"principal_id": signer_id}, "thread-1", "page", request)
+
+    def test_delivery_composition_requires_qualified_matching_keys_and_host_permissions(self):
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        from ub_execute.context_bundle.delivery_witness import HostBoundDeliveryWitnessVerifier, SignedHostDeliveryWitnessVerifier
+        from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+
+        grant = self._grant(self.actions + ["context_observed_read_admit"],
+                            self.scopes + ["host-event-ipc:context_recipient.binding"])
+        provider = self._provider(grant)
+        self.planning.runtime.context_authority_provider = provider
+        self.planning.authority._host_verifier = provider
+        self.planning.runtime.context_delivery_verifier = SignedHostDeliveryWitnessVerifier(
+            self.proof_verifier, max_age_seconds=300)
+        service = object.__new__(HostContextEventCommitService)
+        service.authority_verifier = self.planning.authority
+        with self.assertRaises(AuthorityError):
+            compose_host_delivery_observer(self.planning, service, signer=self.proof_signer)
+        grant = self._grant(self.actions + ["context_observed_read_admit", "context_page_read"],
+                            self.scopes + ["host-event-ipc:context_recipient.binding", "context:page:" + "f" * 64])
+        provider = self._provider(grant)
+        self.planning.runtime.context_authority_provider = provider
+        self.planning.authority._host_verifier = provider
+        with self.assertRaises(AuthorityError):
+            compose_host_delivery_observer(self.planning, service, signer=self.principal_signer)
+        self.assertIsNone(self.planning.runtime.context_recipient_authority)
+        recipients, registry = compose_host_delivery_observer(self.planning, service, signer=self.proof_signer)
+        self.assertIsInstance(recipients, CodexRecipientAuthority)
+        self.assertIsInstance(registry, HostRecipientReadRegistry)
+        self.assertIsInstance(self.planning.runtime.context_delivery_verifier, HostBoundDeliveryWitnessVerifier)
+        self.assertIs(self.planning.runtime.context_delivery_verifier.recipient_verifier, recipients)
+        self.assertIsInstance(self.planning.runtime.context_observed_read_host, LocalObservedReadHost)
+        registry.register({"principal_id": "local-key:" + "b" * 64}, "thread-1", "page",
+                          {"target": {"action": "context_page_read", "scope": ["context:page:" + "f" * 64]}})
+        signer_id = "local-key:" + hashlib.sha256(
+            bytes.fromhex("302a300506032b6570032100") + self.proof_signer.public_key).hexdigest()
+        with self.assertRaises(AuthorityError):
+            registry.register({"principal_id": signer_id}, "thread-3", "page",
+                              {"target": {"action": "context_page_read", "scope": ["context:page:" + "f" * 64]}})
+        with self.assertRaises(AuthorityError):
+            registry.register({"principal_id": "local-key:" + "c" * 64}, "thread-2", "page",
+                              {"target": {"action": "context_page_read", "scope": ["context:page:" + "0" * 64]}})
+        with self.assertRaises(AuthorityError):
+            compose_host_delivery_observer(self.planning, service, signer=self.proof_signer)
 
     def test_recipient_admission_binds_exact_packet_and_fences_run_heads(self):
         from test_bundle_execution import _snapshot
