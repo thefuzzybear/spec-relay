@@ -1,0 +1,369 @@
+{
+  "format": "spec-relay-authoring-draft-example-v1",
+  "status": "draft; not a compiled snapshot or approval",
+  "baseline_revision": "59a3c1c98978d4a110f99ad3471cc66516d8d403",
+  "records": [
+    {
+      "id": "SRC-QUEUE",
+      "revision": 1,
+      "kind": "source",
+      "schema_version": 1,
+      "body": {
+        "authority": {
+          "source_type": "user_spec",
+          "decision_status": "proposed",
+          "approval_refs": [],
+          "applicability": null
+        },
+        "locator": "spec.md",
+        "inclusion_reason": "Defines the queue behavior and acceptance.",
+        "raw_artifact_ref": {
+          "digest": "c80809b7598f0572d2ea501097d74dbea73f140b8d5e51d336a4764c45dc531d",
+          "media_type": "text/markdown",
+          "byte_length": 728
+        }
+      }
+    },
+    {
+      "id": "REQ-QUEUE-01",
+      "revision": 1,
+      "kind": "requirement",
+      "schema_version": 1,
+      "body": {
+        "title": "Reject invalid capacity",
+        "observable_outcome": "The constructor accepts a positive integer capacity. Reject booleans, zero, negative values, and non-integers with ValueError.",
+        "criterion_ids": [
+          "AC-QUEUE-01"
+        ],
+        "source_refs": [
+          "SRC-QUEUE"
+        ]
+      }
+    },
+    {
+      "id": "AC-QUEUE-01",
+      "revision": 1,
+      "kind": "acceptance_criterion",
+      "schema_version": 1,
+      "body": {
+        "preconditions": [],
+        "action": "Construct queues with valid and invalid capacities.",
+        "expected_observations": [
+          "Valid positive integers succeed. Every stated invalid value raises ValueError."
+        ],
+        "negative_conditions": [],
+        "evidence_needs": [
+          "Python standard-library automated test"
+        ],
+        "requirement_ids": [
+          "REQ-QUEUE-01"
+        ],
+        "scenario_ids": [
+          "SC-QUEUE-01"
+        ],
+        "accountable_task": "TASK-QUEUE"
+      }
+    },
+    {
+      "id": "SC-QUEUE-01",
+      "revision": 1,
+      "kind": "scenario",
+      "schema_version": 1,
+      "body": {
+        "steps": [
+          "Construct queues with valid and invalid capacities."
+        ],
+        "assertions": [
+          "Valid positive integers succeed. Every stated invalid value raises ValueError."
+        ],
+        "criterion_ids": [
+          "AC-QUEUE-01"
+        ]
+      }
+    },
+    {
+      "id": "REQ-QUEUE-02",
+      "revision": 1,
+      "kind": "requirement",
+      "schema_version": 1,
+      "body": {
+        "title": "Reject overflow without mutation",
+        "observable_outcome": "push(value) adds a value at the end. When full, raise OverflowError without changing the queue.",
+        "criterion_ids": [
+          "AC-QUEUE-02"
+        ],
+        "source_refs": [
+          "SRC-QUEUE"
+        ]
+      }
+    },
+    {
+      "id": "AC-QUEUE-02",
+      "revision": 1,
+      "kind": "acceptance_criterion",
+      "schema_version": 1,
+      "body": {
+        "preconditions": [],
+        "action": "Push into a full queue.",
+        "expected_observations": [
+          "The push raises OverflowError and the queue remains unchanged."
+        ],
+        "negative_conditions": [],
+        "evidence_needs": [
+          "Python standard-library automated test"
+        ],
+        "requirement_ids": [
+          "REQ-QUEUE-02"
+        ],
+        "scenario_ids": [
+          "SC-QUEUE-02"
+        ],
+        "accountable_task": "TASK-QUEUE"
+      }
+    },
+    {
+      "id": "SC-QUEUE-02",
+      "revision": 1,
+      "kind": "scenario",
+      "schema_version": 1,
+      "body": {
+        "steps": [
+          "Push into a full queue."
+        ],
+        "assertions": [
+          "The push raises OverflowError and the queue remains unchanged."
+        ],
+        "criterion_ids": [
+          "AC-QUEUE-02"
+        ]
+      }
+    },
+    {
+      "id": "REQ-QUEUE-03",
+      "revision": 1,
+      "kind": "requirement",
+      "schema_version": 1,
+      "body": {
+        "title": "Pop in FIFO order",
+        "observable_outcome": "pop() removes and returns the oldest value. Return None when the queue is empty.",
+        "criterion_ids": [
+          "AC-QUEUE-03"
+        ],
+        "source_refs": [
+          "SRC-QUEUE"
+        ]
+      }
+    },
+    {
+      "id": "AC-QUEUE-03",
+      "revision": 1,
+      "kind": "acceptance_criterion",
+      "schema_version": 1,
+      "body": {
+        "preconditions": [],
+        "action": "Pop from a nonempty queue and then an empty queue.",
+        "expected_observations": [
+          "The oldest value is returned. An empty queue returns None."
+        ],
+        "negative_conditions": [],
+        "evidence_needs": [
+          "Python standard-library automated test"
+        ],
+        "requirement_ids": [
+          "REQ-QUEUE-03"
+        ],
+        "scenario_ids": [
+          "SC-QUEUE-03"
+        ],
+        "accountable_task": "TASK-QUEUE"
+      }
+    },
+    {
+      "id": "SC-QUEUE-03",
+      "revision": 1,
+      "kind": "scenario",
+      "schema_version": 1,
+      "body": {
+        "steps": [
+          "Pop from a nonempty queue and then an empty queue."
+        ],
+        "assertions": [
+          "The oldest value is returned. An empty queue returns None."
+        ],
+        "criterion_ids": [
+          "AC-QUEUE-03"
+        ]
+      }
+    },
+    {
+      "id": "REQ-QUEUE-04",
+      "revision": 1,
+      "kind": "requirement",
+      "schema_version": 1,
+      "body": {
+        "title": "Report length",
+        "observable_outcome": "len(queue) returns the number of queued values.",
+        "criterion_ids": [
+          "AC-QUEUE-04"
+        ],
+        "source_refs": [
+          "SRC-QUEUE"
+        ]
+      }
+    },
+    {
+      "id": "AC-QUEUE-04",
+      "revision": 1,
+      "kind": "acceptance_criterion",
+      "schema_version": 1,
+      "body": {
+        "preconditions": [],
+        "action": "Read the length after pushes and pops.",
+        "expected_observations": [
+          "The length equals the number of queued values."
+        ],
+        "negative_conditions": [],
+        "evidence_needs": [
+          "Python standard-library automated test"
+        ],
+        "requirement_ids": [
+          "REQ-QUEUE-04"
+        ],
+        "scenario_ids": [
+          "SC-QUEUE-04"
+        ],
+        "accountable_task": "TASK-QUEUE"
+      }
+    },
+    {
+      "id": "SC-QUEUE-04",
+      "revision": 1,
+      "kind": "scenario",
+      "schema_version": 1,
+      "body": {
+        "steps": [
+          "Read the length after pushes and pops."
+        ],
+        "assertions": [
+          "The length equals the number of queued values."
+        ],
+        "criterion_ids": [
+          "AC-QUEUE-04"
+        ]
+      }
+    },
+    {
+      "id": "REQ-QUEUE-05",
+      "revision": 1,
+      "kind": "requirement",
+      "schema_version": 1,
+      "body": {
+        "title": "Preserve insertion order",
+        "observable_outcome": "Preserve insertion order after a rejected push and after any sequence of pops and pushes.",
+        "criterion_ids": [
+          "AC-QUEUE-05"
+        ],
+        "source_refs": [
+          "SRC-QUEUE"
+        ]
+      }
+    },
+    {
+      "id": "AC-QUEUE-05",
+      "revision": 1,
+      "kind": "acceptance_criterion",
+      "schema_version": 1,
+      "body": {
+        "preconditions": [],
+        "action": "Mix pushes, pops, and a rejected push.",
+        "expected_observations": [
+          "Remaining values emerge in insertion order."
+        ],
+        "negative_conditions": [],
+        "evidence_needs": [
+          "Python standard-library automated test"
+        ],
+        "requirement_ids": [
+          "REQ-QUEUE-05"
+        ],
+        "scenario_ids": [
+          "SC-QUEUE-05"
+        ],
+        "accountable_task": "TASK-QUEUE"
+      }
+    },
+    {
+      "id": "SC-QUEUE-05",
+      "revision": 1,
+      "kind": "scenario",
+      "schema_version": 1,
+      "body": {
+        "steps": [
+          "Mix pushes, pops, and a rejected push."
+        ],
+        "assertions": [
+          "Remaining values emerge in insertion order."
+        ],
+        "criterion_ids": [
+          "AC-QUEUE-05"
+        ]
+      }
+    },
+    {
+      "id": "TASK-QUEUE",
+      "revision": 1,
+      "kind": "task",
+      "schema_version": 1,
+      "body": {
+        "accountable_owner": "implementation agent",
+        "requirement_ids": [
+          "REQ-QUEUE-01",
+          "REQ-QUEUE-02",
+          "REQ-QUEUE-03",
+          "REQ-QUEUE-04",
+          "REQ-QUEUE-05"
+        ],
+        "criterion_ids": [
+          "AC-QUEUE-01",
+          "AC-QUEUE-02",
+          "AC-QUEUE-03",
+          "AC-QUEUE-04",
+          "AC-QUEUE-05"
+        ],
+        "context_refs": [
+          "SRC-QUEUE"
+        ],
+        "scope": "Implement the bounded FIFO queue and acceptance tests in this pilot repository.",
+        "depends_on": [],
+        "checks": [
+          "python3 -m unittest discover -s tests -v"
+        ],
+        "tdd_contract": "Cover each requirement with a standard-library automated test.",
+        "repository_anchors": [
+          {
+            "path": "queue.py",
+            "revision": "59a3c1c98978d4a110f99ad3471cc66516d8d403",
+            "status": "existing"
+          },
+          {
+            "path": "tests/test_queue.py",
+            "revision": "59a3c1c98978d4a110f99ad3471cc66516d8d403",
+            "status": "planned"
+          }
+        ],
+        "constraints": [
+          "Use Python standard-library dependencies only."
+        ],
+        "out_of_scope": [
+          "Changes outside the pilot repository."
+        ]
+      }
+    }
+  ],
+  "edge_status": "ID links require conversion to exact pinned GraphEdge records and compiler validation.",
+  "missing_evidence": [
+    "Authenticated source authority",
+    "Independent planning reviews",
+    "Freeze approval"
+  ]
+}

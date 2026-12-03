@@ -2,6 +2,8 @@
 
 This example shows how P1 compiles an approved plan. It does not define host tools.
 
+For authoring guidance and a draft with separate requirement and acceptance records, see the [canonical specification standard](../../canonical-specification-standard.md) and [queue draft](queue-standard-draft.json). The draft is not a compiled or approved plan.
+
 ## User journey record
 
 `user_journey` records keep the journey identity. P0 validates required fields and scenario references.
