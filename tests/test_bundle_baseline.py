@@ -184,6 +184,143 @@ class RepositoryBaselineTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             validate_run_start_baseline(plan, baseline, snapshot, changed)
 
+    def test_stage_baseline_preserves_bytes_modes_links_and_exclusions(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-baseline", operation_id="capture-stage", idempotency_key="capture-stage")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-stage")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        staged = stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+        directory = Path(staged.path)
+        self.assertEqual(b"original\x00content", (directory / "tracked.txt").read_bytes())
+        self.assertEqual(0o755, (directory / "run.sh").stat().st_mode & 0o777)
+        self.assertTrue((directory / "link.txt").is_symlink())
+        self.assertEqual("tracked.txt", os.readlink(directory / "link.txt"))
+        self.assertFalse((directory / ".git").exists())
+        self.assertFalse((directory / "ignored.cache").exists())
+        self.assertIn(("ignored.cache", "git_ignored"), staged.excluded_paths)
+        self.assertEqual(baseline.baseline_sha256, staged.baseline_sha256)
+
+    def test_stage_rejects_tampered_bytes_and_limits_before_writing(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-tamper", operation_id="capture-tamper", idempotency_key="capture-tamper")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-tamper")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        bad = replace(snapshot, raw_artifacts={**snapshot.raw_artifacts, "tracked.txt": b"changed"})
+        with self.assertRaises(DigestMismatchError):
+            stage_baseline_sources(baseline, bad, root, max_paths=100, max_bytes=2000000)
+        with self.assertRaises(ValidationError):
+            stage_baseline_sources(baseline, snapshot, root, max_paths=1, max_bytes=2000000)
+        with self.assertRaises(ValidationError):
+            stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=1)
+        self.assertEqual([], list(root.iterdir()))
+
+    def test_stage_rejects_escaping_symlink_before_writing(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        (self.root / "outside-link").symlink_to("../outside")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-escape", operation_id="capture-escape", idempotency_key="capture-escape")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-escape")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        with self.assertRaises(ValidationError):
+            stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+        self.assertEqual([], list(root.iterdir()))
+
+    def test_stage_rejects_nonprivate_root_and_preserves_failed_stage(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-failure", operation_id="capture-failure", idempotency_key="capture-failure")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-failure")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o755)
+        os.chmod(root, 0o755)
+        with self.assertRaises(AuthorityError):
+            stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+        self.assertEqual([], list(root.iterdir()))
+        os.chmod(root, 0o700)
+        with patch("ub_execute.context_bundle.baseline_staging.os.write", side_effect=OSError("fixture write failure")):
+            with self.assertRaises(OSError):
+                stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+        children = list(root.iterdir())
+        self.assertEqual(1, len(children))
+        self.assertFalse((children[0] / ".git").exists())
+        self.assertEqual(1, len(self.store.events("repository-baseline:stage-failure")))
+
+    def test_stage_rejects_a_symlinked_staging_root(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-root", operation_id="capture-root", idempotency_key="capture-root")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-root")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        link = root.parent / "stage-link"
+        link.symlink_to(root, target_is_directory=True)
+        with self.assertRaises(OSError):
+            stage_baseline_sources(baseline, snapshot, link, max_paths=100, max_bytes=2000000)
+        self.assertEqual([], list(root.iterdir()))
+
+    def test_stage_rejects_corrupted_write_before_return(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-write-check", operation_id="capture-write-check", idempotency_key="capture-write-check")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-write-check")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        actual_write = os.write
+
+        def corrupted_write(fd, data):
+            return actual_write(fd, b"\x00" * len(data))
+
+        with patch("ub_execute.context_bundle.baseline_staging.os.write", side_effect=corrupted_write):
+            with self.assertRaises(DigestMismatchError):
+                stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+
+    def test_stage_rejects_case_collisions_before_writing(self):
+        from ub_execute.context_bundle.baseline import _tree_identity
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.identity import CanonicalRecord
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-case", operation_id="capture-case", idempotency_key="capture-case")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-case")
+        original = snapshot.entries["tracked.txt"]
+        entries = {**snapshot.entries, "Tracked.txt": replace(original, path="Tracked.txt")}
+        raw = {**snapshot.raw_artifacts, "Tracked.txt": snapshot.raw_artifacts["tracked.txt"]}
+        tree = _tree_identity(tuple(entries[key] for key in sorted(entries)))
+        manifest = {**snapshot.manifest, "entry_count": len(entries), "tree_sha256": tree,
+                    "captured_bytes": snapshot.manifest["captured_bytes"] + original.byte_length}
+        manifest_bytes = canonical_json(manifest)
+        reference = ArtifactReference(sha256_bytes(manifest_bytes), baseline.manifest.media_type, len(manifest_bytes))
+        record = CanonicalRecord(baseline.record.id, baseline.record.revision, baseline.record.kind,
+            baseline.record.schema_version, {**baseline.record.body, "tree_sha256": tree,
+                "manifest": {"digest": reference.digest, "media_type": reference.media_type,
+                             "byte_length": reference.byte_length}})
+        conflicting = replace(baseline, record=record, manifest=reference, tree_sha256=tree, entry_count=len(entries))
+        altered = replace(snapshot, manifest=manifest, entries=entries, raw_artifacts=raw)
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        with self.assertRaises(ValidationError):
+            stage_baseline_sources(conflicting, altered, root, max_paths=100, max_bytes=2000000)
+        self.assertEqual([], list(root.iterdir()))
+
     def test_partition_verifies_full_inventory_but_reads_only_selected_files(self):
         (self.root / "private.txt").write_bytes(b"x" * 16000)
         result = capture_repository_baseline(self.root, self.store, self.writer, self.budget, TestCapturePolicy(),
