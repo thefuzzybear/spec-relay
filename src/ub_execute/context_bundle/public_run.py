@@ -107,7 +107,8 @@ def create_run(runtime, request):
                            scope=("context:run-create:" + payload_sha,),
                            expected_parent_revision=0, expected_state_head_sha256=None)
         target = _target(request["target"])
-        if target != expected:
+        stable_scope = replace(expected, scope=("context:run-create-run:" + request["run_id"],))
+        if target != expected and target != stable_scope:
             raise AuthorityError("Run target does not bind the exact start state.")
         receipt = request["receipt"]
         if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
@@ -121,10 +122,14 @@ def create_run(runtime, request):
                 raise AuthorityError("The approved bundle changed during run creation.")
             return lease.current() is True
 
-        result = verifier.commit_transition(receipt, target, idempotency_key=request["operation_id"],
+        event_ipc = getattr(runtime, "context_host_event_ipc", None)
+        committer = event_ipc if event_ipc is not None else verifier
+        result = committer.commit_transition(
+            receipt, target, idempotency_key=request["operation_id"],
             event_type="runtime_initialized", payload=payload, precommit_check=check_current,
-            operation_receipts=receipts)
-        if result.replayed:
+            operation_receipts=receipts,
+        )
+        if result.replayed or event_ipc is not None:
             check_current()
         return {"run_id": request["run_id"], "stream": stream, "event_sha256": result.event.event_sha256,
                 "replayed": result.replayed, "dispatch_ready": False,

@@ -95,9 +95,14 @@ DESCRIPTIONS = {
     "context_run_create": "Initialize a context run under an exclusive host start lease.",
     "context_observe_page": "Deliver an authorized task page to its host-bound recipient.",
     "context_observe_source": "Deliver an authorized required source to its host-bound recipient.",
+    "context_task_claim": "Claim one frozen-plan task in a context run with current signed host authority.",
+    "context_task_state": "Read one context task lifecycle state with current signed host authority.",
+    "context_task_submit": "Submit a context task candidate with current host-verified checks and TDD evidence.",
+    "context_task_accept": "Accept a context task with current checks and five independent reviewer attestations.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
+READ_ONLY.add("context_task_state")
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "baseline_ref", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -159,6 +164,8 @@ def _build_definition(name):
         fields.update({key: {"type": "object"} for key in ("envelope_read", "target", "receipt")})
         properties["request"] = {"type": "object", "properties": fields,
                                  "required": list(fields), "additionalProperties": False}
+    if name in {"context_task_claim", "context_task_state", "context_task_submit", "context_task_accept"}:
+        properties["request"] = {"type": "object"}
     if name == "context_observe_page":
         page_fields = {key: {"type": "string"} for key in
                        ("stream", "task_id", "revision_sha256", "packet_sha256", "operation_id")}
@@ -228,7 +235,7 @@ def _build_definition(name):
     required = [key for key, value in parameters.items() if value.default is inspect.Parameter.empty]
     return {"name": name, "description": DESCRIPTIONS[name],
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
-            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend", "task_attempt_extend", "task_qualification_configure"},
+            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend", "task_attempt_extend", "task_qualification_configure", "context_task_claim", "context_task_submit", "context_task_accept"},
                             "openWorldHint": name in {"run_create", "check_start", "workspace_attach", "cleanup_apply", "cleanup_restore", "coordination_batch"}}}
 
 

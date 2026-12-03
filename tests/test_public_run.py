@@ -85,6 +85,18 @@ class PublicRunTest(unittest.TestCase):
             create_run(self.runtime, self.request)
         self.assertEqual([], self.events)
 
+    def test_run_scoped_authorization_preserves_exact_start_payload(self):
+        self.target = replace(self.target, scope=("context:run-create-run:run",))
+        with self.patches():
+            result = create_run(self.runtime, self.request)
+        self.assertEqual(self.payload, result["identity"])
+        self.assertEqual(self.payload, self.events[0][1])
+        self.setUp()
+        self.target = replace(self.target, scope=("context:run-create-run:other",))
+        with self.patches(), self.assertRaises(AuthorityError):
+            create_run(self.runtime, self.request)
+        self.assertEqual([], self.events)
+
     def test_host_git_reader_is_used_for_initial_and_precommit_inspection(self):
         reader = object()
         self.lease.git_reader = reader

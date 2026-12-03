@@ -88,6 +88,7 @@ class Runtime(AgentPolicy, Lifecycle):
                  context_retrieval_source_is_current=None,
                  context_planning_validation_inputs=None, context_index_builder=None,
                  context_delivery_verifier=None, context_run_host=None,
+                 context_task_lifecycle_host=None,
                  context_recipient_authority=None, context_observed_read_host=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
@@ -96,6 +97,7 @@ class Runtime(AgentPolicy, Lifecycle):
         self.context_authority_provider = context_authority_provider
         self.context_delivery_verifier = context_delivery_verifier
         self.context_run_host = context_run_host
+        self.context_task_lifecycle_host = context_task_lifecycle_host
         self.context_recipient_authority = context_recipient_authority
         self.context_observed_read_host = context_observed_read_host
         self.context_index_builder = context_index_builder
@@ -146,6 +148,11 @@ class Runtime(AgentPolicy, Lifecycle):
                 "planning_freeze_and_transitions": "public_with_injected_host_receipts_and_operation_leases",
                 "baseline_capture": "contract_available_no_runtime_profile_adapter",
                 "task_map_and_execution_adjustments": "contract_available_no_runtime_profile_adapter",
+                "context_task_claim_and_state": ("available_with_current_host_signed_authority"
+                                                 if self.context_authority_provider and self.context_task_lifecycle_host
+                                                 else "unavailable_no_admitted_task_lifecycle_host"),
+                "context_task_submission_and_acceptance": "unavailable_no_admitted_candidate_and_five_review_evidence_host",
+                "context_task_dispatch": "unavailable_no_production_task_runner_admission",
                 "retrieval": (
                     "composed_sqlite_with_injected_authority_freshness_and_admission"
                     if self._context_retriever_composed else
@@ -358,6 +365,26 @@ class Runtime(AgentPolicy, Lifecycle):
         from .context_bundle.public_run import create_run
 
         return create_run(self, request)
+
+    def context_task_claim(self, request):
+        """Claim one task in a context run using host-signed authority."""
+        from .context_bundle.task_lifecycle import claim
+        return claim(self, request)
+
+    def context_task_state(self, request):
+        """Read one context task state with current host-signed authority."""
+        from .context_bundle.task_lifecycle import task_state
+        return task_state(self, request)
+
+    def context_task_submit(self, request):
+        """Submit a context task candidate only through an admitted host evidence provider."""
+        from .context_bundle.task_lifecycle import submit
+        return submit(self, request)
+
+    def context_task_accept(self, request):
+        """Accept a context task only through current checks and five reviewer attestations."""
+        from .context_bundle.task_lifecycle import accept
+        return accept(self, request)
 
     def context_task_source_delivery(self, request):
         """Record a host-witnessed delivery of one required task source."""

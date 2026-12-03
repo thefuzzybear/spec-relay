@@ -114,7 +114,8 @@ class _PinnedHostVerifier:
 
 def compose_host_runtime(state, performance_details, *, config_path, config_sha256, _allow_partition_hosts=True,
                          host_delivery_recipient_verifier=None, context_run_host=None,
-                         context_recipient_authority=None, context_observed_read_host=None):
+                         context_recipient_authority=None, context_observed_read_host=None,
+                         context_task_lifecycle_host=None):
     """Compose an existing local service with exact pinned public trust material."""
     from ..runtime import Runtime
     if ((context_recipient_authority is not None or context_observed_read_host is not None)
@@ -197,6 +198,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     walkthrough = _compose_walkthrough(config.get("walkthrough"), config["openssl_path"])
     runtime = Runtime(state, performance_details, context_authority_provider=provider,
                    context_run_host=context_run_host,
+                   context_task_lifecycle_host=context_task_lifecycle_host,
                    context_recipient_authority=context_recipient_authority,
                    context_observed_read_host=context_observed_read_host,
                    context_planning_validation_inputs={"check_catalog": catalog},

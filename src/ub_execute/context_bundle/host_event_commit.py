@@ -158,7 +158,9 @@ class HostContextEventCommitService:
         if len(encoded) > self.max_history_bytes:
             raise AuthorityError("The authenticated history exceeds the host byte limit.")
         history_sha = sha256_bytes(encoded)
-        if (target.scope != ("context:run-history:" + history_sha,)
+        accepted_scopes = {("context:run-history:" + history_sha,),
+                           ("context:run-history-run:" + run_id,)}
+        if (target.scope not in accepted_scopes
                 or target.expected_parent_revision != history["head"]["revision"]
                 or target.expected_state_head_sha256 != history["head"]["event_sha256"]):
             raise AuthorityError("The read receipt does not bind this exact current history.")

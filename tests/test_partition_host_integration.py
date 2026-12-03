@@ -213,8 +213,10 @@ class PartitionHostIntegrationTest(unittest.TestCase):
         parent = self._base_host_config(receipts[0]["query"], api_key_path=self.key_path)
         parent["advisory_partition_hosts"] = children
         parent_path, parent_sha = self._write_config("parent.json", parent)
+        task_host = object()
         runtime = compose_host_runtime(self.root / "parent-runtime", False,
-            config_path=parent_path, config_sha256=parent_sha)
+            config_path=parent_path, config_sha256=parent_sha, context_task_lifecycle_host=task_host)
+        self.assertIs(task_host, runtime.context_task_lifecycle_host)
         self.assertEqual(2, len(runtime._context_partition_hosts))
         loaded = runtime._context_partition_hosts
         runtime.store.root.chmod(0o700)

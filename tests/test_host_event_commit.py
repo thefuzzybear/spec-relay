@@ -334,6 +334,29 @@ class HostEventCommitTests(unittest.TestCase):
                 "run-1", receipt, target, operation_id="history-read-1",
             )
 
+    def test_run_scoped_history_still_requires_the_exact_current_head_and_payload(self):
+        genesis = self._commit_genesis()
+        binding = self.service.history_read_binding("run-1")
+        target = self._target(action="context_run_history_read", revision=binding["head"]["revision"],
+                              head=binding["head"]["event_sha256"],
+                              scope=("context:run-history-run:run-1",))
+        read_payload = {"run_id": "run-1", "history_sha256": binding["history_sha256"],
+                        "head": binding["head"]}
+        receipt = self._receipt(target, "stable-history-read", "context_run_history_read", read_payload)
+        history = self.service.read_authenticated_history("run-1", receipt, target,
+                                                          operation_id="stable-history-read")
+        self.assertEqual(1, len(history["events"]))
+        claim_target = self._target(action="context_task_claim", revision=1,
+                                    head=genesis["event"]["event_sha256"],
+                                    scope=("context:run-task:run-1:task-1:claim",))
+        claim_payload = {"run_id": "run-1", "task_id": "task-1"}
+        claim_receipt = self._receipt(claim_target, "stable-claim", "context_task_claimed", claim_payload)
+        self.service.commit_context_event(claim_receipt, claim_target, operation_id="stable-claim",
+                                          event_type="context_task_claimed", payload=claim_payload)
+        with self.assertRaises(AuthorityError):
+            self.service.read_authenticated_history("run-1", receipt, target,
+                                                    operation_id="stable-history-read")
+
     def test_dangling_sidecar_symlink_is_rejected(self):
         sidecar = Path(str(self.store_path) + "-wal")
         sidecar.symlink_to(self.root / "missing-wal")

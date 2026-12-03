@@ -18,6 +18,7 @@ _HISTORY_EVENT_TYPES = frozenset({
     "diagnosis_recorded", "repair_recorded", "review_recorded",
     "execution_budget_changed", "task_map_amended",
     "worker_execution_started", "worker_execution_outcome", "worker_execution_cancelled",
+    "context_task_claimed", "context_task_submitted", "context_task_accepted",
 })
 _SHA_LENGTH = 64
 

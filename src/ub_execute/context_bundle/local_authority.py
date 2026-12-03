@@ -42,6 +42,10 @@ _MAX_FRAME = 2 * 1024 * 1024
 _OBSERVED_GLOBAL_LIMIT = 64
 _OBSERVED_HOST_LIMIT = 8
 _OBSERVED_RECEIPT_LIMIT = 1
+_HOST_EVENT_REQUEST_LIMIT = 100000
+_HOST_EVENT_REQUEST_GENERATION_LIMIT = 128
+_HOST_EVENT_REQUEST_PERMISSION = "host_event_request.admit"
+_HOST_EVENT_REQUEST_RPC = "host_event_request.acquire"
 _PROTOCOL_VERSION = 1
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -346,6 +350,12 @@ class UnixAuthorityService:
                     ON local_authority_observed_reads(host_principal_id);
                 CREATE INDEX IF NOT EXISTS local_authority_observed_receipt_idx
                     ON local_authority_observed_reads(receipt_id);
+                CREATE TABLE IF NOT EXISTS local_authority_host_event_requests (
+                    peer_uid INTEGER NOT NULL, request_id TEXT NOT NULL,
+                    request_sha256 TEXT NOT NULL, generation INTEGER NOT NULL,
+                    operation_id TEXT NOT NULL UNIQUE, updated_at REAL NOT NULL,
+                    PRIMARY KEY(peer_uid,request_id)
+                );
                 CREATE TABLE IF NOT EXISTS local_authority_admissions (
                     lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
                     operation_id TEXT NOT NULL, request_sha256 TEXT NOT NULL,
@@ -509,6 +519,7 @@ class UnixAuthorityService:
             "authority.historical_read": self._admit_historical_read,
             "operation.acquire": self._acquire_operation,
             "observed_read.acquire": self._acquire_observed_read,
+            "host_event_request.acquire": self._acquire_host_event_request,
             "operation.check": self._check_operation,
             "engine.native_check": self._native_engine_check,
             "engine.claim_start": self._claim_engine_start,
@@ -592,6 +603,151 @@ class UnixAuthorityService:
                             canonical_json(lease).decode(), time.time()))
                 db.execute("INSERT INTO local_authority_observed_reads VALUES (?,?,?)",
                            (operation_id, host_principal, receipt["receipt_id"]))
+            db.commit()
+        return lease
+
+    def _acquire_host_event_request(self, peer_uid, payload):
+        """Hold current receipt and delegation fences for one IPC disclosure."""
+        from .public_planning import _target
+        required = {"peer_uid", "principal_id", "request_id", "nonce", "operation", "payload_sha256",
+                    "receipt", "target", "permission", "receipt_operation_id", "event_type", "run_id"}
+        if (not isinstance(payload, Mapping) or set(payload) != required
+                or not isinstance(peer_uid, _KeyPeer)
+                or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
+                or type(payload["peer_uid"]) is not int or payload["peer_uid"] < 0
+                or not _text(payload["principal_id"])
+                or not re.fullmatch(r"[0-9a-f]{64}", payload["request_id"])
+                or not re.fullmatch(r"[0-9a-f]{32}", payload["nonce"])
+                or payload["operation"] not in {"context_event.commit", "context_history.binding", "context_history.read"}
+                or not _is_sha(payload["payload_sha256"])
+                or not isinstance(payload["receipt"], Mapping)
+                or not isinstance(payload["target"], Mapping)
+                or payload["permission"] not in {"read", "write"}
+                or not _text(payload["receipt_operation_id"])
+                or not _text(payload["event_type"]) or not _text(payload["run_id"])):
+            raise AuthorityError("Host event IPC admission needs an exact bounded request and signed receipt.")
+        receipt, target = payload["receipt"], payload["target"]
+        target_type = _target(target)
+        action_by_event = {
+            "runtime_initialized": "context_run_create",
+            "context_task_claimed": "context_task_claim",
+            "context_task_submitted": "context_task_submit",
+            "context_task_accepted": "context_task_accept",
+        }
+        if payload["operation"] == "context_event.commit":
+            if (payload["permission"] != "write"
+                    or action_by_event.get(payload["event_type"]) != target_type.action):
+                raise AuthorityError("The host request permission does not match its exact lifecycle event action.")
+        elif payload["operation"] == "context_history.binding":
+            if (payload["permission"] != "read"
+                    or payload["event_type"] != "context_run_history_binding"
+                    or target_type.action != payload["event_type"]
+                    or target_type.scope != ("context:run-history-binding:" + payload["run_id"],)):
+                raise AuthorityError("The host history binding request lacks its exact read action and scope.")
+        else:
+            digest_scope = (len(target_type.scope) == 1
+                            and target_type.scope[0].startswith("context:run-history:")
+                            and _is_sha(target_type.scope[0].removeprefix("context:run-history:")))
+            run_scope = target_type.scope == ("context:run-history-run:" + payload["run_id"],)
+            if (payload["permission"] != "read"
+                    or payload["event_type"] != "context_run_history_read"
+                    or target_type.action != payload["event_type"]
+                    or not (digest_scope or run_scope)):
+                raise AuthorityError("The host history read request lacks its exact read action and scope.")
+        if target_type.workflow_stream != "context-run:" + payload["run_id"]:
+            raise AuthorityError("Host event request run ID differs from its bound target stream.")
+        expected_scope = ("host-event-ipc:" + payload["operation"],)
+        if (receipt.get("target") != target
+                or receipt.get("action") != target_type.action
+                or receipt.get("operation_id") != payload["receipt_operation_id"]
+                or not _finite_number(receipt.get("expires_at"))
+                or not _is_sha(receipt.get("operation_sha256"))):
+            raise AuthorityError("Host event IPC receipt does not bind its exact target and operation.")
+        request_sha = sha256_bytes(canonical_json({
+            "peer_uid": payload["peer_uid"], "principal_id": payload["principal_id"],
+            "request_id": payload["request_id"], "nonce": payload["nonce"],
+            "operation": payload["operation"],
+            "payload_sha256": payload["payload_sha256"], "receipt": receipt,
+            "target": target, "permission": payload["permission"],
+            "receipt_operation_id": payload["receipt_operation_id"],
+            "event_type": payload["event_type"], "run_id": payload["run_id"],
+        }))
+        request_op = f"host-event-ipc:{payload['peer_uid']}:{payload['request_id']}"
+        now = time.time()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._read_active_policy(db, peer_uid, _HOST_EVENT_REQUEST_PERMISSION, expected_scope)
+            principal = self._verified_receipt(
+                db, peer_uid, receipt,
+                {**target, "operation_sha256": receipt["operation_sha256"]},
+                payload["permission"], payload["receipt_operation_id"],
+            )
+            if principal["principal_id"] != payload["principal_id"]:
+                raise AuthorityError("The signed receipt principal differs from the configured IPC principal.")
+            prior = db.execute(
+                "SELECT request_sha256,generation,operation_id FROM local_authority_host_event_requests "
+                "WHERE peer_uid=? AND request_id=?", (payload["peer_uid"], payload["request_id"]),
+            ).fetchone()
+            if prior is not None and prior["request_sha256"] != request_sha:
+                raise AuthorityError("Host event IPC request ID already binds another exact request.")
+            if prior is not None:
+                saved = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
+                                   (prior["operation_id"],)).fetchone()
+                if saved is None:
+                    raise AuthorityError("The retained host event IPC authority lease is missing.")
+                saved_lease = json.loads(saved["lease_json"])
+                if (saved_lease.get("request_sha256") != request_sha
+                        or saved_lease.get("request_id") != payload["request_id"]
+                        or saved_lease.get("nonce") != payload["nonce"]
+                        or saved_lease.get("event_type") != payload["event_type"]
+                        or saved_lease.get("run_id") != payload["run_id"]
+                        or saved_lease.get("external_peer_uid") != payload["peer_uid"]
+                        or saved_lease.get("generation") != prior["generation"]
+                        or not _signed_object_valid(self.signer, saved_lease)):
+                    raise AuthorityError("The retained host event IPC authority lease is not authentic.")
+                if saved["status"] == "held":
+                    raise AuthorityError("An earlier host event IPC disclosure is still held; supervisor recovery is required.")
+                if saved["status"] != "released":
+                    raise AuthorityError("The prior host event IPC request has a terminal outcome.")
+                generation = prior["generation"] + 1
+                if generation >= _HOST_EVENT_REQUEST_GENERATION_LIMIT:
+                    raise AuthorityError("The host event request reached its retry limit.")
+            else:
+                count = db.execute("SELECT COUNT(*) FROM local_authority_host_event_requests").fetchone()[0]
+                if count >= _HOST_EVENT_REQUEST_LIMIT:
+                    raise AuthorityError("The durable host event IPC authority ledger is full.")
+                generation = 0
+            held = db.execute("SELECT COUNT(*) FROM local_authority_operations WHERE status='held'").fetchone()[0]
+            if held >= _HOST_EVENT_REQUEST_LIMIT:
+                raise AuthorityError("Host event IPC authority capacity is exhausted.")
+            operation_id = request_op + ":" + str(generation)
+            target_sha = _target_sha(target)
+            lease = {
+                "version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
+                "operation_kind": "host_event_request", "request_id": payload["request_id"],
+                "nonce": payload["nonce"], "event_type": payload["event_type"],
+                "run_id": payload["run_id"],
+                "generation": generation, "external_peer_uid": payload["peer_uid"],
+                "principal_id": _principal_id(peer_uid),
+                "authority_principal_id": principal["principal_id"],
+                "issuer": principal["issuer"], "receipt_id": receipt["receipt_id"],
+                "operation_sha256": receipt["operation_sha256"], "target_sha256": target_sha,
+                "request_sha256": request_sha,
+                "expires_at": min(now + 120, receipt.get("expires_at", now + 120)),
+                "deadline_semantics": "recovery_alert_only",
+            }
+            _sign_object(self.signer, lease)
+            db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
+                       (operation_id, receipt["receipt_id"], receipt["operation_sha256"], target_sha,
+                        canonical_json(lease).decode(), now))
+            if prior is None:
+                db.execute("INSERT INTO local_authority_host_event_requests VALUES (?,?,?,?,?,?)",
+                           (payload["peer_uid"], payload["request_id"], request_sha,
+                            generation, operation_id, now))
+            else:
+                db.execute("UPDATE local_authority_host_event_requests SET generation=?,operation_id=?,updated_at=? "
+                           "WHERE peer_uid=? AND request_id=?",
+                           (generation, operation_id, now, payload["peer_uid"], payload["request_id"]))
             db.commit()
         return lease
 
@@ -898,7 +1054,7 @@ class UnixAuthorityService:
         with self._connect() as db:
             matches = self._engine_lease_matches(db, saved, lease)
         return (matches and _signed_object_valid(self.signer, lease)
-                and (lease.get("operation_kind") == "context_observed_read"
+                and (lease.get("operation_kind") in {"context_observed_read", "host_event_request"}
                      and lease.get("deadline_semantics") == "recovery_alert_only"
                      or time.time() < lease["expires_at"]))
 
@@ -1050,7 +1206,7 @@ class UnixAuthorityService:
         if (not isinstance(lease, Mapping) or status not in {"committed", "aborted", "released"}
                 or (status == "committed" and not _is_sha(event_sha))
                 or (status in {"aborted", "released"} and event_sha is not None)
-                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run", "context_observed_read"})):
+                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run", "context_observed_read", "host_event_request"})):
             raise AuthorityError("Operation release needs an exact durable outcome.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1710,6 +1866,20 @@ class UnixSocketPlanningFreezeProvider:
     def acquire_observed_read(self, kind, request, *, operation_id):
         lease = self._call("observed_read.acquire", {"kind": kind, "request": json_value(request),
                                                       "operation_id": operation_id})
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def acquire_host_event_request(self, *, peer_uid, principal_id, request_id, nonce, operation,
+                                  payload_sha256, receipt, target, permission,
+                                  receipt_operation_id, event_type, run_id):
+        lease = self._call("host_event_request.acquire", {
+            "peer_uid": peer_uid, "principal_id": principal_id, "request_id": request_id,
+            "nonce": nonce,
+            "operation": operation, "payload_sha256": payload_sha256,
+            "receipt": json_value(receipt), "target": json_value(target),
+            "permission": permission, "receipt_operation_id": receipt_operation_id,
+            "event_type": event_type, "run_id": run_id,
+        })
         _verify_signed_object(self.verifier, lease)
         return lease
 

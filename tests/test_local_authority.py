@@ -26,6 +26,7 @@ from ub_execute.context_bundle.local_authority import (
     DelegationPolicyV1, OpenSSLEd25519Key, UnixAuthorityService,
     UnixSocketPlanningFreezeProvider,
 )
+from ub_execute.context_bundle.host_event_admission import LocalAuthorityHostEventRequestAdmission
 
 
 class LocalAuthoritySocketTests(unittest.TestCase):
@@ -43,9 +44,13 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         actions = ("authority_delegation_revoke", "authority_receipt_revoke",
                    "planning_freeze", "planning_update", "source_approval", "task_review",
                    "context_frozen_bundle_publish", "context_run_create", "context_page_read", "context_source_read",
-                   "context_observed_read_admit")
+                   "context_observed_read_admit", "host_event_request.admit",
+                   "host_event_request.acquire", "receipt.issue", "receipt.verify",
+                   "operation.check", "operation.release", "receipt.revoke")
         scopes = ("authority:revoke", "feature:example", "planning:freeze", "planning:update", "source:approve",
-                  "context:page:" + "f" * 64, "context:source:" + "e" * 64)
+                  "context:page:" + "f" * 64, "context:source:" + "e" * 64,
+                  "host-event-ipc:context_event.commit", "host-event-ipc:context_history.binding",
+                  "host-event-ipc:context_history.read")
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="test-host-authority",
             delegation_id="fixture-delegation", delegation_version=3,
@@ -464,6 +469,141 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.assertFalse(self.provider.check_operation_lease(lease))
         self.assertEqual("aborted", self.provider.recover_operation_lease(operation_id)["status"])
         self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-after")
+
+    def test_host_event_ipc_lease_binds_uid_receipt_request_and_blocks_revocation(self):
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+        from ub_execute.context_bundle.principal import PrincipalKeyGrantV1
+
+        principal_signer = self._key("host-event-principal")
+        principal_verifier = OpenSSLEd25519Key(
+            public_key_path=principal_signer.public_key_path, openssl=self.openssl,
+        )
+        grant_actions = (
+            "authority_receipt_revoke", "context_run_create",
+            "host_event_request.admit", "host_event_request.acquire",
+            "operation.check", "operation.release", "receipt.issue", "receipt.revoke",
+            "receipt.verify",
+        )
+        grant_scopes = ("authority:revoke", "feature:example",
+                        "host-event-ipc:context_event.commit")
+        grant = PrincipalKeyGrantV1.issue(
+            public_key_path=principal_signer.public_key_path, principal_uid=os.geteuid(),
+            parent_policy_sha256=self.policy.policy_sha256, allowed_actions=grant_actions,
+            allowed_scopes=grant_scopes, expires_at=self.policy.expires_at - 1,
+            bootstrap_signer=self.bootstrap,
+        )
+        key_socket = self.root / "key-authority.sock"
+        key_database = self.root / "key-authority.sqlite"
+        key_service = UnixAuthorityService(
+            key_socket, key_database, signer=self.host, bootstrap_verifier=self.bootstrap,
+            bootstrap_policy=self.policy, principal_grants=((grant, principal_verifier),),
+        ).start()
+        self.addCleanup(key_service.close)
+        provider = UnixSocketPlanningFreezeProvider(
+            key_socket, self.host, principal_grant=grant, principal_signer=principal_signer,
+        )
+
+        from dataclasses import replace
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+        base = AtomicAuthorityTransitionTests()._target("planning_freeze")
+        target = replace(
+            base, action="context_run_create", workflow_stream="context-run:run-lease",
+            policy_sha256=self.policy.policy_sha256, delegation_id=self.policy.delegation_id,
+            delegation_version=self.policy.delegation_version,
+            classification_target_sha256=classification_target_sha256_for(
+                base.target_record_ref, base.source_record_refs, base.graph_binding_sha256,
+                self.policy.policy_sha256, base.prior_manifest_sha256, base.classification_context,
+            ),
+        )
+        payload = {"run_id": "run-lease", "schema": "context-run-initialized-v1"}
+        operation_id = "host-event-request-receipt"
+        operation_sha = authority_operation_sha256(target, "runtime_initialized", payload)
+        target_claim = target.to_claim()
+        receipt = provider.issue_authority_receipt(
+            target_claim, operation_id=operation_id, operation_sha256=operation_sha,
+        )
+        request_payload = {"receipt": receipt, "target": target_claim,
+                           "operation_id": operation_id, "event_type": "runtime_initialized",
+                           "payload": payload, "operation_receipts": []}
+        payload_sha = sha256_bytes(canonical_json(request_payload))
+        uid = os.geteuid()
+        admission = LocalAuthorityHostEventRequestAdmission(
+            {uid: provider}, {uid: grant.principal_id},
+        )
+        request_id = "a" * 64
+
+        with admission(peer_uid=uid, request_id=request_id, nonce="b" * 32,
+                       operation="context_event.commit", payload_sha256=payload_sha,
+                       payload=request_payload) as lease:
+            self.assertTrue(lease.current())
+            self.assertEqual(grant.principal_id, lease.bindings["authority_principal_id"])
+            with self.assertRaisesRegex(AuthorityError, "earlier .* disclosure is still held"):
+                with admission(peer_uid=uid, request_id=request_id, nonce="b" * 32,
+                               operation="context_event.commit", payload_sha256=payload_sha,
+                               payload=request_payload):
+                    self.fail("A concurrent request must not reuse the held disclosure token.")
+            with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
+                provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-ipc-revoke")
+            with patch("ub_execute.context_bundle.local_authority.time.time",
+                       return_value=lease.token["expires_at"] + 1000):
+                self.assertTrue(lease.current())
+                with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
+                    provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-ipc-expired-revoke")
+
+        self.assertFalse(lease.current())
+        second_payload = dict(request_payload, operation_receipts=[{"action": "source_approval"}])
+        with self.assertRaisesRegex(AuthorityError, "another exact request"):
+            admission(peer_uid=uid, request_id=request_id, nonce="b" * 32,
+                      operation="context_event.commit",
+                      payload_sha256=sha256_bytes(canonical_json(second_payload)),
+                      payload=second_payload).__enter__()
+
+        with admission(peer_uid=uid, request_id=request_id, nonce="b" * 32,
+                       operation="context_event.commit", payload_sha256=payload_sha,
+                       payload=request_payload) as retry:
+            self.assertEqual(1, retry.token["generation"])
+            self.assertTrue(retry.current())
+        with patch("ub_execute.context_bundle.local_authority._HOST_EVENT_REQUEST_GENERATION_LIMIT", 2):
+            with self.assertRaisesRegex(AuthorityError, "retry limit"):
+                with admission(peer_uid=uid, request_id=request_id, nonce="b" * 32,
+                               operation="context_event.commit", payload_sha256=payload_sha,
+                               payload=request_payload):
+                    self.fail("The host must bound token generations")
+        provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-after-ipc")
+
+    def test_host_event_request_rpc_rejects_uid_only_credential(self):
+        from dataclasses import replace
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+
+        base = AtomicAuthorityTransitionTests()._target("planning_freeze")
+        target = replace(
+            base, action="context_run_create", workflow_stream="context-run:run-uid-only",
+            policy_sha256=self.policy.policy_sha256, delegation_id=self.policy.delegation_id,
+            delegation_version=self.policy.delegation_version,
+            classification_target_sha256=classification_target_sha256_for(
+                base.target_record_ref, base.source_record_refs, base.graph_binding_sha256,
+                self.policy.policy_sha256, base.prior_manifest_sha256, base.classification_context,
+            ),
+        )
+        target_claim = target.to_claim()
+        payload = {"run_id": "run-uid-only", "schema": "context-run-initialized-v1"}
+        operation_id = "uid-only-event-request"
+        receipt = self.provider.issue_authority_receipt(
+            target_claim, operation_id=operation_id,
+            operation_sha256=authority_operation_sha256(target, "runtime_initialized", payload),
+        )
+        with self.assertRaisesRegex(AuthorityError, "exact bounded request"):
+            self.provider.acquire_host_event_request(
+                peer_uid=os.geteuid(), principal_id=self.provider.verify_receipt(receipt).principal_id,
+                request_id="c" * 64, nonce="d" * 32, operation="context_event.commit",
+                payload_sha256="e" * 64, receipt=receipt, target=target_claim, permission="write",
+                receipt_operation_id=operation_id, event_type="runtime_initialized",
+                run_id="run-uid-only",
+            )
 
     def _assert_observed_read_fence(self, reader_provider):
         from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
