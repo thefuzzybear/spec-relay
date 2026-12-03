@@ -772,7 +772,8 @@ class UnixAuthorityService:
                     raise AuthorityError("A history event receipt is absent from the host ledger.")
                 receipt = json.loads(row["receipt_json"])
                 action = receipt.get("action")
-                allowed_actions = ({"context_run_create", "context_task_map_amend"} if task_map_binding else
+                allowed_actions = ({"context_run_create", "context_task_map_amend", "context_task_claim",
+                                    "context_task_submit", "context_task_accept"} if task_map_binding else
                                    {"context_run_create", "context_task_claim", "context_task_submit", "context_task_accept"})
                 expected_stream = (payload["map_stream"] if task_map_binding and action == "context_task_map_amend"
                                    else "context-run:" + payload["run_id"])

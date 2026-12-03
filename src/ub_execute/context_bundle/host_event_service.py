@@ -10,7 +10,7 @@ from typing import Mapping
 from .cryptokit_signer import QualifiedCryptoKitEd25519Key
 from .errors import AuthorityError, ValidationError
 from .host_event_admission import (LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission,
-                                   LocalRecipientBindingAdmission)
+                                   LocalRecipientBindingAdmission, LocalTaskMapHistoryAdmission)
 from .host_event_store_ipc import HostEventStoreIPCServer
 from .host_planning_runtime import HostPlanningRuntimeComposition
 from .local_authority import UnixSocketPlanningFreezeProvider
@@ -73,9 +73,14 @@ def compose_host_event_server(planning, *, socket_path, socket_gid, client_keys,
         server = HostEventStoreIPCServer(socket_path, service, client_keys, socket_gid=socket_gid,
                                          admit_request=request_admission, admit_history=history_admission)
         server._owns_service = True
+        if "host-event-ipc:context_task_map.binding" in grant.allowed_scopes:
+            server._task_map_admission = LocalTaskMapHistoryAdmission(planning, service)
         return server
     except BaseException:
-        service.close()
+        if "server" in locals():
+            server.close()
+        else:
+            service.close()
         raise
 
 

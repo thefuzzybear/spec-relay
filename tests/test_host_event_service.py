@@ -339,7 +339,8 @@ class HostEventServiceCompositionTests(unittest.TestCase):
                     "operation_id": request["operation_id"], "run_id": request["run_id"],
                     "map_stream": request["map_stream"], "history_sha256": request["history_sha256"],
                     "target_sha256": request["history_sha256"], "operation_sha256": sha256_bytes(canonical_json(full)),
-                    "principal_id": self.grant.principal_id, "receipt_ids": ["genesis"],
+                    "principal_id": self.grant.principal_id,
+                    "receipt_ids": [item["receipt_id"] for item in request["receipts"]],
                     "run_dependency_receipt_ids": ["freeze", "publication"]}
 
         with patch.object(self.planning.runtime, "_context_planning_state",
@@ -347,7 +348,7 @@ class HostEventServiceCompositionTests(unittest.TestCase):
              patch.object(self.planning.runtime, "_context_planning_snapshot", return_value=snapshot), \
              patch.object(self.planning.authority._store, "read_head", side_effect=lambda stream: heads[stream]), \
              patch.object(self.provider, "acquire_host_task_map_binding", side_effect=acquire), \
-             patch.object(self.provider, "check_operation_lease", return_value=True), \
+             patch.object(self.provider, "check_operation_lease", return_value=True) as check_lease, \
              patch.object(self.provider, "release_operation_lease") as release:
             admission = LocalTaskMapHistoryAdmission(self.planning, service)
             with admission.admit("run-1", "plan", implementation_area_paths=("tests",)) as lease:
@@ -355,10 +356,65 @@ class HostEventServiceCompositionTests(unittest.TestCase):
                 self.assertEqual(snapshot.review_content_sha256, lease.task_map.source_plan_sha256)
             self.assertFalse(lease.current())
             release.assert_called_once()
+            event = SimpleNamespace(stream="context-task-map:run-1", event_type="task_map_amended",
+                                    revision=1, parent_sha256=None, event_sha256="e" * 64)
+            def publish(_initial, _amendment, **kwargs):
+                self.assertTrue(kwargs["precommit_check"]())
+                self.assertEqual((), kwargs["active_leases"])
+                heads["context-task-map:run-1"] = SimpleNamespace(revision=1, digest=event.event_sha256)
+                check_lease.return_value = False
+                return "candidate", SimpleNamespace(event=event, replayed=False)
+            with patch("ub_execute.context_bundle.task_map.publish_authenticated_task_map_amendment",
+                       side_effect=publish):
+                candidate, result = admission.publish_amendment(
+                    "run-1", "plan", implementation_area_paths=("tests",), amendment=object(),
+                    target=object(), receipt={}, operation_id="map-update")
+            self.assertEqual("candidate", candidate)
+            self.assertIs(event, result.event)
+            check_lease.return_value = True
+            heads["context-task-map:run-1"] = None
+            history["events"].append({"event_type": "context_task_claimed", "event_sha256": "f" * 64,
+                                      "payload": {"task_id": "TASK-P3"}})
+            history["proofs"].append({"event_sha256": "f" * 64, "receipt": {"receipt_id": "claim"}})
+            heads["context-run:run-1"] = SimpleNamespace(revision=2, digest="f" * 64)
+            history["head"] = {"revision": 2, "event_sha256": "f" * 64}
+            from ub_execute.context_bundle.errors import ConcurrentWriteError
+            from ub_execute.context_bundle.task_map import TaskMapAmendmentV1
+            with admission.admit("run-1", "plan", implementation_area_paths=("tests",)) as active:
+                amendment = TaskMapAmendmentV1.create(
+                    expected_revision=0, expected_sha256=active.task_map.map_sha256,
+                    proposer_id="host", task_id="TASK-P3", requirement_ids=("REQ-P3",),
+                    criterion_ids=("AC-P3",), reason="Add a test.", necessity_evidence=("finding:F-1",),
+                    added_paths=("tests/new.py",), operation_types=("add_test",))
+                with self.assertRaises(ConcurrentWriteError):
+                    active.task_map.propose(amendment, active_leases=active.active_leases)
+            history["events"].pop()
+            history["proofs"].pop()
+            heads["context-run:run-1"] = run_head
+            history["head"] = {"revision": 1, "event_sha256": run_head.digest}
             with self.assertRaisesRegex(AuthorityError, "changed during the operation"):
                 with admission.admit("run-1", "plan", implementation_area_paths=("tests",)) as changing:
                     heads["context-task-map:run-1"] = SimpleNamespace(revision=1, digest="d" * 64)
                     self.assertFalse(changing.current())
+
+    def test_active_task_leases_come_from_authenticated_lifecycle_order(self):
+        from ub_execute.context_bundle.host_event_admission import _active_task_leases
+
+        task = SimpleNamespace(task_id="task", paths=("src/a.py", "tests/a.py"))
+        task_map = SimpleNamespace(tasks=(task,))
+        def event(kind):
+            return {"event_type": kind, "payload": {"task_id": "task"}}
+        genesis = {"event_type": "runtime_initialized"}
+        claimed = event("context_task_claimed")
+        submitted = event("context_task_submitted")
+        accepted = event("context_task_accepted")
+        self.assertEqual(("src/a.py", "task", "tests/a.py"),
+                         _active_task_leases([genesis, claimed], task_map))
+        self.assertEqual(("src/a.py", "task", "tests/a.py"),
+                         _active_task_leases([genesis, claimed, submitted], task_map))
+        self.assertEqual(("task",), _active_task_leases([genesis, claimed, submitted, accepted], task_map))
+        with self.assertRaises(AuthorityError):
+            _active_task_leases([genesis, submitted], task_map)
 
     def test_recipient_binding_checks_required_source_reference(self):
         from test_bundle_execution import _snapshot
@@ -632,6 +688,31 @@ class HostEventServiceCompositionTests(unittest.TestCase):
         self.assertIsInstance(kwargs["admit_request"], LocalAuthorityHostEventRequestAdmission)
         self.assertIsInstance(kwargs["admit_history"], LocalAuthorityHostHistoryAdmission)
         self.assertEqual(self.client_keys, positional[2])
+
+    def test_configured_task_map_scope_composes_host_only_admission(self):
+        grant = self._grant(self.actions + ["context_task_map_amend"],
+                            self.scopes + ["host-event-ipc:context_task_map.binding"])
+        provider = self._provider(grant)
+        self.planning.runtime.context_authority_provider = provider
+        self.planning.authority._host_verifier = provider
+        server_result = SimpleNamespace()
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer",
+                   return_value=server_result) as factory:
+            result = self._compose()
+        service = factory.call_args.args[1]
+        self.addCleanup(service.close)
+        self.assertIsInstance(result._task_map_admission, LocalTaskMapHistoryAdmission)
+        self.assertIs(result._task_map_admission.planning, self.planning)
+        self.assertIs(result._task_map_admission.event_service, service)
+        failed_server = SimpleNamespace(close=Mock())
+        with patch("ub_execute.context_bundle.host_event_service.HostEventStoreIPCServer",
+                   return_value=failed_server) as factory, \
+             patch("ub_execute.context_bundle.host_event_service.LocalTaskMapHistoryAdmission",
+                   side_effect=AuthorityError("No task-map admission.")):
+            with self.assertRaises(AuthorityError):
+                self._compose()
+        self.addCleanup(factory.call_args.args[1].close)
+        failed_server.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -310,6 +310,8 @@ class TaskMapTests(unittest.TestCase):
             operation_types=("add_test",),
         )
         following = self.task_map.propose(amendment)
+        with self.assertRaisesRegex(ConcurrentWriteError, "active lease"):
+            self.task_map.propose(amendment, active_leases=("TASK-P3",))
 
         self.assertEqual(self.task_map.map_sha256, following.parent_sha256)
         self.assertEqual(self.task_map.revision + 1, following.revision)
@@ -503,10 +505,36 @@ class TaskMapTests(unittest.TestCase):
         saved, result = publish_authenticated_task_map_amendment(self.task_map, amendment, **kwargs)
         self.assertEqual(candidate, saved)
         self.assertEqual(1, result.event.revision)
+        repeated, retry = publish_authenticated_task_map_amendment(self.task_map, amendment, **kwargs)
+        self.assertEqual(candidate, repeated)
+        self.assertTrue(retry.replayed)
+        with self.assertRaises(AuthorityError):
+            publish_authenticated_task_map_amendment(self.task_map, amendment,
+                **{**kwargs, "receipt": {**receipt, "host_signature": "changed"}})
         replayed, head = replay_authenticated_task_map(
             self.task_map, verifier=fixture.authority, stream=target.workflow_stream)
         self.assertEqual(candidate, replayed)
         self.assertEqual(1, head.revision)
+        later = TaskMapAmendmentV1.create(
+            expected_revision=1, expected_sha256=candidate.map_sha256,
+            proposer_id="host:user-42", task_id="TASK-P3", requirement_ids=("REQ-P3",),
+            criterion_ids=("AC-P3",), reason="Add another fixture.", necessity_evidence=("finding:F-2",),
+            added_paths=("tests/later.py",), operation_types=("add_test",))
+        later_candidate = candidate.propose(later)
+        later_target = replace(target, scope=("context:task-map:" + later_candidate.map_sha256,),
+                               expected_parent_revision=1, expected_state_head_sha256=head.digest)
+        later_payload = {"schema": "task-map-amendment-v1", "prior_map_sha256": candidate.map_sha256,
+                         "candidate_map_sha256": later_candidate.map_sha256, "amendment_sha256": later.amendment_sha256,
+                         "principal_id": "host:user-42", "issuer": "test-host",
+                         "amendment": _amendment_body(later), "candidate": _task_map_body(later_candidate)}
+        later_receipt = fixture._receipt(later_target, "receipt-map-later")
+        later_receipt["operation_sha256"] = authority_operation_sha256(later_target, "task_map_amended", later_payload)
+        publish_authenticated_task_map_amendment(self.task_map, later, verifier=fixture.authority,
+            stream=target.workflow_stream, target=later_target, receipt=later_receipt,
+            idempotency_key="authenticated-map-later", active_leases=(), precommit_check=lambda: True)
+        old_candidate, old_retry = publish_authenticated_task_map_amendment(self.task_map, amendment, **kwargs)
+        self.assertEqual(candidate, old_candidate)
+        self.assertTrue(old_retry.replayed)
         rows = fixture.store.bounded_authority_transitions(
             target.workflow_stream, max_rows=4096, max_bytes=64 * 1024 * 1024)
         with patch.object(fixture.store, "bounded_authority_transitions", return_value=rows + rows):

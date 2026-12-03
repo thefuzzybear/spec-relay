@@ -206,14 +206,35 @@ class LocalAuthorityHostHistoryAdmission:
                 self.provider.release_operation_lease(token, status="released", event_sha256=None)
 
 
+def _active_task_leases(events, task_map):
+    """Protect started task IDs and active paths from authenticated run events."""
+    tasks = {task.task_id: task for task in task_map.tasks}
+    states = {}
+    transitions = {"context_task_claimed": (None, "claimed"),
+                   "context_task_submitted": ("claimed", "submitted"),
+                   "context_task_accepted": ("submitted", "accepted")}
+    for event in events[1:]:
+        event_type = event.get("event_type") if isinstance(event, Mapping) else None
+        transition = transitions.get(event_type)
+        payload = event.get("payload") if isinstance(event, Mapping) else None
+        task_id = payload.get("task_id") if isinstance(payload, Mapping) else None
+        if (transition is None or task_id not in tasks or states.get(task_id) != transition[0]):
+            raise AuthorityError("The run history has an invalid task lifecycle sequence.")
+        states[task_id] = transition[1]
+    active = {task_id for task_id, state in states.items() if state in {"claimed", "submitted"}}
+    return tuple(sorted(set(states) | {path for task_id in active for path in tasks[task_id].paths}))
+
+
 class _TaskMapHistoryLease:
     guarantee = "through_commit"
 
-    def __init__(self, owner, token, task_map, plan_stream, plan_head, run_id, run_head, map_head):
+    def __init__(self, owner, token, initial, task_map, active_leases, plan_stream, plan_head, run_id, run_head, map_head):
         self.owner, self.token, self.task_map = owner, token, task_map
+        self.initial, self.active_leases = initial, active_leases
         self.plan_stream, self.plan_head, self.run_id, self.run_head, self.map_head = (
             plan_stream, plan_head, run_id, run_head, map_head)
         self._active = True
+        self._successor = None
 
     def current(self):
         if not self._active:
@@ -225,6 +246,26 @@ class _TaskMapHistoryLease:
                 and store.read_head(self.plan_stream) == self.plan_head
                 and store.read_head("context-run:" + self.run_id) == self.run_head
                 and store.read_head("context-task-map:" + self.run_id) == self.map_head)
+
+    def finish_successor(self, event):
+        """Record the exact event committed while the original lease was held.
+
+        A later expiry or a subsequent map change must not turn a completed
+        durable commit into an apparent failure.
+        """
+        expected_revision = 1 if self.map_head is None else self.map_head.revision + 1
+        expected_parent = None if self.map_head is None else self.map_head.digest
+        if (not self._active or self._successor is not None
+                or event.stream != "context-task-map:" + self.run_id or event.event_type != "task_map_amended"
+                or event.revision != expected_revision
+                or event.parent_sha256 != expected_parent or not _is_sha(event.event_sha256)):
+            raise AuthorityError("The committed task map successor does not match the held lease.")
+        self._successor = event.event_sha256
+
+    def finished_current(self):
+        if self._successor is None:
+            return self.current()
+        return self._active
 
 
 class LocalTaskMapHistoryAdmission:
@@ -247,6 +288,21 @@ class LocalTaskMapHistoryAdmission:
             raise AuthorityError("Task map admission needs the protected host authority principal.")
         self.planning, self.event_service, self.provider = planning, event_service, provider
         self.host_principal_id = grant.principal_id
+
+    def publish_amendment(self, run_id, plan_stream, *, implementation_area_paths, amendment,
+                          target, receipt, operation_id):
+        """Publish a routine amendment under the authenticated host fences."""
+        from .task_map import publish_authenticated_task_map_amendment
+
+        with self.admit(run_id, plan_stream, implementation_area_paths=implementation_area_paths) as lease:
+            candidate, result = publish_authenticated_task_map_amendment(
+                lease.initial, amendment, verifier=self.planning.authority,
+                stream="context-task-map:" + run_id, target=target, receipt=receipt,
+                idempotency_key=operation_id, active_leases=lease.active_leases,
+                precommit_check=lease.current)
+            if not result.replayed:
+                lease.finish_successor(result.event)
+            return candidate, result
 
     @contextmanager
     def admit(self, run_id, plan_stream, *, implementation_area_paths):
@@ -279,7 +335,7 @@ class LocalTaskMapHistoryAdmission:
         task_map, map_head = replay_authenticated_task_map(initial, verifier=self.planning.authority, stream=stream)
         store = self.planning.authority._store
         rows = store.bounded_authority_transitions(stream, max_rows=4096, max_bytes=64 * 1024 * 1024)
-        receipts = [json_value(proof["receipt"])] + [json_value(row["receipt"]) for row in rows]
+        receipts = [json_value(item["receipt"]) for item in proofs] + [json_value(row["receipt"]) for row in rows]
         receipts.sort(key=lambda item: item["receipt_id"])
         ids = tuple(item["receipt_id"] for item in receipts)
         if len(ids) != len(set(ids)):
@@ -312,12 +368,14 @@ class LocalTaskMapHistoryAdmission:
                     or not isinstance(token.get("run_dependency_receipt_ids"), list)
                     or len(token["run_dependency_receipt_ids"]) < 2):
                 raise AuthorityError("The host did not fence the exact task map receipt set.")
-            lease = _TaskMapHistoryLease(self, token, task_map, plan_stream, plan_head, run_id, run_head, map_head)
+            active_leases = _active_task_leases(events, task_map)
+            lease = _TaskMapHistoryLease(self, token, initial, task_map, active_leases,
+                                         plan_stream, plan_head, run_id, run_head, map_head)
             if lease.current() is not True:
                 raise AuthorityError("The task map history changed during admission.")
             try:
                 yield lease
-                if lease.current() is not True:
+                if lease.finished_current() is not True:
                     raise AuthorityError("The task map history changed during the operation.")
             finally:
                 lease._active = False

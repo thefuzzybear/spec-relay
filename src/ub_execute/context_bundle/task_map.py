@@ -140,7 +140,8 @@ class TaskMapRevisionV1:
                 or amendment.expected_sha256 != self.map_sha256):
             raise ConcurrentWriteError("Task map amendment must bind the current map revision.")
         _validate_amendment_policy(self, amendment)
-        changed_ids = {task.task_id for task in amendment.updated_tasks} | {task.task_id for task in amendment.new_tasks}
+        changed_ids = ({amendment.task_id} | {task.task_id for task in amendment.updated_tasks}
+                       | {task.task_id for task in amendment.new_tasks})
         if changed_ids & set(active_leases) or any(
             _path_conflicts(path, lease_path)
             for path in amendment.added_paths for lease_path in active_leases
@@ -398,6 +399,8 @@ def publish_authenticated_task_map_amendment(initial, amendment, *, verifier, st
     """
     from .authority import AuthorityTarget, AuthorityVerifier, authority_operation_sha256
     from .errors import AuthorityError
+    from .history import RuntimeHistory
+    from .identity import json_value
 
     if (not isinstance(verifier, AuthorityVerifier) or not isinstance(target, AuthorityTarget)
             or not isinstance(amendment, TaskMapAmendmentV1) or not _text(idempotency_key) or not _text(stream)
@@ -405,6 +408,27 @@ def publish_authenticated_task_map_amendment(initial, amendment, *, verifier, st
             or not isinstance(active_leases, (tuple, list)) or not callable(precommit_check)):
         raise AuthorityError("Task map publication needs exact host authority and current task fences.")
     current, head = replay_authenticated_task_map(initial, verifier=verifier, stream=stream)
+    transitions = verifier._store.bounded_authority_transitions(stream, max_rows=4096, max_bytes=64 * 1024 * 1024)
+    prior = next((row for row in transitions if row["idempotency_key"] == idempotency_key), None)
+    if prior is not None:
+        if (head is None or prior["target"] != target.to_claim()
+                or prior["receipt"] != json_value(receipt) or precommit_check() is not True):
+            raise AuthorityError("The task map retry differs from the current authenticated amendment.")
+        traversal = RuntimeHistory(verifier._store, stream).traverse(target_sha256=prior["event_sha256"])
+        event = traversal.target
+        if (traversal.head != head or event.event_type != "task_map_amended"
+                or event.payload.get("amendment") != _amendment_body(amendment)):
+            raise AuthorityError("The task map retry differs from its saved amendment.")
+        saved_candidate = initial
+        for saved in traversal.events:
+            saved_candidate = saved_candidate.propose(_amendment_from_body(saved.payload["amendment"]))
+            if saved.event_sha256 == event.event_sha256:
+                break
+        if saved_candidate.map_sha256 != event.payload.get("candidate_map_sha256"):
+            raise AuthorityError("The task map retry differs from its saved candidate.")
+        result = verifier.commit_transition(receipt, target, idempotency_key=idempotency_key,
+            event_type="task_map_amended", payload=event.payload, precommit_check=precommit_check)
+        return saved_candidate, result
     if amendment.material or amendment.updated_tasks or amendment.new_tasks:
         raise AuthorityError("Task map changes beyond routine scope need verified review authority.")
     candidate = current.propose(amendment, active_leases=active_leases)
