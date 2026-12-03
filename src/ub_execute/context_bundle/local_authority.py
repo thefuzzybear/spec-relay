@@ -726,15 +726,20 @@ class UnixAuthorityService:
     def _acquire_host_history_disclosure(self, peer_uid, payload):
         """Fence every retained event receipt until a history response is sent."""
         required = {"run_id", "history_sha256", "receipts", "operation", "operation_id"}
+        recipient_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_recipient.binding"
+        if recipient_binding:
+            required |= {"identity_sha256", "thread_id"}
         if (not isinstance(peer_uid, _KeyPeer)
                 or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
                 or not isinstance(payload, Mapping) or set(payload) != required
                 or not _text(payload["run_id"]) or len(payload["run_id"]) > 128
                 or not _is_sha(payload["history_sha256"])
-                or payload["operation"] not in {"context_history.binding", "context_history.read"}
+                or payload["operation"] not in {"context_history.binding", "context_history.read", "context_recipient.binding"}
                 or not _text(payload["operation_id"]) or len(payload["operation_id"]) > 128
                 or not isinstance(payload["receipts"], list) or not 1 <= len(payload["receipts"]) <= 4096
-                or any(not isinstance(item, Mapping) for item in payload["receipts"])):
+                or any(not isinstance(item, Mapping) for item in payload["receipts"])
+                or (recipient_binding and (not _is_sha(payload["identity_sha256"])
+                    or not _text(payload["thread_id"]) or len(payload["thread_id"]) > 256))):
             raise AuthorityError("History disclosure needs an exact host-authorized receipt set.")
         receipts = payload["receipts"]
         ids = [item.get("receipt_id") for item in receipts]
@@ -752,6 +757,7 @@ class UnixAuthorityService:
                 raise AuthorityError("History disclosure operation ID is already in use.")
             if db.execute("SELECT COUNT(*) FROM local_authority_operations WHERE status='held'").fetchone()[0] >= _HOST_EVENT_REQUEST_LIMIT:
                 raise AuthorityError("Host event IPC authority capacity is exhausted.")
+            genesis = []
             for descriptor in receipts:
                 row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
                                  (descriptor["receipt_id"],)).fetchone()
@@ -766,20 +772,64 @@ class UnixAuthorityService:
                 self._verified_receipt(db, peer_uid, receipt,
                     {**receipt["target"], "operation_sha256": receipt.get("operation_sha256")},
                     "read", receipt.get("operation_id"))
+                if receipt["action"] == "context_run_create":
+                    genesis.append(receipt)
+            dependency_ids = []
+            if recipient_binding:
+                if len(genesis) != 1:
+                    raise AuthorityError("Recipient binding needs one committed run genesis.")
+                dependency_ids = self._recipient_run_dependencies(db, peer_uid, genesis[0])
             lease = {"version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
                      "operation_kind": "host_history_disclosure", "principal_id": _principal_id(peer_uid),
                      "issuer": self.policy.issuer, "receipt_id": ids[0], "operation_sha256": request_sha,
                      "target_sha256": payload["history_sha256"], "history_sha256": payload["history_sha256"],
                      "run_id": payload["run_id"], "receipt_ids": ids,
                      "expires_at": time.time() + 120, "deadline_semantics": "recovery_alert_only"}
+            if recipient_binding:
+                lease.update({"identity_sha256": payload["identity_sha256"], "thread_id": payload["thread_id"],
+                              "run_dependency_receipt_ids": dependency_ids})
             _sign_object(self.signer, lease)
             db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
                        (operation_id, ids[0], request_sha, payload["history_sha256"],
                         canonical_json(lease).decode(), time.time()))
             db.executemany("INSERT INTO local_authority_operation_dependencies VALUES (?,?)",
-                           ((operation_id, receipt_id) for receipt_id in ids))
+                           ((operation_id, receipt_id) for receipt_id in sorted(set(ids) | set(dependency_ids))))
             db.commit()
         return lease
+
+    def _recipient_run_dependencies(self, db, peer_uid, genesis):
+        """Check and return the committed genesis dependency receipt IDs."""
+        operation_id = genesis["operation_id"]
+        operation = db.execute("SELECT status,receipt_id,event_sha256,lease_json FROM local_authority_operations "
+                               "WHERE operation_id=?", (operation_id,)).fetchone()
+        if operation is None or operation["status"] != "committed" or operation["receipt_id"] != genesis["receipt_id"]:
+            raise AuthorityError("Recipient binding needs a committed run genesis.")
+        retained = json.loads(operation["lease_json"])
+        if (not _signed_object_valid(self.signer, retained) or retained.get("operation_id") != operation_id
+                or retained.get("receipt_id") != genesis["receipt_id"]
+                or retained.get("operation_sha256") != genesis.get("operation_sha256")
+                or retained.get("target_sha256") != _target_sha(genesis["target"])
+                or not _is_sha(operation["event_sha256"])):
+            raise AuthorityError("The retained run genesis authority is invalid.")
+        rows = db.execute("SELECT d.receipt_id,r.receipt_json FROM local_authority_operation_dependencies d "
+                          "JOIN local_authority_receipts r ON r.receipt_id=d.receipt_id "
+                          "WHERE d.operation_id=? ORDER BY d.receipt_id", (operation_id,)).fetchall()
+        ids = [row["receipt_id"] for row in rows]
+        digest = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(ids))
+        if not ids or retained.get("dependency_receipts_sha256") != digest:
+            raise AuthorityError("The run genesis dependencies do not match its host lease.")
+        actions = []
+        for row in rows:
+            receipt = json.loads(row["receipt_json"])
+            if receipt.get("action") not in {"planning_freeze", "source_approval", "context_frozen_bundle_publish"}:
+                raise AuthorityError("The run genesis has an unsupported dependency.")
+            self._verified_receipt(db, peer_uid, receipt,
+                {**receipt["target"], "operation_sha256": receipt.get("operation_sha256")},
+                "read", receipt.get("operation_id"))
+            actions.append(receipt["action"])
+        if actions.count("planning_freeze") != 1 or actions.count("context_frozen_bundle_publish") != 1:
+            raise AuthorityError("The run genesis needs one freeze and one publication dependency.")
+        return ids
 
     def _acquire_observed_read(self, peer_uid, payload):
         if not isinstance(peer_uid, _KeyPeer):
@@ -2229,6 +2279,17 @@ class UnixSocketPlanningFreezeProvider:
         lease = self._call("host_history_disclosure.acquire", {
             "run_id": run_id, "history_sha256": history_sha256, "receipts": list(receipts),
             "operation": operation, "operation_id": operation_id,
+        })
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def acquire_host_recipient_binding(self, *, run_id, history_sha256, receipts, identity_sha256,
+                                       thread_id, operation_id):
+        """Fence supplied receipts. The host must verify the complete history independently."""
+        lease = self._call("host_history_disclosure.acquire", {
+            "run_id": run_id, "history_sha256": history_sha256, "receipts": list(receipts),
+            "operation": "context_recipient.binding", "operation_id": operation_id,
+            "identity_sha256": identity_sha256, "thread_id": thread_id,
         })
         _verify_signed_object(self.verifier, lease)
         return lease

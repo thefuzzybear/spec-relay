@@ -53,6 +53,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         )
         actions = (
             "context_task_claim", "context_run_history_binding", "context_run_history_read", "authority_receipt_revoke",
+            "planning_freeze", "context_frozen_bundle_publish", "context_run_create",
             "host_event_request.admit", "host_event_request.acquire", "operation.check",
             "operation.release", "receipt.issue", "receipt.verify",
         )
@@ -60,7 +61,8 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             "task:claim:task-1", "context:run-history-binding:run-1",
             "context:run-history-run:run-1", "host-event-ipc:context_event.commit",
             "host-event-ipc:context_history.binding", "host-event-ipc:context_history.read",
-            "host-event-ipc:receipt.status", "authority:revoke",
+            "host-event-ipc:receipt.status", "host-event-ipc:context_recipient.binding", "authority:revoke",
+            "planning:freeze", "feature:example",
         )
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="key-event-ipc-test",
@@ -191,6 +193,66 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             with host("run-1", history, "context_history.read"):
                 self.fail("Revoked event receipts cannot be disclosed.")
+
+    def test_recipient_binding_fences_committed_run_dependencies(self):
+        from ub_execute.context_bundle.authority import PlanningFreezeApprovalRequest, PlanningFreezeOutcome
+        from ub_execute.context_bundle.identity import RecordRef, context_identity_sha256
+        from test_local_authority import LocalAuthoritySocketTests
+
+        base = LocalAuthoritySocketTests._target(SimpleNamespace(policy=self.policy), "planning_freeze", ("planning:freeze",))
+        target_ref = RecordRef("PLAN-BINDING", 1, "planning_bundle", 1, "2" * 64)
+        base.update({"target_record_ref": target_ref.to_mapping(), "graph_binding_sha256": "4" * 64,
+                     "prior_manifest_sha256": "5" * 64, "report_set_sha256": "3" * 64})
+        request = PlanningFreezeApprovalRequest(
+            "binding-freeze", "1" * 64, target_ref, context_identity_sha256("authority_target", base),
+            self.policy.delegation_id, self.policy.delegation_version, "3" * 64, self.policy.policy_sha256,
+            ("planning:freeze",), (), context_identity_sha256("freeze_dependencies", {"dependencies": []}),
+            0, None, "4" * 64, "5" * 64, "fixture-validator-v1")
+        prepared = self.provider.approve_planning_freeze(request)
+        freeze = self.provider.issue_planning_freeze_receipt(prepared, base, operation_id=request.operation_id,
+                                                              operation_sha256="6" * 64)
+        freeze_lease = self.provider.admit_planning_freeze(prepared, freeze,
+            {"operation_id": request.operation_id, "operation_sha256": "6" * 64, "target": base}, ())
+        self.provider.release_planning_freeze_lease(freeze_lease,
+            PlanningFreezeOutcome("committed", request.operation_id, request.request_sha256, "7" * 64))
+        publication_target = {**base, "action": "context_frozen_bundle_publish", "scope": ["feature:example"]}
+        publication = self.provider.issue_authority_receipt(publication_target, operation_id="binding-publication",
+                                                            operation_sha256="8" * 64)
+        publication_lease = self.provider.acquire_index_lease(publication,
+            {**publication_target, "operation_sha256": "8" * 64}, operation_id="binding-publication",
+            dependencies=[freeze])
+        self.provider.release_operation_lease(publication_lease, status="committed", event_sha256="9" * 64)
+        run_target = {**base, "action": "context_run_create", "workflow_stream": "context-run:run-1",
+                      "scope": ["feature:example"]}
+        run = self.provider.issue_authority_receipt(run_target, operation_id="binding-genesis", operation_sha256="a" * 64)
+        dependencies = sorted([freeze, publication], key=lambda item: item["receipt_id"])
+        run_lease = self.provider.acquire_index_lease(run, {**run_target, "operation_sha256": "a" * 64},
+                                                      operation_id="binding-genesis", dependencies=dependencies)
+        descriptors = [{"receipt_id": run["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(run))}]
+        with self.assertRaisesRegex(AuthorityError, "committed run genesis"):
+            self.host_provider.acquire_host_recipient_binding(
+                run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="uncommitted-binding")
+        self.provider.release_operation_lease(run_lease, status="committed", event_sha256="b" * 64)
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_recipient_binding(
+                run_id="other-run", history_sha256="c" * 64, receipts=descriptors,
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="other-run-binding")
+        binding = self.host_provider.acquire_host_recipient_binding(
+            run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
+            identity_sha256="d" * 64, thread_id="thread-1", operation_id="recipient-binding-1")
+        self.assertEqual("d" * 64, binding["identity_sha256"])
+        self.assertEqual("thread-1", binding["thread_id"])
+        self.assertEqual(sorted(item["receipt_id"] for item in dependencies), binding["run_dependency_receipt_ids"])
+        for receipt in (run, freeze, publication):
+            with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-binding-" + receipt["receipt_id"])
+        self.host_provider.release_operation_lease(binding, status="released", event_sha256=None)
+        self.provider.revoke_receipt(freeze["receipt_id"], operation_id="revoke-after-binding")
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_recipient_binding(
+                run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="recipient-binding-2")
 
     def test_distinct_host_principal_mediates_only_the_exact_client_commit(self):
         uid = os.geteuid()
