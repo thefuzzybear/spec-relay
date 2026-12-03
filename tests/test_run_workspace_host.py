@@ -1,0 +1,115 @@
+"""Test host run lease composition without claiming OS isolation."""
+
+from contextlib import contextmanager
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import test_bundle_core  # noqa: F401
+from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+from ub_execute.context_bundle.run_workspace_host import ProtectedRunWorkspaceHost, RunWorkspaceSpec, _RunGitReader
+
+
+class _Workspace:
+    def __init__(self, *args, **kwargs):
+        self.active = False
+
+    def open(self):
+        self.active = True
+        return self
+
+    def current(self):
+        return self.active
+
+    def resource_identity(self):
+        return {"device": 1, "inode": 2, "filesystem_id": [3, 4]}
+
+    def close(self):
+        self.active = False
+
+
+class _WriterAuthority:
+    def __init__(self):
+        self.live = False
+        self.mismatch = False
+        self.resource_mismatch = False
+
+    @contextmanager
+    def admit_workspace(self, binding):
+        self.live = True
+        digest = sha256_bytes(canonical_json(binding)) if not self.mismatch else "0" * 64
+        try:
+            resource = {"device": 1, "inode": 2, "filesystem_id": [3, 4]}
+            resource_sha256 = sha256_bytes(canonical_json(resource)) if not self.resource_mismatch else "0" * 64
+            yield SimpleNamespace(guarantee="through_commit", binding_sha256=digest,
+                                  resource_sha256=resource_sha256,
+                                  current=lambda: self.live)
+        finally:
+            self.live = False
+
+
+class RunWorkspaceHostTests(unittest.TestCase):
+    def setUp(self):
+        self.authority = _WriterAuthority()
+        self.spec = RunWorkspaceSpec("project", "/host/workspace", 1234, ((1, 2, 3),),
+            SimpleNamespace(baseline_sha256="a" * 64), object(), object(), object(), 100, 1024,
+            "/usr/bin/git", "b" * 64)
+        self.host = ProtectedRunWorkspaceHost([self.spec], self.authority)
+        self.envelope = {"identity": {"derived_envelope_sha256": "c" * 64}}
+
+    @patch("ub_execute.context_bundle.run_workspace_host.ProtectedWorkspace", _Workspace)
+    def test_exact_writer_lease_is_held_and_retired_with_workspace(self):
+        with self.host.admit_run_start("run", "project", self.envelope) as lease:
+            self.assertTrue(lease.current())
+            self.assertIs(lease.baseline, self.spec.baseline)
+            self.assertIs(lease.snapshot, self.spec.snapshot)
+            self.assertEqual(str(lease.git_reader.git), self.spec.git_executable)
+        self.assertFalse(lease.current())
+        self.assertFalse(self.authority.live)
+
+    @patch("ub_execute.context_bundle.run_workspace_host.ProtectedWorkspace", _Workspace)
+    def test_changed_or_wrong_writer_lease_fails_closed(self):
+        self.authority.mismatch = True
+        with self.assertRaises(AuthorityError):
+            with self.host.admit_run_start("run", "project", self.envelope):
+                self.fail("A mismatched lease must not be admitted")
+        self.authority.mismatch = False
+        self.authority.resource_mismatch = True
+        with self.assertRaises(AuthorityError):
+            with self.host.admit_run_start("run", "project", self.envelope):
+                self.fail("A different workspace must not be admitted")
+        self.authority.resource_mismatch = False
+        with self.assertRaises(AuthorityError):
+            with self.host.admit_run_start("run", "project", self.envelope) as lease:
+                self.authority.live = False
+                self.assertFalse(lease.current())
+
+    @patch("ub_execute.context_bundle.run_workspace_host.ProtectedWorkspace", _Workspace)
+    def test_unregistered_project_is_rejected(self):
+        with self.assertRaises(AuthorityError):
+            with self.host.admit_run_start("run", "other", self.envelope):
+                self.fail("An unknown project must not be admitted")
+
+    def test_git_reader_checks_real_repository_and_executable_pin(self):
+        executable = Path("/usr/bin/git")
+        if not executable.is_file():
+            self.skipTest("The test needs the system Git executable")
+        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run([str(executable), "init", "-q", str(root)], check=True, capture_output=True)
+            reader = _RunGitReader(executable, digest, time.monotonic() + 30)
+            self.assertEqual(root, reader.repository_root(root))
+            bad_reader = _RunGitReader(executable, "0" * 64, time.monotonic() + 30)
+            with self.assertRaises(AuthorityError):
+                bad_reader.repository_root(root)
+
+
+if __name__ == "__main__":
+    unittest.main()
