@@ -23,7 +23,7 @@ import test_bundle_core  # noqa: F401 -- loads the approved context dependency o
 from ub_execute.context_bundle.cryptokit_signer import QualifiedCryptoKitEd25519Key
 from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.host_event_admission import (
-    LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission,
+    LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission, LocalRecipientBindingAdmission,
 )
 from ub_execute.context_bundle.host_event_service import compose_host_event_server, compose_configured_host_event_server
 from ub_execute.context_bundle.host_config import _compose_host_event_ipc
@@ -161,6 +161,109 @@ class HostEventServiceCompositionTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 self._compose(planning=SimpleNamespace())
         server.assert_not_called()
+
+    def test_recipient_admission_binds_exact_packet_and_fences_run_heads(self):
+        from test_bundle_execution import _snapshot
+        from ub_execute.context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing
+        from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+
+        snapshot = _snapshot()
+        revision = "c" * 64
+        packet = build_task_briefing(snapshot, "TASK-P3", revision_sha256=revision,
+                                     policy=ContextDeliveryPolicyV1(page_bytes=65536, max_pages=1024))
+        identity = {"run_id": "run-1", "stream": "plan-1", "task_id": "TASK-P3",
+                    "revision_sha256": revision, "packet_sha256": packet.packet_sha256,
+                    "page_bytes": 65536, "principal_id": "client", "issuer": "fixture",
+                    "page_index": 0, "page_sha256": packet.pages[0].content_sha256}
+        run_head = SimpleNamespace(revision=1, digest="d" * 64)
+        plan_head = SimpleNamespace(revision=1, digest=revision)
+        history = {"run_id": "run-1", "stream": "context-run:run-1",
+                   "head": {"revision": 1, "event_sha256": run_head.digest},
+                   "events": [{"event_type": "runtime_initialized", "payload": {
+                       "run_id": "run-1", "freeze_event_sha256": revision,
+                       "approved_bundle_sha256": snapshot.review_content_sha256}}],
+                   "proofs": [{"receipt": {"receipt_id": "run-receipt"}}]}
+        event_service = object.__new__(HostContextEventCommitService)
+        event_service.authority_verifier = self.planning.authority
+        event_service.store = SimpleNamespace(read_head=lambda _stream: run_head)
+        event_service._history_snapshot = lambda *_args: history
+        event_service._check_store_protection = lambda: None
+        provider = self.provider
+
+        def acquire(**request):
+            body = {**request, "operation": "context_recipient.binding"}
+            return {"operation_kind": "host_history_disclosure", "deadline_semantics": "recovery_alert_only",
+                    "operation_id": request["operation_id"], "run_id": request["run_id"],
+                    "history_sha256": request["history_sha256"], "target_sha256": request["history_sha256"],
+                    "identity_sha256": request["identity_sha256"], "thread_id": request["thread_id"],
+                    "operation_sha256": sha256_bytes(canonical_json(body)),
+                    "principal_id": self.grant.principal_id, "receipt_ids": ["run-receipt"],
+                    "run_dependency_receipt_ids": ["freeze", "publication"]}
+
+        with patch.object(self.planning, "_check_state"), \
+             patch.object(self.planning.runtime, "_context_planning_state", return_value={"frozen": True, "event_head_sha256": revision}), \
+             patch.object(self.planning.runtime, "_context_planning_snapshot", return_value=snapshot), \
+             patch.object(self.planning.authority._store, "read_head", return_value=plan_head), \
+             patch.object(provider, "acquire_host_recipient_binding", side_effect=acquire), \
+             patch.object(provider, "check_operation_lease", return_value=True), \
+             patch.object(provider, "release_operation_lease") as release:
+            admission = LocalRecipientBindingAdmission(self.planning, event_service)
+            with admission.admit_binding(identity, "thread-1") as lease:
+                self.assertTrue(lease.current())
+                self.assertEqual(lease.identity_sha256, sha256_bytes(canonical_json(identity)))
+            self.assertFalse(lease.current())
+            release.assert_called_once()
+            from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+            from ub_execute.context_bundle.identity import json_value
+            signer = SimpleNamespace(sign=lambda _message: b"s" * 64, verify=lambda _message, _signature: True)
+            channel = SimpleNamespace(thread_is_current=lambda thread: thread == "thread-1",
+                                      inject_context_for_thread=lambda *_args: None)
+            recipients = CodexRecipientAuthority(admission, signer)
+            recipients.bind(identity, json_value(packet.pages[0].content), channel, "thread-1")
+            self.assertTrue(recipients.verify_delivery_recipient(identity, "thread-1", historical=False))
+            with self.assertRaisesRegex(AuthorityError, "changed during delivery"):
+                with admission.admit_binding(identity, "thread-1") as changing_lease:
+                    event_service.store.read_head = lambda _stream: SimpleNamespace(revision=2, digest="e" * 64)
+                    self.assertFalse(changing_lease.current())
+            event_service.store.read_head = lambda _stream: run_head
+            with self.assertRaises(AuthorityError):
+                with admission.admit_binding({**identity, "page_sha256": "0" * 64}, "thread-1"):
+                    self.fail("A different page cannot be admitted.")
+            with patch.object(self.planning.authority._store, "read_head", return_value=SimpleNamespace(digest="0" * 64)):
+                with self.assertRaises(AuthorityError):
+                    with admission.admit_binding(identity, "thread-1"):
+                        self.fail("A changed plan head cannot be admitted.")
+
+    def test_recipient_binding_checks_required_source_reference(self):
+        from test_bundle_execution import _snapshot
+        from ub_execute.context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing
+        from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
+        from ub_execute.context_bundle.identity import json_value
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+
+        snapshot = _snapshot()
+        revision = "c" * 64
+        packet = build_task_briefing(snapshot, "TASK-P3", revision_sha256=revision,
+                                     policy=ContextDeliveryPolicyV1(page_bytes=65536, max_pages=1024))
+        source = next(record for record in snapshot.records if record.id == "SRC-P3")
+        identity = {"run_id": "run-1", "stream": "plan-1", "task_id": "TASK-P3", "revision_sha256": revision,
+                    "packet_sha256": packet.packet_sha256, "page_bytes": 65536, "principal_id": "client",
+                    "issuer": "fixture", "source_ref": source.reference().to_mapping(),
+                    "artifact_ref": json_value(source.body["raw_artifact_ref"])}
+        history = {"events": [{"event_type": "runtime_initialized", "payload": {
+            "run_id": "run-1", "freeze_event_sha256": revision, "approved_bundle_sha256": snapshot.review_content_sha256}}]}
+        event_service = object.__new__(HostContextEventCommitService)
+        event_service.authority_verifier = self.planning.authority
+        runtime = self.planning.runtime
+        runtime.context_planning_authority_policy = self.policy_sha
+        runtime.context_source_artifact_budget = ProfileArtifactBudgetV1("source", self.policy_sha, 65536, "test")
+        with patch.object(runtime, "_context_planning_state", return_value={"frozen": True, "event_head_sha256": revision}), \
+             patch.object(runtime, "_context_planning_snapshot", return_value=snapshot):
+            admission = LocalRecipientBindingAdmission(self.planning, event_service)
+            admission._validate_context(identity, history)
+            with self.assertRaises(AuthorityError):
+                admission._validate_context({**identity, "artifact_ref": {**identity["artifact_ref"], "digest": "0" * 64}}, history)
 
     def test_configured_server_loads_pinned_clients_and_qualified_proof_pair(self):
         import json

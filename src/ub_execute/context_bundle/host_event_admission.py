@@ -206,6 +206,173 @@ class LocalAuthorityHostHistoryAdmission:
                 self.provider.release_operation_lease(token, status="released", event_sha256=None)
 
 
+class LocalRecipientBindingAdmission:
+    """Bind a Codex recipient to a verified run, frozen plan, and exact context.
+
+    The isolated host must obtain the recipient identity from a current,
+    authenticated page or source read. This adapter does not authenticate
+    the recipient principal. The observed-read lease must fence that receipt
+    during delivery and the caller must compare its principal with identity.
+    """
+
+    def __init__(self, planning, event_service):
+        from .host_event_commit import HostContextEventCommitService
+        from .host_planning_runtime import HostPlanningRuntimeComposition
+        if (not isinstance(planning, HostPlanningRuntimeComposition)
+                or not isinstance(event_service, HostContextEventCommitService)
+                or event_service.authority_verifier is not planning.authority):
+            raise AuthorityError("Recipient admission needs the exact protected planning and event hosts.")
+        provider = planning.runtime.context_authority_provider
+        grant = getattr(provider, "principal_grant", None)
+        if (planning.authority._host_verifier is not provider or grant is None
+                or not all(callable(getattr(provider, name, None)) for name in (
+                    "acquire_host_recipient_binding", "check_operation_lease", "release_operation_lease",
+                    "recover_operation_lease"))):
+            raise AuthorityError("Recipient admission needs the protected host authority principal.")
+        self.planning, self.event_service, self.provider = planning, event_service, provider
+        self.host_principal_id = grant.principal_id
+
+    @contextmanager
+    def admit_binding(self, identity, thread_id):
+        identity = json_value(identity)
+        if not isinstance(identity, dict) or not isinstance(thread_id, str) or not thread_id.strip() or len(thread_id) > 256:
+            raise ValidationError("Recipient admission needs an exact context identity and thread.")
+        run_id = identity.get("run_id")
+        if not isinstance(run_id, str) or not run_id or len(run_id) > 128:
+            raise ValidationError("Recipient admission needs a bounded run ID.")
+        self.planning._check_state()
+        history = self.event_service._history_snapshot(run_id, "context-run:" + run_id)
+        self._validate_context(identity, history)
+        digest = sha256_bytes(canonical_json(history))
+        identity_sha = sha256_bytes(canonical_json(identity))
+        try:
+            receipts = sorted((json_value(proof["receipt"]) for proof in history["proofs"]),
+                              key=lambda item: item["receipt_id"])
+            ids = tuple(item["receipt_id"] for item in receipts)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuthorityError("Recipient admission needs exact authenticated run receipts.") from exc
+        if not ids or len(ids) != len(set(ids)):
+            raise AuthorityError("Recipient admission needs unique run receipts.")
+        descriptors = [{"receipt_id": item["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(item))}
+                       for item in receipts]
+        operation_id = "recipient-binding-" + uuid.uuid4().hex
+        request = {"run_id": run_id, "history_sha256": digest, "receipts": descriptors,
+                   "operation": "context_recipient.binding", "operation_id": operation_id,
+                   "identity_sha256": identity_sha, "thread_id": thread_id}
+        token = None
+        try:
+            token = self.provider.acquire_host_recipient_binding(
+                run_id=run_id, history_sha256=digest, receipts=descriptors,
+                identity_sha256=identity_sha, thread_id=thread_id, operation_id=operation_id)
+            if (not isinstance(token, Mapping) or token.get("operation_kind") != "host_history_disclosure"
+                    or token.get("deadline_semantics") != "recovery_alert_only"
+                    or token.get("operation_id") != operation_id or token.get("run_id") != run_id
+                    or token.get("history_sha256") != digest or token.get("target_sha256") != digest
+                    or token.get("identity_sha256") != identity_sha or token.get("thread_id") != thread_id
+                    or token.get("operation_sha256") != sha256_bytes(canonical_json(request))
+                    or token.get("principal_id") != self.host_principal_id or tuple(token.get("receipt_ids", ())) != ids
+                    or not isinstance(token.get("run_dependency_receipt_ids"), list)
+                    or len(token["run_dependency_receipt_ids"]) < 2):
+                raise AuthorityError("The host recipient lease does not bind the exact run and thread.")
+            fresh = self.event_service._history_snapshot(run_id, "context-run:" + run_id)
+            if canonical_json(fresh) != canonical_json(history):
+                raise AuthorityError("The run history changed during recipient admission.")
+            self._validate_context(identity, fresh)
+            plan_head = self.planning.authority._store.read_head(identity["stream"])
+            run_head = self.event_service.store.read_head("context-run:" + run_id)
+            if (plan_head is None or plan_head.digest != identity["revision_sha256"] or run_head is None
+                    or history.get("head") != {"revision": run_head.revision, "event_sha256": run_head.digest}):
+                raise AuthorityError("The run or plan head changed during recipient admission.")
+            lease = _RecipientDependencyLease(self, token, identity_sha, thread_id,
+                                              identity["stream"], plan_head, run_id, run_head)
+            if lease.current() is not True:
+                raise AuthorityError("The host recipient dependencies are no longer current.")
+            try:
+                yield lease
+                if lease.current() is not True:
+                    raise AuthorityError("The host recipient dependencies changed during delivery.")
+            finally:
+                lease.active = False
+        except BaseException:
+            if token is None:
+                try:
+                    recovered = self.provider.recover_operation_lease(operation_id)
+                    candidate = recovered.get("lease") if recovered.get("status") == "held" else None
+                    if (isinstance(candidate, Mapping) and candidate.get("operation_id") == operation_id
+                            and candidate.get("identity_sha256") == identity_sha
+                            and candidate.get("thread_id") == thread_id
+                            and candidate.get("history_sha256") == digest
+                            and candidate.get("operation_sha256") == sha256_bytes(canonical_json(request))
+                            and candidate.get("principal_id") == self.host_principal_id):
+                        token = candidate
+                except Exception:
+                    pass
+            raise
+        finally:
+            if isinstance(token, Mapping):
+                self.provider.release_operation_lease(token, status="released", event_sha256=None)
+
+    def _validate_context(self, identity, history):
+        from .context import ContextDeliveryPolicyV1, build_task_briefing, continue_task_briefing
+        from .identity import RecordRef
+        from .public_source_delivery import _artifact, _budget, _source_records
+
+        common = {"run_id", "stream", "task_id", "revision_sha256", "packet_sha256", "page_bytes", "principal_id", "issuer"}
+        page = set(identity) == common | {"page_index", "page_sha256"}
+        source = set(identity) == common | {"source_ref", "artifact_ref"}
+        if (not (page or source) or any(not isinstance(identity[key], str) or not identity[key].strip() or len(identity[key]) > 256
+                                       for key in ("stream", "task_id", "principal_id", "issuer"))
+                or type(identity["page_bytes"]) is not int or not 1024 <= identity["page_bytes"] <= 65536
+                or not _is_sha(identity["revision_sha256"]) or not _is_sha(identity["packet_sha256"])):
+            raise ValidationError("Recipient admission needs an exact bounded context identity.")
+        events = history.get("events") if isinstance(history, Mapping) else None
+        if (not isinstance(events, list) or not events or events[0].get("event_type") != "runtime_initialized"
+                or not isinstance(events[0].get("payload"), Mapping)):
+            raise AuthorityError("Recipient admission needs an authenticated run genesis.")
+        genesis = events[0]["payload"]
+        runtime = self.planning.runtime
+        state = runtime._context_planning_state(identity["stream"])
+        if (genesis.get("run_id") != identity["run_id"] or genesis.get("freeze_event_sha256") != identity["revision_sha256"]
+                or state.get("frozen") is not True or state.get("event_head_sha256") != identity["revision_sha256"]):
+            raise AuthorityError("Recipient context does not match the run's frozen plan.")
+        snapshot = runtime._context_planning_snapshot(identity["stream"])
+        if genesis.get("approved_bundle_sha256") != snapshot.review_content_sha256:
+            raise AuthorityError("Recipient context does not match the approved bundle.")
+        policy = ContextDeliveryPolicyV1(page_bytes=identity["page_bytes"], max_pages=1024)
+        packet = build_task_briefing(snapshot, identity["task_id"], revision_sha256=identity["revision_sha256"], policy=policy)
+        if packet.packet_sha256 != identity["packet_sha256"] or not packet.required_complete or packet.coverage_gaps:
+            raise AuthorityError("Recipient context does not match a complete task packet.")
+        if page:
+            selected = continue_task_briefing(snapshot, identity["task_id"], revision_sha256=identity["revision_sha256"],
+                packet_sha256=packet.packet_sha256, page_index=identity["page_index"], policy=policy)
+            if identity["page_sha256"] != selected.content_sha256:
+                raise AuthorityError("Recipient page does not match the task packet.")
+        else:
+            reference = RecordRef.from_value(identity["source_ref"])
+            record = _source_records(snapshot, packet).get(reference.id)
+            if record is None or record.reference() != reference or _artifact(record, _budget(runtime))[1] != identity["artifact_ref"]:
+                raise AuthorityError("Recipient source does not match the required task source.")
+
+
+class _RecipientDependencyLease:
+    guarantee = "through_operation"
+
+    def __init__(self, owner, token, identity_sha256, thread_id, plan_stream, plan_head, run_id, run_head):
+        self.owner, self.token = owner, token
+        self.identity_sha256, self.thread_id = identity_sha256, thread_id
+        self.plan_stream, self.plan_head, self.run_id, self.run_head = plan_stream, plan_head, run_id, run_head
+        self.active = True
+
+    def current(self):
+        if not self.active:
+            return False
+        self.owner.planning._check_state()
+        self.owner.event_service._check_store_protection()
+        return (self.owner.provider.check_operation_lease(self.token) is True
+                and self.owner.planning.authority._store.read_head(self.plan_stream) == self.plan_head
+                and self.owner.event_service.store.read_head("context-run:" + self.run_id) == self.run_head)
+
+
 def _request_receipt(operation, payload):
     if operation == "context_event.commit":
         required = {"receipt", "target", "operation_id", "event_type", "payload", "operation_receipts"}
