@@ -87,13 +87,14 @@ class Runtime(AgentPolicy, Lifecycle):
                  context_retrieval_embedder=None, context_retrieval_admission=None,
                  context_retrieval_source_is_current=None,
                  context_planning_validation_inputs=None, context_index_builder=None,
-                 context_delivery_verifier=None):
+                 context_delivery_verifier=None, context_run_host=None):
         self.store = Store(state)
         self.performance_details = bool(performance_details)
         self.recorder = Recorder(self.store, self.performance_details)
         self.store.recorder = self.recorder
         self.context_authority_provider = context_authority_provider
         self.context_delivery_verifier = context_delivery_verifier
+        self.context_run_host = context_run_host
         self.context_index_builder = context_index_builder
         self.context_planning_validation_inputs = dict(context_planning_validation_inputs or {})
         self.context_retrieval_profile = context_retrieval_profile

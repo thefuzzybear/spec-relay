@@ -110,6 +110,18 @@ class CodexRecipientAuthority:
         """Bind one approved page to a current host-owned Codex thread."""
         identity, content = json_value(identity), json_value(content)
         _validate_page(identity, content)
+        return self._bind_validated(identity, channel, thread_id)
+
+    def bind_source(self, identity, raw, channel, thread_id):
+        """Bind one exact source artifact to the host-owned recipient."""
+        from .codex_source_payload import source_content, validate_source_payload
+        identity = json_value(identity)
+        validate_source_payload(identity, source_content(raw))
+        if not callable(getattr(channel, "inject_source_for_thread", None)):
+            raise ValidationError("The host channel does not support source delivery.")
+        return self._bind_validated(identity, channel, thread_id)
+
+    def _bind_validated(self, identity, channel, thread_id):
         if (not isinstance(thread_id, str) or not thread_id.strip() or len(thread_id) > 256
                 or not callable(getattr(channel, "thread_is_current", None))
                 or not callable(getattr(channel, "inject_context_for_thread", None))):

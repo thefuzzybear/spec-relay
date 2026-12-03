@@ -47,17 +47,31 @@ class CodexDeliveryObserver:
         """Insert an exact page and sign its identity only under a current lease."""
         identity, content = json_value(identity), json_value(content)
         _validate_page(identity, content)
+        return self._deliver(identity, content, "spec-relay-injected-page-v1", identity["page_sha256"],
+                             self._channel.inject_context_for_thread)
+
+    def deliver_source(self, identity, raw):
+        """Insert exact approved source bytes and sign the observed identity."""
+        from .codex_source_payload import source_content, validate_source_payload
+        identity, content = json_value(identity), source_content(raw)
+        digest = validate_source_payload(identity, content)
+        inject = getattr(self._channel, "inject_source_for_thread", None)
+        if not callable(inject):
+            raise AuthorityError("The host channel does not support source delivery.")
+        return self._deliver(identity, content, "spec-relay-injected-source-v1", digest, inject)
+
+    def _deliver(self, identity, content, schema, payload_sha, inject):
         identity_sha = sha256_bytes(canonical_json(identity))
         with self._lock, self._admission.admit_delivery(identity_sha) as lease:
             _require_lease(lease, identity_sha)
             thread_id = lease.thread_id
-            observation = self._channel.inject_context_for_thread(thread_id, identity, content)
+            observation = inject(thread_id, identity, content)
             item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text":
-                canonical_json({"schema": "spec-relay-injected-page-v1", "identity": identity,
+                canonical_json({"schema": schema, "identity": identity,
                                 "content": content}).decode("utf-8")}]}
             if (not isinstance(observation, InjectedContextObservation)
                     or observation.thread_id != thread_id
-                    or observation.payload_sha256 != identity["page_sha256"]
+                    or observation.payload_sha256 != payload_sha
                     or observation.item_sha256 != sha256_bytes(canonical_json(item))
                     or not isinstance(observation.request_id, str) or not observation.request_id.strip()):
                 raise AuthorityError("The Codex delivery observation does not match the admitted page.")

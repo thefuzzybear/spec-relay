@@ -113,7 +113,7 @@ class _PinnedHostVerifier:
 
 
 def compose_host_runtime(state, performance_details, *, config_path, config_sha256, _allow_partition_hosts=True,
-                         host_delivery_recipient_verifier=None):
+                         host_delivery_recipient_verifier=None, context_run_host=None):
     """Compose an existing local service with exact pinned public trust material."""
     from ..runtime import Runtime
     raw = _pinned(config_path, config_sha256, 256 * 1024, private=True)
@@ -186,6 +186,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
             raise ValidationError("Host query configuration is invalid.") from exc
     walkthrough = _compose_walkthrough(config.get("walkthrough"), config["openssl_path"])
     runtime = Runtime(state, performance_details, context_authority_provider=provider,
+                   context_run_host=context_run_host,
                    context_planning_validation_inputs={"check_catalog": catalog},
                    context_retrieval_profile=profile, context_retrieval_authorizer=authorizer,
                    walkthrough_evidence_verifier=walkthrough,

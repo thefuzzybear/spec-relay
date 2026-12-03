@@ -19,6 +19,59 @@ ROOT = Path(__file__).parent
 
 
 class PublicContextBundleTest(unittest.TestCase):
+    def test_thread_bound_source_delivery_fences_recipient_at_commit(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.authority import VerifiedPrincipal
+        from ub_execute.context_bundle.delivery_witness import HostBoundDeliveryWitnessVerifier
+        from ub_execute.context_bundle.errors import AuthorityError
+        from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+        from ub_execute.context_bundle.public_source_delivery import deliver
+        principal = VerifiedPrincipal("agent", "host")
+        state = SimpleNamespace(held=False, current=True, committed=0)
+        lease = SimpleNamespace(guarantee="through_commit", thread_id="thread", current=lambda: state.current)
+        class Adapter:
+            @contextmanager
+            def delivery_verification_lease(self, witness, identity):
+                lease.identity_sha256 = sha256_bytes(canonical_json(identity))
+                state.held = True
+                try:
+                    yield lease
+                finally:
+                    state.held = False
+            check_delivery_verification_lease = staticmethod(HostBoundDeliveryWitnessVerifier.check_delivery_verification_lease)
+            def verify_delivery(self, witness, identity):
+                if not state.held:
+                    raise AssertionError("The source witness needs the recipient lease.")
+                return principal
+        def commit(*args, precommit_check, **kwargs):
+            self.assertTrue(state.held)
+            precommit_check()
+            state.committed += 1
+            return SimpleNamespace(grant=SimpleNamespace(principal_id="agent"), event=SimpleNamespace(event_sha256="a" * 64),
+                                   head=SimpleNamespace(revision=1), replayed=False)
+        verifier = SimpleNamespace(commit_transition=commit)
+        runtime = SimpleNamespace(context_delivery_verifier=Adapter(), context_planning_authority_policy="policy")
+        source = SimpleNamespace(id="source", reference=lambda: SimpleNamespace(to_mapping=lambda: {"id": "source"}))
+        packet = SimpleNamespace(task_id="task")
+        request = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "b" * 64,
+                   "packet_sha256": "c" * 64, "page_bytes": 1024, "source_id": "source", "target": {},
+                   "operation_id": "op", "receipt": {"operation_sha256": "signed"},
+                   "witness": {"version": 2, "thread_id": "thread"}}
+        with patch.multiple("ub_execute.context_bundle.public_source_delivery",
+            _budget=lambda *args: object(), _base=lambda *args: (verifier, principal, {}, "page-stream", object(),
+                                                                  packet, object(), object()),
+            _source_records=lambda *args: {"source": source}, _artifact=lambda *args: (object(), {"digest": "d" * 64}),
+            _target=lambda value: SimpleNamespace(policy_sha256="policy"), _check_target=lambda *args: None,
+            authority_operation_sha256=lambda *args: "signed"):
+            self.assertEqual(1, deliver(runtime, request)["revision"])
+            self.assertFalse(state.held)
+            state.current = False
+            with self.assertRaises(AuthorityError):
+                deliver(runtime, request)
+            self.assertEqual(1, state.committed)
+            self.assertFalse(state.held)
+
     def test_thread_bound_delivery_holds_recipient_lease_through_commit(self):
         from contextlib import contextmanager
         from types import SimpleNamespace

@@ -124,6 +124,18 @@ class CodexHostChannel:
                 raise AuthorityError("The Codex channel does not own the admitted recipient thread.")
             return self._inject_context(identity, content)
 
+    def inject_source_for_thread(self, thread_id, identity, content):
+        """Insert exact source bytes into the admitted live thread."""
+        from .codex_source_payload import validate_source_payload
+        with self._lock:
+            if not isinstance(thread_id, str) or not thread_id.strip() or thread_id != self._thread_id:
+                raise AuthorityError("The Codex channel does not own the admitted recipient thread.")
+            if self._process is None or self._process.poll() is not None:
+                raise AuthorityError("Codex host channel is not available.")
+            identity, content = json_value(identity), json_value(content)
+            digest = validate_source_payload(identity, content)
+            return self._insert_item("spec-relay-injected-source-v1", identity, content, digest)
+
     def thread_is_current(self, thread_id):
         """Check whether this host channel still owns a live thread."""
         with self._lock:
@@ -140,7 +152,10 @@ class CodexHostChannel:
         payload_sha = sha256_bytes(canonical_json(content))
         if identity.get("page_sha256") != payload_sha:
             raise AuthorityError("Context page bytes differ from the supplied identity.")
-        body = {"schema": "spec-relay-injected-page-v1", "identity": identity, "content": content}
+        return self._insert_item("spec-relay-injected-page-v1", identity, content, payload_sha)
+
+    def _insert_item(self, schema, identity, content, payload_sha):
+        body = {"schema": schema, "identity": identity, "content": content}
         text = canonical_json(body).decode("utf-8")
         item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
         try:

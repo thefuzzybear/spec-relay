@@ -102,6 +102,13 @@ class PublicRunTest(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 call(runtime, "context_run_create", {"request": self.request})
 
+    def test_real_runtime_accepts_explicit_host_composition(self):
+        import tempfile
+        from ub_execute.runtime import Runtime
+        with tempfile.TemporaryDirectory() as directory:
+            host = SimpleNamespace(admit_run_start=lambda *args: None)
+            self.assertIs(host, Runtime(directory, context_run_host=host).context_run_host)
+
     def test_receipts_require_exact_committed_host_publication(self):
         from ub_execute.context_bundle.authority import SourceApprovalDependency
         from ub_execute.context_bundle.contracts import ArtifactReference

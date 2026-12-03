@@ -70,6 +70,20 @@ def _witness(runtime, witness, identity, principal, *, historical=False):
         raise AuthorityError("The host delivery witness does not bind the authenticated recipient.")
 
 
+def _delivery_lease(runtime, witness, identity):
+    bound = isinstance(witness, dict) and type(witness.get("version")) is int and witness["version"] == 2
+    admit = getattr(runtime.context_delivery_verifier, "delivery_verification_lease", None)
+    if bound and not callable(admit):
+        raise AuthorityError("Thread-bound delivery needs a host recipient lease.")
+    return admit(witness, identity) if bound else nullcontext(None)
+
+
+def _check_delivery_lease(runtime, lease, identity, witness):
+    if lease is not None:
+        runtime.context_delivery_verifier.check_delivery_verification_lease(
+            lease, _hash(identity), witness["thread_id"])
+
+
 def deliver(runtime, request):
     _closed(request, {"run_id", "stream", "task_id", "revision_sha256", "packet_sha256", "page_bytes",
                       "page_index", "target", "operation_id", "receipt", "witness"})
@@ -78,12 +92,7 @@ def deliver(runtime, request):
                                   packet_sha256=packet.packet_sha256, page_index=request["page_index"], policy=policy)
     identity = {**base, "page_index": page.index, "page_sha256": page.content_sha256}
     witness = json_value(request["witness"])
-    adapter = runtime.context_delivery_verifier
-    bound = isinstance(witness, dict) and type(witness.get("version")) is int and witness["version"] == 2
-    admit = getattr(adapter, "delivery_verification_lease", None)
-    if bound and not callable(admit):
-        raise AuthorityError("Thread-bound delivery needs a host recipient lease.")
-    with admit(witness, identity) if bound else nullcontext(None) as lease:
+    with _delivery_lease(runtime, witness, identity) as lease:
         return _commit_delivery(runtime, request, verifier, principal, stream, snapshot, packet, task, page,
                                 identity, witness, lease)
 
@@ -105,13 +114,9 @@ def _commit_delivery(runtime, request, verifier, principal, stream, snapshot, pa
         raise AuthorityError("The host receipt does not bind the exact delivery witness.")
 
     def current_witness():
-        if lease is not None:
-            runtime.context_delivery_verifier.check_delivery_verification_lease(
-                lease, _hash(identity), payload["witness"]["thread_id"])
+        _check_delivery_lease(runtime, lease, identity, payload["witness"])
         _witness(runtime, payload["witness"], identity, principal)
-        if lease is not None:
-            runtime.context_delivery_verifier.check_delivery_verification_lease(
-                lease, _hash(identity), payload["witness"]["thread_id"])
+        _check_delivery_lease(runtime, lease, identity, payload["witness"])
         return True
 
     result = verifier.commit_transition(request["receipt"], target, idempotency_key=request["operation_id"],

@@ -436,6 +436,52 @@ for line in sys.stdin:
         with authority.admit_delivery(digest) as lease:
             lease.record_witness("witness-2")
 
+    def test_observer_delivers_exact_source_artifact_to_bound_thread(self):
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        executable, digest = self.server()
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        raw = b"source text\nwith exact bytes"
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent", "issuer": "host",
+                    "source_ref": {"id": "source-1", "revision": 1, "kind": "source", "schema_version": 1,
+                                   "content_sha256": "c" * 64},
+                    "artifact_ref": {"digest": sha256_bytes(raw), "media_type": "text/plain", "byte_length": len(raw)}}
+        class Dependencies:
+            @contextmanager
+            def admit_binding(inner_self, supplied, thread):
+                yield SimpleNamespace(guarantee="through_operation", identity_sha256=sha256_bytes(canonical_json(supplied)),
+                                      thread_id=thread, current=lambda: True)
+        class Signer:
+            def sign(self, message):
+                return hmac.digest(b"test-only-key", message, "sha512")
+            def verify(self, message, signature):
+                return hmac.compare_digest(signature, hmac.digest(b"test-only-key", message, "sha512"))
+        signer = Signer()
+        authority = CodexRecipientAuthority(Dependencies(), signer)
+        with self.assertRaises(AuthorityError):
+            authority.bind_source(identity, b"changed", channel, "thread-test")
+        authority.bind_source(identity, raw, channel, "thread-test")
+        observer = authority.observer(sha256_bytes(canonical_json(identity)), clock=lambda: 1000)
+        with self.assertRaises(AuthorityError):
+            observer.deliver_source(identity, b"changed")
+        witness = observer.deliver_source(identity, raw)
+        verifier = HostBoundDeliveryWitnessVerifier(signer, authority, max_age_seconds=300, clock=lambda: 1001)
+        self.assertEqual("agent", verifier.verify_delivery(witness, identity).principal_id)
+        delivered = json.loads(self.log.read_text())["items"][0]["content"][0]["text"]
+        envelope = json.loads(delivered)
+        self.assertEqual("spec-relay-injected-source-v1", envelope["schema"])
+        self.assertEqual({"encoding": "utf-8", "text": raw.decode()}, envelope["content"])
+        self.assertEqual(identity, envelope["identity"])
+
+    def test_binary_source_payload_is_rejected_before_delivery(self):
+        from ub_execute.context_bundle.codex_source_payload import source_content
+        from ub_execute.context_bundle.errors import ValidationError
+        raw = b"\xff\x00binary"
+        with self.assertRaisesRegex(ValidationError, "UTF-8"):
+            source_content(raw)
+
 
 if __name__ == "__main__":
     unittest.main()

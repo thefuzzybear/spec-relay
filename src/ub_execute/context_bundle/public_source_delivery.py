@@ -7,7 +7,8 @@ from .contracts import ArtifactReference
 from .errors import AuthorityError, ValidationError
 from .history import RuntimeHistory
 from .identity import json_value, sha256_bytes
-from .public_delivery import _base, _check_target, _hash, _witness, readiness as page_readiness
+from .public_delivery import (_base, _check_delivery_lease, _check_target, _delivery_lease, _hash,
+                              _witness, readiness as page_readiness)
 from .public_planning import _closed, _target
 from .storage import ProfileArtifactBudgetV1
 
@@ -51,17 +52,27 @@ def deliver(runtime, request):
     _check_target(target, "context_source_delivery", stream, task, snapshot, "context:source-delivery:" + _hash(identity))
     if target.policy_sha256 != runtime.context_planning_authority_policy:
         raise AuthorityError("Source delivery needs the current planning authority policy.")
+    with _delivery_lease(runtime, request["witness"], identity) as lease:
+        return _commit_source_delivery(runtime, request, verifier, principal, identity, stream, source,
+                                       target, lease)
+
+
+def _commit_source_delivery(runtime, request, verifier, principal, identity, stream, source, target, lease):
     _witness(runtime, request["witness"], identity, principal)
     payload = {"schema": "task-source-supplied-v1", "identity": identity, "witness": request["witness"]}
     if request["receipt"].get("operation_sha256") != authority_operation_sha256(target, "context_source_supplied", payload):
         raise AuthorityError("The host receipt does not bind the exact source delivery.")
 
     def current_witness():
+        _check_delivery_lease(runtime, lease, identity, payload["witness"])
         _witness(runtime, payload["witness"], identity, principal)
+        _check_delivery_lease(runtime, lease, identity, payload["witness"])
         return True
 
     result = verifier.commit_transition(request["receipt"], target, idempotency_key=request["operation_id"],
         event_type="context_source_supplied", payload=payload, precommit_check=current_witness)
+    if lease is not None and result.replayed:
+        current_witness()
     if result.grant.principal_id != principal.principal_id:
         raise AuthorityError("The source delivery principal changed during admission.")
     return {"history_stream": stream, "event_sha256": result.event.event_sha256,
