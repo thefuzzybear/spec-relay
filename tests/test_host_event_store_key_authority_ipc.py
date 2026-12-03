@@ -424,10 +424,17 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         self.assertEqual("d" * 64, binding["identity_sha256"])
         self.assertEqual("thread-1", binding["thread_id"])
         self.assertEqual(sorted(item["receipt_id"] for item in dependencies), binding["run_dependency_receipt_ids"])
+        second_binding = self.host_provider.acquire_host_recipient_binding(
+            run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
+            identity_sha256="e" * 64, thread_id="thread-1", operation_id="recipient-binding-2", **recipient)
+        self.assertEqual("e" * 64, second_binding["identity_sha256"])
+        self.assertTrue(self.host_provider.check_operation_lease(binding))
+        self.assertTrue(self.host_provider.check_operation_lease(second_binding))
         for receipt in (run, freeze, source, publication, read_receipt):
             with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
                 self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-binding-" + receipt["receipt_id"])
         self.host_provider.release_operation_lease(binding, status="released", event_sha256=None)
+        self.host_provider.release_operation_lease(second_binding, status="released", event_sha256=None)
         map_target = {**base, "action": "context_task_map_amend", "workflow_stream": "context-task-map:run-1",
                       "scope": [self.map_scope]}
         map_receipt = self.provider.issue_authority_receipt(

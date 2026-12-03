@@ -231,6 +231,9 @@ class HostEventServiceCompositionTests(unittest.TestCase):
         self.assertIsInstance(registry, HostRecipientReadRegistry)
         self.assertIsInstance(self.planning.runtime.context_delivery_verifier, HostBoundDeliveryWitnessVerifier)
         self.assertIs(self.planning.runtime.context_delivery_verifier.recipient_verifier, recipients)
+        self.assertEqual(self.planning.runtime.context_delivery_verifier.max_age_seconds,
+                         recipients._max_delivery_age_seconds)
+        self.assertIs(self.planning.runtime.context_delivery_verifier.clock, recipients._clock)
         self.assertIsInstance(self.planning.runtime.context_observed_read_host, LocalObservedReadHost)
         registry.register({"principal_id": "local-key:" + "b" * 64}, "thread-1", "page",
                           {"target": {"action": "context_page_read", "scope": ["context:page:" + "f" * 64]}})

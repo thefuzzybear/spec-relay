@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import base64
 import json
 import os
 import select
@@ -644,6 +645,123 @@ for line in sys.stdin:
         raw = b"\xff\x00binary"
         with self.assertRaisesRegex(ValidationError, "UTF-8"):
             source_content(raw)
+
+    def _delivery_set_fixture(self, *, count=2, max_age=300):
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+
+        executable, digest = self.server()
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model",
+                                   launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        thread_id = channel.start()
+        dependency_states = []
+
+        class Dependencies:
+            @contextmanager
+            def admit_binding(_self, identity, supplied_thread):
+                state = {"current": True}
+                dependency_states.append((identity, supplied_thread, state))
+                yield SimpleNamespace(
+                    guarantee="through_operation",
+                    identity_sha256=sha256_bytes(canonical_json(identity)),
+                    thread_id=supplied_thread,
+                    current=lambda: state["current"],
+                )
+
+        class Signer:
+            def sign(_self, message):
+                return hmac.digest(b"delivery-set-test-key", message, "sha512")
+
+            def verify(_self, message, signature):
+                return hmac.compare_digest(
+                    signature, hmac.digest(b"delivery-set-test-key", message, "sha512"))
+
+        clock = [1000]
+        signer = Signer()
+        authority = CodexRecipientAuthority(Dependencies(), signer, clock=lambda: clock[0],
+                                            max_delivery_age_seconds=max_age)
+        members = []
+        for index in range(count):
+            content = {"text": f"page-{index}"}
+            identity = {
+                "run_id": "run-set", "stream": "plan-set", "task_id": "task-set",
+                "revision_sha256": "a" * 64, "packet_sha256": "b" * 64,
+                "page_bytes": 1024, "principal_id": "agent-set", "issuer": "host-set",
+                "page_index": index, "page_sha256": sha256_bytes(canonical_json(content)),
+            }
+            authority.bind(identity, content, channel, thread_id)
+            digest_key = sha256_bytes(canonical_json(identity))
+            witness = authority.observer(digest_key, clock=lambda: clock[0]).deliver(identity, content)
+            members.append({"identity": identity, "witness": witness})
+        return authority, channel, members, dependency_states, clock, signer
+
+    def test_delivery_observer_default_lifetime_matches_configured_verifier_limit(self):
+        authority, _channel, members, _dependencies, _clock, _signer = self._delivery_set_fixture(max_age=60)
+        self.assertTrue(all(member["witness"]["expires_at"] - member["witness"]["issued_at"] <= 60
+                            for member in members))
+        with authority.admit_delivery_set(members) as lease:
+            self.assertTrue(lease.current())
+        explicit = authority.observer(sha256_bytes(canonical_json(members[0]["identity"])),
+                                       lifetime_seconds=300)
+        self.assertIsInstance(explicit, CodexDeliveryObserver)
+
+    def test_delivery_set_holds_all_exact_witnesses_and_dependencies(self):
+        authority, _channel, members, dependency_states, _clock, _signer = self._delivery_set_fixture()
+        dependency_states.clear()
+        with authority.admit_delivery_set(members) as lease:
+            self.assertTrue(lease.current())
+            self.assertEqual(2, len(dependency_states))
+            for member in members:
+                self.assertTrue(authority.verify_delivery_witness(
+                    member["identity"], member["witness"]["thread_id"],
+                    member["witness"]["witness_id"], historical=False))
+            with self.assertRaisesRegex(AuthorityError, "active lease"):
+                authority.revoke(sha256_bytes(canonical_json(members[0]["identity"])))
+        self.assertFalse(lease.current())
+        self.assertEqual({}, authority._active)
+
+    def test_delivery_set_rejects_missing_revoked_and_wrong_thread_witnesses(self):
+        authority, _channel, members, _dependencies, _clock, signer = self._delivery_set_fixture()
+        first_identity = members[0]["identity"]
+        first_digest = sha256_bytes(canonical_json(first_identity))
+        authority._witnesses.pop(members[0]["witness"]["witness_id"])
+        with self.assertRaisesRegex(AuthorityError, "missing, revoked"):
+            with authority.admit_delivery_set(members):
+                self.fail("A missing retained witness must fail closed.")
+
+        authority._witnesses[members[0]["witness"]["witness_id"]] = authority._bindings[first_digest]
+        authority.revoke(first_digest)
+        with self.assertRaisesRegex(AuthorityError, "missing, revoked"):
+            with authority.admit_delivery_set(members):
+                self.fail("A revoked binding must fail closed.")
+
+        authority2, _channel2, wrong_thread_members, _deps2, _clock2, signer2 = self._delivery_set_fixture()
+        witness = dict(wrong_thread_members[0]["witness"])
+        witness["thread_id"] = "another-thread"
+        claims = {key: value for key, value in witness.items() if key != "signature"}
+        witness["signature"] = base64.b64encode(
+            signer2.sign(b"spec-relay/host-delivery-witness/v2\0" + canonical_json(claims))
+        ).decode("ascii")
+        changed = [{**wrong_thread_members[0], "witness": witness}, wrong_thread_members[1]]
+        with self.assertRaisesRegex(AuthorityError, "one run, task, packet, principal, and thread"):
+            with authority2.admit_delivery_set(changed):
+                self.fail("A differently signed thread must not enter the set.")
+
+    def test_delivery_set_fails_when_one_dependency_or_clock_becomes_stale(self):
+        authority, _channel, members, dependencies, clock, _signer = self._delivery_set_fixture()
+        dependencies.clear()
+        with self.assertRaisesRegex(AuthorityError, "changed during the operation"):
+            with authority.admit_delivery_set(members) as lease:
+                self.assertTrue(lease.current())
+                dependencies[1][2]["current"] = False
+                self.assertFalse(lease.current())
+
+        authority2, _channel2, members2, dependencies2, clock2, _signer2 = self._delivery_set_fixture()
+        dependencies2.clear()
+        with self.assertRaisesRegex(AuthorityError, "changed during the operation"):
+            with authority2.admit_delivery_set(members2) as lease:
+                clock2[0] = 999
+                self.assertFalse(lease.current())
 
 
 if __name__ == "__main__":

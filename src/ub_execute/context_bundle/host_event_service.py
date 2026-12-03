@@ -184,7 +184,9 @@ def compose_host_delivery_observer(planning, event_service, *, signer):
                for kind in ("page", "source")}
     registry = HostRecipientReadRegistry(prohibited_principal_id=signer_id, allowed_read_scopes=allowed)
     admission = LocalRecipientBindingAdmission(planning, event_service, resolve_authorized_read=registry.resolve)
-    recipients = CodexRecipientAuthority(admission, signer)
+    recipients = CodexRecipientAuthority(
+        admission, signer, max_delivery_age_seconds=verifier.max_age_seconds, clock=verifier.clock,
+    )
     read_host = LocalObservedReadHost(provider)
     bound_verifier = HostBoundDeliveryWitnessVerifier(signature_verifier, recipients,
         max_age_seconds=verifier.max_age_seconds, clock=verifier.clock)
