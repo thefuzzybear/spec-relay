@@ -25,7 +25,7 @@ from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.host_event_admission import (
     LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission,
 )
-from ub_execute.context_bundle.host_event_service import compose_host_event_server
+from ub_execute.context_bundle.host_event_service import compose_host_event_server, compose_configured_host_event_server
 from ub_execute.context_bundle.host_config import _compose_host_event_ipc
 from ub_execute.context_bundle.identity import classification_target_sha256_for
 from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
@@ -161,6 +161,52 @@ class HostEventServiceCompositionTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 self._compose(planning=SimpleNamespace())
         server.assert_not_called()
+
+    def test_configured_server_loads_pinned_clients_and_qualified_proof_pair(self):
+        import json
+
+        key = self.root / "client.key"
+        key.write_bytes(b"k" * 32)
+        key.chmod(0o600)
+        config = {"version": 1, "planning_state": str(self.root / "planning-state"),
+                  "runtime_config_path": str(self.root / "runtime.json"), "runtime_config_sha256": "a" * 64,
+                  "socket_path": "/private/tmp/event-test.sock", "socket_gid": os.getegid(),
+                  "clients": [{"uid": self.client_uid, "key_path": str(key),
+                               "key_sha256": hashlib.sha256(key.read_bytes()).hexdigest(),
+                               "principal_id": self.client_principals[self.client_uid]}],
+                  "proof_public_key_path": str(self.proof_public), "proof_public_key_sha256": "b" * 64,
+                  "proof_private_key_path": str(self.proof_private), "cryptokit": {}}
+        path = self.root / "event-config.json"
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        proof_key = SimpleNamespace(sign=lambda data: data, verify=lambda data, signature: data == signature)
+        with patch("ub_execute.context_bundle.workspace_writer_service._require_no_acl"), \
+             patch("ub_execute.context_bundle.qualified_host_crypto.compose_qualified_host_crypto",
+                   return_value=(lambda *_args: proof_key, object())), \
+             patch.object(HostPlanningRuntimeComposition, "compose_configured", return_value=self.planning) as planning, \
+             patch("ub_execute.context_bundle.host_event_service.compose_host_event_server", return_value="server") as server:
+            result = compose_configured_host_event_server(path, digest)
+            self.assertEqual("server", result)
+            planning.assert_called_once_with(config["planning_state"], config_path=config["runtime_config_path"],
+                                             config_sha256=config["runtime_config_sha256"])
+            self.assertEqual(server.call_args.kwargs["client_keys"], {self.client_uid: b"k" * 32})
+            self.assertEqual(server.call_args.kwargs["principal_ids_by_uid"], self.client_principals)
+            with self.assertRaises(AuthorityError):
+                compose_configured_host_event_server(path, "0" * 64)
+            key.write_bytes(b"x" * 32)
+            with self.assertRaises(AuthorityError):
+                compose_configured_host_event_server(path, digest)
+
+    def test_cli_dispatches_configured_event_service(self):
+        import sys
+        from ub_execute.cli import main
+
+        with patch.object(sys, "argv", ["ub-execute", "host-event-serve", "--config", "/host/config",
+                                        "--config-sha256", "a" * 64]), \
+             patch("ub_execute.context_bundle.host_event_service.run_configured_host_event_server") as run:
+            main()
+        run.assert_called_once_with("/host/config", "a" * 64)
 
     def test_configured_client_installs_run_scoped_event_adapter(self):
         from test_bundle_core_authority import AtomicAuthorityTransitionTests

@@ -3,6 +3,8 @@
 import os
 import re
 import hashlib
+import signal
+import threading
 from typing import Mapping
 
 from .cryptokit_signer import QualifiedCryptoKitEd25519Key
@@ -74,3 +76,67 @@ def compose_host_event_server(planning, *, socket_path, socket_gid, client_keys,
     except BaseException:
         service.close()
         raise
+
+
+def compose_configured_host_event_server(config_path, config_sha256):
+    """Load protected configuration and create the event service."""
+    from .identity import parse_json_strict
+    from .qualified_host_crypto import compose_qualified_host_crypto
+    from .workspace_writer_service import _read_owner_file
+
+    if not isinstance(config_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", config_sha256):
+        raise ValidationError("Event service configuration needs an exact SHA-256.")
+    raw = _read_owner_file(config_path, 256 * 1024, expected_sha256=config_sha256)
+    config = parse_json_strict(raw)
+    fields = {"version", "planning_state", "runtime_config_path", "runtime_config_sha256", "socket_path",
+              "socket_gid", "clients", "proof_public_key_path", "proof_public_key_sha256",
+              "proof_private_key_path", "cryptokit"}
+    if (not isinstance(config, dict) or set(config) != fields
+            or type(config["version"]) is not int or config["version"] != 1
+            or not isinstance(config["clients"], list) or not 1 <= len(config["clients"]) <= 256):
+        raise ValidationError("Event service configuration needs the exact version 1 fields.")
+    client_keys, principals = {}, {}
+    for client in config["clients"]:
+        if (not isinstance(client, dict) or set(client) != {"uid", "key_path", "key_sha256", "principal_id"}
+                or type(client["uid"]) is not int or client["uid"] <= 0 or client["uid"] in client_keys
+                or not isinstance(client["key_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", client["key_sha256"])):
+            raise ValidationError("Event clients need unique UIDs and pinned credentials.")
+        client_keys[client["uid"]] = _read_owner_file(
+            client["key_path"], 32, expected_sha256=client["key_sha256"], exact_size=32)
+        principals[client["uid"]] = client["principal_id"]
+    make_key, _qualification = compose_qualified_host_crypto(config["cryptokit"])
+    proof_signer = make_key(config["proof_public_key_path"], config["proof_public_key_sha256"],
+                            config["proof_private_key_path"])
+    proof_verifier = make_key(config["proof_public_key_path"], config["proof_public_key_sha256"])
+    challenge = b"spec-relay/host-event-proof-key-match/v1"
+    if proof_verifier.verify(challenge, proof_signer.sign(challenge)) is not True:
+        raise AuthorityError("The event proof private key does not match its public key.")
+    planning = HostPlanningRuntimeComposition.compose_configured(
+        config["planning_state"], config_path=config["runtime_config_path"],
+        config_sha256=config["runtime_config_sha256"])
+    return compose_host_event_server(
+        planning, socket_path=config["socket_path"], socket_gid=config["socket_gid"], client_keys=client_keys,
+        principal_ids_by_uid=principals, proof_signer=proof_signer, proof_verifier=proof_verifier)
+
+
+def run_configured_host_event_server(config_path, config_sha256):
+    """Run the event service until a termination signal arrives."""
+    if threading.current_thread() is not threading.main_thread():
+        raise ValidationError("The event service must start on the main thread.")
+    server = compose_configured_host_event_server(config_path, config_sha256)
+    stopped = threading.Event()
+    handlers = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, lambda *_args: stopped.set())
+        server.start()
+        while not stopped.wait(0.2):
+            if server._server_thread is None or not server._server_thread.is_alive():
+                raise AuthorityError("The host event service stopped unexpectedly.")
+    finally:
+        server.close()
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+    return 0

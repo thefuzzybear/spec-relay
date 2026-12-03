@@ -20,7 +20,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
     sub.add_parser("tools")
-    for name in ("authority-prepare", "authority-serve", "workspace-writer-serve"):
+    for name in ("authority-prepare", "authority-serve", "workspace-writer-serve", "host-event-serve"):
         authority = sub.add_parser(name)
         authority.add_argument("--config", required=True)
         authority.add_argument("--config-sha256", required=True)
@@ -210,6 +210,10 @@ def main():
         if args.command == "workspace-writer-serve":
             from .context_bundle.workspace_writer_service import run_workspace_writer_service
             run_workspace_writer_service(args.config, args.config_sha256)
+            return
+        if args.command == "host-event-serve":
+            from .context_bundle.host_event_service import run_configured_host_event_server
+            run_configured_host_event_server(args.config, args.config_sha256)
             return
         result = execute(args)
         print(json.dumps(result, indent=2, ensure_ascii=False))
