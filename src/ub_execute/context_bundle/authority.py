@@ -865,7 +865,7 @@ class _AuthorityTransitionAttempt:
         self.prepared_approval = prepared_approval
         self.precommit_check = precommit_check
         self.operation_receipts = tuple(operation_receipts)
-        if self.operation_receipts and target.action != "context_frozen_bundle_publish":
+        if self.operation_receipts and target.action not in {"context_frozen_bundle_publish", "context_run_create"}:
             raise AuthorityError("Receipt dependencies are not supported for this operation.")
         self.freeze_lease = None
         self.operation_lease = None

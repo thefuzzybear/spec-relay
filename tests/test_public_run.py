@@ -9,7 +9,7 @@ from unittest.mock import patch
 import test_bundle_core  # noqa: F401
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
-from ub_execute.context_bundle.public_run import create_run
+from ub_execute.context_bundle.public_run import create_run, _run_authority_receipts
 
 
 @dataclass(frozen=True)
@@ -47,8 +47,9 @@ class PublicRunTest(unittest.TestCase):
         def admit(*args):
             yield self.lease
 
-        def commit(receipt, target, *, idempotency_key, event_type, payload, precommit_check):
+        def commit(receipt, target, *, idempotency_key, event_type, payload, precommit_check, operation_receipts):
             self.assertTrue(precommit_check())
+            self.assertEqual(("host-receipt",), operation_receipts)
             self.events.append((event_type, payload))
             return SimpleNamespace(event=SimpleNamespace(event_sha256="2" * 64), replayed=False)
 
@@ -61,6 +62,7 @@ class PublicRunTest(unittest.TestCase):
             read_published_envelope=lambda *args: self.envelope,
             inspect_starting_tree=lambda *args, **kwargs: object(),
             validate_run_start_baseline=lambda *args: self.baseline,
+            _run_authority_receipts=lambda *args: ("host-receipt",),
             _target=lambda value: self.source if value["kind"] == "read" else self.target,
             authority_operation_sha256=lambda *args: "signed")
 
@@ -99,6 +101,37 @@ class PublicRunTest(unittest.TestCase):
             runtime = Runtime(directory)
             with self.assertRaises(AuthorityError):
                 call(runtime, "context_run_create", {"request": self.request})
+
+    def test_receipts_require_exact_committed_host_publication(self):
+        from ub_execute.context_bundle.authority import SourceApprovalDependency
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        from ub_execute.context_bundle.identity import RecordRef
+        source_ref = RecordRef("SRC", 1, "source", 1, "1" * 64)
+        review_ref = RecordRef("REV", 1, "review", 1, "2" * 64)
+        dependency = SourceApprovalDependency(source_ref, ArtifactReference("3" * 64, "text/plain", 1),
+            "4" * 64, ("source:approve",), review_ref, "5" * 64, "source-receipt", "source-op",
+            "delegation", 1, "source-stream", 1, "6" * 64, "7" * 64)
+        inventory = [dependency.to_mapping()]
+        freeze = {"event_sha256": "c" * 64, "idempotency_key": "freeze-op", "receipt_id": "freeze-receipt",
+                  "operation_intent": {"source_dependencies": inventory, "dependency_set_sha256": "8" * 64},
+                  "receipt": {"receipt_id": "freeze-receipt"}}
+        source = {"event_sha256": "6" * 64, "event_revision": 1, "receipt_id": "source-receipt",
+                  "receipt": {"receipt_id": "source-receipt"}}
+        publication = {"event_sha256": "d" * 64, "idempotency_key": "publish-op", "receipt_id": "publish-receipt",
+                       "receipt": {"receipt_id": "publish-receipt"}}
+        rows = {"plan": [freeze], "source-stream": [source], "context-frozen-envelope:" + "b" * 64: [publication]}
+        provider = SimpleNamespace(planning_freeze_dependencies=lambda *args: {
+            "dependencies": inventory, "dependency_set_sha256": "8" * 64},
+            recover_operation_lease=lambda *args: {"status": "committed", "event_sha256": "d" * 64,
+                                                   "lease": {"receipt_id": "publish-receipt"}})
+        verifier = SimpleNamespace(_host_verifier=provider,
+            _store=SimpleNamespace(bounded_authority_transitions=lambda stream, **kwargs: rows[stream]))
+        self.assertEqual(["freeze-receipt", "publish-receipt", "source-receipt"],
+                         [item["receipt_id"] for item in _run_authority_receipts(verifier, self.envelope)])
+        provider.recover_operation_lease = lambda *args: {"status": "committed", "event_sha256": "0" * 64,
+                                                         "lease": {"receipt_id": "publish-receipt"}}
+        with self.assertRaises(AuthorityError):
+            _run_authority_receipts(verifier, self.envelope)
 
 
 if __name__ == "__main__":

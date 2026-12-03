@@ -40,7 +40,7 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.host = self._key("host")
         actions = ("authority_delegation_revoke", "authority_receipt_revoke",
                    "planning_freeze", "planning_update", "source_approval", "task_review",
-                   "context_frozen_bundle_publish")
+                   "context_frozen_bundle_publish", "context_run_create")
         scopes = ("authority:revoke", "feature:example", "planning:freeze", "planning:update", "source:approve")
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="test-host-authority",
@@ -746,6 +746,22 @@ class LocalAuthoritySocketTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 self.provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-" + receipt["receipt_id"])
         self.provider.release_operation_lease(publish_lease, status="committed", event_sha256="9" * 64)
+        run_target = {**target, "action": "context_run_create", "scope": ["feature:example"]}
+        run = self.provider.issue_authority_receipt(run_target, operation_id="run-with-source", operation_sha256="a" * 64)
+        with self.assertRaises(AuthorityError):
+            self.provider.acquire_index_lease(run, {**run_target, "operation_sha256": "a" * 64},
+                                               operation_id="run-with-source", dependencies=receipts)
+        without_source = sorted([freeze, publish], key=lambda item: item["receipt_id"])
+        with self.assertRaises(AuthorityError):
+            self.provider.acquire_index_lease(run, {**run_target, "operation_sha256": "a" * 64},
+                                               operation_id="run-with-source", dependencies=without_source)
+        run_receipts = sorted([freeze, source, publish], key=lambda item: item["receipt_id"])
+        run_lease = self.provider.acquire_index_lease(run, {**run_target, "operation_sha256": "a" * 64},
+                                                      operation_id="run-with-source", dependencies=run_receipts)
+        for receipt in run_receipts:
+            with self.assertRaises(AuthorityError):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="run-blocked-" + receipt["receipt_id"])
+        self.provider.release_operation_lease(run_lease, status="committed", event_sha256="b" * 64)
 
     def test_delegation_revocation_is_durable_audited_and_idempotent(self):
         first = self.provider.revoke_delegation(self.policy, operation_id="revoke-policy-1")

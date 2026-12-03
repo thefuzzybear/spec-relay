@@ -3,12 +3,55 @@
 import re
 from dataclasses import replace
 
-from .authority import authority_operation_sha256
+from .authority import SourceApprovalDependency, authority_operation_sha256
 from .baseline import inspect_starting_tree, validate_run_start_baseline
 from .errors import AuthorityError, ValidationError
 from .identity import canonical_json, json_value, sha256_bytes
 from .public_frozen import read_published_envelope
 from .public_planning import _closed, _target
+
+
+def _run_authority_receipts(verifier, envelope):
+    identity = envelope["identity"]
+    rows = verifier._store.bounded_authority_transitions(identity["stream"], max_rows=1024,
+                                                          max_bytes=64 * 1024 * 1024)
+    matches = [item for item in rows if item["event_sha256"] == identity["freeze_event_sha256"]]
+    if len(matches) != 1 or not isinstance(matches[0].get("operation_intent"), dict):
+        raise AuthorityError("Run creation needs the retained freeze evidence.")
+    freeze = matches[0]
+    inventory = freeze["operation_intent"].get("source_dependencies")
+    provider = verifier._host_verifier
+    if not callable(getattr(provider, "planning_freeze_dependencies", None)) or not isinstance(inventory, list):
+        raise AuthorityError("Run creation needs the host freeze dependencies.")
+    host = provider.planning_freeze_dependencies(freeze["idempotency_key"], freeze["receipt_id"])
+    if (host.get("dependencies") != inventory
+            or host.get("dependency_set_sha256") != freeze["operation_intent"].get("dependency_set_sha256")):
+        raise AuthorityError("Run source dependencies differ from the host freeze.")
+    receipts = [freeze["receipt"]]
+    for item in inventory:
+        source = SourceApprovalDependency.from_mapping(item)
+        candidates = verifier._store.bounded_authority_transitions(source.event_stream, max_rows=1024,
+                                                                   max_bytes=64 * 1024 * 1024)
+        matches = [row for row in candidates if row["event_sha256"] == source.event_sha256
+                   and row["receipt_id"] == source.receipt_id and row["event_revision"] == source.event_revision]
+        if len(matches) != 1:
+            raise AuthorityError("Run creation needs every retained source approval.")
+        receipts.append(matches[0]["receipt"])
+    stream = "context-frozen-envelope:" + identity["derived_envelope_sha256"]
+    published = verifier._store.bounded_authority_transitions(stream, max_rows=1, max_bytes=1024 * 1024)
+    if len(published) != 1 or published[0]["event_sha256"] != envelope["publication_event_sha256"]:
+        raise AuthorityError("Run creation needs the exact publication receipt.")
+    publication = published[0]
+    recover = getattr(provider, "recover_operation_lease", None)
+    if not callable(recover):
+        raise AuthorityError("Run creation needs host publication recovery.")
+    recovered = recover(publication["idempotency_key"])
+    lease = recovered.get("lease") if isinstance(recovered, dict) else None
+    if (not isinstance(recovered, dict) or recovered.get("status") != "committed" or recovered.get("event_sha256") != publication["event_sha256"]
+            or not isinstance(lease, dict) or lease.get("receipt_id") != publication["receipt_id"]):
+        raise AuthorityError("The host publication does not match the retained event.")
+    receipts.append(publication["receipt"])
+    return tuple(sorted(receipts, key=lambda item: item["receipt_id"]))
 
 
 def create_run(runtime, request):
@@ -32,6 +75,7 @@ def create_run(runtime, request):
     if plan.review_content_sha256 != identity["review_content_sha256"]:
         raise AuthorityError("Run creation needs the exact reviewed plan.")
     verifier = runtime._context_planning_store()
+    receipts = _run_authority_receipts(verifier, envelope)
     with host.admit_run_start(request["run_id"], request["project_id"], envelope) as lease:
         if (getattr(lease, "guarantee", None) != "through_commit"
                 or not callable(getattr(lease, "current", None)) or lease.current() is not True):
@@ -74,7 +118,8 @@ def create_run(runtime, request):
             return lease.current() is True
 
         result = verifier.commit_transition(receipt, target, idempotency_key=request["operation_id"],
-            event_type="runtime_initialized", payload=payload, precommit_check=check_current)
+            event_type="runtime_initialized", payload=payload, precommit_check=check_current,
+            operation_receipts=receipts)
         if result.replayed:
             check_current()
         return {"run_id": request["run_id"], "stream": stream, "event_sha256": result.event.event_sha256,
