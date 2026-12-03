@@ -40,6 +40,20 @@ to the owned `Popen` leader and checks the group again. `Popen.kill()` uses a
 PID, not an identity-bound macOS process handle. A narrow PID-reuse race remains.
 If the group remains or cannot be checked, cleanup fails and retains the handle.
 
+The later isolated regression run executed 1,042 tests with no failures and 36 skips. It used
+separate temporary lease storage and a Git ceiling for the test fixtures. The
+log SHA-256 is `f30ca8a2284bd459bd028f781c6c8ff808153f4a682b4980c9fa7bcc018a0099`.
+This run preceded the final browser cleanup change. Five focused cleanup tests
+passed after that change. The native Chrome capture remained skipped because
+its renderer sandbox could not initialize under the network sandbox. Three
+separate Docker browser fixture tests passed. The PostgreSQL suite passed 68
+tests against an owned disposable database with separate lease storage. Vendor
+tests passed 146 Crapper, 80 Dryer, and 76 Mutator cases with the pinned local
+grammar cache and Babashka binary. These results do not complete model or Spark
+application qualification.
+The vendor input manifest SHA-256 is
+`0029a33bfbc704bbcbd6c15c861f803cd4787651c91819e3b42dfab20ee72bf3`.
+
 ## Local MLX and repository diagnostics, 2026-12-03
 
 These diagnostics do not qualify the engine or complete the release gates.
