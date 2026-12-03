@@ -11,6 +11,7 @@ import sys
 import unittest
 import select
 from dataclasses import asdict
+from contextlib import closing
 from unittest.mock import patch
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
@@ -617,9 +618,10 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         receipt = self.provider.issue_authority_receipt(
             target, operation_id="orphan-receipt-operation", operation_sha256="a" * 64,
         )
-        with sqlite3.connect(self.database_path) as db:
+        with closing(sqlite3.connect(self.database_path)) as db:
             db.execute("DELETE FROM local_authority_receipts WHERE receipt_id=?",
                        (receipt["receipt_id"],))
+            db.commit()
         with self.assertRaises(AuthorityError):
             self.provider.verify_receipt(receipt)
         with self.assertRaises(AuthorityError):
