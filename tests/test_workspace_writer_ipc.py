@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from ub_execute.context_bundle.workspace_writer_ipc import (
     WorkspaceWriterAuthorityServer,
     WorkspaceWriterIPCClient,
     _mac,
+    _validate_socket_parent,
 )
 
 
@@ -84,6 +86,13 @@ class WorkspaceWriterIPCTests(unittest.TestCase):
         self.assertTrue(replacement.current())
         client.release_workspace(replacement)
         self.assertFalse(replacement.current())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL checks are required")
+    def test_direct_server_path_rejects_acl_grants(self):
+        with patch("ub_execute.context_bundle.protected_workspace._require_no_acl",
+                   side_effect=AuthorityError("ACL denied")):
+            with self.assertRaisesRegex(AuthorityError, "ACL denied"):
+                _validate_socket_parent(self.socket_path, None)
 
     def test_run_host_holds_remote_lease_through_inspection_scope(self):
         class Workspace:

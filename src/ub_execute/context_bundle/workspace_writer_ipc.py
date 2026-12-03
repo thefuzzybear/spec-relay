@@ -16,6 +16,7 @@ import socket
 import socketserver
 import stat
 import struct
+import sys
 import threading
 import time
 import ctypes
@@ -105,6 +106,16 @@ def _validate_socket_parent(path, socket_gid):
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
                 or mode & 0o022):
             raise AuthorityError("The IPC socket path must have a protected host-owned parent chain.")
+        if sys.platform == "darwin":
+            from .protected_workspace import _libc, _require_no_acl
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise AuthorityError("The IPC socket parent changed during inspection.")
+                _require_no_acl(_libc(), fd)
+            finally:
+                os.close(fd)
     parent_info = parent.lstat()
     parent_mode = stat.S_IMODE(parent_info.st_mode)
     if (parent_mode & 0o007 or parent_mode & 0o020
