@@ -129,7 +129,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit", "host_event_ipc", "baseline_capture_policy"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit", "host_event_ipc", "baseline_capture_policy", "run_workspace"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
@@ -272,6 +272,10 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                 runtime.context_source_artifact_budget = ProfileArtifactBudgetV1(**config["source_artifact_budget"])
             except (TypeError, ValueError) as exc:
                 raise ValidationError("Source artifact budget has invalid fields.") from exc
+        if config.get("run_workspace") is not None:
+            if context_run_host is not None:
+                raise ValidationError("Select one run workspace host.")
+            runtime.context_run_host = _compose_run_workspace_host(runtime, config["run_workspace"])
         if config.get("planning_authority") is not None:
             if config.get("source_retrieval") is not None:
                 raise ValidationError("Select one planning authority configuration.")
@@ -347,6 +351,42 @@ def _compose_host_event_ipc(runtime, config, openssl, openssl_sha256, principal_
     install_host_event_ipc(runtime, client, verifier,
                            authorize_history_binding=history.authorize_binding,
                            authorize_history_read=history.authorize_read)
+
+
+def _compose_run_workspace_host(runtime, config):
+    """Load a verified baseline and connect its protected workspace writer."""
+    from .host_index import _configured_baseline
+    from .run_workspace_host import compose_verified_run_workspace
+    from .workspace_writer_ipc import WorkspaceWriterIPCClient
+
+    fields = {"project_id", "repository_root", "host_uid", "approved_volumes", "baseline",
+              "writer_socket_path", "writer_key_path", "writer_key_sha256", "max_paths",
+              "max_inventory_bytes", "git_executable", "git_sha256", "timeout_seconds"}
+    if (not isinstance(config, dict) or set(config) != fields
+            or not isinstance(config["approved_volumes"], list)
+            or any(not isinstance(volume, list) for volume in config["approved_volumes"])
+            or not isinstance(config["writer_socket_path"], str)
+            or not os.path.isabs(config["writer_socket_path"])
+            or os.path.normpath(config["writer_socket_path"]) != config["writer_socket_path"]
+            or len(os.fsencode(config["writer_socket_path"])) > 100):
+        raise ValidationError("Run workspace needs exact baseline, writer, and workspace settings.")
+    policy = getattr(runtime, "context_baseline_capture_policy", None)
+    budget = getattr(runtime, "context_source_artifact_budget", None)
+    if policy is None or budget is None:
+        raise AuthorityError("Run workspace needs a configured capture policy and artifact budget.")
+    key = _pinned(config["writer_key_path"], config["writer_key_sha256"], 32, private=True)
+    if len(key) != 32:
+        raise ValidationError("The workspace writer key must contain 32 bytes.")
+    writer = WorkspaceWriterIPCClient(config["writer_socket_path"], key, server_uid=config["host_uid"])
+    verifier = runtime._context_planning_store()
+    return compose_verified_run_workspace(
+        project_id=config["project_id"], repository_root=config["repository_root"], host_uid=config["host_uid"],
+        approved_volumes=tuple(tuple(item) for item in config["approved_volumes"]),
+        baseline=_configured_baseline(config["baseline"]), artifact_store=verifier._store,
+        artifact_reader=verifier, budget=budget, policy=policy, writer_authority=writer,
+        max_paths=config["max_paths"], max_inventory_bytes=config["max_inventory_bytes"],
+        git_executable=config["git_executable"], git_sha256=config["git_sha256"],
+        timeout_seconds=config["timeout_seconds"])
 
 
 def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant, *, recipient_verifier=None,

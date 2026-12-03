@@ -139,6 +139,50 @@ class RepositoryBaselineTests(unittest.TestCase):
                                            max_paths=100, max_inventory_bytes=65536)
         self.assertEqual(inspection.tree_sha256, baseline.tree_sha256)
 
+    def test_configured_run_host_loads_verified_baseline_and_writer_key(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.host_config import _compose_run_workspace_host
+        from ub_execute.context_bundle.identity import json_value
+
+        paths = ("tracked.txt", ".gitignore", "link.txt", "run.sh")
+        policy = ExplicitBaselineCapturePolicy("configured-policy", paths)
+        baseline = capture_repository_baseline(
+            self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="configured-baseline", operation_id="configured-capture",
+            idempotency_key="configured-capture",
+        )
+        record = baseline.record
+        reference = baseline.manifest
+        baseline_config = {"record": {"id": record.id, "revision": record.revision, "kind": record.kind,
+                                      "schema_version": record.schema_version, "body": json_value(record.body),
+                                      "content_sha256": record.content_sha256},
+                           "manifest": {"digest": reference.digest, "media_type": reference.media_type,
+                                        "byte_length": reference.byte_length},
+                           "repository_root": baseline.repository_root, "object_format": baseline.object_format,
+                           "head_commit": baseline.head_commit, "tree_sha256": baseline.tree_sha256,
+                           "entry_count": baseline.entry_count, "excluded": list(baseline.excluded),
+                           "unsupported_capabilities": list(baseline.unsupported_capabilities)}
+        key = Path(self.temp.name) / "writer.key"
+        key.write_bytes(b"w" * 32)
+        key.chmod(0o600)
+        config = {"project_id": "project", "repository_root": str(self.root), "host_uid": os.geteuid() + 1000,
+                  "approved_volumes": [[1, 2, 3]], "baseline": baseline_config,
+                  "writer_socket_path": "/private/tmp/spec-relay-writer.sock", "writer_key_path": str(key),
+                  "writer_key_sha256": sha256_bytes(key.read_bytes()), "max_paths": 100,
+                  "max_inventory_bytes": 65536, "git_executable": "/usr/bin/false", "git_sha256": "b" * 64,
+                  "timeout_seconds": 120}
+        verifier = SimpleNamespace(_store=self.store, read_profile_artifact=self.writer.read_profile_artifact)
+        runtime = SimpleNamespace(context_baseline_capture_policy=policy, context_source_artifact_budget=self.budget,
+                                  _context_planning_store=lambda: verifier)
+        host = _compose_run_workspace_host(runtime, config)
+        self.assertEqual(host._specs["project"].baseline.baseline_sha256, baseline.baseline_sha256)
+        self.assertEqual(host._specs["project"].snapshot.raw_artifacts["tracked.txt"], b"original\x00content")
+        with self.assertRaises(AuthorityError):
+            _compose_run_workspace_host(runtime, {**config, "writer_key_sha256": "0" * 64})
+        changed = {**baseline_config, "record": {**baseline_config["record"], "content_sha256": "0" * 64}}
+        with self.assertRaises(AuthorityError):
+            _compose_run_workspace_host(runtime, {**config, "baseline": changed})
+
     def test_full_eligible_baseline_records_git_identity_inventory_and_raw_artifacts(self):
         """The manifest captures tracked, untracked, binary, executable, and symlink state."""
         (self.root / "untracked.bin").write_bytes(b"new\x00untracked")

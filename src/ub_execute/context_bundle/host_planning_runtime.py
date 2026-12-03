@@ -56,6 +56,30 @@ class HostPlanningRuntimeComposition:
             os.chmod(state_db, 0o600)
         return cls(runtime, run_host)
 
+    @classmethod
+    def compose_configured(cls, state, *, config_path, config_sha256):
+        """Create a planning host with its configured verified run workspace."""
+        from .host_config import compose_host_runtime
+        from .run_workspace_host import ProtectedRunWorkspaceHost
+
+        root = _prepare_state_root(state)
+        state_db = root / "state.sqlite3"
+        state_db_existed = state_db.exists()
+        bundle_db = root / "context-bundles.sqlite3"
+        try:
+            fd = os.open(bundle_db, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        _check_private_file(bundle_db)
+        runtime = compose_host_runtime(root, False, config_path=config_path, config_sha256=config_sha256)
+        if not state_db_existed:
+            os.chmod(state_db, 0o600)
+        if not isinstance(runtime.context_run_host, ProtectedRunWorkspaceHost):
+            raise AuthorityError("The host configuration needs a protected run workspace.")
+        return cls(runtime, runtime.context_run_host)
+
     @property
     def event_store_path(self):
         self._check_state()

@@ -55,6 +55,38 @@ class HostPlanningRuntimeTests(unittest.TestCase):
             self.assertIs(composition.authority, composition.runtime._context_authority_verifier)
             composition._check_state()
 
+    def test_configured_composition_opens_private_store_and_uses_configured_workspace(self):
+        from ub_execute.context_bundle.run_workspace_host import ProtectedRunWorkspaceHost
+
+        with tempfile.TemporaryDirectory(prefix="host-planning-", dir=Path.cwd()) as directory:
+            state = Path(directory) / "private-state"
+            run_host = object.__new__(ProtectedRunWorkspaceHost)
+
+            def compose(root, _details, **_kwargs):
+                self.assertEqual(0o600, (root / "context-bundles.sqlite3").stat().st_mode & 0o777)
+                return Runtime(root, context_authority_provider=_Provider(), context_run_host=run_host)
+
+            with patch("ub_execute.context_bundle.host_planning_runtime._require_no_acl"), \
+                 patch("ub_execute.context_bundle.host_config.compose_host_runtime", side_effect=compose):
+                host = HostPlanningRuntimeComposition.compose_configured(
+                    state, config_path="/host/config", config_sha256="a" * 64)
+                self.assertIs(host.run_host, run_host)
+                self.assertEqual(host.event_store_path, state / "context-bundles.sqlite3")
+
+    def test_configured_composition_rejects_insecure_existing_database(self):
+        with tempfile.TemporaryDirectory(prefix="host-planning-", dir=Path.cwd()) as directory:
+            state = Path(directory) / "private-state"
+            state.mkdir(mode=0o700)
+            database = state / "context-bundles.sqlite3"
+            database.write_bytes(b"")
+            database.chmod(0o644)
+            with patch("ub_execute.context_bundle.host_planning_runtime._require_no_acl"), \
+                 patch("ub_execute.context_bundle.host_config.compose_host_runtime") as compose:
+                with self.assertRaises(AuthorityError):
+                    HostPlanningRuntimeComposition.compose_configured(
+                        state, config_path="/host/config", config_sha256="a" * 64)
+                compose.assert_not_called()
+
     def test_task_lifecycle_admission_stays_closed(self):
         with tempfile.TemporaryDirectory(prefix="host-planning-", dir=Path.cwd()) as directory:
             composition = self._composition(Path(directory) / "private-state")

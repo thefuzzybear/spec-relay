@@ -205,6 +205,22 @@ def _partition_plan(config):
     return _parse_json_strict_with_limit(_pinned(external["path"], external["sha256"], limit, private=True), limit)
 
 
+def _configured_baseline(value):
+    baseline = _closed(value, {"record", "manifest", "repository_root", "object_format", "head_commit",
+                               "tree_sha256", "entry_count", "excluded", "unsupported_capabilities"})
+    record = _closed(baseline["record"], {"id", "revision", "kind", "schema_version", "body", "content_sha256"})
+    canonical = CanonicalRecord(record["id"], record["revision"], record["kind"], record["schema_version"], record["body"])
+    if canonical.content_sha256 != record["content_sha256"] or canonical.kind != "repository_baseline":
+        raise AuthorityError("The configured baseline does not match its exact record identity.")
+    manifest = ArtifactReference(**_closed(baseline["manifest"], {"digest", "media_type", "byte_length"}))
+    if (type(baseline["entry_count"]) is not int or baseline["entry_count"] < 0
+            or not isinstance(baseline["excluded"], list) or not isinstance(baseline["unsupported_capabilities"], list)):
+        raise ValidationError("The configured baseline inventory is invalid.")
+    return RepositoryBaseline(canonical, manifest, baseline["repository_root"], baseline["object_format"],
+        baseline["head_commit"], baseline["tree_sha256"], baseline["entry_count"], tuple(baseline["excluded"]),
+        tuple(baseline["unsupported_capabilities"]))
+
+
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
@@ -221,19 +237,7 @@ def compose_source_retrieval(runtime, config):
     if partition_paths is not None and not isinstance(partition_paths, list):
         raise ValidationError("Repository partition paths must be an array.")
     partition_paths = None if partition_paths is None else tuple(partition_paths)
-    baseline = _closed(config["baseline"], {"record", "manifest", "repository_root", "object_format", "head_commit",
-                         "tree_sha256", "entry_count", "excluded", "unsupported_capabilities"})
-    record = _closed(baseline["record"], {"id", "revision", "kind", "schema_version", "body", "content_sha256"})
-    canonical = CanonicalRecord(record["id"], record["revision"], record["kind"], record["schema_version"], record["body"])
-    if canonical.content_sha256 != record["content_sha256"] or canonical.kind != "repository_baseline":
-        raise AuthorityError("The configured baseline does not match its exact record identity.")
-    manifest = ArtifactReference(**_closed(baseline["manifest"], {"digest", "media_type", "byte_length"}))
-    if (type(baseline["entry_count"]) is not int or baseline["entry_count"] < 0
-            or not isinstance(baseline["excluded"], list) or not isinstance(baseline["unsupported_capabilities"], list)):
-        raise ValidationError("The configured baseline inventory is invalid.")
-    baseline = RepositoryBaseline(canonical, manifest, baseline["repository_root"], baseline["object_format"],
-        baseline["head_commit"], baseline["tree_sha256"], baseline["entry_count"], tuple(baseline["excluded"]),
-        tuple(baseline["unsupported_capabilities"]))
+    baseline = _configured_baseline(config["baseline"])
     budget = ProfileArtifactBudgetV1(**config["artifact_budget"])
     source_budget = IndexSourceBudget(**config["source_budget"])
     contexts = config["classification_contexts"]
