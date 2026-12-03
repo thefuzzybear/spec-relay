@@ -1,6 +1,7 @@
 """Read exact source bytes from a frozen plan under host authorization."""
 
 from collections.abc import Mapping
+import uuid
 
 from .authority import authority_operation_sha256
 from .contracts import ArtifactReference
@@ -52,7 +53,8 @@ def read_source(runtime, request):
         raise AuthorityError("Host receipt does not bind the exact source request.")
     verifier = runtime._context_planning_store()
     admitted = verifier.verify(receipt, target, idempotency_key=request["operation_id"])
-    content = verifier.read_profile_artifact(reference, budget, operation_id=request["operation_id"] + ":artifact")
+    content = verifier.read_profile_artifact(
+        reference, budget, operation_id=request["operation_id"] + ":artifact:" + uuid.uuid4().hex)
     try:
         decoded = content.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:

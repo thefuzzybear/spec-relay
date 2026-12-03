@@ -546,16 +546,17 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
                                             "host:user-42", source_op, source_read_sha)
         source_request = {"stream": stream, "source_id": source.id, "revision_sha256": frozen_sha,
                           "target": source_read_target.to_claim(), "operation_id": source_op, "receipt": source_read_receipt}
-        source_result = call(runtime, "context_source_read", {"request": source_request})
-        self.assertEqual(raw.decode(), source_result["content"])
         import io
         from ub_execute.mcp import serve
         source_rpc = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                       "params": {"name": "context_source_read", "arguments": {"request": source_request}}}
         initialize_rpc = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-        source_sink = io.StringIO()
-        serve(runtime, io.StringIO(json.dumps(initialize_rpc) + "\n" + json.dumps(source_rpc) + "\n"), source_sink)
-        self.assertEqual(raw.decode(), json.loads(source_sink.getvalue().splitlines()[1])["result"]["structuredContent"]["content"])
+        with patch.object(provider, "admit_profile_artifact_access", side_effect=one_use_artifact_lease):
+            source_result = call(runtime, "context_source_read", {"request": source_request})
+            self.assertEqual(raw.decode(), source_result["content"])
+            source_sink = io.StringIO()
+            serve(runtime, io.StringIO(json.dumps(initialize_rpc) + "\n" + json.dumps(source_rpc) + "\n"), source_sink)
+            self.assertEqual(raw.decode(), json.loads(source_sink.getvalue().splitlines()[1])["result"]["structuredContent"]["content"])
         with self.assertRaises(Exception):
             call(runtime, "context_source_read", {"request": {**source_request, "source_id": "other"}})
         with patch.object(verifier, "read_profile_artifact", return_value=b"tampered"):

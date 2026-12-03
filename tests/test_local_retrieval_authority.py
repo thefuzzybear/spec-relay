@@ -238,6 +238,9 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         budget = ProfileArtifactBudgetV1("fixture-budget", self.policy.policy_sha256, 1024, "fixture-profile")
         verifier = AuthorityVerifier(reader, store)
         self.assertEqual(self.artifact_bytes, verifier.read_profile_artifact(self.artifact_ref, budget, operation_id="read-one"))
+        with self.assertRaises(AuthorityError):
+            verifier.read_profile_artifact(self.artifact_ref, budget, operation_id="read-one")
+        self.assertEqual(self.artifact_bytes, verifier.read_profile_artifact(self.artifact_ref, budget, operation_id="read-two"))
         request = ProfileArtifactAccessRequestV1("read", self.artifact_ref, budget.budget_id, budget.policy_sha256,
                                                 budget.byte_ceiling, budget.profile_scope, "profile_artifact", "held-read")
         with reader.admit_profile_artifact_access(request):
