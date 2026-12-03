@@ -123,6 +123,36 @@ class WorkspaceWriterAuthorityTests(unittest.TestCase):
             with self.assertRaisesRegex(AuthorityError, "live local writer"):
                 authority.recover_abandoned(lease._lease_id, SimpleNamespace(admit_writer_recovery=lambda *args: None))
 
+    def test_explicit_acquisition_stays_held_until_explicit_release(self):
+        authority = WorkspaceWriterAuthority(self.path, self.registration)
+        lease = authority.acquire_workspace(self.binding)
+        self.assertTrue(lease.current())
+        other = WorkspaceWriterAuthority(self.path, self.registration)
+        with self.assertRaises(AuthorityError):
+            other.acquire_workspace(self.binding)
+        authority.release_workspace(lease)
+        self.assertFalse(lease.current())
+        with self.assertRaises(AuthorityError):
+            authority.release_workspace(lease)
+
+    def test_request_nonce_replay_is_rejected_after_restart(self):
+        authority = WorkspaceWriterAuthority(self.path, self.registration)
+        authority.consume_request_nonce("a" * 64, "b" * 32)
+        restarted = WorkspaceWriterAuthority(self.path, self.registration)
+        with self.assertRaisesRegex(AuthorityError, "already used"):
+            restarted.consume_request_nonce("a" * 64, "b" * 32)
+        restarted.consume_request_nonce("a" * 64, "c" * 32)
+
+    def test_release_receipt_survives_restart_and_binds_principal(self):
+        authority = WorkspaceWriterAuthority(self.path, self.registration)
+        lease = authority.acquire_workspace(self.binding)
+        authority.release_workspace(lease, principal_sha256="d" * 64)
+        restarted = WorkspaceWriterAuthority(self.path, self.registration)
+        self.assertTrue(restarted.was_released(lease._lease_id, lease.binding_sha256,
+                                              lease.resource_sha256, "d" * 64))
+        self.assertFalse(restarted.was_released(lease._lease_id, lease.binding_sha256,
+                                               lease.resource_sha256, "e" * 64))
+
 
 if __name__ == "__main__":
     unittest.main()

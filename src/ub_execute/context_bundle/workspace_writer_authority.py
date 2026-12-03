@@ -97,9 +97,46 @@ class WorkspaceWriterAuthority:
                        "CHECK(status IN ('held','released','recovered')), recovery_proof_sha256 TEXT)")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS workspace_writer_one_holder "
                        "ON workspace_writer_leases(resource_sha256) WHERE status='held'")
+            db.execute("CREATE TABLE IF NOT EXISTS workspace_writer_nonces ("
+                       "principal_sha256 TEXT NOT NULL, nonce TEXT NOT NULL, "
+                       "PRIMARY KEY(principal_sha256, nonce))")
+            db.execute("CREATE TABLE IF NOT EXISTS workspace_writer_release_receipts ("
+                       "lease_id TEXT PRIMARY KEY, binding_sha256 TEXT NOT NULL, "
+                       "resource_sha256 TEXT NOT NULL, principal_sha256 TEXT NOT NULL)")
+
+    def consume_request_nonce(self, principal_sha256, nonce):
+        """Persist a host-authenticated request nonce before processing it.
+
+        The global ledger permits one million requests for its lifetime. The
+        IPC host must authenticate and rate-limit callers before this method.
+        Rotate the host authority only after fencing all prior principals.
+        """
+        if (not isinstance(principal_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", principal_sha256)
+                or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce)):
+            raise ValidationError("Host requests need an exact principal and nonce.")
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            highest = db.execute("SELECT rowid FROM workspace_writer_nonces ORDER BY rowid DESC LIMIT 1").fetchone()
+            if highest is not None and highest[0] >= 1000000:
+                db.rollback()
+                raise AuthorityError("The host request nonce ledger is full.")
+            try:
+                db.execute("INSERT INTO workspace_writer_nonces VALUES (?,?)", (principal_sha256, nonce))
+            except sqlite3.IntegrityError as exc:
+                db.rollback()
+                raise AuthorityError("The host request nonce was already used.") from exc
+            db.commit()
 
     @contextmanager
     def admit_workspace(self, binding):
+        lease = self.acquire_workspace(binding)
+        try:
+            yield lease
+        finally:
+            self.release_workspace(lease)
+
+    def acquire_workspace(self, binding):
+        """Acquire a durable lease for an isolated host service."""
         binding = json_value(binding)
         if (not isinstance(binding, dict) or set(binding) != _BINDING_FIELDS
                 or binding.get("schema") != "context-run-workspace-v1"
@@ -125,21 +162,42 @@ class WorkspaceWriterAuthority:
                 raise AuthorityError("Another writer holds this workspace.") from exc
             db.commit()
             self._owned.add(lease_id)
-        lease = _Lease(self, lease_id, binding_sha256, resource_sha256)
-        try:
-            yield lease
-        finally:
+        return _Lease(self, lease_id, binding_sha256, resource_sha256)
+
+    def release_workspace(self, lease, *, principal_sha256=None):
+        """Release one exact lease held by this host authority."""
+        if not isinstance(lease, _Lease) or lease._authority is not self:
+            raise AuthorityError("The workspace lease belongs to another authority.")
+        if (principal_sha256 is not None and (not isinstance(principal_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", principal_sha256))):
+            raise ValidationError("A host release receipt needs an exact principal.")
+        with self._lock, self._connect() as db:
+            if not lease._active or lease._lease_id not in self._owned:
+                raise AuthorityError("The workspace lease is not held by this authority.")
+            db.execute("BEGIN IMMEDIATE")
+            result = db.execute("UPDATE workspace_writer_leases SET status='released' WHERE resource_sha256=? "
+                                "AND lease_id=? AND binding_sha256=? AND status='held'",
+                                (lease.resource_sha256, lease._lease_id, lease.binding_sha256))
+            if result.rowcount != 1:
+                db.rollback()
+                raise AuthorityError("The host could not release the exact workspace lease.")
+            if principal_sha256 is not None:
+                db.execute("INSERT INTO workspace_writer_release_receipts VALUES (?,?,?,?)",
+                           (lease._lease_id, lease.binding_sha256, lease.resource_sha256, principal_sha256))
+            db.commit()
             lease._active = False
-            with self._lock, self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                result = db.execute("UPDATE workspace_writer_leases SET status='released' WHERE resource_sha256=? "
-                                    "AND lease_id=? AND binding_sha256=? AND status='held'",
-                                    (resource_sha256, lease_id, binding_sha256))
-                if result.rowcount != 1 or lease_id not in self._owned:
-                    db.rollback()
-                    raise AuthorityError("The host could not release the exact workspace lease.")
-                db.commit()
-                self._owned.remove(lease_id)
+            self._owned.remove(lease._lease_id)
+
+    def was_released(self, lease_id, binding_sha256, resource_sha256, principal_sha256):
+        """Check a durable release receipt for one authenticated host principal."""
+        if (not isinstance(lease_id, str) or not re.fullmatch(r"[0-9a-f]{32}", lease_id)
+                or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                       for value in (binding_sha256, resource_sha256, principal_sha256))):
+            raise ValidationError("A host release query needs exact lease and principal identities.")
+        with self._lock, self._connect() as db:
+            row = db.execute("SELECT binding_sha256,resource_sha256,principal_sha256 "
+                             "FROM workspace_writer_release_receipts WHERE lease_id=?", (lease_id,)).fetchone()
+        return row == (binding_sha256, resource_sha256, principal_sha256)
 
     def _current(self, lease):
         with self._lock:
