@@ -336,6 +336,99 @@ def replay_task_map(initial: TaskMapRevisionV1, *, store: BundleStore, stream: s
     return current, traversal.head
 
 
+def replay_authenticated_task_map(initial: TaskMapRevisionV1, *, verifier, stream: str):
+    """Verify each map event against its current host authority receipt.
+
+    The host must also fence the returned head before using the result.
+    """
+    from .authority import AuthorityVerifier, authority_operation_sha256
+    from .errors import AuthorityError
+    from .history import RuntimeHistory
+    from .public_planning import _target
+
+    if not isinstance(verifier, AuthorityVerifier):
+        raise AuthorityError("Task map replay needs the host authority verifier.")
+    store = verifier._store
+    current, head = replay_task_map(initial, store=store, stream=stream)
+    if head is None:
+        return current, None
+    traversal = RuntimeHistory(store, stream).traverse(target_sha256=head.digest)
+    transitions = store.bounded_authority_transitions(stream, max_rows=4096, max_bytes=64 * 1024 * 1024)
+    by_event = {item["event_sha256"]: item for item in transitions}
+    if (traversal.head != head or len(transitions) != len(traversal.events)
+            or len(by_event) != len(traversal.events)):
+        raise AuthorityError("Every task map event needs one exact host transition.")
+    for event in traversal.events:
+        if event.event_type != "task_map_amended":
+            raise AuthorityError("Task map history contains an unsupported event.")
+        saved = by_event.get(event.event_sha256)
+        if (saved is None or saved["event_revision"] != event.revision
+                or saved["idempotency_key"] != event.idempotency_key):
+            raise AuthorityError("Task map history differs from its host transitions.")
+        target = _target(saved["target"])
+        payload = event.payload
+        amendment = _amendment_from_body(payload["amendment"])
+        if amendment.material or amendment.updated_tasks or amendment.new_tasks:
+            raise AuthorityError("Task map changes beyond routine scope need verified review authority.")
+        if (target.action != "context_task_map_amend" or target.workflow_stream != stream
+                or target.target_record_ref.kind != "task"
+                or target.target_record_ref.id != payload["amendment"]["task_id"]
+                or target.scope != ("context:task-map:" + payload["candidate_map_sha256"],)
+                or target.expected_parent_revision != event.revision - 1
+                or target.expected_state_head_sha256 != event.parent_sha256
+                or saved["receipt"].get("operation_sha256")
+                    != authority_operation_sha256(target, event.event_type, payload)):
+            raise AuthorityError("The task map transition does not bind the exact event.")
+        admitted = verifier.verify(saved["receipt"], target, idempotency_key=event.idempotency_key)
+        if ((admitted.principal_id, admitted.issuer) != (payload["principal_id"], payload["issuer"])
+                or (saved["principal_id"], saved["issuer"]) != (admitted.principal_id, admitted.issuer)):
+            raise AuthorityError("The task map transition names another host principal.")
+    if store.read_head(stream) != head:
+        raise ConcurrentWriteError("Task map history changed during authenticated replay.")
+    return current, head
+
+
+def publish_authenticated_task_map_amendment(initial, amendment, *, verifier, stream, target, receipt,
+                                              idempotency_key, active_leases, precommit_check):
+    """Commit a host-authorized amendment without changing the legacy publisher.
+
+    The host must fence active task leases, the map head, and every historical
+    receipt against revocation through commit. ``precommit_check`` must check
+    those host-owned fences. This function is not an MCP endpoint.
+    """
+    from .authority import AuthorityTarget, AuthorityVerifier, authority_operation_sha256
+    from .errors import AuthorityError
+
+    if (not isinstance(verifier, AuthorityVerifier) or not isinstance(target, AuthorityTarget)
+            or not isinstance(amendment, TaskMapAmendmentV1) or not _text(idempotency_key) or not _text(stream)
+            or target.workflow_stream != stream
+            or not isinstance(active_leases, (tuple, list)) or not callable(precommit_check)):
+        raise AuthorityError("Task map publication needs exact host authority and current task fences.")
+    current, head = replay_authenticated_task_map(initial, verifier=verifier, stream=stream)
+    if amendment.material or amendment.updated_tasks or amendment.new_tasks:
+        raise AuthorityError("Task map changes beyond routine scope need verified review authority.")
+    candidate = current.propose(amendment, active_leases=active_leases)
+    if (target.action != "context_task_map_amend" or target.target_record_ref.kind != "task"
+            or target.target_record_ref.id != amendment.task_id
+            or target.scope != ("context:task-map:" + candidate.map_sha256,)
+            or target.expected_parent_revision != (0 if head is None else head.revision)
+            or target.expected_state_head_sha256 != (None if head is None else head.digest)):
+        raise AuthorityError("Task map authority does not bind the exact current amendment.")
+    principal = verifier.verify(receipt, target, idempotency_key=idempotency_key)
+    if principal.principal_id != amendment.proposer_id:
+        raise AuthorityError("The task map proposer differs from the host principal.")
+    payload = {"schema": "task-map-amendment-v1", "prior_map_sha256": current.map_sha256,
+               "candidate_map_sha256": candidate.map_sha256, "amendment_sha256": amendment.amendment_sha256,
+               "principal_id": principal.principal_id, "issuer": principal.issuer,
+               "amendment": _amendment_body(amendment), "candidate": _task_map_body(candidate)}
+    if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
+            != authority_operation_sha256(target, "task_map_amended", payload)):
+        raise AuthorityError("The host receipt does not bind the exact task map event.")
+    result = verifier.commit_transition(receipt, target, idempotency_key=idempotency_key,
+        event_type="task_map_amended", payload=payload, precommit_check=precommit_check)
+    return candidate, result
+
+
 def _amendment_from_body(body):
     fields = {"expected_revision", "expected_sha256", "proposer_id", "task_id", "requirement_ids",
               "criterion_ids", "reason", "necessity_evidence", "added_paths", "operation_types",

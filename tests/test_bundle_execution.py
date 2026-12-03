@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 import math
 from pathlib import Path
@@ -449,6 +450,77 @@ class TaskMapTests(unittest.TestCase):
             "task_map_amended", bad, expected_revision=2, idempotency_key="corrupt-successor")
         with self.assertRaisesRegex(ValidationError, "current map"):
             replay_task_map(self.task_map, store=store, stream="task-map:test")
+
+    def test_authenticated_task_map_publication_and_replay_require_current_receipt(self):
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        from ub_execute.context_bundle.authority import authority_operation_sha256
+        from ub_execute.context_bundle.errors import AuthorityError
+        from ub_execute.context_bundle.identity import classification_target_sha256_for
+        from ub_execute.context_bundle.task_map import (_amendment_body, _task_map_body,
+            publish_authenticated_task_map_amendment, replay_authenticated_task_map)
+
+        fixture = AtomicAuthorityTransitionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        amendment = TaskMapAmendmentV1.create(
+            expected_revision=0, expected_sha256=self.task_map.map_sha256,
+            proposer_id="host:user-42", task_id="TASK-P3", requirement_ids=("REQ-P3",),
+            criterion_ids=("AC-P3",), reason="Add a fixture.", necessity_evidence=("finding:F-1",),
+            added_paths=("tests/new_fixture.py",), operation_types=("add_test",))
+        candidate = self.task_map.propose(amendment)
+        base = fixture._target("context_task_map_amend")
+        ref = next(record for record in self.snapshot.records if record.id == "TASK-P3").reference()
+        target = replace(base, target_record_ref=ref, scope=("context:task-map:" + candidate.map_sha256,),
+            classification_target_sha256=classification_target_sha256_for(
+                ref, base.source_record_refs, base.graph_binding_sha256, base.policy_sha256,
+                base.prior_manifest_sha256, base.classification_context))
+        receipt = fixture._receipt(target, "receipt-map-amendment")
+        payload = {"schema": "task-map-amendment-v1", "prior_map_sha256": self.task_map.map_sha256,
+                   "candidate_map_sha256": candidate.map_sha256, "amendment_sha256": amendment.amendment_sha256,
+                   "principal_id": "host:user-42", "issuer": "test-host",
+                   "amendment": _amendment_body(amendment), "candidate": _task_map_body(candidate)}
+        receipt["operation_sha256"] = authority_operation_sha256(target, "task_map_amended", payload)
+        kwargs = dict(verifier=fixture.authority, stream=target.workflow_stream, target=target, receipt=receipt,
+                      idempotency_key="authenticated-map", active_leases=(), precommit_check=lambda: True)
+        with self.assertRaises(AuthorityError):
+            publish_authenticated_task_map_amendment(
+                self.task_map, amendment, **{**kwargs, "stream": "task-map:other"})
+        material = TaskMapAmendmentV1.create(
+            expected_revision=0, expected_sha256=self.task_map.map_sha256,
+            proposer_id="host:user-42", task_id="TASK-P3", requirement_ids=("REQ-P3",),
+            criterion_ids=("AC-P3",), reason="Change an interface.", necessity_evidence=("finding:F-2",),
+            added_paths=("tests/new_fixture.py",), operation_types=("public_interface",),
+            independent_review_ref="review:1", independent_reviewer_id="reviewer-1")
+        with self.assertRaisesRegex(AuthorityError, "verified review authority"):
+            publish_authenticated_task_map_amendment(self.task_map, material, **kwargs)
+        disguised = replace(amendment, updated_tasks=(replace(self.task_map.tasks[0], checks=("different",)),))
+        with self.assertRaisesRegex(AuthorityError, "verified review authority"):
+            publish_authenticated_task_map_amendment(self.task_map, disguised, **kwargs)
+        with self.assertRaises(AuthorityError):
+            publish_authenticated_task_map_amendment(
+                self.task_map, amendment, **{**kwargs, "precommit_check": lambda: False})
+        self.assertIsNone(fixture.store.read_head(target.workflow_stream))
+        saved, result = publish_authenticated_task_map_amendment(self.task_map, amendment, **kwargs)
+        self.assertEqual(candidate, saved)
+        self.assertEqual(1, result.event.revision)
+        replayed, head = replay_authenticated_task_map(
+            self.task_map, verifier=fixture.authority, stream=target.workflow_stream)
+        self.assertEqual(candidate, replayed)
+        self.assertEqual(1, head.revision)
+        rows = fixture.store.bounded_authority_transitions(
+            target.workflow_stream, max_rows=4096, max_bytes=64 * 1024 * 1024)
+        with patch.object(fixture.store, "bounded_authority_transitions", return_value=rows + rows):
+            with self.assertRaises(AuthorityError):
+                replay_authenticated_task_map(self.task_map, verifier=fixture.authority,
+                                              stream=target.workflow_stream)
+        publish_task_map_amendment(self.task_map, amendment, candidate, store=fixture.store,
+            stream="task-map:legacy", expected_event_revision=0, authority=_TaskMapAuthority(amendment),
+            idempotency_key="legacy-map")
+        with self.assertRaises(AuthorityError):
+            replay_authenticated_task_map(self.task_map, verifier=fixture.authority, stream="task-map:legacy")
+        fixture.authority.revoke(receipt["receipt_id"])
+        with self.assertRaises(AuthorityError):
+            replay_authenticated_task_map(self.task_map, verifier=fixture.authority, stream=target.workflow_stream)
 
 
 class BoundedWorkerTests(unittest.TestCase):
