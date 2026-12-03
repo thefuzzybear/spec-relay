@@ -11,6 +11,7 @@ import sys
 import unittest
 import select
 from dataclasses import asdict
+from unittest.mock import patch
 
 import test_bundle_core as _context_test_bootstrap  # noqa: F401
 
@@ -40,8 +41,10 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.host = self._key("host")
         actions = ("authority_delegation_revoke", "authority_receipt_revoke",
                    "planning_freeze", "planning_update", "source_approval", "task_review",
-                   "context_frozen_bundle_publish", "context_run_create")
-        scopes = ("authority:revoke", "feature:example", "planning:freeze", "planning:update", "source:approve")
+                   "context_frozen_bundle_publish", "context_run_create", "context_page_read", "context_source_read",
+                   "context_observed_read_admit")
+        scopes = ("authority:revoke", "feature:example", "planning:freeze", "planning:update", "source:approve",
+                  "context:page:" + "f" * 64, "context:source:" + "e" * 64)
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="test-host-authority",
             delegation_id="fixture-delegation", delegation_version=3,
@@ -460,6 +463,53 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.assertFalse(self.provider.check_operation_lease(lease))
         self.assertEqual("aborted", self.provider.recover_operation_lease(operation_id)["status"])
         self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-after")
+
+    def _assert_observed_read_fence(self, reader_provider):
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+        target = self._target("context_page_read", ("context:page:" + "f" * 64,))
+        target["workflow_stream"] = "plan"
+        target["target_record_ref"] = RecordRef("task", 1, "task", 1, "a" * 64).to_mapping()
+        receipt = reader_provider.issue_authority_receipt(target, operation_id="page-read", operation_sha256="d" * 64)
+        request = {"run_id": "run", "page": {"stream": "plan", "task_id": "task", "revision_sha256": "b" * 64,
+                   "packet_sha256": "c" * 64, "page_index": 0, "page_bytes": 1024, "target": target,
+                   "operation_id": "page-read", "receipt": receipt}}
+        host = LocalObservedReadHost(self.provider)
+        changed = {**request, "page": {**request["page"], "task_id": "other-task"}}
+        with self.assertRaises(AuthorityError):
+            with host.admit_observed_read("page", changed):
+                pass
+        with host.admit_observed_read("page", request) as lease:
+            self.assertTrue(lease.current())
+            with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-observed-revoke")
+            self.assertTrue(self.provider.verify_receipt(receipt).principal_id)
+            with patch("ub_execute.context_bundle.local_authority.time.time",
+                       return_value=lease.host_lease["expires_at"] + 1):
+                self.assertTrue(lease.current())
+                with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
+                    self.provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-expired-observed-revoke")
+        self.assertFalse(lease.current())
+        with self.service._connect() as db:
+            self.assertEqual(0, db.execute("SELECT COUNT(*) FROM local_authority_observed_reads").fetchone()[0])
+            self.assertEqual("released", db.execute("SELECT status FROM local_authority_operations WHERE operation_id=?",
+                                                     (lease.host_lease["operation_id"],)).fetchone()[0])
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="observed-revoke")
+        with self.assertRaises(AuthorityError):
+            with host.admit_observed_read("page", request):
+                pass
+
+    def test_observed_read_does_not_accept_uid_only_identity(self):
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+        target = self._target("context_page_read", ("context:page:" + "f" * 64,))
+        target["workflow_stream"] = "plan"
+        target["target_record_ref"] = RecordRef("task", 1, "task", 1, "a" * 64).to_mapping()
+        receipt = self.provider.issue_authority_receipt(target, operation_id="uid-page", operation_sha256="d" * 64)
+        request = {"run_id": "run", "page": {"stream": "plan", "task_id": "task", "revision_sha256": "b" * 64,
+                   "packet_sha256": "c" * 64, "page_index": 0, "page_bytes": 1024, "target": target,
+                   "operation_id": "uid-page", "receipt": receipt}}
+        with self.assertRaisesRegex(AuthorityError, "separate host principal"):
+            with LocalObservedReadHost(self.provider).admit_observed_read("page", request):
+                pass
 
     def test_exact_receipts_are_signed_idempotent_and_revocation_is_audited(self):
         target = self._target()

@@ -120,7 +120,8 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     if ((context_recipient_authority is not None or context_observed_read_host is not None)
             and (context_recipient_authority is None
                  or context_recipient_authority is not host_delivery_recipient_verifier
-                 or not callable(getattr(context_observed_read_host, "admit_observed_read", None)))):
+                 or (context_observed_read_host is not None
+                     and not callable(getattr(context_observed_read_host, "admit_observed_read", None))))):
         raise AuthorityError("Observed delivery needs the exact recipient and read-authority hosts.")
     raw = _pinned(config_path, config_sha256, 256 * 1024, private=True)
     config = parse_json_strict(raw)
@@ -173,6 +174,9 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     provider = UnixSocketPlanningFreezeProvider(socket_path, verifier,
         profile_artifact_receipts=_artifact_receipts(config),
         principal_grant=principal_grant, principal_signer=principal_signer)
+    if context_recipient_authority is not None and context_observed_read_host is None:
+        from .local_observed_read import LocalObservedReadHost
+        context_observed_read_host = LocalObservedReadHost(provider)
     query = config.get("retrieval_query")
     authorizer = profile = None
     if query is not None:

@@ -515,6 +515,7 @@ for line in sys.stdin:
             def admit_observed_read(inner_self, kind, request):
                 yield SimpleNamespace(guarantee="logical_token_through_delivery",
                     request_sha256=sha256_bytes(canonical_json({"kind": kind, "request": request})),
+                    recipient_principal_id="agent", recipient_issuer="host",
                     current=lambda: inner_self.current)
         signer, reads = Signer(), ReadHost()
         authority = CodexRecipientAuthority(Dependencies(), signer)

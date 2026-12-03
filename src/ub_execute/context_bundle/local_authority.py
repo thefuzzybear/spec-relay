@@ -39,6 +39,9 @@ from .identity import CanonicalRecord, canonical_json, context_identity_sha256, 
 
 
 _MAX_FRAME = 2 * 1024 * 1024
+_OBSERVED_GLOBAL_LIMIT = 64
+_OBSERVED_HOST_LIMIT = 8
+_OBSERVED_RECEIPT_LIMIT = 1
 _PROTOCOL_VERSION = 1
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -335,6 +338,14 @@ class UnixAuthorityService:
                     receipt_id TEXT NOT NULL REFERENCES local_authority_receipts(receipt_id),
                     PRIMARY KEY (operation_id, receipt_id)
                 );
+                CREATE TABLE IF NOT EXISTS local_authority_observed_reads (
+                    operation_id TEXT PRIMARY KEY REFERENCES local_authority_operations(operation_id),
+                    host_principal_id TEXT NOT NULL, receipt_id TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS local_authority_observed_host_idx
+                    ON local_authority_observed_reads(host_principal_id);
+                CREATE INDEX IF NOT EXISTS local_authority_observed_receipt_idx
+                    ON local_authority_observed_reads(receipt_id);
                 CREATE TABLE IF NOT EXISTS local_authority_admissions (
                     lease_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL,
                     operation_id TEXT NOT NULL, request_sha256 TEXT NOT NULL,
@@ -497,6 +508,7 @@ class UnixAuthorityService:
             "authority.admit": self._admit_current,
             "authority.historical_read": self._admit_historical_read,
             "operation.acquire": self._acquire_operation,
+            "observed_read.acquire": self._acquire_observed_read,
             "operation.check": self._check_operation,
             "engine.native_check": self._native_engine_check,
             "engine.claim_start": self._claim_engine_start,
@@ -518,6 +530,70 @@ class UnixAuthorityService:
         if action is None:
             raise AuthorityError("Unknown local authority command.")
         return action(peer_uid, payload)
+
+    def _acquire_observed_read(self, peer_uid, payload):
+        if not isinstance(peer_uid, _KeyPeer):
+            raise AuthorityError("Observed reads need a separate host principal credential.")
+        if (set(payload) != {"kind", "request", "operation_id"}
+                or payload["kind"] not in {"page", "source"} or not isinstance(payload["request"], Mapping)
+                or not _text(payload["operation_id"]) or len(payload["operation_id"]) > 128):
+            raise AuthorityError("Observed read admission needs an exact bounded request.")
+        kind, request, operation_id = payload["kind"], payload["request"], payload["operation_id"]
+        read = request.get("page" if kind == "page" else "source")
+        if not isinstance(read, Mapping) or not isinstance(read.get("receipt"), Mapping) or not isinstance(read.get("target"), Mapping):
+            raise AuthorityError("Observed read needs its exact authorized receipt and target.")
+        receipt, target = read["receipt"], read["target"]
+        action = "context_page_read" if kind == "page" else "context_source_read"
+        expected_id = read.get("task_id" if kind == "page" else "source_id")
+        record = target.get("target_record_ref")
+        if (target.get("action") != action or target.get("workflow_stream") != read.get("stream")
+                or not isinstance(record, Mapping) or record.get("id") != expected_id
+                or receipt.get("target") != target or receipt.get("action") != action
+                or receipt.get("operation_id") != read.get("operation_id")
+                or not _is_sha(receipt.get("operation_sha256"))):
+            raise AuthorityError("Observed read receipt does not match its requested source or task.")
+        digest = sha256_bytes(canonical_json({"kind": kind, "request": request}))
+        expected = {**target, "operation_sha256": receipt["operation_sha256"]}
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._read_active_policy(db, peer_uid, "context_observed_read_admit", tuple(target.get("scope", ())))
+            principal = self._verified_receipt(db, peer_uid, receipt, expected, "read", read["operation_id"])
+            host_principal = _principal_id(peer_uid)
+            if principal["principal_id"] == host_principal:
+                raise AuthorityError("Observed reads need distinct host and recipient principals.")
+            prior = db.execute("SELECT lease_json,status FROM local_authority_operations WHERE operation_id=?",
+                               (operation_id,)).fetchone()
+            if prior is not None:
+                lease = json.loads(prior["lease_json"])
+                if (prior["status"] != "held" or lease.get("operation_kind") != "context_observed_read"
+                        or lease.get("request_sha256") != digest or lease.get("receipt_id") != receipt["receipt_id"]
+                        or lease.get("principal_id") != host_principal
+                        or lease.get("recipient_principal_id") != principal["principal_id"]
+                        or not _signed_object_valid(self.signer, lease)):
+                    raise AuthorityError("Observed read operation already binds another request.")
+            else:
+                counts = db.execute("SELECT COUNT(*), SUM(CASE WHEN r.host_principal_id=? THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN r.receipt_id=? THEN 1 ELSE 0 END) FROM local_authority_observed_reads r "
+                    "JOIN local_authority_operations o ON o.operation_id=r.operation_id WHERE o.status='held'",
+                    (host_principal, receipt["receipt_id"])).fetchone()
+                if (counts[0] >= _OBSERVED_GLOBAL_LIMIT or (counts[1] or 0) >= _OBSERVED_HOST_LIMIT
+                        or (counts[2] or 0) >= _OBSERVED_RECEIPT_LIMIT):
+                    raise AuthorityError("Observed read host capacity is exhausted.")
+                lease = {"version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
+                         "operation_kind": "context_observed_read", "request_sha256": digest,
+                         "receipt_id": receipt["receipt_id"], "operation_sha256": digest,
+                         "target_sha256": _target_sha(target), "principal_id": host_principal,
+                         "recipient_principal_id": principal["principal_id"], "recipient_issuer": principal["issuer"],
+                         "issuer": principal["issuer"], "expires_at": min(time.time() + 120, receipt["expires_at"]),
+                         "deadline_semantics": "recovery_alert_only"}
+                _sign_object(self.signer, lease)
+                db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
+                           (operation_id, receipt["receipt_id"], digest, lease["target_sha256"],
+                            canonical_json(lease).decode(), time.time()))
+                db.execute("INSERT INTO local_authority_observed_reads VALUES (?,?,?)",
+                           (operation_id, host_principal, receipt["receipt_id"]))
+            db.commit()
+        return lease
 
     def _read_active_policy(self, db, peer_uid: int, action: str, scope: tuple[str, ...]):
         row = db.execute("SELECT policy_json,active FROM local_authority_policy WHERE singleton=1").fetchone()
@@ -822,7 +898,9 @@ class UnixAuthorityService:
         with self._connect() as db:
             matches = self._engine_lease_matches(db, saved, lease)
         return (matches and _signed_object_valid(self.signer, lease)
-                and time.time() < lease["expires_at"])
+                and (lease.get("operation_kind") == "context_observed_read"
+                     and lease.get("deadline_semantics") == "recovery_alert_only"
+                     or time.time() < lease["expires_at"]))
 
     def _engine_lease_matches(self, db, current, lease):
         if current == dict(lease):
@@ -972,7 +1050,7 @@ class UnixAuthorityService:
         if (not isinstance(lease, Mapping) or status not in {"committed", "aborted", "released"}
                 or (status == "committed" and not _is_sha(event_sha))
                 or (status in {"aborted", "released"} and event_sha is not None)
-                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run"})):
+                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run", "context_observed_read"})):
             raise AuthorityError("Operation release needs an exact durable outcome.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -986,6 +1064,8 @@ class UnixAuthorityService:
                 raise AuthorityError("Operation lease already has another outcome.")
             db.execute("UPDATE local_authority_operations SET status=?,event_sha256=?,updated_at=? WHERE operation_id=?",
                        (status, event_sha, time.time(), lease["operation_id"]))
+            if lease.get("operation_kind") == "context_observed_read":
+                db.execute("DELETE FROM local_authority_observed_reads WHERE operation_id=?", (lease["operation_id"],))
             db.commit()
         return {"released": True}
 
@@ -1624,6 +1704,12 @@ class UnixSocketPlanningFreezeProvider:
     def acquire_operation_lease(self, receipt, expected, *, operation_id):
         lease = self._call("operation.acquire", {"receipt": json_value(receipt),
                            "expected": json_value(expected), "operation_id": operation_id})
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def acquire_observed_read(self, kind, request, *, operation_id):
+        lease = self._call("observed_read.acquire", {"kind": kind, "request": json_value(request),
+                                                      "operation_id": operation_id})
         _verify_signed_object(self.verifier, lease)
         return lease
 

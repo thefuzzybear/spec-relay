@@ -71,6 +71,9 @@ def observe_page(runtime, request):
 
 def _observe_page(runtime, request, page_request, authority, lease):
     verifier, principal, base, _, _, packet, _, _ = _base(runtime, {**page_request, "run_id": request["run_id"]})
+    if (getattr(lease, "recipient_principal_id", None), getattr(lease, "recipient_issuer", None)) != (
+            principal.principal_id, principal.issuer):
+        raise AuthorityError("The observed read lease names another recipient.")
     page = runtime.context_task_page(page_request)
     if (page.get("task_id") != packet.task_id or page.get("packet_sha256") != base["packet_sha256"]
             or page.get("revision_sha256") != base["revision_sha256"]
@@ -117,6 +120,9 @@ def _observe_source(runtime, request, source_request, authority, lease):
               "packet_sha256": request["packet_sha256"], "page_bytes": request["page_bytes"],
               "receipt": source_request["receipt"]}
     verifier, principal, base, _, snapshot, packet, _, _ = _base(runtime, common)
+    if (getattr(lease, "recipient_principal_id", None), getattr(lease, "recipient_issuer", None)) != (
+            principal.principal_id, principal.issuer):
+        raise AuthorityError("The observed read lease names another recipient.")
     source = _source_records(snapshot, packet).get(source_request["source_id"])
     if source is None:
         raise ValidationError("Observed delivery needs a required task source.")

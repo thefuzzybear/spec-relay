@@ -104,6 +104,16 @@ class KeyPrincipalSocketTests(unittest.TestCase):
         configured = compose_host_runtime(self.root / "configured-runtime", False, config_path=path,
                                           config_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertIsNotNone(configured.context_delivery_verifier)
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+        recipient = SimpleNamespace(verify_delivery_recipient=lambda *args, **kwargs: True,
+                                    verify_delivery_witness=lambda *args, **kwargs: True,
+                                    admit_delivery_verification=lambda *args, **kwargs: None)
+        composed = compose_host_runtime(self.root / "configured-observer", False, config_path=path,
+            config_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            host_delivery_recipient_verifier=recipient, context_recipient_authority=recipient)
+        self.assertIs(composed.context_delivery_verifier.recipient_verifier, recipient)
+        self.assertIsInstance(composed.context_observed_read_host, LocalObservedReadHost)
         self.assertEqual(self.grants[0].principal_id, configured.context_authority_provider.verify_receipt(first).principal_id)
         with self.assertRaises(AuthorityError):
             self.providers[1].acquire_operation_lease(first, {**target, "operation_sha256": "a" * 64}, operation_id="key-op-0")
@@ -115,6 +125,119 @@ class KeyPrincipalSocketTests(unittest.TestCase):
             self._key_service(grants=())
         self.service = self._key_service().start()
         self.assertEqual(self.grants[0].principal_id, self.providers[0].verify_receipt(first).principal_id)
+
+    def test_observed_read_separates_host_and_recipient_principals(self):
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+        from ub_execute.context_bundle.identity import RecordRef
+        target = self._target("context_page_read", ("context:page:" + "f" * 64,))
+        target["workflow_stream"] = "plan"
+        target["target_record_ref"] = RecordRef("task", 1, "task", 1, "a" * 64).to_mapping()
+        receipt = self.providers[0].issue_authority_receipt(target, operation_id="page-read", operation_sha256="d" * 64)
+        request = {"run_id": "run", "page": {"stream": "plan", "task_id": "task", "revision_sha256": "b" * 64,
+                   "packet_sha256": "c" * 64, "page_index": 0, "page_bytes": 1024, "target": target,
+                   "operation_id": "page-read", "receipt": receipt}}
+        with self.assertRaises(AuthorityError):
+            with LocalObservedReadHost(self.providers[0]).admit_observed_read("page", request):
+                pass
+        with LocalObservedReadHost(self.providers[1]).admit_observed_read("page", request) as lease:
+            self.assertTrue(lease.current())
+            self.assertEqual(self.grants[0].principal_id, lease.recipient_principal_id)
+            self.assertEqual(self.grants[1].principal_id, lease.host_lease["principal_id"])
+            with self.assertRaisesRegex(AuthorityError, "capacity"):
+                with LocalObservedReadHost(self.providers[1]).admit_observed_read("page", request):
+                    pass
+
+    def test_observed_read_fences_receipt_until_release(self):
+        self.provider = self.providers[0]
+        local_fixture.LocalAuthoritySocketTests._assert_observed_read_fence(self, self.providers[1])
+
+    def test_mcp_observer_uses_the_real_signed_read_fence(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import test_codex_host_channel as channel_fixture
+        from ub_execute.context_bundle.authority import VerifiedPrincipal
+        from ub_execute.context_bundle.codex_host_channel import CodexHostChannel
+        from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        from ub_execute.context_bundle.delivery_witness import HostBoundDeliveryWitnessVerifier
+        from ub_execute.context_bundle.identity import RecordRef, sha256_bytes
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+        from ub_execute.runtime import Runtime
+        from ub_execute.tools import call
+
+        fixture = channel_fixture.CodexHostChannelTest("test_inserts_exact_page_without_starting_a_turn")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        executable, binary_sha = fixture.server()
+        channel = CodexHostChannel(executable, binary_sha, cwd=fixture.root, model="fixture-model",
+                                   launcher=channel_fixture.FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        recipient = VerifiedPrincipal(self.grants[0].principal_id, self.policy.issuer)
+        base = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": recipient.principal_id,
+                "issuer": recipient.issuer}
+        content = {"text": "authorized context"}
+        identity = {**base, "page_index": 0, "page_sha256": sha256_bytes(canonical_json(content))}
+        class Dependencies:
+            @contextmanager
+            def admit_binding(inner_self, supplied, thread):
+                yield SimpleNamespace(guarantee="through_operation", identity_sha256=sha256_bytes(canonical_json(supplied)),
+                                      thread_id=thread, current=lambda: True)
+        authority = CodexRecipientAuthority(Dependencies(), self.host)
+        authority.bind(identity, content, channel, "thread-test")
+        verifier = HostBoundDeliveryWitnessVerifier(self.host, authority, max_age_seconds=300)
+        runtime = Runtime(self.root / "mcp-observer", context_delivery_verifier=verifier,
+                          context_recipient_authority=authority,
+                          context_observed_read_host=LocalObservedReadHost(self.providers[1]))
+        target = self._target("context_page_read", ("context:page:" + "f" * 64,))
+        target["workflow_stream"] = "plan"
+        target["target_record_ref"] = RecordRef("task", 1, "task", 1, "a" * 64).to_mapping()
+        receipt = self.providers[0].issue_authority_receipt(target, operation_id="mcp-page-read", operation_sha256="d" * 64)
+        page_request = {"stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                        "packet_sha256": "b" * 64, "page_index": 0, "page_bytes": 1024,
+                        "target": target, "operation_id": "mcp-page-read", "receipt": receipt}
+        page_result = {**identity, "content": content}
+        provider = SimpleNamespace(_host_verifier=self.providers[1])
+        packet = SimpleNamespace(task_id="task")
+        original_inject = channel.inject_context_for_thread
+        def during_delivery(*args):
+            with self.assertRaisesRegex(AuthorityError, "held whole-operation lease"):
+                self.providers[1].revoke_receipt(receipt["receipt_id"], operation_id="mcp-held-revocation")
+            return original_inject(*args)
+        with patch("ub_execute.context_bundle.public_observer._base",
+                   return_value=(provider, recipient, base, "stream", object(), packet, object(), object())), \
+             patch.object(runtime, "context_task_page", return_value=page_result), \
+             patch.object(channel, "inject_context_for_thread", side_effect=during_delivery):
+            result = call(runtime, "context_observe_page", {"request": {"run_id": "run", "page": page_request}})
+        self.assertEqual(recipient, verifier.verify_delivery(result["witness"], identity))
+        self.providers[1].revoke_receipt(receipt["receipt_id"], operation_id="mcp-after-revocation")
+
+    def test_observed_read_requires_explicit_host_admission_permission(self):
+        from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost
+        from ub_execute.context_bundle.identity import RecordRef
+        self.service.close()
+        self.service = None
+        key = self.keys[0]
+        grant = PrincipalKeyGrantV1.issue(public_key_path=key.public_key_path, principal_uid=self.policy.principal_uid,
+            parent_policy_sha256=self.policy.policy_sha256,
+            allowed_actions=tuple(item for item in self.policy.allowed_actions if item != "context_observed_read_admit"),
+            allowed_scopes=self.policy.allowed_scopes, expires_at=self.policy.expires_at - 1,
+            bootstrap_signer=self.bootstrap)
+        public = OpenSSLEd25519Key(public_key_path=key.public_key_path, openssl=self.openssl)
+        self.key_db = self.root / "limited-authority.sqlite"
+        self.service = self._key_service(grants=[(grant, public), self.pairs[1]]).start()
+        provider = UnixSocketPlanningFreezeProvider(self.socket_path, self.host, principal_grant=grant, principal_signer=key)
+        target = self._target("context_page_read", ("context:page:" + "f" * 64,))
+        target["workflow_stream"] = "plan"
+        target["target_record_ref"] = RecordRef("task", 1, "task", 1, "a" * 64).to_mapping()
+        receipt = self.providers[1].issue_authority_receipt(target, operation_id="page-read-no-host", operation_sha256="d" * 64)
+        request = {"run_id": "run", "page": {"stream": "plan", "task_id": "task", "revision_sha256": "b" * 64,
+                   "packet_sha256": "c" * 64, "page_index": 0, "page_bytes": 1024, "target": target,
+                   "operation_id": "page-read-no-host", "receipt": receipt}}
+        with self.assertRaises(AuthorityError):
+            with LocalObservedReadHost(provider).admit_observed_read("page", request):
+                pass
 
     def test_signed_request_nonce_cannot_replay_across_restart(self):
         target = self._target()
