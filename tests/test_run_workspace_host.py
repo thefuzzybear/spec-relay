@@ -15,6 +15,7 @@ import test_bundle_core  # noqa: F401
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
 from ub_execute.context_bundle.run_workspace_host import ProtectedRunWorkspaceHost, RunWorkspaceSpec, _RunGitReader
+from ub_execute.context_bundle.workspace_writer_authority import WorkspaceWriterAuthority
 
 
 class _Workspace:
@@ -96,6 +97,24 @@ class RunWorkspaceHostTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             with self.host.admit_run_start("run", "other", self.envelope):
                 self.fail("An unknown project must not be admitted")
+
+    @patch("ub_execute.context_bundle.run_workspace_host.ProtectedWorkspace", _Workspace)
+    def test_host_uses_durable_writer_arbitration(self):
+        binding = {"schema": "context-run-workspace-v1", "project_id": self.spec.project_id,
+            "repository_root": self.spec.repository_root, "baseline_sha256": self.spec.baseline.baseline_sha256,
+            "host_uid": self.spec.host_uid, "approved_volumes": [list(item) for item in self.spec.approved_volumes],
+            "git_executable": self.spec.git_executable, "git_sha256": self.spec.git_sha256,
+            "max_paths": self.spec.max_paths, "max_inventory_bytes": self.spec.max_inventory_bytes}
+        resource = {"device": 1, "inode": 2, "filesystem_id": [3, 4]}
+        with tempfile.TemporaryDirectory() as directory:
+            authority = WorkspaceWriterAuthority(Path(directory) / "writers.sqlite3", {
+                "project": {"binding": binding, "resource": resource}})
+            host = ProtectedRunWorkspaceHost([self.spec], authority)
+            with host.admit_run_start("run", "project", self.envelope) as lease:
+                self.assertTrue(lease.current())
+                with self.assertRaisesRegex(AuthorityError, "Another writer"):
+                    with host.admit_run_start("other", "project", self.envelope):
+                        self.fail("A second run must not share the workspace")
 
     def test_git_reader_checks_real_repository_and_executable_pin(self):
         if sys.platform == "darwin":
