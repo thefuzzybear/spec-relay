@@ -241,6 +241,25 @@ class PublicContextBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "resolve"):
             compile_authoring_draft(changed)
 
+    def test_authoring_can_bind_an_exact_baseline_without_approving_it(self):
+        from ub_execute.context_bundle.errors import ValidationError
+        from ub_execute.tools import call
+        path = ROOT.parent / "docs/examples/context-bundle/queue-standard-draft.json"
+        draft = json.loads(path.read_text())
+        baseline = {"id": "BASE-1", "revision": 1, "kind": "repository_baseline",
+                    "schema_version": 1, "content_sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(temporary)
+            result = call(runtime, "context_authoring_compile_with_baseline", {"bundle": draft, "baseline_ref": baseline})
+            other = call(runtime, "context_authoring_compile_with_baseline", {
+                "bundle": draft, "baseline_ref": {**baseline, "content_sha256": "b" * 64}})
+            with self.assertRaises(ValidationError):
+                runtime.context_authoring_compile_with_baseline(draft, {**baseline, "kind": "source"})
+        self.assertEqual(baseline, result["snapshot"]["target_inputs"]["repository_baseline"])
+        self.assertNotEqual(result["snapshot"]["review_content_sha256"], other["snapshot"]["review_content_sha256"])
+        self.assertFalse(result["freeze_ready"])
+        self.assertFalse(result["authority_resolved"])
+
     def test_legacy_catalog_definitions_are_pinned_and_extensions_are_additive(self):
         expected = json.loads((ROOT / "fixtures/context_bundle/legacy_tool_catalog_v060.json").read_text())
         actual = catalog()
@@ -265,6 +284,7 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_frozen_bundle_identity",
             "context_frozen_bundle_publish",
             "context_frozen_bundle_get",
+            "context_authoring_compile_with_baseline",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

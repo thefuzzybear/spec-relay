@@ -565,6 +565,12 @@ class Runtime(AgentPolicy, Lifecycle):
 
         return compile_authoring_draft(bundle, validation_inputs=self._context_planning_inputs())
 
+    def context_authoring_compile_with_baseline(self, bundle, baseline_ref):
+        """Compile a draft with an exact proposed repository baseline."""
+        from .context_bundle.authoring import compile_authoring_with_baseline
+
+        return compile_authoring_with_baseline(bundle, baseline_ref, validation_inputs=self._context_planning_inputs())
+
     def context_authoring_inspect(self, bundle):
         """Project a supported authoring draft without granting authority."""
         from .context_bundle.authoring import inspect_authoring_draft

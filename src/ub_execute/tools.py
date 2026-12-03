@@ -91,10 +91,12 @@ DESCRIPTIONS = {
     "context_frozen_bundle_identity": "Read an authorized derived identity for one exact frozen planning bundle.",
     "context_frozen_bundle_publish": "Publish an exact frozen envelope with host authority.",
     "context_frozen_bundle_get": "Read a published envelope with current host authority.",
+    "context_authoring_compile_with_baseline": "Compile a draft with an exact proposed repository baseline.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
+READ_ONLY.add("context_authoring_compile_with_baseline")
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
-OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
+OBJECT = {"bundle", "baseline_ref", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
 
 

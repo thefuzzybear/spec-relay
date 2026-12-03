@@ -114,7 +114,7 @@ def _result(draft_sha256, records, missing):
                             "Consult the original draft for unmapped details. Its approval is not established."]}
 
 
-def compile_authoring_draft(draft, *, validation_inputs=None):
+def compile_authoring_draft(draft, *, validation_inputs=None, target_inputs=None):
     """Compile explicit record links for inspection, without authorizing a plan."""
     from .contracts import _RELATIONS
     from .identity import CanonicalRecord, GraphEdge
@@ -151,7 +151,8 @@ def compile_authoring_draft(draft, *, validation_inputs=None):
                 edges.append(GraphEdge(relation, record.reference(), target.reference(), {}))
     records.sort(key=lambda item: item.id)
     edges.sort(key=lambda item: (item.relation_schema_id, item.source.id, item.target.id))
-    snapshot = compile_planning_snapshot(records, edges, revision=revision, **(validation_inputs or {}))
+    snapshot = compile_planning_snapshot(records, edges, revision=revision, target_inputs=target_inputs,
+                                         **(validation_inputs or {}))
     readiness = readiness_for(snapshot)
     dimensions = {name: {"ready": item.ready, "blockers": list(item.blockers)}
                   for name, item in readiness.dimensions.items()}
@@ -171,3 +172,14 @@ def compile_authoring_draft(draft, *, validation_inputs=None):
         "limitations": ["This is an unauthenticated draft compilation, not a planning transition.",
                         "Source approval, review, host authority, and delivery remain required."],
     }
+
+
+def compile_authoring_with_baseline(draft, baseline_ref, *, validation_inputs=None):
+    """Bind a proposed baseline reference into the reviewable draft identity."""
+    from .identity import RecordRef
+
+    reference = RecordRef.from_value(baseline_ref)
+    if reference.kind != "repository_baseline":
+        raise ValidationError("The baseline reference must identify a repository baseline.")
+    return compile_authoring_draft(draft, validation_inputs=validation_inputs,
+                                   target_inputs={"repository_baseline": reference.to_mapping()})
