@@ -210,6 +210,45 @@ class HostEventCommitTests(unittest.TestCase):
         self.assertTrue(self.service.verify_proof(result["proof"]))
         return result
 
+    def test_host_verifies_committed_successor_before_final_lease_check(self):
+        owner = self
+        seen = []
+
+        @contextmanager
+        def admit(**request):
+            initial = owner.service.store.read_head(request["target"].workflow_stream)
+
+            class Lease:
+                verified = False
+
+                def current(self):
+                    return owner.service.store.read_head(request["target"].workflow_stream) == initial or self.verified
+
+                def precommit_check(self):
+                    return True
+
+                def validate_event(self, **_kwargs):
+                    return True
+
+                def validate_run_dependencies(self, dependencies):
+                    return tuple(dependencies) == owner.expected_dependencies
+
+                def finish_successor(self, event):
+                    head = owner.service.store.read_head(event.stream)
+                    if event.event_sha256 != head.digest or event.revision != head.revision:
+                        raise AuthorityError("The committed successor differs from the run head.")
+                    seen.append(event.event_sha256)
+                    self.verified = True
+
+            yield Lease()
+
+        self.service.admit_event = admit
+        result = self._commit_genesis()
+        self.assertEqual([result["event"]["event_sha256"]], seen)
+        replay = self._commit_genesis()
+        self.assertTrue(replay["replayed"])
+        self.assertEqual([result["event"]["event_sha256"]], seen)
+
     def test_genesis_requires_dependencies_and_through_commit_host_preflight(self):
         target = self._target()
         payload = {"run_id": "run-1", "schema": "context-run-genesis-v1"}

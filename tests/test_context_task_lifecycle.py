@@ -11,13 +11,47 @@ from ub_execute.context_bundle.reviews import (
     REQUIRED_REVIEW_CHECKS, REVIEW_ROLES, ReviewAssignment, ReviewCheckpoint, ReviewReport,
 )
 from ub_execute.context_bundle.task_lifecycle import (
-    _acceptance_bindings, _claim_response, _replay_by_operation, _submission_bindings, claim,
+    _acceptance_bindings, _claim_response, _commit_under_lease, _finish_lease_successor, _replay_by_operation,
+    _submission_bindings, claim,
 )
 from ub_execute.runtime import Runtime
 from ub_execute.tools import call, catalog
 
 
 class ContextTaskLifecycleTests(unittest.TestCase):
+    def test_replayed_transition_does_not_advance_the_lease(self):
+        seen = []
+        lease = SimpleNamespace(finish_successor=seen.append)
+        _finish_lease_successor(lease, SimpleNamespace(event=object(), replayed=True))
+        self.assertEqual([], seen)
+
+    def test_commit_allows_host_to_verify_exact_successor_before_final_lease_check(self):
+        old_head = object()
+        event = object()
+        state = {"head": old_head, "verified": False}
+
+        class Lease:
+            def current(self):
+                return state["head"] is old_head or state["verified"]
+
+            def finish_successor(self, observed):
+                if observed is not event:
+                    raise AuthorityError("The committed successor differs.")
+                state["verified"] = True
+
+        def commit(*args, **kwargs):
+            self.assertTrue(kwargs["precommit_check"]())
+            state["head"] = event
+            return SimpleNamespace(event=event, replayed=False)
+
+        runtime = SimpleNamespace(context_host_event_ipc=SimpleNamespace(commit_transition=commit))
+        request = {"receipt": {}, "operation_id": "submit"}
+        with patch("ub_execute.context_bundle.task_lifecycle._live_run_head", return_value=old_head):
+            result = _commit_under_lease(runtime, Lease(), request, object(), "run", old_head,
+                                         "context_task_submitted", {})
+        self.assertIs(result.event, event)
+        self.assertTrue(state["verified"])
+
     def test_new_lifecycle_tools_do_not_alias_legacy_task_tools(self):
         names = {item["name"] for item in catalog()}
         self.assertTrue({

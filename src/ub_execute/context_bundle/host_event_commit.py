@@ -139,6 +139,9 @@ class HostContextEventCommitService:
                 payload=payload, state_writes=state_writes,
                 operation_receipts=operation_receipts, precommit_check=guarded_precommit,
             )
+            finish = getattr(lifecycle_lease, "finish_successor", None)
+            if callable(finish) and not result.replayed:
+                finish(result.event)
             if current() is not True:
                 raise AuthorityError("The host event-specific lifecycle lease changed during commit.")
         proof = self._proof_from_committed_transition(operation_id, receipt, target, result.event)

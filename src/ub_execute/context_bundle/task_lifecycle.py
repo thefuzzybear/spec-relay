@@ -174,6 +174,7 @@ def claim(runtime, request):
             request["receipt"], target, idempotency_key=request["operation_id"],
             event_type="context_task_claimed", payload=payload,
             precommit_check=lambda: lease.current() is True and _live_run_head(runtime, stream) == head)
+        _finish_lease_successor(lease, result)
         if lease.current() is not True:
             raise AuthorityError("The task claim lease changed before commit completed.")
     return _claim_response(request, result)
@@ -343,9 +344,17 @@ def _commit_under_lease(runtime, lease, request, target, stream, head, event_typ
         request["receipt"], target, idempotency_key=request["operation_id"],
         event_type=event_type, payload=payload,
         precommit_check=lambda: lease.current() is True and _live_run_head(runtime, stream) == head)
+    _finish_lease_successor(lease, result)
     if lease.current() is not True:
         raise AuthorityError("The host evidence lease changed before commit completed.")
     return result
+
+
+def _finish_lease_successor(lease, result):
+    """Let a host lease verify its exact committed successor before the final check."""
+    finish = getattr(lease, "finish_successor", None)
+    if callable(finish) and not result.replayed:
+        finish(result.event)
 
 
 def _event_committer(runtime):
