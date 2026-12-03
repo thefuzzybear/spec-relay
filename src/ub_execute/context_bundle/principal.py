@@ -74,9 +74,10 @@ class PrincipalKeyGrantV1:
         return cls(claims["key_sha256"], principal_uid, parent_policy_sha256,
                    tuple(claims["allowed_actions"]), tuple(claims["allowed_scopes"]), expires_at, signature)
 
-    def verify(self, public_key_path, bootstrap_verifier, policy):
+    def verify(self, public_key_path, bootstrap_verifier, policy, *, allow_cross_uid=False):
         if (principal_public_key_sha256(public_key_path) != self.key_sha256
-                or self.parent_policy_sha256 != policy.policy_sha256 or self.principal_uid != policy.principal_uid
+                or self.parent_policy_sha256 != policy.policy_sha256
+                or (self.principal_uid != policy.principal_uid and allow_cross_uid is not True)
                 or not set(self.allowed_actions) <= set(policy.allowed_actions)
                 or not set(self.allowed_scopes) <= set(policy.allowed_scopes)
                 or self.expires_at > policy.expires_at):

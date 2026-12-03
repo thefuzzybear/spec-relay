@@ -153,7 +153,12 @@ class _PinnedPrincipalVerifier:
             self.key = stream.read(4097)
         if len(self.key) > 4096:
             raise AuthorityError("The principal public key exceeds its size limit.")
-        self.openssl = verifier.openssl
+        self.openssl = getattr(verifier, "openssl", None)
+        self._qualified_verifier = verifier if self.openssl is None else None
+        if (self._qualified_verifier is not None
+                and hashlib.sha256(bytes.fromhex("302a300506032b6570032100") + verifier.public_key).hexdigest()
+                != grant.key_sha256):
+            raise AuthorityError("The principal verifier does not match its pinned grant.")
         with tempfile.TemporaryDirectory(prefix="ub-principal-pin-") as directory:
             os.chmod(directory, 0o700)
             path = Path(directory) / "public.pem"
@@ -163,6 +168,8 @@ class _PinnedPrincipalVerifier:
                 raise AuthorityError("The admitted principal public key changed during provisioning.")
 
     def verify(self, message, signature):
+        if self._qualified_verifier is not None:
+            return self._qualified_verifier.verify(message, signature)
         with tempfile.TemporaryDirectory(prefix="ub-principal-key-") as directory:
             os.chmod(directory, 0o700)
             path = Path(directory) / "public.pem"
@@ -238,6 +245,7 @@ class UnixAuthorityService:
                  bootstrap_verifier: SignatureProvider | None,
                  bootstrap_policy: DelegationPolicyV1 | None,
                  principal_grants=(),
+                 cross_uid_socket_gid: int | None = None,
                  freeze_lease_ttl_seconds: float = 31536000.0):
         if signer is None or bootstrap_verifier is None or bootstrap_policy is None:
             raise AuthorityError("Host signer and externally verified delegation bootstrap are required.")
@@ -245,8 +253,25 @@ class UnixAuthorityService:
                 or not math.isfinite(freeze_lease_ttl_seconds)
                 or freeze_lease_ttl_seconds <= 0):
             raise AuthorityError("Planning freeze lease duration must be finite and positive.")
-        self.socket_path = Path(socket_path).resolve()
-        self.database_path = Path(database_path).resolve()
+        if cross_uid_socket_gid is not None:
+            from .cryptokit_signer import QualifiedCryptoKitEd25519Key
+            if (type(cross_uid_socket_gid) is not int or cross_uid_socket_gid < 0 or not principal_grants
+                    or os.geteuid() == 0 or not isinstance(signer, QualifiedCryptoKitEd25519Key)
+                    or not isinstance(bootstrap_verifier, QualifiedCryptoKitEd25519Key)
+                    or bootstrap_verifier.private_key_path is not None
+                    or signer.public_key == bootstrap_verifier.public_key):
+                raise AuthorityError("Cross-user authority needs qualified host-only signers and key principals.")
+        raw_socket = Path(socket_path)
+        if (cross_uid_socket_gid is not None and (not raw_socket.is_absolute() or ".." in raw_socket.parts
+                                                  or raw_socket.resolve() != raw_socket)):
+            raise AuthorityError("Cross-user authority needs a normalized socket path without links.")
+        self.cross_uid_socket_gid = cross_uid_socket_gid
+        self.socket_path = raw_socket.resolve()
+        raw_database = Path(database_path)
+        if (cross_uid_socket_gid is not None and (not raw_database.is_absolute() or ".." in raw_database.parts
+                                                  or raw_database.resolve() != raw_database)):
+            raise AuthorityError("Cross-user authority needs a normalized database path without links.")
+        self.database_path = raw_database.resolve()
         self.signer = signer
         self.bootstrap_verifier = bootstrap_verifier
         self.policy = bootstrap_policy
@@ -263,16 +288,20 @@ class UnixAuthorityService:
             raise AuthorityError("Principal grants must use a bounded collection.")
         self.principal_grants = {}
         for pair in principal_grants:
+            verifier_type = OpenSSLEd25519Key if cross_uid_socket_gid is None else QualifiedCryptoKitEd25519Key
             if (not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(pair[0], PrincipalKeyGrantV1)
-                    or not isinstance(pair[1], OpenSSLEd25519Key) or pair[1].private_key_path is not None):
+                    or not isinstance(pair[1], verifier_type) or pair[1].private_key_path is not None):
                 raise AuthorityError("Each principal needs a signed grant and public-key verifier.")
             grant, verifier = pair
-            grant.verify(verifier.public_key_path, bootstrap_verifier, bootstrap_policy)
+            grant.verify(verifier.public_key_path, bootstrap_verifier, bootstrap_policy,
+                         allow_cross_uid=cross_uid_socket_gid is not None)
             if grant.key_sha256 in self.principal_grants:
                 raise AuthorityError("Principal public keys must be unique.")
             self.principal_grants[grant.key_sha256] = (grant, _PinnedPrincipalVerifier(grant, verifier))
         self._server = None
         self._thread = None
+        self._cross_db_parent_identity = None
+        self._cross_db_identity = None
         self._initialize_ledger()
 
     def _connect(self):
@@ -288,6 +317,11 @@ class UnixAuthorityService:
         else:
             descriptor = os.open(self.database_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(descriptor)
+        if self.cross_uid_socket_gid is not None:
+            from .host_planning_runtime import _check_private_directory, _check_private_file
+            self._cross_db_parent_identity = _check_private_directory(
+                self.database_path.parent, self._cross_db_parent_identity)
+            self._cross_db_identity = _check_private_file(self.database_path, self._cross_db_identity)
         db = sqlite3.connect(self.database_path, timeout=30, isolation_level=None,
                              factory=_ClosingSQLiteConnection)
         db.row_factory = sqlite3.Row
@@ -392,6 +426,8 @@ class UnixAuthorityService:
             principal_config = {"mode": "keys" if self.principal_grants else "uid", "grants": [
                 {**grant.claims(), "signature": grant.signature}
                 for grant, _ in (self.principal_grants[key] for key in sorted(self.principal_grants))]}
+            if self.cross_uid_socket_gid is not None:
+                principal_config["cross_uid_socket_gid"] = self.cross_uid_socket_gid
             principal_sha = sha256_bytes(canonical_json(principal_config))
             configured = db.execute("SELECT config_sha256 FROM local_authority_principal_configuration WHERE singleton=1").fetchone()
             if configured is None:
@@ -425,14 +461,41 @@ class UnixAuthorityService:
                     raise AuthorityError("Stored delegation bootstrap audit is invalid.")
             db.commit()
 
+    def _check_cross_uid_socket_parent(self):
+        from .protected_workspace import _libc, _require_no_acl
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        descriptors = []
+        try:
+            descriptors.append(os.open("/", flags))
+            for component in self.socket_path.parent.parts[1:]:
+                descriptors.append(os.open(component, flags, dir_fd=descriptors[-1]))
+            library = _libc()
+            for index, fd in enumerate(descriptors):
+                info = os.fstat(fd)
+                mode = stat.S_IMODE(info.st_mode)
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()} or mode & 0o022):
+                    raise AuthorityError("Authority socket parent chain is writable by another user.")
+                _require_no_acl(library, fd)
+                if index == len(descriptors) - 1 and (info.st_uid != os.geteuid()
+                        or info.st_gid != self.cross_uid_socket_gid or mode != 0o710):
+                    raise AuthorityError("Cross-user authority socket directory must be host-owned mode 0710.")
+        except OSError as exc:
+            raise AuthorityError("Authority socket parent chain is unavailable.") from exc
+        finally:
+            for fd in reversed(descriptors):
+                os.close(fd)
+
     def start(self):
         if self._server is not None:
             return self
         self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         parent_stat = self.socket_path.parent.stat()
-        if (parent_stat.st_uid != os.geteuid()
-                or stat.S_IMODE(parent_stat.st_mode) & 0o077):
-            raise AuthorityError("Authority socket directory must be service-owned and owner-only.")
+        if self.cross_uid_socket_gid is None:
+            if (parent_stat.st_uid != os.geteuid()
+                    or stat.S_IMODE(parent_stat.st_mode) & 0o077):
+                raise AuthorityError("Authority socket directory must be service-owned and owner-only.")
+        else:
+            self._check_cross_uid_socket_parent()
         if self.socket_path.exists():
             raise AuthorityError("Authority socket path already exists.")
         service = self
@@ -440,8 +503,12 @@ class UnixAuthorityService:
         class Handler(socketserver.StreamRequestHandler):
             def handle(inner):
                 try:
+                    if service.cross_uid_socket_gid is not None:
+                        inner.request.settimeout(5)
                     peer_uid = _peer_uid(inner.request)
-                    if peer_uid != service.policy.principal_uid:
+                    if (peer_uid != service.policy.principal_uid
+                            and (service.cross_uid_socket_gid is None
+                                 or peer_uid not in {grant.principal_uid for grant, _ in service.principal_grants.values()})):
                         raise AuthorityError("Local peer UID is not delegated by the host policy.")
                     raw = inner.rfile.readline(_MAX_FRAME + 1)
                     request = _decode_frame(raw)
@@ -458,8 +525,37 @@ class UnixAuthorityService:
                 if len(encoded) <= _MAX_FRAME:
                     inner.wfile.write(encoded)
 
-        self._server = socketserver.ThreadingUnixStreamServer(str(self.socket_path), Handler)
-        os.chmod(self.socket_path, 0o600)
+        if self.cross_uid_socket_gid is None:
+            server_type = socketserver.ThreadingUnixStreamServer
+        else:
+            class BoundedServer(socketserver.ThreadingUnixStreamServer):
+                def __init__(inner, *args):
+                    inner._slots = threading.BoundedSemaphore(64)
+                    super().__init__(*args)
+
+                def process_request(inner, request, client_address):
+                    if not inner._slots.acquire(blocking=False):
+                        inner.shutdown_request(request)
+                        return
+                    try:
+                        super().process_request(request, client_address)
+                    except BaseException:
+                        inner._slots.release()
+                        raise
+
+                def process_request_thread(inner, request, client_address):
+                    try:
+                        super().process_request_thread(request, client_address)
+                    finally:
+                        inner._slots.release()
+
+            server_type = BoundedServer
+        self._server = server_type(str(self.socket_path), Handler)
+        if self.cross_uid_socket_gid is None:
+            os.chmod(self.socket_path, 0o600)
+        else:
+            os.chown(self.socket_path, -1, self.cross_uid_socket_gid)
+            os.chmod(self.socket_path, 0o660)
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, name="ub-local-authority", daemon=True)
         self._thread.start()
@@ -756,7 +852,9 @@ class UnixAuthorityService:
         if row is None or not row["active"]:
             raise AuthorityError("No active host delegation policy is installed.")
         policy = json.loads(row["policy_json"])
-        if (peer_uid != policy["principal_uid"] or time.time() >= policy["expires_at"]
+        cross_uid_key = (self.cross_uid_socket_gid is not None and isinstance(peer_uid, _KeyPeer)
+                         and int(peer_uid) == peer_uid.grant.principal_uid)
+        if ((peer_uid != policy["principal_uid"] and not cross_uid_key) or time.time() >= policy["expires_at"]
                 or action not in policy["allowed_actions"]
                 or not set(scope).issubset(policy["allowed_scopes"])):
             raise AuthorityError("The current host delegation does not permit this exact operation.")
@@ -1762,7 +1860,8 @@ class UnixSocketPlanningFreezeProvider:
     """P0 provider client. It sends no identity claim through the socket."""
 
     def __init__(self, socket_path: str | Path, verifier: SignatureProvider, *, timeout: float = 5.0,
-                 profile_artifact_receipts: Mapping | None = None, principal_grant=None, principal_signer=None):
+                 profile_artifact_receipts: Mapping | None = None, principal_grant=None, principal_signer=None,
+                 socket_owner_uid=None, socket_gid=None):
         self.socket_path = Path(socket_path)
         self.verifier = verifier
         self.timeout = timeout
@@ -1775,6 +1874,11 @@ class UnixSocketPlanningFreezeProvider:
                     or principal_public_key_sha256(principal_signer.public_key_path) != principal_grant.key_sha256))):
             raise AuthorityError("The principal client needs its exact pinned signing key and grant.")
         self.principal_grant, self.principal_signer = principal_grant, principal_signer
+        if ((socket_owner_uid is None) != (socket_gid is None)
+                or (socket_owner_uid is not None and (type(socket_owner_uid) is not int or socket_owner_uid <= 0
+                    or type(socket_gid) is not int or socket_gid < 0 or principal_grant is None))):
+            raise AuthorityError("Cross-user authority needs an exact socket owner, group, and key principal.")
+        self.socket_owner_uid, self.socket_gid = socket_owner_uid, socket_gid
         receipts = {} if profile_artifact_receipts is None else profile_artifact_receipts
         if not isinstance(receipts, Mapping) or len(receipts) > 4096:
             raise ValidationError("Artifact capabilities need a bounded receipt mapping.")
@@ -1823,9 +1927,20 @@ class UnixSocketPlanningFreezeProvider:
     def _call(self, command, payload):
         if not self.socket_path.exists() or not stat.S_ISSOCK(self.socket_path.stat().st_mode):
             raise AuthorityError("The trusted local authority socket is unavailable.")
-        mode = stat.S_IMODE(self.socket_path.stat().st_mode)
-        if mode & 0o077 or self.socket_path.stat().st_uid != os.geteuid():
-            raise AuthorityError("The local authority socket is not owner-restricted.")
+        if self.socket_owner_uid is None:
+            info = self.socket_path.stat()
+            if stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.geteuid():
+                raise AuthorityError("The local authority socket is not owner-restricted.")
+        else:
+            try:
+                info, parent = self.socket_path.lstat(), self.socket_path.parent.lstat()
+            except OSError as exc:
+                raise AuthorityError("The local authority socket directory is unavailable.") from exc
+            if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.socket_owner_uid
+                    or info.st_gid != self.socket_gid or stat.S_IMODE(info.st_mode) != 0o660
+                    or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != self.socket_owner_uid
+                    or parent.st_gid != self.socket_gid or stat.S_IMODE(parent.st_mode) != 0o710):
+                raise AuthorityError("The cross-user authority socket does not match its pinned owner and group.")
         request_id = uuid.uuid4().hex
         request_body = {"version": _PROTOCOL_VERSION, "request_id": request_id,
                         "command": command, "payload": payload}

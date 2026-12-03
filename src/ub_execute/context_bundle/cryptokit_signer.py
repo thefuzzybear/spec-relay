@@ -55,6 +55,7 @@ class CryptoKitEd25519Key:
         if (not isinstance(public_key_sha256, str) or len(public_key_sha256) != 64
                 or any(character not in "0123456789abcdef" for character in public_key_sha256)):
             raise ValidationError("The host public key needs an exact SHA-256 pin.")
+        self.public_key_path = Path(public_key_path)
         try:
             fd = os.open(public_key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
             with os.fdopen(fd, "rb") as stream:

@@ -129,7 +129,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
@@ -152,8 +152,25 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         info = socket_path.lstat()
     except OSError as exc:
         raise AuthorityError("The local authority socket is unavailable.") from exc
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise AuthorityError("The local authority socket must be owner-restricted.")
+    socket_authority = config.get("authority_socket")
+    if socket_authority is None:
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise AuthorityError("The local authority socket must be owner-restricted.")
+    else:
+        if (not isinstance(socket_authority, dict) or set(socket_authority) != {"owner_uid", "socket_gid"}
+                or type(socket_authority["owner_uid"]) is not int or socket_authority["owner_uid"] <= 0
+                or type(socket_authority["socket_gid"]) is not int or socket_authority["socket_gid"] < 0
+                or config.get("principal") is None):
+            raise ValidationError("Cross-user authority needs an exact owner, socket group, and key principal.")
+        try:
+            parent = socket_path.parent.lstat()
+        except OSError as exc:
+            raise AuthorityError("The local authority socket directory is unavailable.") from exc
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != socket_authority["owner_uid"]
+                or info.st_gid != socket_authority["socket_gid"] or stat.S_IMODE(info.st_mode) != 0o660
+                or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != socket_authority["owner_uid"]
+                or parent.st_gid != socket_authority["socket_gid"] or stat.S_IMODE(parent.st_mode) != 0o710):
+            raise AuthorityError("The cross-user authority socket does not match its pinned owner and group.")
     verifier = _PinnedHostVerifier(key, config["openssl_path"], config["openssl_sha256"])
     principal_grant = principal_signer = None
     principal = config.get("principal")
@@ -172,9 +189,13 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                 private_key_path=principal["private_key_path"], openssl=config["openssl_path"])
         except (TypeError, ValueError) as exc:
             raise ValidationError("Principal grant or key configuration is invalid.") from exc
+        if socket_authority is not None and principal_grant.principal_uid != os.geteuid():
+            raise AuthorityError("The cross-user principal does not match the caller UID.")
     provider = UnixSocketPlanningFreezeProvider(socket_path, verifier,
         profile_artifact_receipts=_artifact_receipts(config),
-        principal_grant=principal_grant, principal_signer=principal_signer)
+        principal_grant=principal_grant, principal_signer=principal_signer,
+        socket_owner_uid=None if socket_authority is None else socket_authority["owner_uid"],
+        socket_gid=None if socket_authority is None else socket_authority["socket_gid"])
     if context_recipient_authority is not None and context_observed_read_host is None:
         from .local_observed_read import LocalObservedReadHost
         context_observed_read_host = LocalObservedReadHost(provider)

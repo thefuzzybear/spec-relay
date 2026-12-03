@@ -3,6 +3,7 @@
 import hashlib
 import base64
 import hmac
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -11,6 +12,8 @@ import subprocess
 import tempfile
 import time
 import unittest
+from dataclasses import asdict
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_bundle_core  # noqa: F401
@@ -153,6 +156,8 @@ class CryptoKitSignerTests(unittest.TestCase):
                 with patch("ub_execute.context_bundle.cryptokit_signer.time.time", return_value=claims["expires_at"]):
                     with self.assertRaises(AuthorityError):
                         qualified.sign(b"expired qualification")
+                self._exercise_cross_user_authority(work, openssl, executable, private, public,
+                                                    provisioned_record, allowed, platform_identity)
                 authority.revoke()
                 with self.assertRaises(AuthorityError):
                     qualified.sign(b"revoked qualification")
@@ -171,6 +176,108 @@ class CryptoKitSignerTests(unittest.TestCase):
                 os.link(executable, work / "signer-alias")
                 with self.assertRaises(AuthorityError):
                     key.sign(b"exact signed data")
+
+    def _exercise_cross_user_authority(self, work, openssl, executable, host_private, host_public,
+                                       record, allowed, platform_identity):
+        from test_local_authority import LocalAuthoritySocketTests
+        from ub_execute.context_bundle.host_service_config import compose_authority_service
+        from ub_execute.context_bundle.local_authority import DelegationPolicyV1, UnixSocketPlanningFreezeProvider
+        from ub_execute.context_bundle.principal import PrincipalKeyGrantV1
+
+        def generate(name):
+            private, public = work / (name + ".private"), work / (name + ".public")
+            subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            private.chmod(0o600)
+            subprocess.run([openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
+
+        bootstrap, client_key, user_key = generate("bootstrap"), generate("client"), generate("user")
+        policy = DelegationPolicyV1.approved(principal_uid=os.geteuid(), issuer="fixture",
+            delegation_id="delegation-1", delegation_version=1, allowed_actions=("source_approval",),
+            allowed_scopes=("source:approve",), expires_at=time.time() + 600, bootstrap_signer=bootstrap)
+        foreign_uid = os.geteuid() + 10000
+        grant = PrincipalKeyGrantV1.issue(public_key_path=client_key.public_key_path, principal_uid=foreign_uid,
+            parent_policy_sha256=policy.policy_sha256, allowed_actions=policy.allowed_actions,
+            allowed_scopes=policy.allowed_scopes, expires_at=policy.expires_at - 1, bootstrap_signer=bootstrap)
+        user_grant = PrincipalKeyGrantV1.issue(public_key_path=user_key.public_key_path, principal_uid=os.geteuid(),
+            parent_policy_sha256=policy.policy_sha256, allowed_actions=policy.allowed_actions,
+            allowed_scopes=policy.allowed_scopes, expires_at=policy.expires_at - 1, bootstrap_signer=bootstrap)
+        socket_dir = work / "socket"
+        socket_dir.mkdir(mode=0o710)
+        socket_dir.chmod(0o710)
+        socket_path = socket_dir / "authority.sock"
+        record_path = work / "qualification.json"
+        record_path.write_text(json.dumps(record))
+        record_path.chmod(0o600)
+        digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        config = {"version": 2, "socket_path": str(socket_path), "database_path": str(work / "authority.sqlite3"),
+            "host_public_key_path": str(host_public), "host_public_key_sha256": digest(host_public),
+            "host_private_key_path": str(host_private), "bootstrap_public_key_path": str(bootstrap.public_key_path),
+            "bootstrap_public_key_sha256": digest(bootstrap.public_key_path), "policy": asdict(policy),
+            "identity_mode": "keys", "principal_grants": [{"grant": asdict(item),
+                "public_key_path": str(key.public_key_path), "public_key_sha256": digest(key.public_key_path)}
+                for item, key in ((grant, client_key), (user_grant, user_key))],
+            "cross_uid_socket_gid": os.getgid(), "cryptokit": {"helper_path": str(executable),
+                "helper_sha256": digest(executable), "qualification_path": str(record_path),
+                "qualification_sha256": digest(record_path), "allowed_signers_path": str(allowed),
+                "allowed_signers_sha256": digest(allowed), "scratch_directory": str(work),
+                "qualification_database_path": str(work / "qualification.sqlite3")}}
+        config_path = work / "service-config.json"
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        with patch("ub_execute.context_bundle.protected_workspace._require_no_acl"):
+            service = compose_authority_service(config_path=config_path, config_sha256=digest(config_path)).start()
+        try:
+            host_verifier = OpenSSLEd25519Key(public_key_path=host_public, openssl=openssl)
+            provider = UnixSocketPlanningFreezeProvider(socket_path, host_verifier,
+                principal_grant=grant, principal_signer=client_key,
+                socket_owner_uid=os.geteuid(), socket_gid=os.getgid())
+            target = LocalAuthoritySocketTests._target(SimpleNamespace(policy=policy))
+            with patch("ub_execute.context_bundle.local_authority._peer_uid", return_value=foreign_uid):
+                receipt = provider.issue_authority_receipt(target, operation_id="cross-user-operation",
+                                                            operation_sha256="a" * 64)
+                self.assertEqual(grant.principal_id, provider.verify_receipt(receipt).principal_id)
+                with self.assertRaises(AuthorityError):
+                    provider.issue_authority_receipt({**target, "scope": ["source:other"]},
+                        operation_id="outside-scope", operation_sha256="d" * 64)
+                unsigned = UnixSocketPlanningFreezeProvider(socket_path, host_verifier,
+                    socket_owner_uid=os.geteuid(), socket_gid=os.getgid(),
+                    principal_grant=grant, principal_signer=client_key)
+                unsigned.principal_grant = None
+                unsigned.principal_signer = None
+                with self.assertRaises(AuthorityError):
+                    unsigned.issue_authority_receipt(target, operation_id="unsigned", operation_sha256="e" * 64)
+            with patch("ub_execute.context_bundle.local_authority._peer_uid", return_value=foreign_uid + 1):
+                with self.assertRaises(AuthorityError):
+                    provider.issue_authority_receipt(target, operation_id="wrong-user", operation_sha256="b" * 64)
+            from ub_execute.context_bundle.contracts import CheckCatalog
+            from ub_execute.context_bundle.host_config import compose_host_runtime
+            openssl_path = Path(openssl).resolve()
+            client_config = {"version": 1, "socket_path": str(socket_path),
+                "host_public_key_path": str(host_public), "host_public_key_sha256": digest(host_public),
+                "openssl_path": str(openssl_path), "openssl_sha256": digest(openssl_path),
+                "check_catalog": [], "check_catalog_sha256": CheckCatalog(()).content_sha256,
+                "authority_socket": {"owner_uid": os.geteuid(), "socket_gid": os.getgid()},
+                "principal": {"grant": asdict(user_grant), "public_key_path": str(user_key.public_key_path),
+                              "private_key_path": str(user_key.private_key_path)}}
+            client_config_path = work / "client-config.json"
+            client_config_path.write_text(json.dumps(client_config))
+            client_config_path.chmod(0o600)
+            runtime = compose_host_runtime(work / "client-state", False, config_path=client_config_path,
+                                           config_sha256=digest(client_config_path))
+            configured = runtime.context_authority_provider.issue_authority_receipt(
+                target, operation_id="configured-user", operation_sha256="c" * 64)
+            self.assertEqual(user_grant.principal_id,
+                             runtime.context_authority_provider.verify_receipt(configured).principal_id)
+            client_config["authority_socket"]["socket_gid"] += 1
+            client_config_path.write_text(json.dumps(client_config))
+            with self.assertRaises(AuthorityError):
+                compose_host_runtime(work / "wrong-client-state", False, config_path=client_config_path,
+                                     config_sha256=digest(client_config_path))
+        finally:
+            service.close()
 
 
 if __name__ == "__main__":
