@@ -143,6 +143,75 @@ class RepositoryBaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(AuthorityError, "outside the task"):
             inspect_task_candidate(lease, task_map, "task", approved_plan_sha256="a" * 64)
 
+    def test_later_candidate_uses_authenticated_accepted_starting_revision(self):
+        import hashlib
+        import time
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.baseline_git_index import _PinnedGitReader
+        from ub_execute.context_bundle.host_event_admission import _TaskMapHistoryLease
+        from ub_execute.context_bundle.run_workspace_host import _RunStartLease, inspect_task_candidate
+        from ub_execute.context_bundle.task_map import TaskMapTaskV1, _make_task_map
+
+        executable = Path(shutil.which("git")).resolve()
+        (self.root / "ignored.cache").rename(Path(self.temp.name) / "ignored.cache")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="two-tasks", operation_id="two-capture", idempotency_key="two-capture")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                            operation_id="two-read")
+        reader = _PinnedGitReader(executable, time.monotonic() + 30)
+        reader._digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        spec = SimpleNamespace(repository_root=str(self.root), snapshot=snapshot, budget=self.budget,
+                               policy=policy, baseline=baseline, max_paths=100, max_inventory_bytes=65536)
+        writer = SimpleNamespace(guarantee="through_commit", binding_sha256="binding",
+                                 resource_sha256="resource", current=lambda: True)
+        lease = _RunStartLease(spec, SimpleNamespace(current=lambda: True), writer, "binding", "resource", reader)
+        first = TaskMapTaskV1("first", "first", "one", ("req",), ("criterion",), (),
+                              ("tracked.txt",), ("unit",))
+        second = TaskMapTaskV1("second", "second", "two", ("req-2",), ("criterion-2",), ("first",),
+                               ("run.sh",), ("unit",))
+        task_map = _make_task_map(0, "a" * 64, None, ("tracked.txt", "run.sh"), ("req", "req-2"),
+                                  ("criterion", "criterion-2"), (first, second), ())
+        (self.root / "tracked.txt").write_text("first task", encoding="utf-8")
+        self._git("add", "tracked.txt")
+        self._git("commit", "-qm", "first task")
+        accepted = inspect_task_candidate(lease, task_map, "first", approved_plan_sha256="a" * 64)
+        payload = {"run_id": "run", "task_id": "first", "task_map_sha256": task_map.map_sha256,
+                   "source_snapshot_sha256": accepted["source_snapshot_sha256"],
+                   "candidate_sha256": accepted["candidate_sha256"]}
+        history = {"head": {"revision": 4, "event_sha256": "b" * 64}, "events": [{
+            "event_type": "context_task_accepted", "event_sha256": "c" * 64, "payload": payload}]}
+        history_lease = object.__new__(_TaskMapHistoryLease)
+        history_lease.run_id = "run"
+        history_lease.task_map = task_map
+        history_lease.run_head = SimpleNamespace(revision=4, digest="b" * 64)
+        history_lease.owner = SimpleNamespace(event_service=SimpleNamespace(
+            _history_snapshot=lambda *_args: history))
+        (self.root / "run.sh").write_text("second task", encoding="utf-8")
+        self._git("add", "run.sh")
+        self._git("commit", "-qm", "second task")
+        with patch.object(_TaskMapHistoryLease, "current", return_value=True):
+            with self.assertRaisesRegex(AuthorityError, "outside the task"):
+                inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64)
+            result = inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64,
+                                            accepted_base=(history_lease, accepted["source"]))
+            self.assertEqual(["run.sh"], result["source"]["scope_changed_paths"])
+            self.assertEqual("c" * 64, result["source"]["scope_base"]["acceptance_event_sha256"])
+            altered = dict(accepted["source"], head_commit="d" * 40)
+            with self.assertRaises(AuthorityError):
+                inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64,
+                                       accepted_base=(history_lease, altered))
+            (self.root / "tracked.txt").write_text("unapproved second change", encoding="utf-8")
+            self._git("add", "tracked.txt")
+            self._git("commit", "-qm", "out of scope")
+            with self.assertRaisesRegex(AuthorityError, "outside the task"):
+                inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64,
+                                       accepted_base=(history_lease, accepted["source"]))
+        with patch.object(_TaskMapHistoryLease, "current", return_value=False):
+            with self.assertRaises(AuthorityError):
+                inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64,
+                                       accepted_base=(history_lease, accepted["source"]))
+
     def test_verified_baseline_builds_run_workspace_with_exact_policy(self):
         from ub_execute.context_bundle.run_workspace_host import compose_verified_run_workspace
         from ub_execute.context_bundle.workspace_writer_ipc import WorkspaceWriterIPCClient

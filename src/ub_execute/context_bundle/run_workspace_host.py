@@ -203,10 +203,11 @@ class _TaskCandidateLease:
 
     guarantee = "through_commit"
 
-    def __init__(self, workspace_lease, evidence):
+    def __init__(self, workspace_lease, evidence, history_lease=None):
         from .identity import json_value
         self._workspace_lease = workspace_lease
         self._evidence = json_value(evidence)
+        self._history_lease = history_lease
         self._active = True
 
     @property
@@ -217,10 +218,11 @@ class _TaskCandidateLease:
         return json_value(self._evidence)
 
     def current(self):
-        return self._active and self._workspace_lease.current() is True
+        return (self._active and self._workspace_lease.current() is True
+                and (self._history_lease is None or self._history_lease.current() is True))
 
 
-def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256):
+def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256, accepted_base=None):
     """Inspect a committed candidate while the workspace writer fence is held.
 
     This is a host-only operation. The trusted host must create the lease and
@@ -273,23 +275,88 @@ def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256):
         raise AuthorityError("Candidate inspection needs a complete current source inventory.")
     changed = tuple(sorted(set(inspection.drift.added) | set(inspection.drift.removed)
                            | set(inspection.drift.changed)))
-    if any(not any(path == scope or path.startswith(scope + "/") for scope in task.paths) for path in changed):
+    scope_changed = changed
+    base_binding = None
+    if accepted_base is not None:
+        base_binding = _accepted_candidate_base(accepted_base, task_map, lease, object_format)
+        reader._read(root, ("merge-base", "--is-ancestor", base_binding["head_commit"], head), 1)
+        raw = reader._read(root, ("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+                                  base_binding["head_commit"], head, "--"), lease.max_inventory_bytes)
+        if raw and not raw.endswith(b"\0"):
+            raise AuthorityError("Git returned an invalid candidate path list.")
+        try:
+            scope_changed = tuple(sorted(path.decode("utf-8") for path in raw.split(b"\0") if path))
+        except UnicodeDecodeError as exc:
+            raise AuthorityError("Candidate paths must use UTF-8.") from exc
+        from .baseline import _validate_repo_path
+        for path in scope_changed:
+            _validate_repo_path(path)
+        if len(scope_changed) > lease.max_paths or len(set(scope_changed)) != len(scope_changed):
+            raise AuthorityError("Candidate path inventory is invalid.")
+    if any(not any(path == scope or path.startswith(scope + "/") for scope in task.paths) for path in scope_changed):
         raise AuthorityError("Candidate changes are outside the task path scope.")
     if (reader.identity(root) != (object_format, head)
             or reader._read(root, ("ls-files", "--stage", "-z"), lease.max_inventory_bytes) != index_raw
             or reader._read(root, ("ls-files", "--debug", "-z"), lease.max_inventory_bytes) != flags_raw
             or reader._read(root, ("diff", "--cached", "--quiet", "HEAD", "--"), 1)
             or reader._read(root, ("status", "--porcelain=v1", "-z", "--untracked-files=all"),
-                            lease.max_inventory_bytes) or lease.current() is not True):
+                            lease.max_inventory_bytes) or lease.current() is not True
+            or (accepted_base is not None and accepted_base[0].current() is not True)):
         raise AuthorityError("The candidate changed during inspection.")
     source = {"schema": "context-task-source-snapshot-v1", "object_format": object_format,
               "head_commit": head, "tree_sha256": inspection.tree_sha256,
               "baseline_sha256": lease.baseline.baseline_sha256, "changed_paths": list(changed)}
+    if base_binding is not None:
+        source["scope_base"] = base_binding
+        source["scope_changed_paths"] = list(scope_changed)
     source_sha = sha256_bytes(canonical_json(source))
     candidate = {"schema": "context-task-candidate-v1", "task_id": task_id,
                  "task_map_sha256": task_map.map_sha256, "source_snapshot_sha256": source_sha}
     return {"candidate_sha256": sha256_bytes(canonical_json(candidate)),
             "source_snapshot_sha256": source_sha, "source": source, "candidate": candidate}
+
+
+def _accepted_candidate_base(accepted_base, task_map, workspace, object_format):
+    """Bind a task starting commit to an accepted event under its history lease."""
+    from .host_event_admission import _TaskMapHistoryLease
+    from .identity import json_value
+
+    if (not isinstance(accepted_base, tuple) or len(accepted_base) != 2
+            or not isinstance(accepted_base[0], _TaskMapHistoryLease)):
+        raise AuthorityError("The task starting revision needs an authenticated history lease.")
+    history_lease, source = accepted_base
+    if history_lease.current() is not True or history_lease.task_map != task_map:
+        raise AuthorityError("The task starting revision needs the current task map history.")
+    source = json_value(source)
+    fields = {"schema", "object_format", "head_commit", "tree_sha256", "baseline_sha256", "changed_paths"}
+    if (not isinstance(source, dict) or set(source) not in (fields, fields | {"scope_base", "scope_changed_paths"})
+            or source.get("schema") != "context-task-source-snapshot-v1"
+            or source.get("object_format") != object_format
+            or source.get("baseline_sha256") != workspace.baseline.baseline_sha256
+            or not isinstance(source.get("head_commit"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}" if object_format == "sha1" else r"[0-9a-f]{64}", source["head_commit"])):
+        raise AuthorityError("The task starting source snapshot is invalid.")
+    history = history_lease.owner.event_service._history_snapshot(history_lease.run_id,
+                                                                   "context-run:" + history_lease.run_id)
+    if (history_lease.current() is not True
+            or history.get("head") != {"revision": history_lease.run_head.revision,
+                                        "event_sha256": history_lease.run_head.digest}):
+        raise AuthorityError("The task starting revision history changed.")
+    digest = sha256_bytes(canonical_json(source))
+    events = [event for event in history.get("events", ())
+              if event.get("event_type") == "context_task_accepted"
+              and event.get("payload", {}).get("source_snapshot_sha256") == digest]
+    if len(events) != 1:
+        raise AuthorityError("The task starting revision needs one authenticated accepted candidate.")
+    event = events[0]
+    payload = event["payload"]
+    candidate = {"schema": "context-task-candidate-v1", "task_id": payload.get("task_id"),
+                 "task_map_sha256": payload.get("task_map_sha256"), "source_snapshot_sha256": digest}
+    if (payload.get("run_id") != history_lease.run_id
+            or payload.get("candidate_sha256") != sha256_bytes(canonical_json(candidate))):
+        raise AuthorityError("The accepted candidate does not bind the task starting revision.")
+    return {"head_commit": source["head_commit"], "source_snapshot_sha256": digest,
+            "acceptance_event_sha256": event["event_sha256"]}
 
 
 class ProtectedRunWorkspaceHost:
@@ -309,12 +376,17 @@ class ProtectedRunWorkspaceHost:
         self._writer_authority = writer_authority
 
     @contextmanager
-    def admit_task_candidate(self, run_id, project_id, envelope, task_map, task_id, *, approved_plan_sha256):
+    def admit_task_candidate(self, run_id, project_id, envelope, task_map, task_id, *, approved_plan_sha256,
+                             accepted_base=None):
         """Hold the protected workspace fence for a host-inspected candidate."""
         with self.admit_run_start(run_id, project_id, envelope) as workspace:
+            options = {} if accepted_base is None else {"accepted_base": accepted_base}
             evidence = inspect_task_candidate(workspace, task_map, task_id,
-                                              approved_plan_sha256=approved_plan_sha256)
-            lease = _TaskCandidateLease(workspace, evidence)
+                                              approved_plan_sha256=approved_plan_sha256, **options)
+            if accepted_base is not None and accepted_base[0].run_id != run_id:
+                raise AuthorityError("The task starting revision belongs to another run.")
+            lease = _TaskCandidateLease(workspace, evidence,
+                                        None if accepted_base is None else accepted_base[0])
             try:
                 if lease.current() is not True:
                     raise AuthorityError("The candidate workspace lease is no longer current.")
