@@ -76,6 +76,25 @@ class RunWorkspaceHostTests(unittest.TestCase):
         self.assertFalse(self.authority.live)
 
     @patch("ub_execute.context_bundle.run_workspace_host.ProtectedWorkspace", _Workspace)
+    def test_candidate_lease_keeps_workspace_fenced_and_evidence_immutable(self):
+        evidence = {"candidate_sha256": "a" * 64, "source": {"changed_paths": ["src/a.py"]}}
+        with patch("ub_execute.context_bundle.run_workspace_host.inspect_task_candidate", return_value=evidence):
+            with self.host.admit_task_candidate("run", "project", self.envelope, object(), "task",
+                                                 approved_plan_sha256="b" * 64) as lease:
+                self.assertTrue(self.authority.live)
+                self.assertTrue(lease.current())
+                lease.evidence["source"]["changed_paths"].append("changed")
+                self.assertEqual(["src/a.py"], lease.evidence["source"]["changed_paths"])
+            self.assertFalse(lease.current())
+            with self.assertRaises(AuthorityError):
+                _ = lease.evidence
+            self.assertFalse(self.authority.live)
+            with self.assertRaisesRegex(AuthorityError, "changed during admission"):
+                with self.host.admit_task_candidate("run", "project", self.envelope, object(), "task",
+                                                     approved_plan_sha256="b" * 64):
+                    self.authority.live = False
+
+    @patch("ub_execute.context_bundle.run_workspace_host.ProtectedWorkspace", _Workspace)
     def test_changed_or_wrong_writer_lease_fails_closed(self):
         self.authority.mismatch = True
         with self.assertRaises(AuthorityError):

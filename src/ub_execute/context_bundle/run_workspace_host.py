@@ -198,6 +198,28 @@ class _RunStartLease:
                 and self._writer.current() is True and self._workspace.current() is True)
 
 
+class _TaskCandidateLease:
+    """Keep the inspected candidate behind the workspace writer fence."""
+
+    guarantee = "through_commit"
+
+    def __init__(self, workspace_lease, evidence):
+        from .identity import json_value
+        self._workspace_lease = workspace_lease
+        self._evidence = json_value(evidence)
+        self._active = True
+
+    @property
+    def evidence(self):
+        from .identity import json_value
+        if self.current() is not True:
+            raise AuthorityError("The candidate workspace lease is no longer current.")
+        return json_value(self._evidence)
+
+    def current(self):
+        return self._active and self._workspace_lease.current() is True
+
+
 def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256):
     """Inspect a committed candidate while the workspace writer fence is held.
 
@@ -285,6 +307,22 @@ class ProtectedRunWorkspaceHost:
             raise ValidationError("Run workspace host needs unique projects and a writer authority.")
         self._specs = {spec.project_id: spec for spec in specs}
         self._writer_authority = writer_authority
+
+    @contextmanager
+    def admit_task_candidate(self, run_id, project_id, envelope, task_map, task_id, *, approved_plan_sha256):
+        """Hold the protected workspace fence for a host-inspected candidate."""
+        with self.admit_run_start(run_id, project_id, envelope) as workspace:
+            evidence = inspect_task_candidate(workspace, task_map, task_id,
+                                              approved_plan_sha256=approved_plan_sha256)
+            lease = _TaskCandidateLease(workspace, evidence)
+            try:
+                if lease.current() is not True:
+                    raise AuthorityError("The candidate workspace lease is no longer current.")
+                yield lease
+                if lease.current() is not True:
+                    raise AuthorityError("The candidate workspace lease changed during admission.")
+            finally:
+                lease._active = False
 
     @contextmanager
     def admit_run_start(self, run_id, project_id, envelope):
