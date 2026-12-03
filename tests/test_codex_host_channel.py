@@ -1,17 +1,23 @@
 """Tests for the private Codex channel using a disposable fake server."""
 
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import test_bundle_core  # noqa: F401
 from ub_execute.context_bundle.codex_host_channel import CodexHostChannel
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+from ub_execute.context_bundle.codex_delivery_observer import CodexDeliveryObserver
+from ub_execute.context_bundle.delivery_witness import HostBoundDeliveryWitnessVerifier, SignedHostDeliveryWitnessVerifier
 
 
 class FakeLauncher:
@@ -121,6 +127,155 @@ for line in sys.stdin:
         channel._buffer.extend(b'{"method":"stale"}\n')
         channel.close()
         self.assertEqual("thread-test", channel.start())
+
+    def test_observer_signs_only_the_page_inserted_for_the_admitted_recipient(self):
+        executable, digest = self.server()
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        page = {"text": "required context"}
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
+                    "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
+        lease = SimpleNamespace(guarantee="through_signature", identity_sha256=sha256_bytes(canonical_json(identity)),
+                                thread_id="thread-test", current=lambda: True)
+
+        @contextmanager
+        def admit(identity_sha):
+            self.assertEqual(lease.identity_sha256, identity_sha)
+            yield lease
+
+        class Signer:
+            calls = 0
+            def sign(self, message):
+                self.calls += 1
+                return hmac.digest(b"test-only-key", message, "sha512")
+            def verify(self, message, signature):
+                return hmac.compare_digest(signature, hmac.digest(b"test-only-key", message, "sha512"))
+
+        signer = Signer()
+        observer = CodexDeliveryObserver(channel, SimpleNamespace(admit_delivery=admit), signer, clock=lambda: 1000)
+        witness = observer.deliver(identity, page)
+        recipient = SimpleNamespace(thread="thread-test")
+        recipient.verify_delivery_recipient = lambda received, thread, historical: thread == recipient.thread
+        @contextmanager
+        def admit_verification(identity_sha, thread):
+            yield SimpleNamespace(guarantee="through_commit", identity_sha256=identity_sha,
+                                  thread_id=thread, current=lambda: recipient.thread == thread)
+        recipient.admit_delivery_verification = admit_verification
+        verifier = HostBoundDeliveryWitnessVerifier(signer, recipient, max_age_seconds=300, clock=lambda: 1001)
+        self.assertEqual("agent", verifier.verify_delivery(witness, identity).principal_id)
+        self.assertEqual(1, signer.calls)
+        self.assertEqual("thread-test", json.loads(self.log.read_text())["threadId"])
+        with self.assertRaises(AuthorityError):
+            verifier.verify_delivery(witness, {**identity, "principal_id": "other"})
+        with self.assertRaises(AuthorityError):
+            verifier.verify_delivery({**witness, "thread_id": "other"}, identity)
+        with self.assertRaises(AuthorityError):
+            SignedHostDeliveryWitnessVerifier(signer, max_age_seconds=300, clock=lambda: 1001).verify_delivery(witness, identity)
+        recipient.thread = "replacement-thread"
+        with self.assertRaises(AuthorityError):
+            verifier.verify_historical_delivery(witness, identity)
+        with self.assertRaises(AuthorityError):
+            observer.deliver(identity, {"text": "changed"})
+        self.assertEqual(1, signer.calls)
+        lease.thread_id = "another-thread"
+        self.log.write_text("no delivery")
+        with self.assertRaises(AuthorityError):
+            observer.deliver(identity, page)
+        self.assertEqual("no delivery", self.log.read_text())
+        self.assertEqual(1, signer.calls)
+        lease.thread_id = "thread-test"
+
+        class LeaseLosingChannel:
+            def inject_context_for_thread(inner_self, thread, delivered_identity, content):
+                observation = channel.inject_context_for_thread(thread, delivered_identity, content)
+                lease.current = lambda: False
+                return observation
+
+        lost = CodexDeliveryObserver(LeaseLosingChannel(), SimpleNamespace(admit_delivery=admit), signer,
+                                     clock=lambda: 1000)
+        with self.assertRaises(AuthorityError):
+            lost.deliver(identity, page)
+        self.assertEqual(1, signer.calls)
+
+    def test_observer_does_not_sign_after_lease_loss_or_rejected_insertion(self):
+        executable, digest = self.server(reject=True)
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        page = {"text": "context"}
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
+                    "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
+        lease = SimpleNamespace(guarantee="through_signature", identity_sha256=sha256_bytes(canonical_json(identity)),
+                                thread_id="thread-test", current=lambda: False)
+
+        @contextmanager
+        def admit(_):
+            yield lease
+
+        class Signer:
+            def sign(self, message):
+                raise AssertionError("Rejected delivery must not be signed")
+            def verify(self, message, signature):
+                return False
+
+        observer = CodexDeliveryObserver(channel, SimpleNamespace(admit_delivery=admit), Signer(), clock=lambda: 1000)
+        with self.assertRaises(AuthorityError):
+            observer.deliver(identity, page)
+        self.assertFalse(self.log.exists())
+        lease.current = lambda: True
+        with self.assertRaises(AuthorityError):
+            observer.deliver(identity, page)
+
+    def test_observer_witness_verifies_with_ed25519(self):
+        from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
+        from ub_execute.context_bundle.host_config import _compose_delivery_witness
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("OpenSSL is required for the Ed25519 fixture.")
+        private, public = self.root / "private.pem", self.root / "public.pem"
+        subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(private, 0o600)
+        subprocess.run([openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        signer = OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
+        executable, digest = self.server()
+        channel = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+        self.addCleanup(channel.close)
+        channel.start()
+        page = {"text": "required context"}
+        identity = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "a" * 64,
+                    "packet_sha256": "b" * 64, "page_bytes": 1024, "principal_id": "agent",
+                    "issuer": "host", "page_index": 0, "page_sha256": sha256_bytes(canonical_json(page))}
+
+        @contextmanager
+        def admit(digest):
+            yield SimpleNamespace(guarantee="through_signature", identity_sha256=digest,
+                                  thread_id="thread-test", current=lambda: True)
+
+        witness = CodexDeliveryObserver(channel, SimpleNamespace(admit_delivery=admit), signer,
+                                        clock=lambda: 1000).deliver(identity, page)
+        recipients = SimpleNamespace(verify_delivery_recipient=lambda received, thread, historical:
+                                     received == identity and thread == "thread-test")
+        @contextmanager
+        def admit_verification(identity_sha, thread):
+            yield SimpleNamespace(guarantee="through_commit", identity_sha256=identity_sha,
+                                  thread_id=thread, current=lambda: True)
+        recipients.admit_delivery_verification = admit_verification
+        verifier = HostBoundDeliveryWitnessVerifier(signer, recipients, max_age_seconds=300, clock=lambda: 1001)
+        self.assertEqual("agent", verifier.verify_delivery(witness, identity).principal_id)
+        openssl_path = Path(openssl).resolve(strict=True)
+        configured = _compose_delivery_witness(
+            {"public_key_path": str(public), "public_key_sha256": sha256_bytes(public.read_bytes()),
+             "max_age_seconds": 300}, str(openssl_path), sha256_bytes(openssl_path.read_bytes()),
+            SimpleNamespace(key_sha256="0" * 64), recipient_verifier=recipients)
+        configured.clock = lambda: 1001
+        self.assertEqual("agent", configured.verify_delivery(witness, identity).principal_id)
+        with self.assertRaises(AuthorityError):
+            _compose_delivery_witness(None, str(openssl_path), "0" * 64, None, recipient_verifier=recipients)
 
 
 if __name__ == "__main__":

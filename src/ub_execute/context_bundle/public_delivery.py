@@ -1,6 +1,7 @@
 """Host-witnessed task page delivery and authenticated readiness."""
 
 from typing import Mapping, Protocol
+from contextlib import nullcontext
 
 from .authority import VerifiedPrincipal, _current_admission, authority_operation_sha256
 from .context import (ContextDeliveryPolicyV1, _page_refs, build_task_briefing,
@@ -76,7 +77,19 @@ def deliver(runtime, request):
     page = continue_task_briefing(snapshot, packet.task_id, revision_sha256=packet.plan_sha256,
                                   packet_sha256=packet.packet_sha256, page_index=request["page_index"], policy=policy)
     identity = {**base, "page_index": page.index, "page_sha256": page.content_sha256}
-    _witness(runtime, request["witness"], identity, principal)
+    witness = json_value(request["witness"])
+    adapter = runtime.context_delivery_verifier
+    bound = isinstance(witness, dict) and type(witness.get("version")) is int and witness["version"] == 2
+    admit = getattr(adapter, "delivery_verification_lease", None)
+    if bound and not callable(admit):
+        raise AuthorityError("Thread-bound delivery needs a host recipient lease.")
+    with admit(witness, identity) if bound else nullcontext(None) as lease:
+        return _commit_delivery(runtime, request, verifier, principal, stream, snapshot, packet, task, page,
+                                identity, witness, lease)
+
+
+def _commit_delivery(runtime, request, verifier, principal, stream, snapshot, packet, task, page, identity, witness, lease):
+    _witness(runtime, witness, identity, principal)
     target = _target(request["target"])
     _check_target(target, "context_delivery", stream, task, snapshot, "context:delivery:" + _hash(identity))
     provider = verifier._host_verifier
@@ -87,17 +100,25 @@ def deliver(runtime, request):
                "plan_revision": packet.plan_revision, "plan_sha256": packet.plan_sha256,
                "packet_sha256": packet.packet_sha256, "page_index": page.index,
                "page_sha256": page.content_sha256, "record_refs": [ref.to_mapping() for ref in _page_refs(page)],
-               "delivery_identity": identity, "witness": json_value(request["witness"])}
+               "delivery_identity": identity, "witness": witness}
     if request["receipt"].get("operation_sha256") != authority_operation_sha256(target, "context_packet_supplied", payload):
         raise AuthorityError("The host receipt does not bind the exact delivery witness.")
 
     def current_witness():
+        if lease is not None:
+            runtime.context_delivery_verifier.check_delivery_verification_lease(
+                lease, _hash(identity), payload["witness"]["thread_id"])
         _witness(runtime, payload["witness"], identity, principal)
+        if lease is not None:
+            runtime.context_delivery_verifier.check_delivery_verification_lease(
+                lease, _hash(identity), payload["witness"]["thread_id"])
         return True
 
     result = verifier.commit_transition(request["receipt"], target, idempotency_key=request["operation_id"],
                                         event_type="context_packet_supplied", payload=payload,
                                         precommit_check=current_witness)
+    if lease is not None and result.replayed:
+        current_witness()
     if result.grant.principal_id != principal.principal_id:
         raise AuthorityError("The host delivery principal changed during admission.")
     return {"history_stream": stream, "event_sha256": result.event.event_sha256,

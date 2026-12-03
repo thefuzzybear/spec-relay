@@ -115,26 +115,36 @@ class CodexHostChannel:
     def inject_context(self, identity, content):
         """Insert one exact context item into this thread without starting work."""
         with self._lock:
-            if self._process is None or self._process.poll() is not None or self._thread_id is None:
-                raise AuthorityError("Codex host channel is not available.")
-            identity = json_value(identity)
-            if not isinstance(identity, dict) or not isinstance(content, dict):
-                raise ValidationError("Context insertion needs an exact identity and page object.")
-            content = json_value(content)
-            payload_sha = sha256_bytes(canonical_json(content))
-            if identity.get("page_sha256") != payload_sha:
-                raise AuthorityError("Context page bytes differ from the supplied identity.")
-            body = {"schema": "spec-relay-injected-page-v1", "identity": identity, "content": content}
-            text = canonical_json(body).decode("utf-8")
-            item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
-            try:
-                request_id, response = self._rpc_with_id("thread/inject_items", {"threadId": self._thread_id, "items": [item]})
-                if response != {}:
-                    raise AuthorityError("Codex returned an invalid context insertion result.")
-            except BaseException:
-                self._close()
-                raise
-            return InjectedContextObservation(self._thread_id, sha256_bytes(canonical_json(item)), payload_sha, request_id)
+            return self._inject_context(identity, content)
+
+    def inject_context_for_thread(self, thread_id, identity, content):
+        """Insert only if the live channel still owns the admitted thread."""
+        with self._lock:
+            if not isinstance(thread_id, str) or not thread_id.strip() or thread_id != self._thread_id:
+                raise AuthorityError("The Codex channel does not own the admitted recipient thread.")
+            return self._inject_context(identity, content)
+
+    def _inject_context(self, identity, content):
+        if self._process is None or self._process.poll() is not None or self._thread_id is None:
+            raise AuthorityError("Codex host channel is not available.")
+        identity = json_value(identity)
+        if not isinstance(identity, dict) or not isinstance(content, dict):
+            raise ValidationError("Context insertion needs an exact identity and page object.")
+        content = json_value(content)
+        payload_sha = sha256_bytes(canonical_json(content))
+        if identity.get("page_sha256") != payload_sha:
+            raise AuthorityError("Context page bytes differ from the supplied identity.")
+        body = {"schema": "spec-relay-injected-page-v1", "identity": identity, "content": content}
+        text = canonical_json(body).decode("utf-8")
+        item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+        try:
+            request_id, response = self._rpc_with_id("thread/inject_items", {"threadId": self._thread_id, "items": [item]})
+            if response != {}:
+                raise AuthorityError("Codex returned an invalid context insertion result.")
+        except BaseException:
+            self._close()
+            raise
+        return InjectedContextObservation(self._thread_id, sha256_bytes(canonical_json(item)), payload_sha, request_id)
 
     def _send(self, message):
         data = canonical_json(message) + b"\n"

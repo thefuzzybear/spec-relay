@@ -19,6 +19,82 @@ ROOT = Path(__file__).parent
 
 
 class PublicContextBundleTest(unittest.TestCase):
+    def test_thread_bound_delivery_holds_recipient_lease_through_commit(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.authority import VerifiedPrincipal
+        from ub_execute.context_bundle.delivery_witness import HostBoundDeliveryWitnessVerifier
+        from ub_execute.context_bundle.errors import AuthorityError
+        from ub_execute.context_bundle.public_delivery import deliver
+
+        principal = VerifiedPrincipal("agent", "host")
+        state = SimpleNamespace(held=False, current=True, committed=0)
+        lease = SimpleNamespace(guarantee="through_commit", thread_id="thread", current=lambda: state.current)
+
+        class Adapter:
+            @contextmanager
+            def delivery_verification_lease(self, witness, identity):
+                from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+                lease.identity_sha256 = sha256_bytes(canonical_json(identity))
+                state.held = True
+                try:
+                    yield lease
+                finally:
+                    state.held = False
+
+            check_delivery_verification_lease = staticmethod(HostBoundDeliveryWitnessVerifier.check_delivery_verification_lease)
+            def verify_delivery(self, witness, identity):
+                self_outer.assertTrue(state.held)
+                self_outer.assertEqual("thread", witness["thread_id"])
+                return principal
+
+        self_outer = self
+        provider = SimpleNamespace(**{name: lambda *args, **kwargs: None for name in
+            ("acquire_operation_lease", "check_operation_lease", "release_operation_lease", "recover_operation_lease")})
+        def commit(*args, precommit_check, **kwargs):
+            self.assertTrue(state.held)
+            precommit_check()
+            state.committed += 1
+            return SimpleNamespace(grant=SimpleNamespace(principal_id="agent"), event=SimpleNamespace(event_sha256="a" * 64),
+                                   head=SimpleNamespace(revision=1), replayed=False)
+        verifier = SimpleNamespace(_host_verifier=provider, commit_transition=commit)
+        runtime = SimpleNamespace(context_delivery_verifier=Adapter())
+        packet = SimpleNamespace(task_id="task", plan_sha256="b" * 64, plan_revision=1, packet_sha256="c" * 64)
+        page = SimpleNamespace(index=0, content_sha256="d" * 64)
+        request = {"run_id": "run", "stream": "plan", "task_id": "task", "revision_sha256": "b" * 64,
+                   "packet_sha256": "c" * 64, "page_bytes": 1024, "page_index": 0, "target": {},
+                   "operation_id": "op", "receipt": {"operation_sha256": "signed"},
+                   "witness": {"version": 2, "thread_id": "thread"}}
+
+        def target(*args):
+            request["witness"]["thread_id"] = "changed-after-snapshot"
+            return object()
+
+        with patch.multiple("ub_execute.context_bundle.public_delivery",
+            _base=lambda *args: (verifier, principal, {}, "stream", object(), packet, object(), object()),
+            continue_task_briefing=lambda *args, **kwargs: page, _target=target,
+            _check_target=lambda *args: None, _page_refs=lambda value: (),
+            authority_operation_sha256=lambda *args: "signed"):
+            self.assertEqual(1, deliver(runtime, request)["revision"])
+            self.assertFalse(state.held)
+            state.current = False
+            request["witness"]["thread_id"] = "thread"
+            with self.assertRaises(AuthorityError):
+                deliver(runtime, request)
+            self.assertEqual(1, state.committed)
+            self.assertFalse(state.held)
+            state.current = True
+            request["witness"]["thread_id"] = "thread"
+            def replay(*args, **kwargs):
+                state.current = False
+                return SimpleNamespace(grant=SimpleNamespace(principal_id="agent"),
+                                       event=SimpleNamespace(event_sha256="a" * 64),
+                                       head=SimpleNamespace(revision=1), replayed=True)
+            verifier.commit_transition = replay
+            with self.assertRaises(AuthorityError):
+                deliver(runtime, request)
+            self.assertFalse(state.held)
+
     def test_delivery_witness_rechecks_expiry_after_signature_verification(self):
         import base64
         from ub_execute.context_bundle.delivery_witness import SignedHostDeliveryWitnessVerifier

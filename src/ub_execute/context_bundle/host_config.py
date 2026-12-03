@@ -112,7 +112,8 @@ class _PinnedHostVerifier:
             return result.returncode == 0
 
 
-def compose_host_runtime(state, performance_details, *, config_path, config_sha256, _allow_partition_hosts=True):
+def compose_host_runtime(state, performance_details, *, config_path, config_sha256, _allow_partition_hosts=True,
+                         host_delivery_recipient_verifier=None):
     """Compose an existing local service with exact pinned public trust material."""
     from ..runtime import Runtime
     raw = _pinned(config_path, config_sha256, 256 * 1024, private=True)
@@ -190,7 +191,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
                    walkthrough_evidence_verifier=walkthrough,
                    context_delivery_verifier=_compose_delivery_witness(
                        config.get("delivery_witness"), config["openssl_path"], config["openssl_sha256"],
-                       principal_grant))
+                       principal_grant, recipient_verifier=host_delivery_recipient_verifier))
     native_host = None
     try:
         if config.get("bundle_artifact_budget") is not None:
@@ -247,10 +248,12 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         raise
 
 
-def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant):
+def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant, *, recipient_verifier=None):
     if config is None:
+        if recipient_verifier is not None:
+            raise AuthorityError("A host recipient binding needs a configured delivery witness key.")
         return None
-    from .delivery_witness import SignedHostDeliveryWitnessVerifier, delivery_public_key_sha256
+    from .delivery_witness import HostBoundDeliveryWitnessVerifier, SignedHostDeliveryWitnessVerifier, delivery_public_key_sha256
     fields = {"public_key_path", "public_key_sha256", "max_age_seconds"}
     if not isinstance(config, dict) or set(config) != fields:
         raise ValidationError("Delivery witness configuration needs exact host key and lifetime fields.")
@@ -260,8 +263,11 @@ def _compose_delivery_witness(config, openssl, openssl_sha256, principal_grant):
     fingerprint = delivery_public_key_sha256(key)
     if fingerprint == principal_grant.key_sha256:
         raise AuthorityError("The delivery witness key must differ from the caller credential.")
-    return SignedHostDeliveryWitnessVerifier(_PinnedHostVerifier(key, openssl, openssl_sha256),
-                                             max_age_seconds=config["max_age_seconds"])
+    signature_verifier = _PinnedHostVerifier(key, openssl, openssl_sha256)
+    if recipient_verifier is not None:
+        return HostBoundDeliveryWitnessVerifier(signature_verifier, recipient_verifier,
+                                                max_age_seconds=config["max_age_seconds"])
+    return SignedHostDeliveryWitnessVerifier(signature_verifier, max_age_seconds=config["max_age_seconds"])
 
 
 def _compose_planning_authority(runtime, config):
