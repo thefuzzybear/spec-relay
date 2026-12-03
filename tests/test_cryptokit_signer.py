@@ -11,8 +11,6 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_bundle_core  # noqa: F401
@@ -20,6 +18,7 @@ from ub_execute.context_bundle.cryptokit_signer import CryptoKitEd25519Key, Qual
 from ub_execute.context_bundle.cryptokit_qualification import (
     _DOMAIN, current_platform, inspect_helper_image, verify_qualification,
 )
+from ub_execute.context_bundle.cryptokit_qualification_authority import LocalCryptoKitQualificationAuthority
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.identity import canonical_json
 from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
@@ -89,13 +88,6 @@ class CryptoKitSignerTests(unittest.TestCase):
                 def verify(self, message, signature):
                     return hmac.compare_digest(signature, hmac.new(qualification_key, message, hashlib.sha256).digest())
 
-            lease_state = {"current": True}
-
-            @contextmanager
-            def admit_qualification(digest):
-                yield SimpleNamespace(guarantee="through_operation", qualification_sha256=digest,
-                                      current=lambda: lease_state["current"])
-
             self.assertEqual(claims, verify_qualification(record, executable=executable,
                                                            verifier=TestProvisioningVerifier()))
             with self.assertRaises(AuthorityError):
@@ -122,10 +114,12 @@ class CryptoKitSignerTests(unittest.TestCase):
                     patch("ub_execute.context_bundle.cryptokit_signer._require_no_acl"), \
                     patch("ub_execute.context_bundle.cryptokit_qualification.current_build",
                           return_value={"product_version": "test", "build_version": "test"}):
+                authority = LocalCryptoKitQualificationAuthority(work / "qualification.sqlite3",
+                    qualification_record=record, executable=executable, verifier=TestProvisioningVerifier())
                 key = CryptoKitEd25519Key(public_key_path=public, public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(), private_key_path=private,
                     executable=executable, executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
                 qualified = QualifiedCryptoKitEd25519Key(qualification_record=record,
-                    qualification_verifier=TestProvisioningVerifier(), admit_qualification=admit_qualification,
+                    qualification_verifier=TestProvisioningVerifier(), admit_qualification=authority.admit,
                     public_key_path=public,
                     public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(), private_key_path=private,
                     executable=executable, executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
@@ -136,10 +130,9 @@ class CryptoKitSignerTests(unittest.TestCase):
                 with patch("ub_execute.context_bundle.cryptokit_signer.time.time", return_value=claims["expires_at"]):
                     with self.assertRaises(AuthorityError):
                         qualified.sign(b"expired qualification")
-                lease_state["current"] = False
+                authority.revoke()
                 with self.assertRaises(AuthorityError):
                     qualified.sign(b"revoked qualification")
-                lease_state["current"] = True
                 self.assertFalse(key.verify(b"different data", signature))
                 with self.assertRaises(AuthorityError):
                     CryptoKitEd25519Key(public_key_path=public, public_key_sha256="0" * 64,
