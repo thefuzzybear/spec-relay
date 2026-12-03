@@ -5,13 +5,42 @@ from pathlib import Path
 import tempfile
 import unittest
 import json
+import socket
+import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.host_check_runner import HostIsolatedCheckRunner
 
 
 class HostCheckRunnerRecoveryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Requires Darwin Unix peer credentials.")
+    def test_socket_peer_uses_supported_darwin_credentials(self):
+        from ub_execute.context_bundle.host_check_runner import _verify_docker_socket
+
+        parent = next((item for item in (Path.cwd(), *Path.cwd().parents)
+                       if len(str(item)) <= 40 and os.access(item, os.W_OK)), None)
+        if parent is None:
+            self.skipTest("A short writable socket directory is unavailable.")
+        with tempfile.TemporaryDirectory(prefix="peer-", dir=parent) as directory:
+            path = Path(directory) / "daemon.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(server.close)
+            try:
+                server.bind(str(path))
+            except PermissionError:
+                self.skipTest("The sandbox does not allow local Unix sockets.")
+            os.chmod(path, 0o600)
+            server.listen(2)
+            # This test covers peer credentials; production ACL checks remain separate.
+            with patch("ub_execute.context_bundle.protected_workspace._require_no_acl"):
+                identity = _verify_docker_socket(path, os.geteuid())
+                with patch("ub_execute.context_bundle.local_authority._peer_uid", return_value=os.geteuid() + 1):
+                    with self.assertRaises(AuthorityError):
+                        _verify_docker_socket(path, os.geteuid())
+            self.assertEqual(os.geteuid(), identity[2])
+
     def test_runner_does_not_execute_or_sign_without_host_daemon_admission(self):
         runner = object.__new__(HostIsolatedCheckRunner)
         runner._daemon_trust_qualified = False

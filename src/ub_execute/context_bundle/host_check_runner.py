@@ -908,10 +908,8 @@ def _verify_docker_socket(path, service_uid):
             raise AuthorityError("The Docker socket must be private to the host service UID.")
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.connect(str(path))
-        peer_method = getattr(connection, "getpeereid", None)
-        if not callable(peer_method):
-            raise AuthorityError("The Docker socket peer UID cannot be authenticated on this host.")
-        peer_uid, _peer_gid = peer_method()
+        from .local_authority import _peer_uid
+        peer_uid = _peer_uid(connection)
         path_after = os.stat(path.name, dir_fd=descriptors[-1], follow_symlinks=False)
         if ((path_after.st_dev, path_after.st_ino) != (info.st_dev, info.st_ino)
                 or peer_uid != service_uid):
