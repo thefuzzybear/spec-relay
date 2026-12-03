@@ -209,18 +209,17 @@ class LocalAuthorityHostHistoryAdmission:
 class LocalRecipientBindingAdmission:
     """Bind a Codex recipient to a verified run, frozen plan, and exact context.
 
-    The isolated host must obtain the recipient identity from a current,
-    authenticated page or source read. This adapter does not authenticate
-    the recipient principal. The observed-read lease must fence that receipt
-    during delivery and the caller must compare its principal with identity.
+    The isolated host must resolve the exact signed page or source read for
+    the recipient. This adapter checks and fences that read through delivery.
     """
 
-    def __init__(self, planning, event_service):
+    def __init__(self, planning, event_service, *, resolve_authorized_read):
         from .host_event_commit import HostContextEventCommitService
         from .host_planning_runtime import HostPlanningRuntimeComposition
         if (not isinstance(planning, HostPlanningRuntimeComposition)
                 or not isinstance(event_service, HostContextEventCommitService)
-                or event_service.authority_verifier is not planning.authority):
+                or event_service.authority_verifier is not planning.authority
+                or not callable(resolve_authorized_read)):
             raise AuthorityError("Recipient admission needs the exact protected planning and event hosts.")
         provider = planning.runtime.context_authority_provider
         grant = getattr(provider, "principal_grant", None)
@@ -231,6 +230,7 @@ class LocalRecipientBindingAdmission:
             raise AuthorityError("Recipient admission needs the protected host authority principal.")
         self.planning, self.event_service, self.provider = planning, event_service, provider
         self.host_principal_id = grant.principal_id
+        self.resolve_authorized_read = resolve_authorized_read
 
     @contextmanager
     def admit_binding(self, identity, thread_id):
@@ -243,6 +243,8 @@ class LocalRecipientBindingAdmission:
         self.planning._check_state()
         history = self.event_service._history_snapshot(run_id, "context-run:" + run_id)
         self._validate_context(identity, history)
+        read = json_value(self.resolve_authorized_read(identity, thread_id))
+        recipient_receipt = self._validate_authorized_read(identity, read)
         digest = sha256_bytes(canonical_json(history))
         identity_sha = sha256_bytes(canonical_json(identity))
         try:
@@ -258,12 +260,16 @@ class LocalRecipientBindingAdmission:
         operation_id = "recipient-binding-" + uuid.uuid4().hex
         request = {"run_id": run_id, "history_sha256": digest, "receipts": descriptors,
                    "operation": "context_recipient.binding", "operation_id": operation_id,
-                   "identity_sha256": identity_sha, "thread_id": thread_id}
+                   "identity_sha256": identity_sha, "thread_id": thread_id,
+                   "recipient_receipt": recipient_receipt, "recipient_principal_id": identity["principal_id"],
+                   "recipient_issuer": identity["issuer"]}
         token = None
         try:
             token = self.provider.acquire_host_recipient_binding(
                 run_id=run_id, history_sha256=digest, receipts=descriptors,
-                identity_sha256=identity_sha, thread_id=thread_id, operation_id=operation_id)
+                identity_sha256=identity_sha, thread_id=thread_id, operation_id=operation_id,
+                recipient_receipt=recipient_receipt, recipient_principal_id=identity["principal_id"],
+                recipient_issuer=identity["issuer"])
             if (not isinstance(token, Mapping) or token.get("operation_kind") != "host_history_disclosure"
                     or token.get("deadline_semantics") != "recovery_alert_only"
                     or token.get("operation_id") != operation_id or token.get("run_id") != run_id
@@ -271,6 +277,9 @@ class LocalRecipientBindingAdmission:
                     or token.get("identity_sha256") != identity_sha or token.get("thread_id") != thread_id
                     or token.get("operation_sha256") != sha256_bytes(canonical_json(request))
                     or token.get("principal_id") != self.host_principal_id or tuple(token.get("receipt_ids", ())) != ids
+                    or token.get("recipient_receipt_id") != recipient_receipt.get("receipt_id")
+                    or token.get("recipient_principal_id") != identity["principal_id"]
+                    or token.get("recipient_issuer") != identity["issuer"]
                     or not isinstance(token.get("run_dependency_receipt_ids"), list)
                     or len(token["run_dependency_receipt_ids"]) < 2):
                 raise AuthorityError("The host recipient lease does not bind the exact run and thread.")
@@ -278,6 +287,8 @@ class LocalRecipientBindingAdmission:
             if canonical_json(fresh) != canonical_json(history):
                 raise AuthorityError("The run history changed during recipient admission.")
             self._validate_context(identity, fresh)
+            if self._validate_authorized_read(identity, read) != recipient_receipt:
+                raise AuthorityError("The recipient read changed during binding.")
             plan_head = self.planning.authority._store.read_head(identity["stream"])
             run_head = self.event_service.store.read_head("context-run:" + run_id)
             if (plan_head is None or plan_head.digest != identity["revision_sha256"] or run_head is None
@@ -311,6 +322,53 @@ class LocalRecipientBindingAdmission:
         finally:
             if isinstance(token, Mapping):
                 self.provider.release_operation_lease(token, status="released", event_sha256=None)
+
+    def _validate_authorized_read(self, identity, read):
+        if (not isinstance(read, dict) or set(read) != {"kind", "request"}
+                or read["kind"] not in {"page", "source"} or not isinstance(read["request"], dict)):
+            raise AuthorityError("Recipient binding needs an exact authorized read.")
+        request = read["request"]
+        receipt = request.get("receipt")
+        if not isinstance(receipt, dict):
+            raise AuthorityError("Recipient binding needs the signed read receipt.")
+        principal = self.provider.verify_receipt(receipt)
+        if (getattr(principal, "principal_id", None), getattr(principal, "issuer", None)) != (
+                identity["principal_id"], identity["issuer"]):
+            raise AuthorityError("The authorized read names another recipient.")
+        runtime = self.planning.runtime
+        if read["kind"] == "page":
+            if "page_index" not in identity:
+                raise AuthorityError("The authorized read is not for this context page.")
+            result = runtime.context_task_page(request)
+            for field in ("stream", "task_id", "revision_sha256", "packet_sha256", "page_bytes", "page_index", "page_sha256"):
+                if result.get(field) != identity[field]:
+                    raise AuthorityError("The authorized read differs from the recipient page.")
+        else:
+            if "source_ref" not in identity:
+                raise AuthorityError("The authorized read is not for this source.")
+            from .identity import RecordRef
+            fields = {"stream", "source_id", "revision_sha256", "target", "operation_id", "receipt"}
+            reference = RecordRef.from_value(identity["source_ref"])
+            source_read = {"stream": identity["stream"], "source_ref": identity["source_ref"],
+                           "revision_sha256": identity["revision_sha256"], "artifact_ref": identity["artifact_ref"]}
+            state = runtime._context_planning_state(identity["stream"])
+            snapshot = runtime._context_planning_snapshot(identity["stream"])
+            if set(request) != fields:
+                raise AuthorityError("The authorized read differs from the recipient source.")
+            target = _target(request["target"])
+            if (request["stream"] != identity["stream"] or request["source_id"] != reference.id
+                    or request["revision_sha256"] != identity["revision_sha256"]
+                    or target.action != "context_source_read" or target.workflow_stream != identity["stream"]
+                    or target.target_record_ref != reference
+                    or target.scope != ("context:source:" + sha256_bytes(canonical_json(source_read)),)
+                    or target.policy_sha256 != getattr(runtime, "context_planning_authority_policy", None)
+                    or target.graph_binding_sha256 != snapshot.foundation.strict_graph_sha256
+                    or target.expected_parent_revision != state["event_revision"]
+                    or target.expected_state_head_sha256 != state["event_head_sha256"]
+                    or receipt.get("operation_sha256") != authority_operation_sha256(target, "context_source_read", source_read)):
+                raise AuthorityError("The authorized read differs from the recipient source.")
+            runtime._context_planning_store().verify(receipt, target, idempotency_key=request["operation_id"])
+        return json_value(receipt)
 
     def _validate_context(self, identity, history):
         from .context import ContextDeliveryPolicyV1, build_task_briefing, continue_task_briefing

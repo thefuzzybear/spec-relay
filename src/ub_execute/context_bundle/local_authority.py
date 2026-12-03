@@ -728,7 +728,7 @@ class UnixAuthorityService:
         required = {"run_id", "history_sha256", "receipts", "operation", "operation_id"}
         recipient_binding = isinstance(payload, Mapping) and payload.get("operation") == "context_recipient.binding"
         if recipient_binding:
-            required |= {"identity_sha256", "thread_id"}
+            required |= {"identity_sha256", "thread_id", "recipient_receipt", "recipient_principal_id", "recipient_issuer"}
         if (not isinstance(peer_uid, _KeyPeer)
                 or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
                 or not isinstance(payload, Mapping) or set(payload) != required
@@ -739,7 +739,9 @@ class UnixAuthorityService:
                 or not isinstance(payload["receipts"], list) or not 1 <= len(payload["receipts"]) <= 4096
                 or any(not isinstance(item, Mapping) for item in payload["receipts"])
                 or (recipient_binding and (not _is_sha(payload["identity_sha256"])
-                    or not _text(payload["thread_id"]) or len(payload["thread_id"]) > 256))):
+                    or not _text(payload["thread_id"]) or len(payload["thread_id"]) > 256
+                    or not isinstance(payload["recipient_receipt"], Mapping)
+                    or not _text(payload["recipient_principal_id"]) or not _text(payload["recipient_issuer"])) )):
             raise AuthorityError("History disclosure needs an exact host-authorized receipt set.")
         receipts = payload["receipts"]
         ids = [item.get("receipt_id") for item in receipts]
@@ -775,10 +777,24 @@ class UnixAuthorityService:
                 if receipt["action"] == "context_run_create":
                     genesis.append(receipt)
             dependency_ids = []
+            recipient_receipt_id = None
             if recipient_binding:
                 if len(genesis) != 1:
                     raise AuthorityError("Recipient binding needs one committed run genesis.")
                 dependency_ids = self._recipient_run_dependencies(db, peer_uid, genesis[0])
+                recipient = payload["recipient_receipt"]
+                if (recipient.get("action") not in {"context_page_read", "context_source_read"}
+                        or not isinstance(recipient.get("target"), Mapping)
+                        or not _text(recipient.get("operation_id")) or not _is_sha(recipient.get("operation_sha256"))):
+                    raise AuthorityError("Recipient binding needs a signed page or source read.")
+                principal = self._verified_receipt(db, peer_uid, recipient,
+                    {**recipient["target"], "operation_sha256": recipient["operation_sha256"]},
+                    "read", recipient["operation_id"])
+                if ((principal["principal_id"], principal["issuer"]) !=
+                        (payload["recipient_principal_id"], payload["recipient_issuer"])
+                        or principal["principal_id"] == _principal_id(peer_uid)):
+                    raise AuthorityError("Recipient binding needs the exact separate read principal.")
+                recipient_receipt_id = recipient["receipt_id"]
             lease = {"version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
                      "operation_kind": "host_history_disclosure", "principal_id": _principal_id(peer_uid),
                      "issuer": self.policy.issuer, "receipt_id": ids[0], "operation_sha256": request_sha,
@@ -787,13 +803,16 @@ class UnixAuthorityService:
                      "expires_at": time.time() + 120, "deadline_semantics": "recovery_alert_only"}
             if recipient_binding:
                 lease.update({"identity_sha256": payload["identity_sha256"], "thread_id": payload["thread_id"],
-                              "run_dependency_receipt_ids": dependency_ids})
+                              "run_dependency_receipt_ids": dependency_ids, "recipient_receipt_id": recipient_receipt_id,
+                              "recipient_principal_id": payload["recipient_principal_id"],
+                              "recipient_issuer": payload["recipient_issuer"]})
             _sign_object(self.signer, lease)
             db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
                        (operation_id, ids[0], request_sha, payload["history_sha256"],
                         canonical_json(lease).decode(), time.time()))
             db.executemany("INSERT INTO local_authority_operation_dependencies VALUES (?,?)",
-                           ((operation_id, receipt_id) for receipt_id in sorted(set(ids) | set(dependency_ids))))
+                           ((operation_id, receipt_id) for receipt_id in sorted(
+                               set(ids) | set(dependency_ids) | ({recipient_receipt_id} if recipient_binding else set()))))
             db.commit()
         return lease
 
@@ -2284,12 +2303,15 @@ class UnixSocketPlanningFreezeProvider:
         return lease
 
     def acquire_host_recipient_binding(self, *, run_id, history_sha256, receipts, identity_sha256,
-                                       thread_id, operation_id):
+                                       thread_id, operation_id, recipient_receipt, recipient_principal_id,
+                                       recipient_issuer):
         """Fence supplied receipts. The host must verify the complete history independently."""
         lease = self._call("host_history_disclosure.acquire", {
             "run_id": run_id, "history_sha256": history_sha256, "receipts": list(receipts),
             "operation": "context_recipient.binding", "operation_id": operation_id,
             "identity_sha256": identity_sha256, "thread_id": thread_id,
+            "recipient_receipt": json_value(recipient_receipt), "recipient_principal_id": recipient_principal_id,
+            "recipient_issuer": recipient_issuer,
         })
         _verify_signed_object(self.verifier, lease)
         return lease

@@ -199,16 +199,23 @@ class HostEventServiceCompositionTests(unittest.TestCase):
                     "identity_sha256": request["identity_sha256"], "thread_id": request["thread_id"],
                     "operation_sha256": sha256_bytes(canonical_json(body)),
                     "principal_id": self.grant.principal_id, "receipt_ids": ["run-receipt"],
-                    "run_dependency_receipt_ids": ["freeze", "publication"]}
+                    "run_dependency_receipt_ids": ["freeze", "publication"],
+                    "recipient_receipt_id": request["recipient_receipt"]["receipt_id"],
+                    "recipient_principal_id": request["recipient_principal_id"],
+                    "recipient_issuer": request["recipient_issuer"]}
 
+        authorized_read = {"kind": "page", "request": {"receipt": {"receipt_id": "page-read"}}}
         with patch.object(self.planning, "_check_state"), \
              patch.object(self.planning.runtime, "_context_planning_state", return_value={"frozen": True, "event_head_sha256": revision}), \
              patch.object(self.planning.runtime, "_context_planning_snapshot", return_value=snapshot), \
+             patch.object(self.planning.runtime, "context_task_page", return_value=identity), \
              patch.object(self.planning.authority._store, "read_head", return_value=plan_head), \
+             patch.object(provider, "verify_receipt", return_value=SimpleNamespace(principal_id="client", issuer="fixture")), \
              patch.object(provider, "acquire_host_recipient_binding", side_effect=acquire), \
              patch.object(provider, "check_operation_lease", return_value=True), \
              patch.object(provider, "release_operation_lease") as release:
-            admission = LocalRecipientBindingAdmission(self.planning, event_service)
+            admission = LocalRecipientBindingAdmission(self.planning, event_service,
+                                                        resolve_authorized_read=lambda *_args: authorized_read)
             with admission.admit_binding(identity, "thread-1") as lease:
                 self.assertTrue(lease.current())
                 self.assertEqual(lease.identity_sha256, sha256_bytes(canonical_json(identity)))
@@ -230,6 +237,9 @@ class HostEventServiceCompositionTests(unittest.TestCase):
             with self.assertRaises(AuthorityError):
                 with admission.admit_binding({**identity, "page_sha256": "0" * 64}, "thread-1"):
                     self.fail("A different page cannot be admitted.")
+            with self.assertRaises(AuthorityError):
+                with admission.admit_binding({**identity, "principal_id": "other"}, "thread-1"):
+                    self.fail("A different recipient cannot be admitted.")
             with patch.object(self.planning.authority._store, "read_head", return_value=SimpleNamespace(digest="0" * 64)):
                 with self.assertRaises(AuthorityError):
                     with admission.admit_binding(identity, "thread-1"):
@@ -237,9 +247,11 @@ class HostEventServiceCompositionTests(unittest.TestCase):
 
     def test_recipient_binding_checks_required_source_reference(self):
         from test_bundle_execution import _snapshot
+        from test_bundle_core_authority import AtomicAuthorityTransitionTests
+        from ub_execute.context_bundle.authority import authority_operation_sha256
         from ub_execute.context_bundle.context import ContextDeliveryPolicyV1, build_task_briefing
         from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
-        from ub_execute.context_bundle.identity import json_value
+        from ub_execute.context_bundle.identity import RawSourceIdentity, canonical_json, json_value, sha256_bytes
         from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
 
         snapshot = _snapshot()
@@ -258,12 +270,41 @@ class HostEventServiceCompositionTests(unittest.TestCase):
         runtime = self.planning.runtime
         runtime.context_planning_authority_policy = self.policy_sha
         runtime.context_source_artifact_budget = ProfileArtifactBudgetV1("source", self.policy_sha, 65536, "test")
-        with patch.object(runtime, "_context_planning_state", return_value={"frozen": True, "event_head_sha256": revision}), \
-             patch.object(runtime, "_context_planning_snapshot", return_value=snapshot):
-            admission = LocalRecipientBindingAdmission(self.planning, event_service)
+        state = {"frozen": True, "event_head_sha256": revision, "event_revision": 1}
+        with patch.object(runtime, "_context_planning_state", return_value=state), \
+             patch.object(runtime, "_context_planning_snapshot", return_value=snapshot), \
+             patch.object(runtime, "context_source_read", side_effect=AssertionError("source bytes must not be read here")), \
+             patch.object(self.provider, "verify_receipt", return_value=SimpleNamespace(principal_id="client", issuer="fixture")), \
+             patch.object(self.planning.authority, "verify"):
+            admission = LocalRecipientBindingAdmission(self.planning, event_service,
+                                                        resolve_authorized_read=lambda *_args: None)
             admission._validate_context(identity, history)
             with self.assertRaises(AuthorityError):
                 admission._validate_context({**identity, "artifact_ref": {**identity["artifact_ref"], "digest": "0" * 64}}, history)
+            source_read = {"stream": identity["stream"], "source_ref": identity["source_ref"],
+                           "revision_sha256": revision, "artifact_ref": identity["artifact_ref"]}
+            base = AtomicAuthorityTransitionTests()._target("planning_freeze")
+            graph = snapshot.foundation.strict_graph_sha256
+            context = replace(base.classification_context, raw_source_artifacts=(
+                *base.classification_context.raw_source_artifacts,
+                RawSourceIdentity(source.reference(), identity["artifact_ref"]["digest"],
+                                  identity["artifact_ref"]["media_type"], identity["artifact_ref"]["byte_length"])))
+            target = replace(base, action="context_source_read", workflow_stream=identity["stream"],
+                             target_record_ref=source.reference(), graph_binding_sha256=graph,
+                             policy_sha256=self.policy_sha,
+                             classification_context=context,
+                             scope=("context:source:" + sha256_bytes(canonical_json(source_read)),),
+                             expected_parent_revision=1, expected_state_head_sha256=revision,
+                             classification_target_sha256=classification_target_sha256_for(
+                                 source.reference(), base.source_record_refs, graph, self.policy_sha,
+                                 base.prior_manifest_sha256, context))
+            receipt = {"receipt_id": "source-read", "operation_sha256": authority_operation_sha256(
+                target, "context_source_read", source_read)}
+            request = {"stream": identity["stream"], "source_id": source.id, "revision_sha256": revision,
+                       "target": target.to_claim(), "operation_id": "source-read", "receipt": receipt}
+            self.assertEqual(receipt, admission._validate_authorized_read(identity, {"kind": "source", "request": request}))
+            with self.assertRaises(AuthorityError):
+                admission._validate_authorized_read(identity, {"kind": "source", "request": {**request, "source_id": "OTHER"}})
 
     def test_configured_server_loads_pinned_clients_and_qualified_proof_pair(self):
         import json

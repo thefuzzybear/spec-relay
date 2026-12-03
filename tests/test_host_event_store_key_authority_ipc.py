@@ -53,7 +53,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         )
         actions = (
             "context_task_claim", "context_run_history_binding", "context_run_history_read", "authority_receipt_revoke",
-            "planning_freeze", "context_frozen_bundle_publish", "context_run_create", "source_approval",
+            "planning_freeze", "context_frozen_bundle_publish", "context_run_create", "source_approval", "context_page_read",
             "host_event_request.admit", "host_event_request.acquire", "operation.check",
             "operation.release", "receipt.issue", "receipt.verify",
         )
@@ -62,7 +62,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             "context:run-history-run:run-1", "host-event-ipc:context_event.commit",
             "host-event-ipc:context_history.binding", "host-event-ipc:context_history.read",
             "host-event-ipc:receipt.status", "host-event-ipc:context_recipient.binding", "authority:revoke",
-            "planning:freeze", "feature:example", "source:approve",
+            "planning:freeze", "feature:example", "source:approve", "context:page:" + "f" * 64,
         )
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="key-event-ipc-test",
@@ -240,23 +240,32 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         dependencies = sorted([freeze, source, publication], key=lambda item: item["receipt_id"])
         run_lease = self.provider.acquire_index_lease(run, {**run_target, "operation_sha256": "a" * 64},
                                                       operation_id="binding-genesis", dependencies=dependencies)
+        read_target = self._target("context_page_read", "context:page:" + "f" * 64, revision=1, head="a" * 64)
+        read_receipt = self._receipt(read_target, "context_page_read", {"page": "fixture"}, "binding-page-read")
+        recipient = {"recipient_receipt": read_receipt, "recipient_principal_id": self.grant.principal_id,
+                     "recipient_issuer": self.policy.issuer}
         descriptors = [{"receipt_id": run["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(run))}]
         with self.assertRaisesRegex(AuthorityError, "committed run genesis"):
             self.host_provider.acquire_host_recipient_binding(
                 run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
-                identity_sha256="d" * 64, thread_id="thread-1", operation_id="uncommitted-binding")
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="uncommitted-binding", **recipient)
         self.provider.release_operation_lease(run_lease, status="committed", event_sha256="b" * 64)
         with self.assertRaises(AuthorityError):
             self.host_provider.acquire_host_recipient_binding(
                 run_id="other-run", history_sha256="c" * 64, receipts=descriptors,
-                identity_sha256="d" * 64, thread_id="thread-1", operation_id="other-run-binding")
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="other-run-binding", **recipient)
+        with self.assertRaises(AuthorityError):
+            self.host_provider.acquire_host_recipient_binding(
+                run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="wrong-recipient",
+                **{**recipient, "recipient_principal_id": self.host_grant.principal_id})
         binding = self.host_provider.acquire_host_recipient_binding(
             run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
-            identity_sha256="d" * 64, thread_id="thread-1", operation_id="recipient-binding-1")
+            identity_sha256="d" * 64, thread_id="thread-1", operation_id="recipient-binding-1", **recipient)
         self.assertEqual("d" * 64, binding["identity_sha256"])
         self.assertEqual("thread-1", binding["thread_id"])
         self.assertEqual(sorted(item["receipt_id"] for item in dependencies), binding["run_dependency_receipt_ids"])
-        for receipt in (run, freeze, source, publication):
+        for receipt in (run, freeze, source, publication, read_receipt):
             with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
                 self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-binding-" + receipt["receipt_id"])
         self.host_provider.release_operation_lease(binding, status="released", event_sha256=None)
@@ -264,7 +273,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             self.host_provider.acquire_host_recipient_binding(
                 run_id="run-1", history_sha256="c" * 64, receipts=descriptors,
-                identity_sha256="d" * 64, thread_id="thread-1", operation_id="recipient-binding-2")
+                identity_sha256="d" * 64, thread_id="thread-1", operation_id="recipient-binding-2", **recipient)
 
     def test_distinct_host_principal_mediates_only_the_exact_client_commit(self):
         uid = os.geteuid()
