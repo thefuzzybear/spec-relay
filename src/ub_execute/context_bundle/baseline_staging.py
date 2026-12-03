@@ -1,6 +1,7 @@
 """Stage admitted baseline bytes without publishing a run or Git worktree."""
 
 from dataclasses import dataclass
+from collections import deque
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -94,6 +95,7 @@ def _checked_entries(baseline, snapshot, max_paths, max_bytes):
             raise ValidationError("A regular file cannot contain a symlink target.")
     if total != manifest.get("captured_bytes"):
         raise DigestMismatchError("The baseline byte total does not match its manifest.")
+    _check_link_graph({entry.path: entry.symlink_target for entry in entries if entry.kind == "symlink"})
     return entries
 
 
@@ -111,6 +113,37 @@ def _check_link(path, target, raw):
                 raise ValidationError("A baseline symlink cannot escape the staging root.")
         elif part != ".":
             depth += 1
+
+
+def _check_link_graph(links):
+    """Resolve every retained symlink through the complete bounded link map."""
+    normalized = {unicodedata.normalize("NFC", path).casefold(): target for path, target in links.items()}
+    if len(normalized) != len(links):
+        raise ValidationError("Baseline symlink paths collide on a supported filesystem.")
+    for path, target in links.items():
+        resolved = list(PurePosixPath(path).parts[:-1])
+        pending = deque(target.split("/"))
+        hops = 0
+        while pending:
+            part = pending.popleft()
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                if not resolved:
+                    raise ValidationError("A baseline symlink cannot escape the staging root.")
+                resolved.pop()
+                continue
+            if part.casefold() == ".git":
+                raise ValidationError("A baseline symlink cannot target Git metadata.")
+            candidate = unicodedata.normalize("NFC", "/".join((*resolved, part))).casefold()
+            nested = normalized.get(candidate)
+            if nested is None:
+                resolved.append(part)
+                continue
+            hops += 1
+            if hops > 40:
+                raise ValidationError("A baseline symlink chain exceeds the supported hop limit.")
+            pending.extendleft(reversed(nested.split("/")))
 
 
 def _open_private_directory(path):

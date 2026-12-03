@@ -82,8 +82,12 @@ def create_run(runtime, request):
             raise AuthorityError("The host did not hold the complete run start lease.")
 
         def inspect():
+            options = {"max_paths": lease.max_paths, "max_inventory_bytes": lease.max_inventory_bytes}
+            git_reader = getattr(lease, "git_reader", None)
+            if git_reader is not None:
+                options["git_reader"] = git_reader
             actual = inspect_starting_tree(lease.repository_root, lease.snapshot, lease.budget, lease.policy,
-                                           max_paths=lease.max_paths, max_inventory_bytes=lease.max_inventory_bytes)
+                                           **options)
             return validate_run_start_baseline(plan, lease.baseline, lease.snapshot, actual)
 
         baseline = inspect()

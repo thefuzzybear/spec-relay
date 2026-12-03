@@ -237,6 +237,36 @@ class RepositoryBaselineTests(unittest.TestCase):
             stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
         self.assertEqual([], list(root.iterdir()))
 
+    def test_stage_rejects_escape_through_an_in_tree_symlink_chain(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        (self.root / "redirect").symlink_to(".")
+        (self.root / "escape").symlink_to("redirect/../outside")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-chain", operation_id="capture-chain", idempotency_key="capture-chain")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-chain")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValidationError, "escape"):
+            stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+        self.assertEqual([], list(root.iterdir()))
+
+    def test_stage_rejects_symlink_cycles(self):
+        from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
+        (self.root / "cycle-a").symlink_to("cycle-b")
+        (self.root / "cycle-b").symlink_to("cycle-a")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="stage-cycle", operation_id="capture-cycle", idempotency_key="capture-cycle")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-cycle")
+        root = (Path(self.temp.name) / "private-stage").resolve()
+        root.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValidationError, "hop limit"):
+            stage_baseline_sources(baseline, snapshot, root, max_paths=100, max_bytes=2000000)
+        self.assertEqual([], list(root.iterdir()))
+
     def test_stage_rejects_nonprivate_root_and_preserves_failed_stage(self):
         from ub_execute.context_bundle.baseline_staging import stage_baseline_sources
         policy = TestCapturePolicy()

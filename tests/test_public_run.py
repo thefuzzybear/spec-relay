@@ -85,6 +85,19 @@ class PublicRunTest(unittest.TestCase):
             create_run(self.runtime, self.request)
         self.assertEqual([], self.events)
 
+    def test_host_git_reader_is_used_for_initial_and_precommit_inspection(self):
+        reader = object()
+        self.lease.git_reader = reader
+        inspections = []
+
+        def inspect(*args, **kwargs):
+            inspections.append(kwargs.get("git_reader"))
+            return object()
+
+        with self.patches(), patch("ub_execute.context_bundle.public_run.inspect_starting_tree", inspect):
+            create_run(self.runtime, self.request)
+        self.assertEqual([reader, reader], inspections)
+
     def test_replay_requires_a_current_lease_after_inspection(self):
         checks = iter((True, False))
         self.lease.current = lambda: next(checks)
