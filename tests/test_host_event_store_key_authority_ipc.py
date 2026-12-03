@@ -22,7 +22,7 @@ import test_bundle_core  # noqa: F401 -- loads the approved context dependency o
 from ub_execute.context_bundle.authority import AuthorityVerifier, authority_operation_sha256
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.host_event_admission import LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission
-from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC
+from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC, HostHistoryAuthorizer
 from ub_execute.context_bundle.host_event_store_ipc import (
     HostEventStoreIPCClient, HostEventStoreIPCServer,
 )
@@ -268,35 +268,12 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         operation_id = "key-principal-claim-1"
         receipt = self._receipt(target, "context_task_claimed", payload, operation_id)
 
-        def authorize_binding(run_id):
-            current = self.fixture.store.read_head("context-run:" + run_id)
-            binding_target = self._target(
-                "context_run_history_binding", "context:run-history-binding:" + run_id,
-                revision=current.revision, head=current.digest,
-            )
-            binding_payload = {"run_id": run_id}
-            op_id = "key-principal-history-binding-" + run_id
-            return {"receipt": self._receipt(binding_target, "context_run_history_binding",
-                                              binding_payload, op_id),
-                    "target": binding_target.to_claim(), "operation_id": op_id}
-
-        def authorize_read(binding):
-            run_id = binding["run_id"]
-            read_payload = {"run_id": run_id, "history_sha256": binding["history_sha256"],
-                            "head": binding["head"]}
-            read_target = self._target(
-                "context_run_history_read", "context:run-history-run:" + run_id,
-                revision=binding["head"]["revision"], head=binding["head"]["event_sha256"],
-            )
-            op_id = "key-principal-history-read-" + run_id
-            return {"receipt": self._receipt(read_target, "context_run_history_read",
-                                              read_payload, op_id),
-                    "target": read_target.to_claim(), "operation_id": op_id}
+        history_authorizer = HostHistoryAuthorizer(self.provider, target)
 
         runtime = HostEventRuntimeIPC(
             client, self.fixture.key,
-            authorize_history_binding=authorize_binding,
-            authorize_history_read=authorize_read,
+            authorize_history_binding=history_authorizer.authorize_binding,
+            authorize_history_read=history_authorizer.authorize_read,
         )
 
         # A valid signed receipt presented by the correct kernel UID is rejected

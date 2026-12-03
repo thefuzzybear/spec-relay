@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
 from ub_execute.context_bundle.authority import authority_operation_sha256
 from ub_execute.context_bundle.errors import AuthorityError
-from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC, install_host_event_ipc
+from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC, HostHistoryAuthorizer, install_host_event_ipc
 from ub_execute.context_bundle.host_event_store_ipc import HostEventStoreIPCClient, HostEventStoreIPCServer
 from ub_execute.context_bundle.task_lifecycle import _claim_bindings, _submission_bindings, claim, submit
 
@@ -75,6 +75,16 @@ class HostEventRuntimeIPCTests(unittest.TestCase):
         self.assertEqual(1, len(events))
         self.assertEqual("runtime_initialized", events[0].event_type)
         self.assertEqual(self.genesis["event"]["event_sha256"], head.digest)
+
+    def test_history_authorizer_rejects_another_run_and_malformed_head(self):
+        provider = SimpleNamespace(issue_authority_receipt=lambda *args, **kwargs: {})
+        authorizer = HostHistoryAuthorizer(provider, self.fixture._target())
+        with self.assertRaises(AuthorityError):
+            authorizer.authorize_binding("other-run")
+        binding = {"run_id": "run-1", "stream": "context-run:run-1", "history_sha256": "a" * 64,
+                   "head": {"revision": True, "event_sha256": "b" * 64}}
+        with self.assertRaises(AuthorityError):
+            authorizer.authorize_read(binding)
 
     def test_commit_uses_mapping_target_and_verifies_host_signed_result(self):
         parent = self.genesis["event"]["event_sha256"]

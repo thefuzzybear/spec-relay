@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import re
+import secrets
 from typing import Any, Mapping
 
-from .authority import AuthorityTarget
+from .authority import AuthorityTarget, authority_operation_sha256
 from .errors import AuthorityError
 from .host_event_commit import verify_host_event_commit_proof
 from .identity import json_value
@@ -18,6 +20,59 @@ _EVENT_ACTIONS = {
     "context_task_submitted": "context_task_submit",
     "context_task_accepted": "context_task_accept",
 }
+
+
+class HostHistoryAuthorizer:
+    """Obtain exact, current history receipts from the configured authority."""
+
+    def __init__(self, provider, target):
+        if (not callable(getattr(provider, "issue_authority_receipt", None))
+                or not isinstance(target, AuthorityTarget)
+                or not re.fullmatch(r"context-run:[A-Za-z0-9._-]{1,128}", target.workflow_stream)):
+            raise AuthorityError("History authorization needs a provider and an exact run target.")
+        self._provider = provider
+        self._target = target
+        self._run_id = target.workflow_stream.removeprefix("context-run:")
+
+    def authorize_binding(self, run_id):
+        if run_id != self._run_id:
+            raise AuthorityError("History authorization does not permit this run.")
+        target = replace(self._target, action="context_run_history_binding",
+                         scope=("context:run-history-binding:" + run_id,),
+                         expected_parent_revision=0, expected_state_head_sha256=None)
+        return self._issue(target, "context_run_history_binding", {"run_id": run_id})
+
+    def authorize_read(self, binding):
+        if (not isinstance(binding, Mapping)
+                or set(binding) != {"run_id", "stream", "history_sha256", "head"}
+                or binding["run_id"] != self._run_id
+                or binding["stream"] != self._target.workflow_stream
+                or not _sha256(binding["history_sha256"])
+                or not isinstance(binding["head"], Mapping)
+                or set(binding["head"]) != {"revision", "event_sha256"}
+                or type(binding["head"]["revision"]) is not int
+                or binding["head"]["revision"] < 1
+                or not _sha256(binding["head"]["event_sha256"])):
+            raise AuthorityError("History authorization needs the exact run, digest, and head.")
+        target = replace(self._target, action="context_run_history_read",
+                         scope=("context:run-history-run:" + self._run_id,),
+                         expected_parent_revision=binding["head"]["revision"],
+                         expected_state_head_sha256=binding["head"]["event_sha256"])
+        payload = {"run_id": self._run_id, "history_sha256": binding["history_sha256"],
+                   "head": dict(binding["head"])}
+        return self._issue(target, "context_run_history_read", payload)
+
+    def _issue(self, target, action, payload):
+        operation_id = "history-" + secrets.token_hex(16)
+        receipt = self._provider.issue_authority_receipt(
+            target.to_claim(), operation_id=operation_id,
+            operation_sha256=authority_operation_sha256(target, action, payload),
+        )
+        return {"receipt": receipt, "target": target.to_claim(), "operation_id": operation_id}
+
+
+def _sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 @dataclass(frozen=True)
