@@ -19,6 +19,7 @@ from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.host_event_commit import (
     HostContextEventCommitService, verify_host_event_commit_proof,
 )
+from ub_execute.context_bundle.host_run_transition_lease import HostRunTransitionLease
 from ub_execute.context_bundle.identity import (
     ClassificationContext, RecordRef, classification_target_sha256_for,
     context_identity_sha256, target_snapshot_sha256,
@@ -422,6 +423,152 @@ class HostEventCommitTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             self.service.read_authenticated_history("run-1", receipt, target,
                                                     operation_id="stable-history-read")
+
+    def test_run_transition_lease_accepts_only_exact_authenticated_durable_successor(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.host_event_admission import _TaskMapHistoryLease
+
+        genesis = self._commit_genesis()
+        genesis_event = genesis["event"]
+        owner = SimpleNamespace(
+            provider=self.provider,
+            planning=SimpleNamespace(authority=self.authority, _check_state=lambda: None),
+            event_service=self.service,
+            host_principal_id="host-agent:fixture",
+        )
+        base_lease = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence"}, object(), object(), (),
+            "plan-1", None, "run-1", self.store.read_head("context-run:run-1"), None,
+        )
+        target = self._target(
+            action="context_task_claim", revision=1,
+            head=genesis_event["event_sha256"],
+            scope=("context:run-task:run-1:task-1:claim",),
+        )
+        payload = {"schema": "fixture-claim-v1", "run_id": "run-1", "task_id": "task-1"}
+        receipt = self._receipt(target, "lease-claim-1", "context_task_claimed", payload)
+        lease = HostRunTransitionLease(
+            base_lease, self.service, receipt=receipt, target=target,
+            operation_id="lease-claim-1", event_type="context_task_claimed", payload=payload,
+        )
+        payload["task_id"] = "caller-mutated"
+        receipt["target"]["scope"] = ["caller-mutated"]
+        self.assertEqual("task-1", lease.payload["task_id"])
+        self.assertEqual(target.to_claim(), lease.receipt["target"])
+        payload["task_id"] = "task-1"
+        receipt = self._receipt(target, "lease-claim-1", "context_task_claimed", payload)
+        self.service.admit_event = lambda **_request: lease
+        result = self.service.commit_context_event(
+            receipt, target, operation_id="lease-claim-1",
+            event_type="context_task_claimed", payload=payload,
+        )
+        self.assertEqual("context_task_claimed", result["event"]["event_type"])
+        self.assertTrue(self.service.verify_proof(result["proof"]))
+        self.assertTrue(base_lease.finished_current())
+        self.assertFalse(lease.current())
+
+        replay_head = self.store.read_head("context-run:run-1")
+        replay_base = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence-replay"}, object(), object(), (),
+            "plan-1", None, "run-1", replay_head, None,
+        )
+        replay_lease = HostRunTransitionLease(
+            replay_base, self.service, receipt=receipt, target=target,
+            operation_id="lease-claim-1", event_type="context_task_claimed", payload=payload,
+        )
+        self.service.admit_event = lambda **_request: replay_lease
+        replay = self.service.commit_context_event(
+            receipt, target, operation_id="lease-claim-1",
+            event_type="context_task_claimed", payload=payload,
+        )
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(result["event"]["event_sha256"], replay["event"]["event_sha256"])
+        self.assertFalse(replay_lease.current())
+
+        changed_base = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence-changed"}, object(), object(), (),
+            "plan-1", None, "run-1", replay_head, None,
+        )
+        with self.assertRaises(AuthorityError):
+            HostRunTransitionLease(
+                changed_base, self.service, receipt=receipt, target=target,
+                operation_id="lease-claim-1", event_type="context_task_claimed",
+                payload={**payload, "task_id": "changed"},
+            )
+
+        map_change_base = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence-stale"}, object(), object(), (),
+            "plan-1", None, "run-1", replay_head, None,
+        )
+        stale_lease = HostRunTransitionLease(
+            map_change_base, self.service, receipt=receipt, target=target,
+            operation_id="lease-claim-1", event_type="context_task_claimed", payload=payload,
+        )
+        self.store.append_event("context-task-map:run-1", 0, "fixture_map_change", {},
+                               idempotency_key="fixture-map-change")
+        self.assertFalse(stale_lease.current())
+
+        revoked_base = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence-revoked"}, object(), object(), (),
+            "plan-1", None, "run-1", replay_head,
+            self.store.read_head("context-task-map:run-1"),
+        )
+        revoked_lease = HostRunTransitionLease(
+            revoked_base, self.service, receipt=receipt, target=target,
+            operation_id="lease-claim-1", event_type="context_task_claimed", payload=payload,
+        )
+        self.revoked.add(receipt["receipt_id"])
+        self.assertFalse(revoked_lease.current())
+
+        # A second commit with a receipt for another payload must fail before
+        # any event is written, even though the action and task are the same.
+        head = self.store.read_head("context-run:run-1")
+        wrong_payload = {**payload, "task_id": "task-2"}
+        wrong_receipt = self._receipt(target, "lease-claim-2", "context_task_claimed", wrong_payload)
+        next_base = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence-2"}, object(), object(), (),
+            "plan-1", None, "run-1", head, None,
+        )
+        with self.assertRaises(AuthorityError):
+            HostRunTransitionLease(
+                next_base, self.service, receipt=wrong_receipt, target=target,
+                operation_id="lease-claim-2", event_type="context_task_claimed", payload=payload,
+            )
+
+    def test_run_transition_rejects_fabricated_or_changed_successor_envelope(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.host_event_admission import _TaskMapHistoryLease
+
+        genesis = self._commit_genesis()
+        head = self.store.read_head("context-run:run-1")
+        owner = SimpleNamespace(
+            provider=self.provider,
+            planning=SimpleNamespace(authority=self.authority, _check_state=lambda: None),
+            event_service=self.service,
+            host_principal_id="host-agent:fixture",
+        )
+        base_lease = _TaskMapHistoryLease(
+            owner, {"operation_id": "map-fence"}, object(), object(), (),
+            "plan-1", None, "run-1", head, None,
+        )
+        target = self._target(action="context_task_claim", revision=head.revision,
+                              head=head.digest,
+                              scope=("context:run-task:run-1:task-1:claim",))
+        payload = {"schema": "fixture-claim-v1", "run_id": "run-1", "task_id": "task-1"}
+        receipt = self._receipt(target, "lease-claim-fake", "context_task_claimed", payload)
+        lease = HostRunTransitionLease(
+            base_lease, self.service, receipt=receipt, target=target,
+            operation_id="lease-claim-fake", event_type="context_task_claimed", payload=payload,
+        )
+        fabricated = SimpleNamespace(
+            stream="context-run:run-1", revision=head.revision + 1,
+            event_type="context_task_claimed", parent_sha256=head.digest,
+            idempotency_key="lease-claim-fake", payload={**payload, "task_id": "other"},
+            event_sha256="e" * 64,
+        )
+        with self.assertRaises(AuthorityError):
+            lease.finish_successor(fabricated)
+        self.assertEqual(genesis["event"]["event_sha256"], self.store.read_head("context-run:run-1").digest)
 
     def test_dangling_sidecar_symlink_is_rejected(self):
         sidecar = Path(str(self.store_path) + "-wal")
