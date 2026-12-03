@@ -203,6 +203,9 @@ class HostIsolatedCheckRunner:
             "stderr_sha256": stderr_digest.hexdigest(), "stderr_bytes": stderr_bytes,
             "started_at": started, "finished_at": time.time(),
         }
+        if history_lease.current() is not True or candidate_lease.current() is not True:
+            raise AuthorityError("A run or candidate lease changed before check evidence was signed.")
+        self._check_runner_identity()
         result_sha = self._save_result(body)
         return {"check_id": check_id, "status": outcome,
                 "candidate_sha256": evidence["candidate_sha256"],

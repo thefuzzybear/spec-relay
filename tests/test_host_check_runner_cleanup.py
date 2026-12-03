@@ -154,6 +154,17 @@ class HostCheckRunnerCleanupTests(unittest.TestCase):
                 self.runner.run(history_lease, candidate_lease, "check-1")
         remove_snapshot.assert_called_once_with(snapshot)
 
+        current = [True]
+        candidate_lease.current = lambda: current[0]
+        self.runner._remove_container = Mock(side_effect=lambda _container: current.__setitem__(0, False))
+        self.runner._save_result = Mock()
+        with patch("ub_execute.context_bundle.host_check_runner._materialize_git_candidate",
+                   return_value=(snapshot, "d" * 64)), \
+             patch("ub_execute.context_bundle.host_check_runner._remove_snapshot"):
+            with self.assertRaisesRegex(AuthorityError, "before check evidence was signed"):
+                self.runner.run(history_lease, candidate_lease, "check-1")
+        self.runner._save_result.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
