@@ -262,10 +262,18 @@ def compose_configured_host_event_server(config_path, config_sha256):
     fields = {"version", "planning_state", "runtime_config_path", "runtime_config_sha256", "socket_path",
               "socket_gid", "clients", "proof_public_key_path", "proof_public_key_sha256",
               "proof_private_key_path", "cryptokit"}
-    if (not isinstance(config, dict) or set(config) != fields
+    if (not isinstance(config, dict) or not fields.issubset(config)
+            or set(config) - fields - {"delivery_observer"}
             or type(config["version"]) is not int or config["version"] != 1
             or not isinstance(config["clients"], list) or not 1 <= len(config["clients"]) <= 256):
         raise ValidationError("Event service configuration needs the exact version 1 fields.")
+    observer_config = config.get("delivery_observer")
+    if "delivery_observer" in config and (not isinstance(observer_config, dict)
+            or set(observer_config) != {"public_key_path", "public_key_sha256", "private_key_path"}
+            or any(not isinstance(observer_config[key], str) or not observer_config[key]
+                   for key in observer_config)
+            or not re.fullmatch(r"[0-9a-f]{64}", observer_config["public_key_sha256"])):
+        raise ValidationError("Delivery observer configuration needs exact pinned key fields.")
     client_keys, principals = {}, {}
     for client in config["clients"]:
         if (not isinstance(client, dict) or set(client) != {"uid", "key_path", "key_sha256", "principal_id"}
@@ -283,12 +291,28 @@ def compose_configured_host_event_server(config_path, config_sha256):
     challenge = b"spec-relay/host-event-proof-key-match/v1"
     if proof_verifier.verify(challenge, proof_signer.sign(challenge)) is not True:
         raise AuthorityError("The event proof private key does not match its public key.")
+    observer_signer = None
+    if observer_config is not None:
+        observer_signer = make_key(observer_config["public_key_path"], observer_config["public_key_sha256"],
+                                   observer_config["private_key_path"])
+        observer_verifier = make_key(observer_config["public_key_path"], observer_config["public_key_sha256"])
+        challenge = b"spec-relay/host-delivery-key-match/v1"
+        if observer_verifier.verify(challenge, observer_signer.sign(challenge)) is not True:
+            raise AuthorityError("The delivery private key does not match its public key.")
     planning = HostPlanningRuntimeComposition.compose_configured(
         config["planning_state"], config_path=config["runtime_config_path"],
         config_sha256=config["runtime_config_sha256"])
-    return compose_host_event_server(
+    server = compose_host_event_server(
         planning, socket_path=config["socket_path"], socket_gid=config["socket_gid"], client_keys=client_keys,
         principal_ids_by_uid=principals, proof_signer=proof_signer, proof_verifier=proof_verifier)
+    if observer_signer is not None:
+        try:
+            server._delivery_recipients, server._delivery_read_registry = compose_host_delivery_observer(
+                planning, server.service, signer=observer_signer)
+        except BaseException:
+            server.close()
+            raise
+    return server
 
 
 def run_configured_host_event_server(config_path, config_sha256):

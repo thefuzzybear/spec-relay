@@ -17,7 +17,7 @@ import time
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
 from ub_execute.context_bundle.cryptokit_signer import QualifiedCryptoKitEd25519Key
@@ -419,6 +419,46 @@ class HostEventServiceCompositionTests(unittest.TestCase):
              patch("ub_execute.context_bundle.host_event_service.run_configured_host_event_server") as run:
             main()
         run.assert_called_once_with("/host/config", "a" * 64)
+
+    def test_configured_delivery_observer_composes_before_server_is_returned(self):
+        import json
+
+        key = self.root / "observer-client.key"
+        key.write_bytes(b"k" * 32)
+        key.chmod(0o600)
+        config = {"version": 1, "planning_state": str(self.root / "planning-state"),
+                  "runtime_config_path": str(self.root / "runtime.json"), "runtime_config_sha256": "a" * 64,
+                  "socket_path": "/private/tmp/event-test.sock", "socket_gid": os.getegid(),
+                  "clients": [{"uid": self.client_uid, "key_path": str(key),
+                               "key_sha256": hashlib.sha256(key.read_bytes()).hexdigest(),
+                               "principal_id": self.client_principals[self.client_uid]}],
+                  "proof_public_key_path": str(self.proof_public), "proof_public_key_sha256": "b" * 64,
+                  "proof_private_key_path": str(self.proof_private), "cryptokit": {},
+                  "delivery_observer": {"public_key_path": str(self.proof_public),
+                                        "public_key_sha256": "b" * 64,
+                                        "private_key_path": str(self.proof_private)}}
+        path = self.root / "observer-config.json"
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        signing_key = SimpleNamespace(sign=lambda data: data, verify=lambda data, signature: data == signature)
+        server = SimpleNamespace(service=object(), close=Mock())
+        recipients, registry = object(), object()
+        with patch("ub_execute.context_bundle.workspace_writer_service._require_no_acl"), \
+             patch("ub_execute.context_bundle.qualified_host_crypto.compose_qualified_host_crypto",
+                   return_value=(lambda *_args: signing_key, object())), \
+             patch.object(HostPlanningRuntimeComposition, "compose_configured", return_value=self.planning), \
+             patch("ub_execute.context_bundle.host_event_service.compose_host_event_server", return_value=server), \
+             patch("ub_execute.context_bundle.host_event_service.compose_host_delivery_observer",
+                   return_value=(recipients, registry)) as compose:
+            self.assertIs(server, compose_configured_host_event_server(path, digest))
+            self.assertIs(recipients, server._delivery_recipients)
+            self.assertIs(registry, server._delivery_read_registry)
+            compose.assert_called_once_with(self.planning, server.service, signer=signing_key)
+            compose.side_effect = AuthorityError("Observer unavailable.")
+            with self.assertRaises(AuthorityError):
+                compose_configured_host_event_server(path, digest)
+            server.close.assert_called_once_with()
 
     def test_configured_client_installs_run_scoped_event_adapter(self):
         from test_bundle_core_authority import AtomicAuthorityTransitionTests
