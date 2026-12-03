@@ -479,6 +479,20 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             self.assertEqual("unsandboxed_unqualified", result["qualification"])
             self.assertFalse(result["evidence_eligible"])
             self.assertTrue(-1.0001 <= result["hits"][0]["score"] <= 1.0001)
+            from ub_execute.context_bundle.partition_retrieval import PartitionedAdvisoryRetriever
+            first = runtime.context_retriever
+            first.partition_sha256 = "c" * 64
+            second = _FencedRetriever(inner, query, authority.source_policy, self.provider)
+            second.partition_sha256 = "d" * 64
+            runtime.context_partition_retriever = PartitionedAdvisoryRetriever(
+                ((first, runtime.context_advisory_index), (second, runtime.context_advisory_index)),
+                runtime.context_user_managed_mlx)
+            combined = call(runtime, "context_retrieve_partitions_user_managed", {"request": {
+                "namespace": self.namespace.__dict__, "query": "approved", "query_kind": "document"}})
+            self.assertEqual(3, embedding.call_count)
+            self.assertEqual([self.item.ref.id], [row["record_id"] for row in combined["hits"]])
+            self.assertFalse(combined["repository_complete"])
+            self.assertFalse(combined["evidence_eligible"])
         with closing(advisory_index._connect()) as db:
             self.assertEqual("unavailable", db.execute("SELECT semantic_state FROM retrieval_generations").fetchone()[0])
         with self.assertRaises(AuthorityError):
