@@ -994,7 +994,7 @@ class BundleStore:
         self, *, idempotency_key, receipt_id, stream, expected_revision,
         expected_head_sha256, event_type, payload,
         fresh_admission, receipt_payload, target_payload, state_writes=(),
-        operation_intent=None, validate_dependencies=None,
+        operation_intent=None, validate_dependencies=None, validate_before_commit=None,
     ):
         """Check current admission, grant, event, and head under one local transaction."""
         payload_text = canonical_json(payload).decode("utf-8")
@@ -1025,6 +1025,8 @@ class BundleStore:
                 event_type, payload, payload_text, idempotency_key, receipt_payload,
                 target_payload, state_writes, operation_intent,
             )
+            if validate_before_commit is not None:
+                validate_before_commit(db)
             db.commit()
             return result
         except sqlite3.IntegrityError as exc:

@@ -839,6 +839,8 @@ class AuthorityVerifier:
                 state_writes=tuple(item.to_tuple() for item in writes),
                 operation_intent=operation_intent,
                 validate_dependencies=attempt.validate_dependencies,
+                validate_before_commit=(attempt.validate_dependencies
+                                        if precommit_check is not None else None),
             )
         except Exception as exc:
             return attempt.reconcile_failure(exc, operation_intent)

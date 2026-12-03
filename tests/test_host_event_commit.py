@@ -229,6 +229,33 @@ class HostEventCommitTests(unittest.TestCase):
             )
         self.assertEqual([], self.service.store.events("context-run:run-1"))
 
+    def test_genesis_rolls_back_if_host_preflight_expires_after_event_insert(self):
+        from ub_execute.context_bundle import storage
+
+        target = self._target()
+        payload = {"run_id": "run-1", "schema": "context-run-genesis-v1"}
+        receipt = self._receipt(target, "genesis-expired", "runtime_initialized", payload)
+        dependencies = self._genesis_dependencies()
+        self.expected_dependencies = dependencies
+        publish = storage._publish_new_transition
+
+        def expire_after_insert(*args, **kwargs):
+            result = publish(*args, **kwargs)
+            self.lifecycle_preflight_current = False
+            return result
+
+        with patch.object(storage, "_publish_new_transition", side_effect=expire_after_insert):
+            with self.assertRaises(AuthorityError):
+                self.service.commit_context_event(
+                    receipt, target, operation_id="genesis-expired",
+                    event_type="runtime_initialized", payload=payload,
+                    operation_receipts=dependencies,
+                )
+        self.assertEqual([], self.service.store.events("context-run:run-1"))
+        self.assertEqual([], self.service.store.bounded_authority_transitions(
+            "context-run:run-1", max_rows=10, max_bytes=100000,
+        ))
+
     def test_root_service_identity_is_rejected(self):
         with patch("ub_execute.context_bundle.host_event_commit.os.geteuid", return_value=0):
             with self.assertRaisesRegex(AuthorityError, "non-root"):
