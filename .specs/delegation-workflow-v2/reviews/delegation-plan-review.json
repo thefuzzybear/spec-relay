@@ -1,0 +1,36 @@
+{
+  "schema": "delegation-plan-review",
+  "version": 1,
+  "decision": "approved",
+  "review_scope": "read-only plan review",
+  "reviewed_artifacts": {
+    "spec": {
+      "path": ".specs/delegation-workflow-v2/spec.md",
+      "sha256": "700a1483d9d3a7f34dd1bcf41ea09734194f7df393e74fead92a8ccf20a90f40"
+    },
+    "context_packet": {
+      "path": ".specs/delegation-workflow-v2/context-packet.md",
+      "sha256": "ca3272fe2156e9c8ced11428a95e0b7a923eb6827bb5649bde07691db78ccbb1"
+    },
+    "task_input": {
+      "path": ".specs/delegation-workflow-v2/task-input.json",
+      "sha256_reviewed_before_approval_ref_update": "a64e70230121b5407795f43706f23fc4a27a7837f45ac190c354d33b5e84c9ee"
+    }
+  },
+  "findings": [],
+  "review_notes": [
+    "The declared repository root is the nested worktree and matches the pinned base revision.",
+    "The spec and context paths resolve under that root. Their declared SHA-256 bindings match the reviewed files.",
+    "The required core test command matches in the spec, context packet, and task input.",
+    "The task input declares the core unittest and module-help checks. The project-interpreter rerun is optional. Skill and standard-library inspection are reviewer obligations.",
+    "The check kinds and report formats match the stated adapter kinds. The test module names resolve from the declared PYTHONPATH layout.",
+    "This review approved the plan. It did not run implementation checks or attest implementation results."
+  ],
+  "model_provenance": {
+    "requested_model": "gpt-6-luna",
+    "requested_model_source": "task-input.json routing.luna_review_model",
+    "reported_model": null,
+    "reported_model_source": "No host-reported model metadata was supplied. The reviewer did not self-attest.",
+    "cost": "unknown"
+  }
+}

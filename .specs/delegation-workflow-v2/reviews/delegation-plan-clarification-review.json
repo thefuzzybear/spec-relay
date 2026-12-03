@@ -1,0 +1,39 @@
+{
+  "schema": "delegation-plan-clarification-review",
+  "version": 1,
+  "decision": "approved",
+  "review_scope": "command argument handling clarification only",
+  "reviewed_artifacts": {
+    "spec": {
+      "path": ".specs/delegation-workflow-v2/spec.md",
+      "sha256": "d91c7efdbee14212c6bba9c71b229210f5e46b1c4810b81dfff133bf92e56d27"
+    },
+    "context_packet": {
+      "path": ".specs/delegation-workflow-v2/context-packet.md",
+      "sha256": "ca3272fe2156e9c8ced11428a95e0b7a923eb6827bb5649bde07691db78ccbb1"
+    },
+    "task_input": {
+      "path": ".specs/delegation-workflow-v2/task-input.json",
+      "sha256_reviewed_before_approval_ref_update": "4b8fc45a798003e5187f22dd987ca095442fa45bdbeef6c7000e633e4278d93e"
+    },
+    "prior_review": {
+      "path": ".state/delegation-plan-review.json",
+      "sha256": "4847ce7a865285914b631c53bbce8ae413718fc42c3f3830c12c3bfbf04b074e"
+    }
+  },
+  "findings": [],
+  "review_notes": [
+    "The spec keeps exact nonsecret check arguments and declared nonsecret environment values in private worker packets.",
+    "The spec excludes raw command arguments from telemetry and excludes credentials and raw command output from telemetry and packets.",
+    "This matches the packet requirement to show exact checks. It preserves the stated privacy boundary.",
+    "The task-input spec and context SHA bindings match the reviewed files. The approval reference remains pending this report.",
+    "This review covers the clarification only. It does not attest implementation results."
+  ],
+  "model_provenance": {
+    "requested_model": "gpt-6-luna",
+    "requested_model_source": "task-input.json routing.luna_review_model",
+    "reported_model": null,
+    "reported_model_source": "No host-reported model metadata was supplied. The reviewer did not self-attest.",
+    "cost": "unknown"
+  }
+}

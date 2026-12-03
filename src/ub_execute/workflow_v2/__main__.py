@@ -1,0 +1,72 @@
+"""JSON command line interface for delegation workflow v2."""
+import argparse
+import sys
+from pathlib import Path
+
+from . import WorkflowError, build_repair_packet, build_task_packet, canonical_bytes, compile_workflow, record_transition, run_check, strict_loads, workflow_status
+
+
+def _read(path):
+    return strict_loads(Path(path).read_text(encoding='utf-8'))
+
+
+def _emit(value):
+    sys.stdout.buffer.write(canonical_bytes(value) + b'\n')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='python -m ub_execute.workflow_v2', description='Run the local delegation workflow v2.')
+    sub = parser.add_subparsers(dest='operation', required=True)
+    compile_parser = sub.add_parser('compile', help='Validate and compile workflow input.')
+    compile_parser.add_argument('--input', required=True)
+    compile_parser.add_argument('--repo-root', required=True)
+    task_parser = sub.add_parser('task-packet', help='Build a deterministic task packet.')
+    task_parser.add_argument('--workflow', required=True)
+    task_parser.add_argument('--task-id', required=True)
+    task_parser.add_argument('--candidate-revision', required=True)
+    task_parser.add_argument('--evidence')
+    repair_parser = sub.add_parser('repair-packet', help='Build a repair packet for the original owner.')
+    repair_parser.add_argument('--workflow', required=True)
+    repair_parser.add_argument('--task-id', required=True)
+    repair_parser.add_argument('--candidate-revision', required=True)
+    repair_parser.add_argument('--state', required=True)
+    repair_parser.add_argument('--findings', required=True)
+    repair_parser.add_argument('--evidence')
+    status_parser = sub.add_parser('status', help='Read current workflow gates.')
+    status_parser.add_argument('--workflow', required=True)
+    status_parser.add_argument('--state', required=True)
+    transition_parser = sub.add_parser('transition', help='Append one checked state transition.')
+    transition_parser.add_argument('--workflow', required=True)
+    transition_parser.add_argument('--state', required=True)
+    transition_parser.add_argument('--expected-head')
+    transition_parser.add_argument('--idempotency-key', required=True)
+    transition_parser.add_argument('--event', required=True)
+    check_parser = sub.add_parser('run-check', help='Run one exact declared check.')
+    check_parser.add_argument('--workflow', required=True)
+    check_parser.add_argument('--check-id', required=True)
+    check_parser.add_argument('--repo-root', required=True)
+    check_parser.add_argument('--log-dir')
+    args = parser.parse_args(argv)
+    try:
+        if args.operation == 'compile':
+            _emit(compile_workflow(_read(args.input), args.repo_root))
+        elif args.operation == 'task-packet':
+            evidence = _read(args.evidence) if args.evidence else []
+            _emit(build_task_packet(_read(args.workflow), args.task_id, args.candidate_revision, evidence))
+        elif args.operation == 'repair-packet':
+            evidence = _read(args.evidence) if args.evidence else []
+            _emit(build_repair_packet(_read(args.workflow), args.task_id, args.candidate_revision, args.state, _read(args.findings), evidence))
+        elif args.operation == 'status':
+            _emit(workflow_status(_read(args.workflow), args.state))
+        elif args.operation == 'transition':
+            _emit(record_transition(_read(args.workflow), args.state, args.expected_head, args.idempotency_key, _read(args.event)))
+        elif args.operation == 'run-check':
+            _emit(run_check(_read(args.workflow), args.check_id, args.repo_root, args.log_dir))
+        return 0
+    except (WorkflowError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

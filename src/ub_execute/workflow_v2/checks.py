@@ -1,0 +1,215 @@
+"""Run declared checks and bind results to file-content fingerprints."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from .contracts import WorkflowError, digest_json, sha256
+from .compile import validate_compiled_workflow
+
+MAX_OUTPUT = 65536
+MAX_REPORT = 4096
+
+
+def _hash_path(path, allowed_root=None):
+    path = Path(path)
+    if path.is_symlink():
+        raise WorkflowError("A fingerprint input cannot be a symlink")
+    h = hashlib.sha256()
+    if not path.exists():
+        return sha256(b'missing-input')
+    root = Path(allowed_root).resolve() if allowed_root is not None else None
+    resolved_path = path.resolve()
+    if root is not None and resolved_path != root and root not in resolved_path.parents:
+        raise WorkflowError("A fingerprint input escapes the repository")
+    base = resolved_path if path.is_dir() else path.parent.resolve()
+    entries = [path] if path.is_file() else sorted(p for p in path.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
+    for item in entries:
+        resolved = item.resolve()
+        if resolved != base and base not in resolved.parents:
+            raise WorkflowError("A fingerprint input contains an escaping symlink")
+        if root is not None and resolved != root and root not in resolved.parents:
+            raise WorkflowError("A fingerprint input escapes the repository")
+        relative = item.name if path.is_file() else item.relative_to(path).as_posix()
+        data = item.read_bytes()
+        h.update(relative.encode('utf-8') + b'\0' + data + b'\0')
+    return h.hexdigest()
+
+
+def _runtime_paths(root):
+    package = Path(__file__).resolve().parent
+    return package
+
+
+def candidate_fingerprint(workflow, repository_root='.'):
+    """Hash current owned files, test files, check inputs, context, spec, and runtime."""
+    root = validate_compiled_workflow(workflow)
+    if Path(repository_root).resolve() != root:
+        raise WorkflowError("Candidate root does not match the compiled repository")
+    inp = workflow['input']
+    paths = set()
+    for task in inp['tasks']:
+        paths.update(task['scope'])
+    paths.update(test['path'] for test in inp['tests'])
+    for check in inp['checks']:
+        paths.update(check['inputs'])
+    paths.add(workflow['spec_path'])
+    paths.update(context['path'] for context in inp['context'])
+    parts = {path: _hash_path(root / path, root) for path in sorted(paths)}
+    runtime = _runtime_paths(root)
+    runtime_digest = _hash_path(runtime, runtime.resolve())
+    return digest_json({'workflow_hash': workflow['workflow_hash'], 'files': parts, 'runtime': runtime_digest, 'python': sys.version, 'platform': platform.platform()})
+
+
+def _fingerprints(workflow, check, root):
+    paths = {path: _hash_path(root / path, root) for path in sorted(set(check['inputs']))}
+    runtime_path = _runtime_paths(root)
+    runtime = _hash_path(runtime_path, runtime_path.resolve())
+    executable = shutil.which(check['argv'][0]) or check['argv'][0]
+    executable_path = Path(executable).resolve()
+    executable_digest = _hash_path(executable_path) if executable_path.is_file() else 'unresolved'
+    return {
+        'inputs': digest_json(paths),
+        'runtime': digest_json({'digest': runtime, 'python': sys.version, 'platform': platform.platform()}),
+        'command': digest_json({'argv': check['argv'], 'cwd': check['cwd'], 'check': check, 'executable': str(executable_path), 'executable_sha256': executable_digest, 'workflow_hash': workflow['workflow_hash']}),
+        'environment': digest_json(_effective_environment(check)),
+    }
+
+
+def _effective_environment(check):
+    executable = shutil.which(check['argv'][0]) or check['argv'][0]
+    values = {'PATH': str(Path(executable).resolve().parent), 'LC_ALL': 'C'}
+    values.update(check['environment'])
+    return values
+
+
+def _parse_report(check, output, exit_code):
+    kind, fmt = check['kind'], check['report']['format']
+    if exit_code != 0:
+        return False, {'reason': 'nonzero_exit'}
+    if kind == 'unittest' and fmt == 'unittest-text':
+        import re
+        match = re.search(r'^Ran\s+(\d+)\s+tests?\s+in\s+[^\r\n]+', output, re.MULTILINE)
+        count = int(match.group(1)) if match else 0
+        passed = count >= check['report']['minimum_tests'] and count > 0 and bool(re.search(r'^OK(?:\s|$)', output, re.MULTILINE)) and not re.search(r'^FAILED\s*\(', output, re.MULTILINE)
+        return passed, {'format': fmt, 'tests': count, 'reason': None if passed else 'malformed_or_failed_report'}
+    if kind == 'command' and fmt == 'process-exit-and-help-usage':
+        passed = bool(output.strip()) and 'usage' in output.lower()
+        return passed, {'format': fmt, 'tests': 0, 'reason': None if passed else 'missing_help_usage'}
+    if kind == 'quality-suite' and fmt == 'quality-suite-json':
+        try:
+            report = json.loads(output)
+        except (TypeError, ValueError):
+            report = None
+        if not isinstance(report, dict) or report.get('version') != 1 or report.get('tool') != 'quality-suite' or not isinstance(report.get('reports'), dict):
+            return False, {'format': fmt, 'tests': 0, 'reason': 'malformed_report'}
+        from .. import quality
+        names, reports = {'dryer', 'crapper', 'mutator'}, report['reports']
+        valid = set(reports) == names and report.get('status') == 'passed' and quality.evaluate_suite(reports)['status'] == 'passed'
+        for name in names:
+            item = reports.get(name)
+            if not isinstance(item, dict):
+                valid = False
+                continue
+            payload = {key: value for key, value in item.items() if key not in {'version', 'tool', 'status'}}
+            valid = valid and quality.evaluate(name, payload)['status'] == 'passed'
+        return valid, {'format': fmt, 'tests': 0, 'reason': None if valid else 'failed_empty_or_malformed_report'}
+    return False, {'reason': 'unsupported_report'}
+
+
+def run_check(workflow, check_id, repository_root='.', log_dir=None):
+    """Run one exact declared argv and return bounded candidate-bound evidence."""
+    check = next((item for item in workflow['input']['checks'] if item['id'] == check_id), None)
+    if check is None:
+        raise WorkflowError("Unknown check id")
+    root = Path(repository_root).resolve()
+    before = _fingerprints(workflow, check, root)
+    candidate_before = candidate_fingerprint(workflow, root)
+    cwd = root if check['cwd'] == '.' else (root / check['cwd']).resolve()
+    if root not in cwd.parents and cwd != root:
+        raise WorkflowError("Check working directory escapes the repository")
+    env = _effective_environment(check)
+    proc = subprocess.Popen(check['argv'], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    captured = bytearray()
+    raw = bytearray()
+    def drain():
+        while True:
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            remaining = MAX_OUTPUT - len(raw)
+            if remaining > 0:
+                raw.extend(chunk[:remaining])
+            report_remaining = MAX_OUTPUT - len(captured)
+            if report_remaining > 0:
+                captured.extend(chunk[:report_remaining])
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    timed_out = False
+    started = time.monotonic_ns()
+    try:
+        proc.wait(timeout=check['timeout_seconds'])
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    reader.join(timeout=2)
+    if reader.is_alive():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.stdout.close()
+        reader.join(timeout=2)
+    proc.stdout.close()
+    duration_ns = time.monotonic_ns() - started
+    output = bytes(captured).decode('utf-8', errors='replace')
+    after = _fingerprints(workflow, check, root)
+    candidate_after = candidate_fingerprint(workflow, root)
+    stable = before == after and candidate_before == candidate_after
+    exit_code = proc.returncode
+    parsed, report = _parse_report(check, output, exit_code) if not timed_out else (False, {'reason': 'timeout'})
+    passed = not timed_out and stable and parsed
+    if not stable:
+        report = dict(report, reason='fingerprint_changed_during_check')
+    log_path = None
+    log_hash = None
+    directory = Path(log_dir) if log_dir is not None else root / '.state' / 'delegation-workflow-v2' / 'logs'
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.is_symlink() or (directory.resolve() != root and root not in directory.resolve().parents):
+        raise WorkflowError("Private log directory must stay inside the repository")
+    directory.chmod(0o700)
+    log_hash = sha256(raw)
+    log = directory / f'{check_id}-{digest_json({"candidate": candidate_before, "check": check_id, "log": log_hash})[:24]}.log'
+    descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL if not log.exists() else os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(raw)
+    log.chmod(0o600)
+    log_path, log_hash = str(log), sha256(raw)
+    evidence = {
+        'schema': 'workflow-v2-check-evidence', 'version': 1, 'check_id': check_id,
+        'candidate_hash': candidate_before, 'status': 'passed' if passed else 'blocked',
+        'exit_code': exit_code, 'timed_out': timed_out, 'evidence_valid': stable,
+        'fingerprints_before': before, 'fingerprints_after': after,
+        'report': report, 'duration_ns': duration_ns,
+        'raw_log': {'path': log_path, 'sha256': log_hash} if log_path else None,
+    }
+    evidence['evidence_hash'] = digest_json(evidence)
+    return evidence

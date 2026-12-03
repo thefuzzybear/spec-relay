@@ -1,0 +1,127 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_workflow_v2_contracts import fixture
+from ub_execute.workflow_v2 import WorkflowError, candidate_fingerprint, canonical_bytes, compile_workflow, record_transition, run_check, sha256, workflow_status
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        value = fixture(self.root)
+        value['checks'][0]['argv'] = ['python3', '-c', 'print("Ran 1 test in 0.001s\\n\\nOK")']
+        self.workflow = compile_workflow(value, self.root)
+        self.state = self.root / 'state.jsonl'
+        self.candidate = candidate_fingerprint(self.workflow, self.root)
+        self.add({'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'}, 'candidate')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def add(self, event, key):
+        status = workflow_status(self.workflow, self.state)
+        return record_transition(self.workflow, self.state, status['head'], key, event)
+
+    def bind_report(self, event, key):
+        role = event.get('role', 'terra_adversarial')
+        artifact = {'schema': 'workflow-v2-review-report', 'version': 1, 'candidate_hash': event['candidate_hash'], 'role': role,
+                    'agent_id': event['agent_id'], 'passed': event['passed'], 'requested_model': event['requested_model'],
+                    'reported_model': event['reported_model'], 'report_source': event['report_source'], 'cost': event['cost'],
+                    'finding_ids': event.get('finding_ids', [])}
+        directory = self.root / 'reports'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / f'{key}.json'
+        raw = canonical_bytes(artifact)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return dict(event, finding_ids=event.get('finding_ids', []), report_ref={'path': path.relative_to(self.root).as_posix(), 'sha256': sha256(raw)})
+
+    def add_check(self):
+        evidence = run_check(self.workflow, 'core', self.root, log_dir=self.root / 'logs')
+        self.assertEqual(evidence['status'], 'passed')
+        return self.add({'type': 'check', 'evidence': evidence}, 'check-core')
+
+    def test_hash_chain_cas_and_exact_retry(self):
+        records_before = self.state.read_bytes()
+        transition = {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F1'], 'candidate_hash': self.candidate}
+        result = self.add(transition, 'k1')
+        retry = record_transition(self.workflow, self.state, None, 'k1', transition)
+        self.assertEqual(result, retry)
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, self.state, result['head'], 'k1', dict(transition, finding_ids=['F2']))
+        current = workflow_status(self.workflow, self.state)
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, self.state, 'stale', 'k2', transition)
+        self.assertNotEqual(records_before, self.state.read_bytes())
+        self.assertEqual(current['head'], result['head'])
+
+    def test_requires_five_distinct_luna_reviews_before_terra_and_same_owner_repair(self):
+        review = {'type': 'luna_review', 'candidate_hash': self.candidate, 'role': 'intent_requirements', 'agent_id': 'owner', 'passed': True,
+                  'requested_model': 'gpt-6-luna', 'reported_model': None, 'report_source': 'agent', 'cost': 'unknown'}
+        early = {'type': 'terra_review', 'candidate_hash': self.candidate, 'agent_id': 'terra', 'passed': True,
+                 'requested_model': 'gpt-6.1-terra', 'reported_model': None, 'report_source': 'agent', 'cost': 'unknown'}
+        with self.assertRaises(WorkflowError):
+            self.add(self.bind_report(early, 'early-terra'), 'early-terra')
+        with self.assertRaises(WorkflowError):
+            self.add(self.bind_report(review, 'owner-review'), 'owner-review')
+        self.add_check()
+        for role in self.workflow['input']['routing']['luna_review_roles']:
+            report = dict(review, role=role, agent_id='luna-' + role)
+            self.add(self.bind_report(report, 'review-' + role), 'review-' + role)
+        terra = {'type': 'terra_review', 'candidate_hash': self.candidate, 'agent_id': 'terra', 'passed': True,
+                 'requested_model': 'gpt-6.1-terra', 'reported_model': None, 'report_source': 'agent', 'cost': 'unknown'}
+        self.add(self.bind_report(terra, 'terra'), 'terra')
+        status = workflow_status(self.workflow, self.state)
+        self.assertTrue(status['complete'])
+        self.assertEqual(status['repair_owner_agent_id'], 'owner')
+
+    def test_failed_check_is_recorded_but_does_not_clear_gate(self):
+        value = fixture(self.root)
+        value['checks'][0]['argv'] = ['python3', '-c', 'print("Ran 1 test in 0.001s\\n\\nFAILED (failures=1)"); raise SystemExit(1)']
+        workflow = compile_workflow(value, self.root)
+        state = self.root / 'failed.jsonl'
+        candidate = candidate_fingerprint(workflow, self.root)
+        record_transition(workflow, state, None, 'candidate', {'type': 'candidate', 'candidate_hash': candidate, 'owner_agent_id': 'owner'})
+        evidence = run_check(workflow, 'core', self.root, log_dir=self.root / 'failed-logs')
+        self.assertEqual(evidence['exit_code'], 1)
+        self.assertEqual(evidence['status'], 'blocked')
+        record_transition(workflow, state, workflow_status(workflow, state)['head'], 'check', {'type': 'check', 'evidence': evidence})
+        self.assertFalse(workflow_status(workflow, state)['required_gates']['required_checks_pass'])
+
+    def test_candidate_change_requires_same_owner_repair_record(self):
+        (self.root / 'src/one.py').write_text('changed candidate\n')
+        changed = candidate_fingerprint(self.workflow, self.root)
+        with self.assertRaises(WorkflowError):
+            self.add({'type': 'candidate', 'candidate_hash': changed, 'owner_agent_id': 'owner'}, 'changed-candidate')
+        (self.root / 'src/one.py').write_text('print(1)\n')
+        self.add({'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F1'], 'candidate_hash': self.candidate}, 'repair-before-edit')
+        (self.root / 'src/one.py').write_text('changed candidate\n')
+        changed = candidate_fingerprint(self.workflow, self.root)
+        result = record_transition(self.workflow, self.state, workflow_status(self.workflow, self.state)['head'], 'changed-after-repair',
+                                  {'type': 'candidate', 'candidate_hash': changed, 'owner_agent_id': 'owner'})
+        self.assertEqual(result['sequence'], 3)
+
+    def test_status_is_read_only_and_checks_candidate_content_not_labels(self):
+        before = self.state.read_bytes()
+        status = workflow_status(self.workflow, self.state)
+        self.assertFalse(status['complete'])
+        self.assertEqual(self.state.read_bytes(), before)
+        (self.root / 'src/one.py').write_text('changed\n')
+        status = workflow_status(self.workflow, self.state)
+        self.assertFalse(status['required_gates']['candidate_current'])
+        self.assertTrue(any('stale' in item.lower() for item in status['blockers']))
+
+    def test_fresh_flag_alone_and_other_workflow_cannot_certify_check(self):
+        forged = {'type': 'check', 'candidate_hash': self.candidate, 'check_id': 'core', 'status': 'passed', 'fresh': True}
+        with self.assertRaises(WorkflowError):
+            self.add(forged, 'forged')
+        altered = dict(self.workflow)
+        altered['workflow_hash'] = '0' * 64
+        with self.assertRaises(WorkflowError):
+            workflow_status(altered, self.state)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,274 @@
+{
+  "schema": "spec-relay-workflow-v2-input",
+  "version": 2,
+  "workflow_id": "delegation-workflow-v2",
+  "repository": {
+    "root": "/Users/fuzzybear/backkr-coding/ub-execute/.state/workflow-v2-20261204",
+    "base_revision": "bb369e47080286c89d518043c2fada81de2a17f3"
+  },
+  "spec": {
+    "path": ".specs/delegation-workflow-v2/spec.md",
+    "sha256": "d91c7efdbee14212c6bba9c71b229210f5e46b1c4810b81dfff133bf92e56d27",
+    "approval_ref": "sha256:d18e04c80526c950701379b082e2983994e7fddee4499d512ffa1da25ead401d"
+  },
+  "context": [
+    {
+      "id": "context-packet",
+      "path": ".specs/delegation-workflow-v2/context-packet.md",
+      "sha256": "ca3272fe2156e9c8ced11428a95e0b7a923eb6827bb5649bde07691db78ccbb1",
+      "required": true
+    },
+    {
+      "id": "ub-skill",
+      "path": "skills/ub-execute/SKILL.md",
+      "sha256": "237ad9caca1f5669beff0e0a0bfb1500ec09fdda79f6fe74c50ad02c6ce206c9",
+      "required": true
+    },
+    {
+      "id": "ub-principles",
+      "path": "skills/ub-execute/references/ub-principles.md",
+      "sha256": "4120873db2e3681ea9b7de4d7105fc9d3406657c9ada91ce77b9b3c4962f3202",
+      "required": true
+    }
+  ],
+  "requirements": [
+    {
+      "id": "R1",
+      "statement": "Compile strict versioned workflow inputs and reject broken links, scope, DAG, approval, context, command, or prerequisite data.",
+      "test_ids": [
+        "T1"
+      ],
+      "task_ids": [
+        "implement-workflow-v2"
+      ]
+    },
+    {
+      "id": "R2",
+      "statement": "Build deterministic task and repair packets that preserve mandatory context and evidence validity.",
+      "test_ids": [
+        "T2"
+      ],
+      "task_ids": [
+        "implement-workflow-v2"
+      ]
+    },
+    {
+      "id": "R3",
+      "statement": "Run declared checks and accept only current, actual, well-formed passing results.",
+      "test_ids": [
+        "T3"
+      ],
+      "task_ids": [
+        "implement-workflow-v2"
+      ]
+    },
+    {
+      "id": "R4",
+      "statement": "Record append-only hash-linked transitions with compare-and-swap and exact-retry idempotency.",
+      "test_ids": [
+        "T4"
+      ],
+      "task_ids": [
+        "implement-workflow-v2"
+      ]
+    },
+    {
+      "id": "R5",
+      "statement": "Enforce five distinct Luna reviews, ordered Terra adversarial review, current checks, and the same-owner repair flow.",
+      "test_ids": [
+        "T5"
+      ],
+      "task_ids": [
+        "implement-workflow-v2"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "id": "T1",
+      "path": "tests/test_workflow_v2_contracts.py",
+      "behavior": "Accept a valid minimal input. Reject unknown keys, broken requirement/test/task links, duplicate paths, traversal, cycles, missing SHA bindings, missing approval, malformed argv, and absent prerequisites.",
+      "requirement_ids": [
+        "R1"
+      ]
+    },
+    {
+      "id": "T2",
+      "path": "tests/test_workflow_v2_packets.py",
+      "behavior": "Prove deterministic hashes for identical inputs. Prove that mandatory context remains present and missing or stale evidence blocks task and repair packets.",
+      "requirement_ids": [
+        "R2"
+      ]
+    },
+    {
+      "id": "T3",
+      "path": "tests/test_workflow_v2_checks.py",
+      "behavior": "Use temporary files and a controlled child process to test actual exit capture, nonzero and zero-test rejection, malformed or unsupported reports, fingerprint changes during execution, and fresh exact input bindings.",
+      "requirement_ids": [
+        "R3"
+      ]
+    },
+    {
+      "id": "T4",
+      "path": "tests/test_workflow_v2_state.py",
+      "behavior": "Test hash-linked append-only transitions, expected-head conflicts, exact retry idempotency, changed-payload rejection, stale evidence, and read-only status.",
+      "requirement_ids": [
+        "R4"
+      ]
+    },
+    {
+      "id": "T5",
+      "path": "tests/test_workflow_v2_state.py",
+      "behavior": "Test five distinct Luna roles, owner and reviewer separation, Terra ordering and separation, current candidate binding, completion blockers, and same-owner repair routing.",
+      "requirement_ids": [
+        "R5"
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "implement-workflow-v2",
+      "description": "Implement the stdlib workflow-v2 package, project skill, check adapter, state transitions, and declared behavior tests.",
+      "requirement_ids": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "test_ids": [
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5"
+      ],
+      "depends_on": [],
+      "scope": [
+        "src/ub_execute/workflow_v2/__init__.py",
+        "src/ub_execute/workflow_v2/__main__.py",
+        "src/ub_execute/workflow_v2/contracts.py",
+        "src/ub_execute/workflow_v2/compile.py",
+        "src/ub_execute/workflow_v2/packets.py",
+        "src/ub_execute/workflow_v2/checks.py",
+        "src/ub_execute/workflow_v2/state.py",
+        "skills/spec-relay-workflow-v2/SKILL.md",
+        "tests/test_workflow_v2_contracts.py",
+        "tests/test_workflow_v2_packets.py",
+        "tests/test_workflow_v2_state.py",
+        "tests/test_workflow_v2_checks.py"
+      ],
+      "retry_limit": 3,
+      "resource_ceiling": {
+        "parallel_implementation_owners": 1,
+        "review_roles": 6,
+        "max_command_timeout_seconds": 300
+      }
+    }
+  ],
+  "routing": {
+    "context_curator": "gpt-6-luna",
+    "implementation_owner": "gpt-6-luna",
+    "luna_review_model": "gpt-6-luna",
+    "luna_review_roles": [
+      "intent_requirements",
+      "components_workflows",
+      "data_evidence",
+      "security_governance",
+      "implementation_resilience"
+    ],
+    "terra_adversarial_model": "gpt-6.1-terra",
+    "terra_after": [
+      "required_checks_pass",
+      "five_luna_reviews_pass"
+    ]
+  },
+  "checks": [
+    {
+      "id": "core-unittest",
+      "kind": "unittest",
+      "argv": [
+        "python3",
+        "-m",
+        "unittest",
+        "test_workflow_v2_contracts",
+        "test_workflow_v2_packets",
+        "test_workflow_v2_state",
+        "test_workflow_v2_checks"
+      ],
+      "cwd": ".",
+      "environment": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": "src:tests"
+      },
+      "prerequisites": [
+        "Python 3 standard library",
+        "Tests import from src and tests"
+      ],
+      "inputs": [
+        "src/ub_execute/workflow_v2",
+        "tests/test_workflow_v2_contracts.py",
+        "tests/test_workflow_v2_packets.py",
+        "tests/test_workflow_v2_state.py",
+        "tests/test_workflow_v2_checks.py"
+      ],
+      "report": {
+        "format": "unittest-text",
+        "minimum_tests": 1
+      },
+      "timeout_seconds": 300,
+      "runner": "unittest"
+    },
+    {
+      "id": "module-help",
+      "kind": "command",
+      "argv": [
+        "python3",
+        "-m",
+        "ub_execute.workflow_v2",
+        "--help"
+      ],
+      "cwd": ".",
+      "environment": {
+        "PYTHONPATH": "src"
+      },
+      "prerequisites": [
+        "Python 3 standard library"
+      ],
+      "inputs": [
+        "src/ub_execute/workflow_v2"
+      ],
+      "report": {
+        "format": "process-exit-and-help-usage",
+        "minimum_tests": 0
+      },
+      "timeout_seconds": 30,
+      "runner": "command"
+    }
+  ],
+  "walkthrough": {
+    "required": false,
+    "reason": "This package has no application UI. Enable walkthrough evidence only when a workflow input specifies a user-facing application flow."
+  },
+  "constraints": [
+    "Use only Python standard-library dependencies.",
+    "Keep all work inside exact task scope.",
+    "Do not invoke legacy UB runs or alter existing CLI/MCP definitions.",
+    "Do not install packages or increase retry/resource ceilings.",
+    "Keep credentials, raw command args, raw output, and unrestricted exception text out of telemetry."
+  ],
+  "canonicalization": {
+    "profile": "workflow-v2-canonical-json-v1",
+    "encoding": "UTF-8",
+    "object_keys": "sorted-unicode",
+    "whitespace": "none",
+    "unicode": "unescaped",
+    "reject": [
+      "duplicate-keys",
+      "floats",
+      "non-finite-numbers",
+      "non-json-values"
+    ],
+    "digest": "sha256"
+  }
+}
