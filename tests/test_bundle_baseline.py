@@ -82,6 +82,37 @@ class RepositoryBaselineTests(unittest.TestCase):
         result = subprocess.run(["git", "-C", str(self.root), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return result.stdout
 
+    def test_verified_baseline_builds_run_workspace_with_exact_policy(self):
+        from ub_execute.context_bundle.run_workspace_host import compose_verified_run_workspace
+        from ub_execute.context_bundle.workspace_writer_ipc import WorkspaceWriterIPCClient
+
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(
+            self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="workspace-baseline", operation_id="workspace-capture",
+            idempotency_key="workspace-capture",
+        )
+        owner = os.geteuid() + 1000
+        writer = WorkspaceWriterIPCClient("/private/tmp/spec-relay-writer.sock", b"w" * 32,
+                                          server_uid=owner)
+        args = dict(project_id="project", repository_root=str(self.root), host_uid=owner,
+                    approved_volumes=((1, 2, 3),), baseline=baseline, artifact_store=self.store,
+                    artifact_reader=self.writer, budget=self.budget, policy=policy,
+                    writer_authority=writer, max_paths=100, max_inventory_bytes=65536,
+                    git_executable="/usr/bin/false", git_sha256="b" * 64)
+        host = compose_verified_run_workspace(**args)
+        self.assertEqual(host._specs["project"].baseline.baseline_sha256, baseline.baseline_sha256)
+        self.assertEqual(host._specs["project"].snapshot.raw_artifacts["tracked.txt"], b"original\x00content")
+
+        class ChangedPolicy(TestCapturePolicy):
+            def identity(self):
+                return CapturePolicyIdentity("other-policy", "1", "c" * 64)
+
+        with self.assertRaises(AuthorityError):
+            compose_verified_run_workspace(**{**args, "policy": ChangedPolicy()})
+        with self.assertRaises(AuthorityError):
+            compose_verified_run_workspace(**{**args, "host_uid": os.geteuid()})
+
     def test_full_eligible_baseline_records_git_identity_inventory_and_raw_artifacts(self):
         """The manifest captures tracked, untracked, binary, executable, and symlink state."""
         (self.root / "untracked.bin").write_bytes(b"new\x00untracked")

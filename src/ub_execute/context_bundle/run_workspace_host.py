@@ -14,6 +14,7 @@ import re
 import stat
 import sys
 import time
+import uuid
 
 from .baseline_git_index import (_GIT_OPTIONS, _PinnedGitReader, _bounded_output,
                                  _check_git_storage, _verify_git_executable)
@@ -56,6 +57,40 @@ class RunWorkspaceSpec:
                 or type(self.max_inventory_bytes) is not int or not 1 <= self.max_inventory_bytes <= 64 * 1024 * 1024
                 or type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 3600):
             raise ValidationError("The host run workspace specification is invalid.")
+
+
+def compose_verified_run_workspace(*, project_id, repository_root, host_uid, approved_volumes,
+                                   baseline, artifact_store, artifact_reader, budget, policy,
+                                   writer_authority, max_paths, max_inventory_bytes,
+                                   git_executable, git_sha256, timeout_seconds=120):
+    """Build a run host from verified baseline artifacts and a host capture policy."""
+    from .baseline import RepositoryBaseline, _capture_policy_identity, read_repository_baseline
+    from .baseline_staging import _checked_entries
+    from .identity import json_value
+    from .workspace_writer_ipc import WorkspaceWriterIPCClient
+
+    if (not isinstance(baseline, RepositoryBaseline)
+            or not isinstance(writer_authority, WorkspaceWriterIPCClient)
+            or writer_authority._server_uid != host_uid or host_uid == os.geteuid()):
+        raise AuthorityError("Run workspace composition needs a separate owner and its writer service.")
+    if not all(callable(getattr(policy, name, None)) for name in ("identity", "admit_paths", "admit_file")):
+        raise AuthorityError("Run workspace composition needs a host capture policy.")
+    identity = _capture_policy_identity(policy)
+    snapshot = read_repository_baseline(
+        artifact_store, artifact_reader, baseline.manifest, budget,
+        operation_id="run-workspace-baseline-" + uuid.uuid4().hex,
+    )
+    _checked_entries(baseline, snapshot, max_paths, budget.byte_ceiling)
+    if (json_value(snapshot.manifest).get("capture_policy") != {
+            "policy_id": identity.policy_id, "version": identity.version,
+            "policy_sha256": identity.policy_sha256}
+            or baseline.record.body.get("capture_policy_sha256") != identity.policy_sha256
+            or _capture_policy_identity(policy) != identity):
+        raise AuthorityError("Run workspace capture policy differs from the approved baseline.")
+    spec = RunWorkspaceSpec(project_id, repository_root, host_uid, approved_volumes,
+                            baseline, snapshot, budget, policy, max_paths, max_inventory_bytes,
+                            git_executable, git_sha256, timeout_seconds)
+    return ProtectedRunWorkspaceHost((spec,), writer_authority)
 
 
 class _RunGitReader(_PinnedGitReader):
