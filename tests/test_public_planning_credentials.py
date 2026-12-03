@@ -335,9 +335,76 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
             self.assertTrue(runtime.context_frozen_bundle_publish(publish_request)["replayed"])
         self.assertEqual(artifact, result["artifact"])
         self.assertEqual(envelope_bytes, fixture.store.read_artifact(envelope_digest))
+        # Exercise host reconstruction against the real signed test ledger.
+        # The fixture does not qualify the host filesystem or workspace lease.
+        from ub_execute.context_bundle.host_planning_runtime import HostPlanningRuntimeComposition
+        host = object.__new__(HostPlanningRuntimeComposition)
+        host.runtime, host.authority = runtime, verifier
+        freeze_rows = fixture.store.bounded_authority_transitions(stream, max_rows=32,
+                                                                   max_bytes=8 * 1024 * 1024)
+        freeze_receipt = next(row["receipt"] for row in freeze_rows
+                              if row["event_sha256"] == freeze_event["event_sha256"])
+        dependencies = tuple(sorted((source_receipt, freeze_receipt, publish_receipt),
+                                    key=lambda item: item["receipt_id"]))
+        host_plan, host_envelope, host_dependencies = host._resolve_frozen_publication(dependencies)
+        self.assertEqual(snapshot.review_content_sha256, host_plan.review_content_sha256)
+        self.assertEqual(bundle_identity, host_envelope["identity"])
+        self.assertEqual(dependencies, host_dependencies)
+        with self.assertRaises(Exception):
+            host._resolve_frozen_publication(dependencies[:-1])
         get_target = replace(publish_target, action="context_frozen_bundle_get",
             scope=("context:frozen-get:" + envelope_digest,), expected_parent_revision=1,
             expected_state_head_sha256=result["event_sha256"])
+        baseline = {"baseline_sha256": "a" * 64, "starting_tree_sha256": "b" * 64,
+                    "head_commit": "c" * 40, "object_format": "sha1", "capture_gaps": []}
+        run_payload = {"schema": "context-run-initialized-v1", "project_id": "project-1",
+                       "run_id": "run-1", "baseline_sha256": baseline["baseline_sha256"],
+                       "starting_tree_sha256": baseline["starting_tree_sha256"],
+                       "baseline_git_sha": baseline["head_commit"], "git_object_format": "sha1",
+                       "capture_gaps": [], "approved_bundle_sha256": snapshot.review_content_sha256,
+                       "frozen_bundle_sha256": envelope, "freeze_event_sha256": freeze_event["event_sha256"],
+                       "publication_event_sha256": result["event_sha256"]}
+        run_target = replace(get_target, action="context_run_create", workflow_stream="context-run:run-1",
+                             scope=("context:run-create-run:run-1",), expected_parent_revision=0,
+                             expected_state_head_sha256=None)
+        run_op = "host-test-run"
+        run_receipt = provider.sign(fixture._receipt(run_target, "run-receipt"), "host:user-42", run_op,
+                                    authority_operation_sha256(run_target, "runtime_initialized", run_payload))
+        workspace_lease = type("TestWorkspaceLease", (), {"guarantee": "through_commit",
+                                                          "current": lambda self: True})()
+        @contextmanager
+        def admit_workspace(*args):
+            yield workspace_lease
+        host.run_host = type("TestWorkspaceHost", (), {"admit_run_start": staticmethod(admit_workspace)})()
+        host._check_state = lambda: None
+        with patch.object(host, "_inspect_workspace", return_value=baseline):
+            with host.admit_event(event_type="runtime_initialized", receipt=run_receipt, target=run_target,
+                                  payload=run_payload, operation_id=run_op,
+                                  operation_receipts=dependencies) as lease:
+                self.assertTrue(lease.validate_event(receipt=run_receipt, target=run_target,
+                    event_type="runtime_initialized", payload=run_payload, operation_receipts=dependencies))
+                self.assertTrue(lease.precommit_check())
+                with patch.object(host, "_inspect_workspace", return_value={**baseline, "head_commit": "d" * 40}):
+                    self.assertFalse(lease.precommit_check())
+            self.assertFalse(lease.current())
+            # Exercise the actual commit core with this ledger. Filesystem
+            # isolation and the workspace lease remain fixture-only here.
+            from test_host_event_commit import TestKey
+            from ub_execute.context_bundle.host_event_commit import HostContextEventCommitService
+            key = TestKey()
+            with patch.object(HostContextEventCommitService, "_pin_store_path"), \
+                    patch.object(HostContextEventCommitService, "_check_store_protection"):
+                service = HostContextEventCommitService(
+                    fixture.store.path, verifier, signer=key, verifier=key,
+                    receipt_revoked=lambda _: False, admit_event=host.admit_event)
+                try:
+                    committed = service.commit_context_event(
+                        run_receipt, run_target, operation_id=run_op, event_type="runtime_initialized",
+                        payload=run_payload, operation_receipts=dependencies)
+                    self.assertEqual("runtime_initialized", committed["event"]["event_type"])
+                    self.assertTrue(service.verify_proof(committed["proof"]))
+                finally:
+                    service.close()
         get_body = {"identity": bundle_identity, "artifact": artifact,
                     "publication_event_sha256": result["event_sha256"]}
         get_op = "get-frozen-envelope"
