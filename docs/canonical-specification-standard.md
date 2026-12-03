@@ -36,6 +36,8 @@ The [queue draft example](examples/context-bundle/queue-standard-draft.json) sho
 
 The development MCP tool `context_authoring_inspect` projects either the record-based example or the grouped authoring draft into draft records. Pass the draft as the `bundle` argument. The response identifies the original draft by SHA-256 and lists fields missing from the grouped form. It does not fill missing scenarios or create source approvals. Pass its `records` to `context_bundle_validate` for separate draft validation. Retain the original draft for details that the projection does not map. Neither tool freezes a plan or records delivery to an agent.
 
+`context_authoring_compile` accepts the record-based draft. It pins each declared ID link to its exact record revision and content digest. It runs the existing planning compiler and returns the draft snapshot and readiness blockers. It does not approve sources or reviews. It reports environment, execution, and context sufficiency as unassessed. It does not write a planning event or create a run.
+
 ## Task context
 
 For each task, deliver its full linked requirement and criterion bodies, relevant decisions and constraints, task scope, checks, dependencies, and exact repository anchors. Provide access to required source artifacts under the existing authorization rules. A locator and digest establish identity but do not deliver the source content. Report missing access or missing required content as a gap; do not silently substitute an advisory search result.

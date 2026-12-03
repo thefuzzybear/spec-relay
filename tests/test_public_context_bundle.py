@@ -97,6 +97,37 @@ class PublicContextBundleTest(unittest.TestCase):
             result = Runtime(temporary).context_bundle_validate({"records": projection["records"]})
         self.assertFalse(result["freeze_ready"])
 
+    def test_authoring_compiler_builds_pinned_edges_and_reports_unassessed_gates(self):
+        from ub_execute.context_bundle.authoring import compile_authoring_draft
+        from ub_execute.context_bundle.errors import ValidationError
+        path = ROOT.parent / "docs/examples/context-bundle/queue-standard-draft.json"
+        draft = json.loads(path.read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(temporary)
+            request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "context_authoring_compile", "arguments": {"bundle": draft}}}
+            source = io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                                 + "\n" + json.dumps(request) + "\n")
+            sink = io.StringIO()
+            serve(runtime, source, sink)
+            response = json.loads(sink.getvalue().splitlines()[1])["result"]
+        self.assertFalse(response["isError"])
+        result = response["structuredContent"]
+        self.assertFalse(result["freeze_ready"])
+        self.assertFalse(result["authority_resolved"])
+        self.assertTrue(result["readiness"]["structural_validity"]["ready"])
+        self.assertFalse(result["readiness"]["source_authority"]["ready"])
+        self.assertFalse(result["readiness"]["review_coverage"]["ready"])
+        self.assertIsNone(result["readiness"]["execution_evidence"]["ready"])
+        self.assertEqual(len(result["snapshot"]["records"]), 17)
+        self.assertGreater(len(result["snapshot"]["legacy_edges"]), 0)
+        self.assertEqual(result, compile_authoring_draft(draft))
+        changed = json.loads(json.dumps(draft))
+        requirement = next(item for item in changed["records"] if item["id"] == "REQ-QUEUE-01")
+        requirement["body"]["criterion_ids"] = ["AC-MISSING"]
+        with self.assertRaisesRegex(ValidationError, "resolve"):
+            compile_authoring_draft(changed)
+
     def test_legacy_catalog_definitions_are_pinned_and_extensions_are_additive(self):
         expected = json.loads((ROOT / "fixtures/context_bundle/legacy_tool_catalog_v060.json").read_text())
         actual = catalog()
@@ -115,6 +146,7 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_retrieve_partitions_user_managed",
             "context_task_page_with_advisory",
             "context_authoring_inspect",
+            "context_authoring_compile",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

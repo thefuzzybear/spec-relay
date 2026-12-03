@@ -513,6 +513,12 @@ class Runtime(AgentPolicy, Lifecycle):
             response.update(repository_partition_sha256=partition, repository_complete=False)
         return response
 
+    def context_authoring_compile(self, bundle):
+        """Compile explicit draft records without authorizing a plan."""
+        from .context_bundle.authoring import compile_authoring_draft
+
+        return compile_authoring_draft(bundle)
+
     def context_authoring_inspect(self, bundle):
         """Project a supported authoring draft without granting authority."""
         from .context_bundle.authoring import inspect_authoring_draft

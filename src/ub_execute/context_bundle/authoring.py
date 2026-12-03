@@ -112,3 +112,59 @@ def _result(draft_sha256, records, missing):
             "limitations": ["Projection is a draft. It does not approve sources, reviews, or execution.",
                             "Run draft validation to inspect links and required coverage.",
                             "Consult the original draft for unmapped details. Its approval is not established."]}
+
+
+def compile_authoring_draft(draft):
+    """Compile explicit record links for inspection, without authorizing a plan."""
+    from .contracts import _RELATIONS
+    from .identity import CanonicalRecord, GraphEdge
+    from .planning import _planning_event_payload, compile_planning_snapshot, readiness_for
+
+    if not isinstance(draft, dict) or "records" not in draft:
+        raise ValidationError("Compile requires explicit authoring records.")
+    projection = inspect_authoring_draft(draft)
+    records = []
+    for entry in draft["records"]:
+        records.append(CanonicalRecord(entry["id"], entry["revision"], entry["kind"],
+                                       entry["schema_version"], entry["body"]))
+    by_id = {record.id: record for record in records}
+    edges = []
+    for record in records:
+        for (kind, field), (expected_kind, relation) in _RELATIONS.items():
+            if kind != record.kind or field not in record.body:
+                continue
+            value = record.body[field]
+            values = (value,) if field == "accountable_task" else value
+            if not isinstance(values, (list, tuple)):
+                raise ValidationError("Draft relationship fields must use explicit record IDs.")
+            for target_id in values:
+                if not isinstance(target_id, str) or target_id not in by_id:
+                    raise ValidationError("Draft relationships must resolve to explicit record IDs.")
+                target = by_id[target_id]
+                if expected_kind is not None and target.kind != expected_kind:
+                    raise ValidationError("Draft relationship target has the wrong record kind.")
+                if len(edges) >= 16384:
+                    raise ValidationError("Draft exceeds the relationship limit.")
+                edges.append(GraphEdge(relation, record.reference(), target.reference(), {}))
+    records.sort(key=lambda item: item.id)
+    edges.sort(key=lambda item: (item.relation_schema_id, item.source.id, item.target.id))
+    snapshot = compile_planning_snapshot(records, edges, revision=0)
+    readiness = readiness_for(snapshot)
+    dimensions = {name: {"ready": item.ready, "blockers": list(item.blockers)}
+                  for name, item in readiness.dimensions.items()}
+    dimensions["source_authority"]["ready"] = False
+    dimensions["source_authority"]["blockers"] = sorted(set(
+        dimensions["source_authority"]["blockers"] + ["not_attested"]
+    ))
+    # A draft compiler has no evidence to assess runtime, execution, or context completeness.
+    for name in ("environment_readiness", "execution_evidence", "context_sufficiency"):
+        dimensions[name] = {"ready": None, "blockers": ["not_assessed"]}
+    return {
+        "source_sha256": projection["source_sha256"],
+        "snapshot": _planning_event_payload(snapshot),
+        "readiness": dimensions,
+        "freeze_ready": False,
+        "authority_resolved": False,
+        "limitations": ["This is an unauthenticated draft compilation, not a planning transition.",
+                        "Source approval, review, host authority, and delivery remain required."],
+    }
