@@ -9,6 +9,8 @@ import os
 from pathlib import Path, PurePosixPath
 import stat
 import subprocess
+import selectors
+import time
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
@@ -131,6 +133,173 @@ class RepositoryDrift:
     @property
     def complete(self) -> bool:
         return not self.gaps
+
+
+@dataclass(frozen=True)
+class StartingTreeInspection:
+    """Observed starting tree and its differences from a verified baseline."""
+
+    object_format: str
+    head_commit: str
+    tree_sha256: str
+    drift: RepositoryDrift
+    head_matches_baseline: bool
+    unsupported_capabilities: tuple[str, ...]
+
+
+def inspect_starting_tree(repo_root, snapshot, budget, policy, *, max_paths, max_inventory_bytes):
+    """Compare current repository bytes with a previously verified baseline.
+
+    This inspection does not authorize a run. The caller must verify the
+    baseline and hold the host's source and workspace authority separately.
+    """
+    if not isinstance(snapshot, RepositoryBaselineSnapshot) or not isinstance(budget, ProfileArtifactBudgetV1):
+        raise ValidationError("Starting tree inspection needs a verified baseline and artifact budget.")
+    if not all(callable(getattr(policy, name, None)) for name in ("identity", "admit_paths", "admit_file")):
+        raise ValidationError("Starting tree inspection needs a host capture policy.")
+    if (type(max_paths) is not int or not 1 <= max_paths <= 1000000
+            or type(max_inventory_bytes) is not int or not 1 <= max_inventory_bytes <= 64 * 1024 * 1024):
+        raise ValidationError("Starting tree inspection needs bounded inventory limits.")
+    identity = _capture_policy_identity(policy)
+    if snapshot.manifest.get("capture_policy") != {
+            "policy_id": identity.policy_id, "version": identity.version, "policy_sha256": identity.policy_sha256}:
+        raise AuthorityError("Starting tree policy differs from the baseline policy.")
+    root = _repository_root(repo_root)
+    object_format, head = _git_identity(root)
+    if snapshot.manifest.get("object_format") != object_format:
+        raise AuthorityError("Starting tree Git format differs from the baseline.")
+    inventory = _bounded_git_inventory(root, max_paths, max_inventory_bytes)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(root, flags)
+    try:
+        root_signature = _stat_signature(os.fstat(root_fd))
+        entries, unsupported, signatures, total = [], [], {}, 0
+        for path in inventory[0]:
+            _validate_repo_path(path)
+            if policy.admit_paths((path,)) is not True:
+                entries.append(BaselineEntry(path, "excluded", None, exclusion_reason="host_policy_denied"))
+                continue
+            entry, signature, used, reason = _inspect_entry_at(root_fd, path, budget, policy, total)
+            entries.append(entry)
+            signatures[path] = signature
+            total += used
+            if reason:
+                unsupported.append(reason)
+        entries.extend(BaselineEntry(path, "excluded", None, exclusion_reason="git_ignored") for path in inventory[1])
+        entries.sort(key=lambda entry: entry.path)
+        _require_stable_policy(policy, identity)
+        if (_git_identity(root) != (object_format, head)
+                or _bounded_git_inventory(root, max_paths, max_inventory_bytes) != inventory
+                or _stat_signature(root.lstat()) != root_signature):
+            raise ConcurrentWriteError("The repository changed during starting tree inspection.")
+        for path, signature in signatures.items():
+            parent, name = _open_parent_at(root_fd, path)
+            try:
+                if _stat_signature(os.stat(name, dir_fd=parent, follow_symlinks=False)) != signature:
+                    raise ConcurrentWriteError("A repository path changed during starting tree inspection.")
+            finally:
+                os.close(parent)
+    finally:
+        os.close(root_fd)
+    drift = compare_baseline_entries(tuple(snapshot.entries.values()), tuple(entries))
+    return StartingTreeInspection(object_format, head, _tree_identity(entries), drift,
+                                  head == snapshot.manifest.get("head_commit"), tuple(unsupported))
+
+
+def _bounded_git_inventory(root, max_paths, max_bytes):
+    commands = (("--cached",), ("--others", "--exclude-standard"),
+                ("--others", "--ignored", "--exclude-standard"))
+    lists = []
+    remaining = max_bytes
+    for args in commands:
+        process = subprocess.Popen(["git", "-C", str(root), "ls-files", *args, "-z"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            chunks, size, deadline = [], 0, time.monotonic() + 30
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    duration = deadline - time.monotonic()
+                    if duration <= 0 or not selector.select(duration):
+                        raise ValidationError("Repository inventory timed out.")
+                    chunk = os.read(process.stdout.fileno(), min(65536, remaining + 1 - size))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size > remaining:
+                        raise ValidationError("Repository inventory exceeds its byte limit.")
+            raw = b"".join(chunks)
+            if process.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
+                raise ValidationError("Git could not read the repository inventory.")
+        finally:
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        remaining -= len(raw)
+        paths = _nul_paths(raw)
+        if len(paths) > max_paths:
+            raise ValidationError("Repository inventory exceeds its path limit.")
+        lists.append(paths)
+    selected = tuple(sorted(set(lists[0]) | set(lists[1])))
+    ignored = tuple(sorted(set(lists[2]) - set(selected)))
+    if len(selected) + len(ignored) > max_paths:
+        raise ValidationError("Repository inventory exceeds its path limit.")
+    return selected, ignored
+
+
+def _open_parent_at(root_fd, path):
+    parts = PurePosixPath(path).parts
+    parent = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return parent, parts[-1]
+    except OSError as exc:
+        os.close(parent)
+        raise AuthorityError("A repository parent path cannot be opened safely.") from exc
+    except BaseException:
+        os.close(parent)
+        raise
+
+
+def _inspect_entry_at(root_fd, path, budget, policy, total):
+    parent, name = _open_parent_at(root_fd, path)
+    try:
+        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        signature = _stat_signature(before)
+        mode = stat.S_IMODE(before.st_mode)
+        if stat.S_ISLNK(before.st_mode):
+            link = os.readlink(name, dir_fd=parent)
+            raw = os.fsencode(link)
+            kind = "symlink"
+        elif stat.S_ISREG(before.st_mode):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if _stat_signature(os.fstat(fd)) != signature:
+                    raise ConcurrentWriteError("A repository file changed before inspection.")
+                raw = _read_file(fd, max(0, budget.byte_ceiling - total))
+                if _stat_signature(os.fstat(fd)) != signature:
+                    raise ConcurrentWriteError("A repository file changed during inspection.")
+            finally:
+                os.close(fd)
+            kind, link = "file", None
+        else:
+            return BaselineEntry(path, "excluded", mode, exclusion_reason="unsupported_file_type"), signature, 0, "unsupported_file_type"
+        if len(raw) > budget.byte_ceiling - total:
+            raise ValidationError("Eligible repository content exceeds the admitted baseline byte ceiling.")
+        if _stat_signature(os.stat(name, dir_fd=parent, follow_symlinks=False)) != signature:
+            raise ConcurrentWriteError("A repository path changed during inspection.")
+        if policy.admit_file(path, raw) is not True:
+            denied_mode = None if kind == "symlink" else mode
+            return BaselineEntry(path, "excluded", denied_mode, exclusion_reason="host_file_policy_denied"), signature, 0, "host_file_policy_denied"
+        ref = ArtifactReference(sha256_bytes(raw), _RAW_MEDIA, len(raw))
+        return BaselineEntry(path, kind, mode, ref.digest, len(raw), _reference_mapping(ref), link), signature, len(raw), ""
+    finally:
+        os.close(parent)
 
 
 def capture_repository_baseline(

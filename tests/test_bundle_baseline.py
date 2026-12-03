@@ -10,9 +10,10 @@ import unittest
 from unittest.mock import patch
 
 from ub_execute.context_bundle.baseline import (capture_repository_baseline, read_repository_baseline,
-                                                read_repository_baseline_inventory, read_repository_baseline_partition)
+                                                read_repository_baseline_inventory, read_repository_baseline_partition,
+                                                inspect_starting_tree)
 from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity
-from ub_execute.context_bundle.errors import DigestMismatchError, ValidationError
+from ub_execute.context_bundle.errors import AuthorityError, DigestMismatchError, ValidationError
 from ub_execute.context_bundle.identity import sha256_bytes
 from ub_execute.context_bundle.storage import BundleStore, ProfileArtifactBudgetV1
 from ub_execute.context_bundle.identity import canonical_json
@@ -114,6 +115,51 @@ class RepositoryBaselineTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("capture-1:raw:tracked.txt:") for item in self.writer.operations))
         event = self.store.events("repository-baseline:baseline-fixture")
         self.assertEqual(event[0]["payload"]["baseline_sha256"], result.baseline_sha256)
+
+    def test_starting_tree_inspection_detects_content_mode_and_inventory_changes(self):
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="start-baseline", operation_id="capture-start", idempotency_key="capture-start")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-start")
+        limits = {"max_paths": 100, "max_inventory_bytes": 65536}
+        before = inspect_starting_tree(self.root, snapshot, self.budget, policy, **limits)
+        self.assertEqual(baseline.tree_sha256, before.tree_sha256)
+        self.assertTrue(before.head_matches_baseline)
+        self.assertEqual((), before.drift.changed)
+        (self.root / "tracked.txt").write_bytes(b"changed while HEAD stays the same")
+        (self.root / "new.txt").write_text("new source", encoding="utf-8")
+        os.chmod(self.root / "run.sh", 0o644)
+        operations = tuple(self.writer.operations)
+        after = inspect_starting_tree(self.root, snapshot, self.budget, policy, **limits)
+        self.assertTrue(after.head_matches_baseline)
+        self.assertNotEqual(before.tree_sha256, after.tree_sha256)
+        self.assertEqual(("new.txt",), after.drift.added)
+        self.assertEqual(("run.sh", "tracked.txt"), after.drift.changed)
+        self.assertEqual(operations, tuple(self.writer.operations))
+        self.assertIn("ignored.cache:git_ignored", after.drift.gaps)
+        with self.assertRaises(ValidationError):
+            inspect_starting_tree(self.root, snapshot, self.budget, policy, max_paths=1, max_inventory_bytes=65536)
+        with self.assertRaises(ValidationError):
+            inspect_starting_tree(self.root, snapshot, self.budget, policy, max_paths=100, max_inventory_bytes=4)
+
+    def test_starting_tree_rejects_symlinked_parent(self):
+        folder = self.root / "nested"
+        folder.mkdir()
+        (folder / "source.txt").write_text("inside", encoding="utf-8")
+        self._git("add", "nested/source.txt")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="symlink-baseline", operation_id="capture-symlink", idempotency_key="capture-symlink")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                           operation_id="read-symlink")
+        folder.rename(self.root / "preserved-nested")
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        (outside / "source.txt").write_text("outside", encoding="utf-8")
+        folder.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(AuthorityError):
+            inspect_starting_tree(self.root, snapshot, self.budget, policy, max_paths=100, max_inventory_bytes=65536)
 
     def test_partition_verifies_full_inventory_but_reads_only_selected_files(self):
         (self.root / "private.txt").write_bytes(b"x" * 16000)
