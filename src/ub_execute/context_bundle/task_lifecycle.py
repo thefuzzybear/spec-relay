@@ -114,7 +114,7 @@ def claim(runtime, request):
     revision_sha256 = identity["freeze_event_sha256"]
     if plan.review_content_sha256 != identity["review_content_sha256"]:
         raise AuthorityError("The current frozen plan differs from the run's exact plan.")
-    from .context import build_task_briefing
+    from .context import _referenced_ids, build_task_briefing
     packet = build_task_briefing(plan, request["task_id"], revision_sha256=revision_sha256)
     if not packet.required_complete or packet.coverage_gaps:
         raise AuthorityError("The task packet is incomplete and cannot be claimed.")
@@ -125,10 +125,7 @@ def claim(runtime, request):
         record = next((item for item in plan.records if item.id == ref.id), None)
         if record is None or record.reference() != ref:
             raise AuthorityError("A required task record differs from the frozen plan.")
-        source_refs = record.body.get("source_refs", ())
-        if isinstance(source_refs, (list, tuple)):
-            required_source_ids.update(item if isinstance(item, str) else item.get("id")
-                                       for item in source_refs if isinstance(item, (str, dict)))
+        required_source_ids.update(_referenced_ids(record.body.get("source_refs", ())))
     if not required_source_ids.issubset({ref.id for ref in packet.record_refs if ref.kind == "source"}):
         raise AuthorityError("A required task source is absent from the exact task packet.")
     required_source_refs = tuple(ref for ref in packet.record_refs

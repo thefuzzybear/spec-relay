@@ -386,6 +386,12 @@ def _mandatory_closure(snapshot, task, by_id):
         if owner == task.id:
             pending.append(criterion_id)
     included = set()
+    linked = {}
+    for record in snapshot.records:
+        field = {"user_journey": "requirement_ids", "scenario": "criterion_ids"}.get(record.kind)
+        if field is not None:
+            for reference in _referenced_ids(record.body.get(field, ())):
+                linked.setdefault(reference, []).append(record.id)
     while pending:
         record_id = pending.pop()
         if record_id in included:
@@ -396,24 +402,15 @@ def _mandatory_closure(snapshot, task, by_id):
         included.add(record_id)
         fields = {
             "task": ("criterion_ids", "requirement_ids", "depends_on", "context_refs", "required_context"),
-            "requirement": ("criterion_ids", "source_refs"),
-            "acceptance_criterion": ("requirement_ids", "scenario_ids", "source_refs"),
+            "requirement": ("criterion_ids",),
+            "acceptance_criterion": ("requirement_ids", "scenario_ids"),
             "scenario": ("criterion_ids",),
-            "user_journey": ("requirement_ids", "scenario_ids", "source_refs"),
+            "user_journey": ("requirement_ids", "scenario_ids"),
         }.get(record.kind, ("context_refs", "required_context"))
-        for field in fields:
+        for field in (*fields, "source_refs"):
             pending.extend(_referenced_ids(record.body.get(field, ())))
-    # Include journeys and scenarios linked by the exact mandatory requirements/criteria.
-    req_ids = {item.id for item in (by_id[key] for key in included) if item.kind == "requirement"}
-    criterion_ids = {item.id for item in (by_id[key] for key in included) if item.kind == "acceptance_criterion"}
-    for record in snapshot.records:
-        if record.kind == "user_journey" and req_ids.intersection(_referenced_ids(record.body.get("requirement_ids", ()))):
-            included.add(record.id)
-            for source_id in _referenced_ids(record.body.get("source_refs", ())):
-                if source_id in by_id:
-                    included.add(source_id)
-        if record.kind == "scenario" and criterion_ids.intersection(_referenced_ids(record.body.get("criterion_ids", ()))):
-            included.add(record.id)
+        if record.kind in {"requirement", "acceptance_criterion"}:
+            pending.extend(linked.get(record.id, ()))
     return tuple(sorted(included))
 
 

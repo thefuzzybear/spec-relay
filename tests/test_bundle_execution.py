@@ -87,6 +87,45 @@ class ContextBriefingTests(unittest.TestCase):
     def setUp(self):
         self.snapshot = _snapshot()
 
+    def test_required_context_sources_are_included_for_source_delivery(self):
+        from ub_execute.context_bundle.identity import json_value
+        from ub_execute.context_bundle.public_source_delivery import _source_records
+
+        source = CanonicalRecord("SRC-CONTEXT", 1, "source", 1, {
+            "authority": {"source_type": "approved_spec", "decision_status": "draft"},
+            "locator": "spec.md#context", "inclusion_reason": "Defines the required concept.",
+            "raw_artifact_ref": {"digest": "d" * 64, "media_type": "text/plain", "byte_length": 3},
+        })
+        records = []
+        for record in self.snapshot.records:
+            if record.id == "CONCEPT-P3":
+                body = json_value(record.body)
+                body["source_refs"] = [source.reference().to_mapping()]
+                record = CanonicalRecord(record.id, record.revision, record.kind, record.schema_version, body)
+            records.append(record)
+        snapshot = compile_planning_snapshot((*records, source), (), target_inputs={})
+        packet = build_task_briefing(snapshot, "TASK-P3", revision_sha256="a" * 64)
+        self.assertIn("SRC-CONTEXT", packet.required_record_ids)
+        self.assertEqual(source.reference(), _source_records(snapshot, packet)["SRC-CONTEXT"].reference())
+
+    def test_linked_journeys_add_transitive_scenarios_and_sources(self):
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.context import _mandatory_closure
+
+        def record(record_id, kind, **body):
+            return SimpleNamespace(id=record_id, kind=kind, body=body)
+        records = (record("task", "task", requirement_ids=["req-1"]),
+                   record("req-1", "requirement", criterion_ids=["criterion-1"]),
+                   record("criterion-1", "acceptance_criterion", requirement_ids=["req-1"]),
+                   record("journey", "user_journey", requirement_ids=["req-1"], scenario_ids=["scenario"]),
+                   record("scenario", "scenario", criterion_ids=["criterion-2"], source_refs=["source"]),
+                   record("criterion-2", "acceptance_criterion", requirement_ids=["req-2"]),
+                   record("req-2", "requirement", criterion_ids=["criterion-2"]),
+                   record("source", "source"))
+        snapshot = SimpleNamespace(records=records, manifest=SimpleNamespace(owners={}))
+        found = _mandatory_closure(snapshot, records[0], {item.id: item for item in records})
+        self.assertEqual({item.id for item in records}, set(found))
+
     def test_briefing_delivers_required_closure_in_stable_parts_and_exact_references(self):
         packet = build_task_briefing(self.snapshot, "TASK-P3", revision_sha256="b" * 64)
 
