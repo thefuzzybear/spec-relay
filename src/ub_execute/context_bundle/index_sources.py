@@ -152,6 +152,16 @@ def plan_repository_partitions(inventory, *, chunk_bytes, max_sources, max_bytes
     return tuple(result)
 
 
+def verify_repository_partition_plan(inventory, plans, *, chunk_bytes, max_sources, max_bytes,
+                                     reserved_sources=0, reserved_bytes=0):
+    """Check the exact deterministic plan without claiming that indexes exist."""
+    expected = plan_repository_partitions(inventory, chunk_bytes=chunk_bytes, max_sources=max_sources,
+        max_bytes=max_bytes, reserved_sources=reserved_sources, reserved_bytes=reserved_bytes)
+    if not isinstance(plans, tuple) or plans != expected:
+        raise AuthorityError("The partition plan does not match the verified baseline inventory.")
+    return expected
+
+
 def _traverse_head(history, *, max_records, max_pages, max_bytes):
     head = history.store.read_head(history.stream)
     if head is None:
@@ -173,7 +183,7 @@ class RepositoryIndexSourceLoader:
     def __init__(self, *, namespace, store, baseline, artifact_reader, artifact_budget,
                  planning_verifier, planning_stream, planning_validation_inputs,
                  runtime_history, source_budget, source_policy, repository_chunk_bytes=None,
-                 repository_partition_paths=None):
+                 repository_partition_paths=None, repository_partition_plan=None):
         if (not isinstance(namespace, RetrievalNamespaceV1) or not isinstance(store, BundleStore)
                 or not isinstance(baseline, RepositoryBaseline)
                 or not isinstance(artifact_budget, ProfileArtifactBudgetV1)
@@ -198,6 +208,24 @@ class RepositoryIndexSourceLoader:
                 raise ValidationError("Repository partitions need bounded sorted paths and an explicit chunk policy.")
         self.repository_chunk_bytes = repository_chunk_bytes
         self.repository_partition_paths = repository_partition_paths
+        if repository_partition_plan is not None:
+            if (repository_partition_paths is None or not isinstance(repository_partition_plan, dict)
+                    or set(repository_partition_plan) != {"partitions", "reserved_sources", "reserved_bytes"}
+                    or not isinstance(repository_partition_plan["partitions"], list)
+                    or len(repository_partition_plan["partitions"]) > 4096):
+                raise ValidationError("A partition plan needs selected paths and bounded plan fields.")
+            plans = []
+            for item in repository_partition_plan["partitions"]:
+                if (not isinstance(item, dict) or set(item) != {"paths", "byte_count", "max_chunks"}
+                        or not isinstance(item["paths"], list) or len(item["paths"]) > 4096
+                        or any(not isinstance(path, str) for path in item["paths"])
+                        or type(item["byte_count"]) is not int or type(item["max_chunks"]) is not int):
+                    raise ValidationError("A partition plan contains invalid entries.")
+                plans.append(RepositoryPartitionPlan(tuple(item["paths"]), item["byte_count"], item["max_chunks"]))
+            self.repository_partition_plan = (tuple(plans), repository_partition_plan["reserved_sources"],
+                                              repository_partition_plan["reserved_bytes"])
+        else:
+            self.repository_partition_plan = None
         self.namespace, self.store, self.baseline = namespace, store, baseline
         self.artifact_reader, self.artifact_budget = artifact_reader, artifact_budget
         self.planning = PlanningEventStore(planning_verifier, planning_stream)
@@ -232,6 +260,15 @@ class RepositoryIndexSourceLoader:
         else:
             snapshot = read_repository_baseline_partition(self.store, self.artifact_reader, baseline.manifest,
                 self.artifact_budget, operation_id="index-read:" + uuid.uuid4().hex, selected_paths=partition)
+        partition_plan = getattr(self, "repository_partition_plan", None)
+        if partition_plan is not None:
+            plans, reserved_sources, reserved_bytes = partition_plan
+            inventory = RepositoryBaselinePartition(snapshot.manifest, snapshot.entries, {}, ())
+            verify_repository_partition_plan(inventory, plans, chunk_bytes=self.repository_chunk_bytes,
+                max_sources=self.source_budget.max_sources, max_bytes=self.source_budget.max_source_bytes,
+                reserved_sources=reserved_sources, reserved_bytes=reserved_bytes)
+            if partition not in {plan.paths for plan in plans}:
+                raise AuthorityError("The selected partition is not in the verified partition plan.")
         if (snapshot.manifest.get("tree_sha256") != baseline.record.body.get("tree_sha256")
                 or snapshot.manifest.get("head_commit") != baseline.record.body.get("head_commit")):
             raise AuthorityError("The baseline manifest differs from its retained record.")

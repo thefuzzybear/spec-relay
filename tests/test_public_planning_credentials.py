@@ -486,6 +486,25 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         partition_rows = partition_loader._verified_inputs()
         self.assertEqual(chunked, tuple(item for item in partition_rows if item.ref.kind == "repository_file_chunk"))
         self.assertFalse(any(":raw:extra.txt" in operation for operation in artifact_access.operations))
+        from dataclasses import asdict
+        from ub_execute.context_bundle.baseline import read_repository_baseline_inventory
+        from ub_execute.context_bundle.index_sources import plan_repository_partitions
+        inventory = read_repository_baseline_inventory(fixture.store, artifact_access, baseline.manifest,
+            budget, operation_id="partition-plan")
+        plans = plan_repository_partitions(inventory, chunk_bytes=16, max_sources=256,
+            max_bytes=2 * 1024 * 1024, reserved_sources=252)
+        plan_config = {"partitions": [asdict(item) for item in plans], "reserved_sources": 252, "reserved_bytes": 0}
+        for item in plan_config["partitions"]:
+            item["paths"] = list(item["paths"])
+        checked_loader = RepositoryIndexSourceLoader(namespace=namespace, store=fixture.store, baseline=baseline,
+            artifact_reader=artifact_access, artifact_budget=budget, planning_verifier=verifier,
+            planning_stream=stream, planning_validation_inputs=validation, runtime_history=history,
+            source_budget=IndexSourceBudget(), source_policy=policy_gate, repository_chunk_bytes=16,
+            repository_partition_paths=("module.txt",), repository_partition_plan=plan_config)
+        self.assertEqual(partition_rows, checked_loader._verified_inputs())
+        checked_loader.repository_partition_plan = (tuple(plans[:-1]), 252, 0)
+        with self.assertRaisesRegex(Exception, "does not match"):
+            checked_loader._verified_inputs()
         requests_before = len(mock_mlx.Handler.requests)
         tight_builder, _, _ = compose_repository_index(
             state_directory=Path(fixture._temporary.name) / "tight-index.sqlite", namespace=namespace,

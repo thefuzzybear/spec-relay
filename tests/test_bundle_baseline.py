@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import tempfile
@@ -180,7 +181,8 @@ class RepositoryBaselineTests(unittest.TestCase):
         self.assertEqual(expected_bytes, actual)
 
     def test_inventory_plans_bounded_partitions_without_reading_file_artifacts(self):
-        from ub_execute.context_bundle.index_sources import plan_repository_partitions
+        from ub_execute.context_bundle.index_sources import plan_repository_partitions, verify_repository_partition_plan
+        from ub_execute.context_bundle.errors import AuthorityError
         result = capture_repository_baseline(self.root, self.store, self.writer, self.budget, TestCapturePolicy(),
             baseline_id="baseline-inventory", operation_id="capture-inventory", idempotency_key="capture-inventory")
         self.writer.operations.clear()
@@ -196,6 +198,12 @@ class RepositoryBaselineTests(unittest.TestCase):
         files = {path for path, entry in inventory.entries.items() if entry.kind == "file"}
         self.assertEqual(files, {path for part in plans for path in part.paths})
         self.assertTrue(all(part.max_chunks <= 7 and part.byte_count <= 39 for part in plans))
+        limits = dict(chunk_bytes=8, max_sources=8, max_bytes=40, reserved_sources=1, reserved_bytes=1)
+        self.assertEqual(plans, verify_repository_partition_plan(inventory, plans, **limits))
+        changed_count = (replace(plans[0], byte_count=plans[0].byte_count + 1), *plans[1:])
+        for invalid in (plans[:-1], plans + (plans[0],), tuple(reversed(plans)), changed_count):
+            with self.assertRaises(AuthorityError):
+                verify_repository_partition_plan(inventory, invalid, **limits)
         with self.assertRaises(ValidationError):
             plan_repository_partitions(inventory, chunk_bytes=8, max_sources=1, max_bytes=4)
 

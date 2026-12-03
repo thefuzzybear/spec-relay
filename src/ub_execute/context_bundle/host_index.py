@@ -187,7 +187,7 @@ def _classification(value):
 def compose_source_retrieval(runtime, config):
     fields = {"baseline", "artifact_budget", "source_budget", "planning_stream", "history_stream",
               "source_receipts", "approval_receipts", "profile_receipt", "classification_contexts", "policy_sha256"}
-    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets", "repository_partition_paths"}:
+    if not isinstance(config, dict) or not fields <= set(config) or set(config) - fields - {"lexical_index_build", "semantic_index_build", "advisory_index_build", "repository_chunk_bytes", "source_sets", "repository_partition_paths", "repository_partition_plan"}:
         raise ValidationError("Host source configuration must use the exact required fields.")
     authorizer, profile = runtime.context_retrieval_authorizer, runtime.context_retrieval_profile
     if authorizer is None or profile is None:
@@ -236,7 +236,7 @@ def compose_source_retrieval(runtime, config):
         planning_stream=config["planning_stream"], planning_validation_inputs=runtime.context_planning_validation_inputs,
         runtime_history=RuntimeHistory(verifier._store, config["history_stream"]),
         source_budget=source_budget, source_policy=source_policy, repository_chunk_bytes=chunk_bytes,
-        repository_partition_paths=partition_paths)
+        repository_partition_paths=partition_paths, repository_partition_plan=config.get("repository_partition_plan"))
     partition_sha = None if partition_paths is None else repository_partition_sha256(
         baseline.baseline_sha256, profile.chunking_policy_sha256, partition_paths)
     index_name = "context-retrieval.sqlite3" if partition_sha is None else f"context-retrieval-{partition_sha}.sqlite3"
