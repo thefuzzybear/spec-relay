@@ -72,6 +72,54 @@ class FrozenCheckExecutionTests(unittest.TestCase):
         self.assertEqual((), definition.execution_config["argv"])
         self.assertEqual(".", definition.execution_config["working_directory"])
 
+    def test_docker_v2_pins_image_and_in_image_executable(self):
+        values = {
+            "schema": "context-check-execution-v2",
+            "runtime": {
+                "kind": "docker",
+                "image_ref": "semgrep/semgrep@sha256:" + "a" * 64,
+                "image_digest": "a" * 64,
+                "executable": "/usr/local/bin/semgrep",
+                "executable_sha256": "b" * 64,
+            },
+            "argv": ["--version"], "working_directory": ".", "environment": {"LANG": "C"},
+            "timeout_seconds": 30,
+            "isolation_policy": {
+                "schema": "context-check-isolation-v1", "profile": "docker_container_v1",
+                "network": {"mode": "none", "endpoints": []},
+                "candidate_access": "read_only", "scratch_access": "private",
+                "credential_access": "deny", "child_processes": "contained",
+            },
+        }
+        definition = CheckDefinition.create(
+            id="CHECK-DOCKER", revision=1, check_type="unit", owner="TASK-1",
+            requirement_ids=(), criterion_ids=("AC-1",), profile="context_acceptance_v1",
+            applicability={}, execution_config=values,
+        )
+        self.assertEqual("context-check-execution-v2", definition.execution_config["schema"])
+        self.assertEqual(values["runtime"], dict(definition.execution_config["runtime"]))
+
+    def test_docker_v2_rejects_image_tag_without_matching_digest(self):
+        values = {
+            "schema": "context-check-execution-v2",
+            "runtime": {"kind": "docker", "image_ref": "semgrep/semgrep:latest",
+                         "image_digest": "a" * 64, "executable": "/bin/sh",
+                         "executable_sha256": "b" * 64},
+            "argv": [], "working_directory": ".", "environment": {}, "timeout_seconds": 10,
+            "isolation_policy": {
+                "schema": "context-check-isolation-v1", "profile": "docker_container_v1",
+                "network": {"mode": "none", "endpoints": []},
+                "candidate_access": "read_only", "scratch_access": "private",
+                "credential_access": "deny", "child_processes": "contained",
+            },
+        }
+        with self.assertRaises(ValidationError):
+            CheckDefinition.create(
+                id="CHECK-DOCKER", revision=1, check_type="unit", owner="TASK-1",
+                requirement_ids=(), criterion_ids=("AC-1",), profile="context_acceptance_v1",
+                applicability={}, execution_config=values,
+            )
+
     def test_configuration_rejects_secret_environment_and_malformed_endpoints(self):
         for key in ("PGPASSWORD", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "PYTHONPATH",
                     "BASH_ENV", "NODE_OPTIONS", "HOME"):

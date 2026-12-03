@@ -67,10 +67,27 @@ class FrozenCheckExecutionResolver:
             raise AuthorityError("The frozen check definition does not match its content digest.")
         if definition.execution_config is None:
             raise AuthorityError("The frozen check has no approved execution configuration.")
-        identity = _inspect_executable(
-            definition.execution_config["executable"],
-            definition.execution_config["executable_sha256"],
-        )
+        if definition.execution_config["schema"] == "context-check-execution-v1":
+            identity = _inspect_executable(
+                definition.execution_config["executable"],
+                definition.execution_config["executable_sha256"],
+            )
+            requirements = ("validate_or_replace_path_before_execution",
+                            "revalidate_executable_identity_at_launch",
+                            "enforce_the_frozen_isolation_policy",
+                            "bind_execution_result_to_this_candidate")
+        elif definition.execution_config["schema"] == "context-check-execution-v2":
+            identity = {"image_ref": definition.execution_config["runtime"]["image_ref"],
+                        "image_digest": definition.execution_config["runtime"]["image_digest"],
+                        "executable": definition.execution_config["runtime"]["executable"],
+                        "executable_sha256": definition.execution_config["runtime"]["executable_sha256"]}
+            requirements = ("verify_digest_pinned_image_before_launch",
+                            "revalidate_in_image_executable_at_launch",
+                            "enforce_docker_network_and_mount_policy",
+                            "remove_container_and_descendants_before_result_commit",
+                            "bind_execution_result_to_this_candidate")
+        else:
+            raise AuthorityError("The frozen check execution schema is unsupported.")
         host._check_state()
         current_state = host.runtime._context_planning_state(plan_stream)
         current_snapshot = host.runtime._context_planning_snapshot(plan_stream)
@@ -88,10 +105,7 @@ class FrozenCheckExecutionResolver:
             check_id=check_id, check_sha256=definition.content_sha256,
             execution_config=freeze_json(definition.execution_config),
             executable_identity=freeze_json(identity),
-            runner_requirements=("validate_or_replace_path_before_execution",
-                                 "revalidate_executable_identity_at_launch",
-                                 "enforce_the_frozen_isolation_policy",
-                                 "bind_execution_result_to_this_candidate"),
+            runner_requirements=requirements,
         )
 
 

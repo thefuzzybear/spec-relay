@@ -1,0 +1,106 @@
+"""Fail-closed tests for Docker result cleanup recovery."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+import json
+from types import SimpleNamespace
+
+from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.host_check_runner import HostIsolatedCheckRunner
+
+
+class HostCheckRunnerRecoveryTests(unittest.TestCase):
+    def test_runner_does_not_execute_or_sign_without_host_daemon_admission(self):
+        runner = object.__new__(HostIsolatedCheckRunner)
+        runner._daemon_trust_qualified = False
+        with self.assertRaisesRegex(AuthorityError, "qualified Docker daemon provider"):
+            runner.run(None, None, "CHECK-1")
+        with self.assertRaisesRegex(AuthorityError, "qualified Docker daemon provider"):
+            runner._save_result({"outcome": "passed"})
+
+    def test_lost_create_with_no_observed_container_keeps_durable_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = object.__new__(HostIsolatedCheckRunner)
+            runner.result_directory = Path(directory)
+            name = "context-check-" + "a" * 32
+
+            def docker_call(args, **_kwargs):
+                if args[0] == "create":
+                    raise TimeoutError("response lost")
+                if args[:2] == ["ps", "-aq"]:
+                    return b""
+                raise AssertionError(args)
+
+            runner._docker_call = docker_call
+            with self.assertRaisesRegex(AuthorityError, "remains unresolved"):
+                runner._create_named_container(name, ["create", "--name", name], timeout=1)
+            intent = runner.result_directory / (".container-intent-" + name + ".json")
+            self.assertTrue(intent.is_file())
+
+    def test_cleanup_does_not_accept_daemon_error_as_absence(self):
+        runner = object.__new__(HostIsolatedCheckRunner)
+        runner._docker_raw = lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=1, stderr=b"Cannot connect to Docker daemon", stdout=b"")
+        with self.assertRaisesRegex(AuthorityError, "could not prove"):
+            runner._assert_container_absent("a" * 64)
+
+    def test_cleanup_accepts_only_explicit_missing_container_response(self):
+        runner = object.__new__(HostIsolatedCheckRunner)
+        runner._docker_raw = lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=1, stderr=b"Error: No such container: " + b"a" * 64, stdout=b"")
+        runner._assert_container_absent("a" * 64)
+
+    def test_container_inspection_rejects_added_capability_and_persistent_log_driver(self):
+        runner = object.__new__(HostIsolatedCheckRunner)
+        image = "semgrep/semgrep@sha256:" + "a" * 64
+        snapshot = Path("/Users/service/state/candidate")
+        environment = {"HOME": "/tmp", "PATH": "/usr/bin", "TMPDIR": "/tmp"}
+        config = {"runtime": {"image_ref": image, "executable": "/bin/sh"},
+                  "argv": ["-c", "true"], "working_directory": "."}
+        item = {
+            "Image": "sha256:" + "b" * 64,
+            "Config": {"Image": image, "User": "65532:65532", "Entrypoint": ["/bin/sh"],
+                       "Cmd": ["-c", "true"], "WorkingDir": "/workspace",
+                       "Healthcheck": {"Test": ["NONE"]},
+                       "Env": [key + "=" + value for key, value in environment.items()],
+                       "Volumes": None},
+            "State": {"Status": "created"},
+            "Mounts": [{"Type": "bind", "Source": str(snapshot), "Destination": "/workspace", "RW": False}],
+            "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False,
+                           "CapDrop": ["ALL"], "CapAdd": None, "SecurityOpt": ["no-new-privileges:true"],
+                           "PidsLimit": 64, "Memory": 2 * 1024 * 1024 * 1024,
+                           "NanoCpus": 2_000_000_000,
+                           "Mounts": [{"Type": "bind", "Source": str(snapshot),
+                                       "Target": "/workspace", "ReadOnly": True}],
+                           "Binds": None, "Tmpfs": {"/tmp": "rw,nosuid,nodev,noexec,size=256m,mode=1777"},
+                           "LogConfig": {"Type": "none"}, "PidMode": "", "IpcMode": "private",
+                           "Devices": [], "DeviceRequests": None},
+        }
+
+        def set_response(value):
+            def docker_call(args, **_kwargs):
+                if args[0] == "inspect":
+                    return json.dumps([value]).encode()
+                return b'["name=seccomp,profile=builtin"] 29.6.2'
+            runner._docker_call = docker_call
+
+        set_response(item)
+        observed = runner._verify_container_configuration("c" * 64, config, snapshot, environment,
+                                                          "sha256:" + "b" * 64)
+        self.assertEqual("builtin", observed["seccomp_profile"])
+        for mutation in ("cap", "logs"):
+            changed = json.loads(json.dumps(item))
+            if mutation == "cap":
+                changed["HostConfig"]["CapAdd"] = ["SYS_ADMIN"]
+            else:
+                changed["HostConfig"]["LogConfig"]["Type"] = "json-file"
+            set_response(changed)
+            with self.subTest(mutation=mutation), self.assertRaises(AuthorityError):
+                runner._verify_container_configuration("c" * 64, config, snapshot, environment,
+                                                       "sha256:" + "b" * 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

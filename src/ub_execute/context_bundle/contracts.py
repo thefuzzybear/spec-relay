@@ -2744,17 +2744,39 @@ def _validate_check_execution_config(value):
     """Validate an immutable command plan without claiming to run it."""
     if value is None:
         return None
-    if not isinstance(value, Mapping) or set(value) != {
-            "schema", "executable", "executable_sha256", "argv", "working_directory",
-            "environment", "timeout_seconds", "isolation_policy"}:
-        raise ValidationError("Check execution configuration needs the exact supported fields.")
-    executable = value["executable"]
-    if (value["schema"] != "context-check-execution-v1"
-            or not isinstance(executable, str) or not executable.startswith("/")
-            or "\0" in executable or PurePosixPath(executable).as_posix() != executable
-            or ".." in PurePosixPath(executable).parts
-            or not _is_digest_text(value["executable_sha256"])):
-        raise ValidationError("Check execution configuration needs an exact absolute executable pin.")
+    if not isinstance(value, Mapping):
+        raise ValidationError("Check execution configuration must be an immutable object.")
+    version = value.get("schema")
+    if version == "context-check-execution-v1":
+        if set(value) != {"schema", "executable", "executable_sha256", "argv", "working_directory",
+                          "environment", "timeout_seconds", "isolation_policy"}:
+            raise ValidationError("Check execution configuration needs the exact supported fields.")
+        executable = value["executable"]
+        if (not isinstance(executable, str) or not executable.startswith("/")
+                or "\0" in executable or PurePosixPath(executable).as_posix() != executable
+                or ".." in PurePosixPath(executable).parts
+                or not _is_digest_text(value["executable_sha256"])):
+            raise ValidationError("Check execution configuration needs an exact absolute executable pin.")
+        executable_config = {"executable": executable, "executable_sha256": value["executable_sha256"]}
+    elif version == "context-check-execution-v2":
+        if set(value) != {"schema", "runtime", "argv", "working_directory", "environment",
+                          "timeout_seconds", "isolation_policy"}:
+            raise ValidationError("Docker check configuration needs the exact supported fields.")
+        runtime = value["runtime"]
+        if (not isinstance(runtime, Mapping) or set(runtime) != {
+                "kind", "image_ref", "image_digest", "executable", "executable_sha256"}
+                or runtime.get("kind") != "docker"):
+            raise ValidationError("Docker checks need an exact image and executable pin.")
+        image_ref, image_digest, executable = runtime["image_ref"], runtime["image_digest"], runtime["executable"]
+        if (not isinstance(image_digest, str) or not _is_digest_text(image_digest)
+                or not isinstance(image_ref, str) or not image_ref.endswith("@sha256:" + image_digest)
+                or not isinstance(executable, str) or not executable.startswith("/")
+                or PurePosixPath(executable).as_posix() != executable or ".." in PurePosixPath(executable).parts
+                or "\0" in executable or not _is_digest_text(runtime["executable_sha256"])):
+            raise ValidationError("Docker checks need a digest-pinned image and exact in-image executable.")
+        executable_config = {"runtime": dict(runtime)}
+    else:
+        raise ValidationError("Check execution configuration needs a supported schema version.")
     argv = value["argv"]
     if (not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)) or len(argv) > 128
             or any(not isinstance(item, str) or "\0" in item or len(item.encode("utf-8")) > 4096 for item in argv)
@@ -2786,25 +2808,27 @@ def _validate_check_execution_config(value):
     timeout = value["timeout_seconds"]
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ValidationError("Check timeout must be an integer from 1 to 3600 seconds.")
-    policy = _validate_check_isolation_policy(value["isolation_policy"])
+    policy = _validate_check_isolation_policy(value["isolation_policy"], version)
     return freeze_json({
-        "schema": "context-check-execution-v1", "executable": executable,
-        "executable_sha256": value["executable_sha256"], "argv": list(argv),
+        "schema": version, **executable_config, "argv": list(argv),
         "working_directory": cwd, "environment": dict(environment),
         "timeout_seconds": timeout, "isolation_policy": json_value(policy),
     })
 
 
-def _validate_check_isolation_policy(value):
+def _validate_check_isolation_policy(value, execution_version="context-check-execution-v1"):
     if (not isinstance(value, Mapping) or set(value) != {
             "schema", "profile", "network", "candidate_access", "scratch_access",
             "credential_access", "child_processes"}
             or value.get("schema") != "context-check-isolation-v1"
-            or value.get("profile") not in {"darwin_seatbelt_v1", "linux_namespace_v1"}
+            or value.get("profile") not in {"darwin_seatbelt_v1", "linux_namespace_v1", "docker_container_v1"}
             or value.get("candidate_access") != "read_only"
             or value.get("scratch_access") != "private"
             or value.get("credential_access") != "deny"
-            or value.get("child_processes") != "contained"):
+            or value.get("child_processes") not in {"contained", "deny"}
+            or execution_version == "context-check-execution-v2"
+                and (value.get("profile") != "docker_container_v1" or value.get("child_processes") != "contained")
+            or execution_version == "context-check-execution-v1" and value.get("profile") == "docker_container_v1"):
         raise ValidationError("Check isolation policy needs a supported closed profile and exact controls.")
     network = value["network"]
     if (not isinstance(network, Mapping) or set(network) != {"mode", "endpoints"}
@@ -2824,7 +2848,7 @@ def _validate_check_isolation_policy(value):
         "schema": "context-check-isolation-v1", "profile": value["profile"],
         "network": {"mode": network["mode"], "endpoints": sorted(endpoints)},
         "candidate_access": "read_only", "scratch_access": "private",
-        "credential_access": "deny", "child_processes": "contained",
+        "credential_access": "deny", "child_processes": value["child_processes"],
     })
 
 
