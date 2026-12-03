@@ -321,6 +321,12 @@ class Runtime(AgentPolicy, Lifecycle):
 
         return read_source(self, request)
 
+    def context_frozen_bundle_identity(self, request):
+        """Read a host-authorized derived identity for one frozen bundle."""
+        from .context_bundle.public_frozen import read_frozen_identity
+
+        return read_frozen_identity(self, request)
+
     def context_task_source_delivery(self, request):
         """Record a host-witnessed delivery of one required task source."""
         from .context_bundle.public_source_delivery import deliver

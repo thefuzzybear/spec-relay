@@ -10,6 +10,8 @@ The first 50 tool definitions remain pinned to the 0.6.0 compatibility fixture. 
 
 `context_task_source_delivery` records a host-witnessed delivery for a source required by the task packet. `context_task_delivery_readiness` checks both the task pages and every required source. It rechecks artifact access, source authority, delivery receipts, and witnesses. Its `ready` field covers context delivery only. It does not establish run, dispatch, or acceptance readiness. The host must still observe delivery and issue the witness; these tools do not create that observation.
 
+`context_frozen_bundle_identity` derives an envelope SHA from the exact reviewed content, report set, approval, policy, and authenticated freeze event. A host receipt authorizes the read. The tool rechecks the freeze and current source authority. It labels the envelope as derived and not published. It does not create a run or claim a retained frozen-envelope artifact.
+
 The planning, baseline, budget, task map, retrieval, and walkthrough contracts are versioned Python interfaces. Current runtime wiring is partial:
 
 - Existing run tools remain the supported run lifecycle.

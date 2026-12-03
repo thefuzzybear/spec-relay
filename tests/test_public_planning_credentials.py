@@ -237,7 +237,51 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         self.assertEqual(snapshot.review_content_sha256,
                          runtime._context_planning_snapshot(stream).review_content_sha256)
         self.assertTrue(runtime._context_planning_state(stream)["frozen"])
+        runtime.context_planning_authority_policy = policy
         state_value = runtime._context_planning_state(stream)
+        from ub_execute.context_bundle.identity import frozen_bundle_sha256
+        freeze_event = fixture.store.events(stream)[-1]
+        approval_sha = freeze_event["payload"]["approval_content_sha256"]
+        envelope = frozen_bundle_sha256(snapshot.review_content_sha256, checkpoint.report_set_sha256, approval_sha,
+                                         policy, metadata={"freeze_event_sha256": freeze_event["event_sha256"]})
+        bundle_identity = {"stream": stream, "freeze_event_sha256": freeze_event["event_sha256"],
+                           "planning_revision": snapshot.revision, "review_content_sha256": snapshot.review_content_sha256,
+                           "report_set_sha256": checkpoint.report_set_sha256, "approval_content_sha256": approval_sha,
+                           "policy_sha256": policy, "derived_envelope_sha256": envelope}
+        bundle_scope = "context:frozen-bundle:" + hashlib.sha256(canonical_json(bundle_identity)).hexdigest()
+        bundle_target = replace(target("planning_update", checkpoint.report_set_sha256),
+                                action="context_frozen_bundle_read", scope=(bundle_scope,))
+        bundle_op = "read-frozen-bundle"
+        bundle_sha = authority_operation_sha256(bundle_target, "context_frozen_bundle_read", bundle_identity)
+        bundle_receipt = provider.sign(fixture._receipt(bundle_target, bundle_op + "-receipt"),
+                                       "host:user-42", bundle_op, bundle_sha)
+        bundle_request = {"stream": stream, "revision_sha256": freeze_event["event_sha256"],
+                          "target": bundle_target.to_claim(), "operation_id": bundle_op, "receipt": bundle_receipt}
+        bundle_result = runtime.context_frozen_bundle_identity(bundle_request)
+        self.assertEqual(envelope, bundle_result["derived_envelope_sha256"])
+        self.assertEqual("derived_not_published", bundle_result["envelope_status"])
+        from ub_execute.tools import call
+        self.assertEqual(bundle_result, call(runtime, "context_frozen_bundle_identity", {"request": bundle_request}))
+        with patch.object(runtime, "context_planning_authority_policy", None):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_identity(bundle_request)
+        with self.assertRaises(Exception):
+            runtime.context_frozen_bundle_identity({**bundle_request, "revision_sha256": "0" * 64})
+        freeze_receipt_id = next(item["receipt_id"] for item in fixture.store.bounded_authority_transitions(
+            stream, max_rows=16, max_bytes=8 * 1024 * 1024) if item["event_sha256"] == freeze_event["event_sha256"])
+        original_revoked_check = fixture.store.authority_receipt_revoked
+        freeze_checks = {"count": 0}
+
+        def revoke_freeze_during_read(receipt_id):
+            if receipt_id == freeze_receipt_id:
+                freeze_checks["count"] += 1
+                if freeze_checks["count"] > 1:
+                    return True
+            return original_revoked_check(receipt_id)
+
+        with patch.object(fixture.store, "authority_receipt_revoked", side_effect=revoke_freeze_during_read):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_identity(bundle_request)
         state_sha = hashlib.sha256(canonical_json(state_value)).hexdigest()
         state_target = replace(target("planning_update", checkpoint.report_set_sha256),
                                action="context_planning_state_read",
