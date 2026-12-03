@@ -13,7 +13,7 @@ from .storage import BundleEvent, BundleHead, BundleStore, EventCursor, MAX_EVEN
 
 _HISTORY_EVENT_TYPES = frozenset({
     "runtime_initialized", "runtime_change_observed", "runtime_outcome",
-    "context_packet_supplied", "context_supplemented", "evidence_invalidated",
+    "context_packet_supplied", "context_source_supplied", "context_supplemented", "evidence_invalidated",
     "capture_gap_observed", "reversion_proposed", "reversion_applied",
     "diagnosis_recorded", "repair_recorded", "review_recorded",
     "execution_budget_changed", "task_map_amended",

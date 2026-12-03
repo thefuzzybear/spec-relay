@@ -321,6 +321,18 @@ class Runtime(AgentPolicy, Lifecycle):
 
         return read_source(self, request)
 
+    def context_task_source_delivery(self, request):
+        """Record a host-witnessed delivery of one required task source."""
+        from .context_bundle.public_source_delivery import deliver
+
+        return deliver(self, request)
+
+    def context_task_delivery_readiness(self, request):
+        """Verify both task-page and required-source delivery."""
+        from .context_bundle.public_source_delivery import readiness
+
+        return readiness(self, request)
+
     def context_task_delivery(self, request):
         from .context_bundle.public_delivery import deliver
         return deliver(self, request)

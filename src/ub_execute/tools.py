@@ -86,8 +86,10 @@ DESCRIPTIONS = {
     "context_authoring_inspect": "Project a supported authoring draft into unapproved planning records. Report missing fields.",
     "context_authoring_compile": "Compile explicit draft records and links. Return exact identities and unresolved readiness blockers.",
     "context_source_read": "Read a bounded UTF-8 source artifact from an exact frozen plan with current host authorization.",
+    "context_task_source_delivery": "Record host-witnessed delivery of one required task source.",
+    "context_task_delivery_readiness": "Check task-page and required-source delivery only. This does not establish run or dispatch readiness.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -134,6 +136,19 @@ def _build_definition(name):
         fields.update({"target": {"type": "object"}, "receipt": {"type": "object"}})
         properties["request"] = {"type": "object", "properties": fields,
                                  "required": list(fields), "additionalProperties": False}
+    if name in {"context_task_source_delivery", "context_task_delivery_readiness"}:
+        fields = {key: {"type": "string"} for key in (
+            "run_id", "stream", "task_id", "revision_sha256", "packet_sha256", "operation_id")}
+        fields.update({"page_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536},
+                       "target": {"type": "object"}, "receipt": {"type": "object"}})
+        if name == "context_task_source_delivery":
+            fields.update({"source_id": {"type": "string"}, "witness": {"type": "object"}})
+            properties["request"] = {"type": "object", "properties": fields,
+                                     "required": list(fields), "additionalProperties": False}
+        else:
+            part = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+            properties["request"] = {"type": "object", "properties": {"page": part, "source": part},
+                                     "required": ["page", "source"], "additionalProperties": False}
     if name in {"context_task_page", "context_task_delivery", "context_task_readiness"}:
         fields = {key: {"type": "string"} for key in (
             "stream", "task_id", "revision_sha256", "packet_sha256", "operation_id")}

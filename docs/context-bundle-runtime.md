@@ -8,6 +8,8 @@ The first 50 tool definitions remain pinned to the 0.6.0 compatibility fixture. 
 
 `context_source_read` reads one UTF-8 source artifact from an exact frozen plan. It requires a current host receipt, a configured planning authority, an exact artifact capability, and a host-configured `source_artifact_budget`. Each read is limited to 64 KiB and is checked again after the read. The source remains unavailable when any authority or artifact check fails. This tool does not attest delivery to an agent.
 
+`context_task_source_delivery` records a host-witnessed delivery for a source required by the task packet. `context_task_delivery_readiness` checks both the task pages and every required source. It rechecks artifact access, source authority, delivery receipts, and witnesses. Its `ready` field covers context delivery only. It does not establish run, dispatch, or acceptance readiness. The host must still observe delivery and issue the witness; these tools do not create that observation.
+
 The planning, baseline, budget, task map, retrieval, and walkthrough contracts are versioned Python interfaces. Current runtime wiring is partial:
 
 - Existing run tools remain the supported run lifecycle.

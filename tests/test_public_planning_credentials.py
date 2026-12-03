@@ -438,11 +438,14 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
                 classification_target_sha256_for(task.reference(), (source.reference(),), graph, policy, prior, context),
                 graph, prior, checkpoint.report_set_sha256, policy, (scope,), revision, digest, "delegation-1", 7, context)
 
-        def readiness(op):
+        def readiness_request(op):
             target_read = delivery_target("context_readiness", "context:readiness:" + _hash(base))
             digest = authority_operation_sha256(target_read, "context_readiness", base)
             receipt = provider.sign(fixture._receipt(target_read, op + "-receipt"), "host:user-42", op, digest)
-            return runtime.context_task_readiness({**common, "target": target_read.to_claim(), "operation_id": op, "receipt": receipt})
+            return {**common, "target": target_read.to_claim(), "operation_id": op, "receipt": receipt}
+
+        def readiness(op):
+            return runtime.context_task_readiness(readiness_request(op))
 
         self.assertFalse(readiness("ready-before")["ready"])
         for delivered in packet.pages:
@@ -513,6 +516,65 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
                 self.assertFalse(readiness(f"ready-{delivered.index}")["ready"])
         self.assertTrue(readiness("ready-after")["ready"])
         self.assertGreater(witness_verifier.historical_calls, 0)
+
+        source_history_stream = "context-source-delivery:" + _hash(base)
+
+        def source_target(action, scope):
+            head = fixture.store.read_head(source_history_stream)
+            revision, head_sha = (0, None) if head is None else (head.revision, head.event_sha256)
+            context = ClassificationContext((raw_identity,), target_snapshot_sha256({}), catalog.content_sha256,
+                                            {}, revision, head_sha)
+            return AuthorityTarget(action, source_history_stream, task.reference(), (source.reference(),), review,
+                classification_target_sha256_for(task.reference(), (source.reference(),), graph, policy, prior, context),
+                graph, prior, checkpoint.report_set_sha256, policy, (scope,), revision, head_sha,
+                "delegation-1", 7, context)
+
+        def full_readiness(op):
+            target_read = source_target("context_source_readiness", "context:source-readiness:" + _hash(base))
+            digest = authority_operation_sha256(target_read, "context_source_readiness", base)
+            receipt = provider.sign(fixture._receipt(target_read, op + "-receipt"), "host:user-42", op, digest)
+            source_part = {**common, "target": target_read.to_claim(), "operation_id": op, "receipt": receipt}
+            return call(runtime, "context_task_delivery_readiness", {"request": {
+                "page": readiness_request(op + "-pages"), "source": source_part}})
+
+        before_source = full_readiness("full-before-source")
+        self.assertFalse(before_source["ready"])
+        self.assertEqual([source.id], before_source["required_source_ids"])
+        self.assertIn("source_delivery:" + source.id, before_source["blockers"])
+        source_identity = {**base, "source_ref": source.reference().to_mapping(),
+                           "artifact_ref": json_value(source.body["raw_artifact_ref"])}
+        source_witness = {"signature": hmac.new(witness_key, canonical_json(source_identity), hashlib.sha256).hexdigest()}
+        source_delivery_target = source_target("context_source_delivery", "context:source-delivery:" + _hash(source_identity))
+        source_delivery_payload = {"schema": "task-source-supplied-v1", "identity": source_identity, "witness": source_witness}
+        source_delivery_op = "deliver-required-source"
+        source_delivery_sha = authority_operation_sha256(source_delivery_target, "context_source_supplied", source_delivery_payload)
+        source_delivery_receipt = provider.sign(fixture._receipt(source_delivery_target, source_delivery_op + "-receipt"),
+                                                "host:user-42", source_delivery_op, source_delivery_sha)
+        source_delivery = {**common, "source_id": source.id, "target": source_delivery_target.to_claim(),
+                           "operation_id": source_delivery_op, "receipt": source_delivery_receipt, "witness": source_witness}
+        with self.assertRaises(Exception):
+            call(runtime, "context_task_source_delivery", {"request": {**source_delivery, "witness": {"signature": "0" * 64}}})
+        with self.assertRaises(Exception):
+            call(runtime, "context_task_source_delivery", {"request": {**source_delivery, "source_id": "unrelated-source"}})
+        self.assertIsNone(fixture.store.read_head(source_history_stream))
+        source_delivery_rpc = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "context_task_source_delivery", "arguments": {"request": source_delivery}}}
+        delivery_sink = io.StringIO()
+        serve(runtime, io.StringIO(json.dumps(initialize_rpc) + "\n" + json.dumps(source_delivery_rpc) + "\n"), delivery_sink)
+        self.assertFalse(json.loads(delivery_sink.getvalue().splitlines()[1])["result"]["isError"])
+        after_source = full_readiness("full-after-source")
+        self.assertTrue(after_source["ready"], after_source)
+        self.assertFalse(after_source["run_lifecycle_verified"])
+        self.assertEqual([source.id], after_source["delivered_source_ids"])
+
+        def revoke_during_readiness(*args, **kwargs):
+            content = original_read(*args, **kwargs)
+            fixture.store.revoke_authority_receipt(source_delivery_op + "-receipt")
+            return content
+
+        with patch.object(verifier, "read_profile_artifact", side_effect=revoke_during_readiness):
+            with self.assertRaises(Exception):
+                full_readiness("full-source-revoked-during-read")
         runtime.context_delivery_verifier = None
         with self.assertRaises(Exception):
             readiness("ready-without-host-witness")
