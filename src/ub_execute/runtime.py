@@ -327,6 +327,18 @@ class Runtime(AgentPolicy, Lifecycle):
 
         return read_frozen_identity(self, request)
 
+    def context_frozen_bundle_publish(self, request):
+        """Publish an exact frozen envelope with host authority."""
+        from .context_bundle.public_frozen import publish_frozen_envelope
+
+        return publish_frozen_envelope(self, request)
+
+    def context_frozen_bundle_get(self, request):
+        """Read a published envelope with current host authority."""
+        from .context_bundle.public_frozen import read_published_envelope
+
+        return read_published_envelope(self, request)
+
     def context_task_source_delivery(self, request):
         """Record a host-witnessed delivery of one required task source."""
         from .context_bundle.public_source_delivery import deliver

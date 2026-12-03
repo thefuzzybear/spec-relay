@@ -263,6 +263,8 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_source_read",
             "context_task_source_delivery", "context_task_delivery_readiness",
             "context_frozen_bundle_identity",
+            "context_frozen_bundle_publish",
+            "context_frozen_bundle_get",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

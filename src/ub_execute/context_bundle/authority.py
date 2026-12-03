@@ -816,7 +816,7 @@ class AuthorityVerifier:
         event_type: str, payload: Any, state_writes: Sequence[StateWrite] = (),
         validated_freeze: ValidatedPlanningFreeze | None = None,
         prepared_approval: PreparedPlanningFreezeApproval | None = None,
-        precommit_check=None,
+        precommit_check=None, operation_receipts=(),
     ) -> AuthorityTransitionResult:
         """Recheck host admission in the local transaction, then append one CAS event."""
         expected, frozen_receipt, frozen_payload, receipt_id, writes, admission_target = _transition_intent(
@@ -825,6 +825,7 @@ class AuthorityVerifier:
         attempt = _AuthorityTransitionAttempt(
             self, target, idempotency_key, event_type, frozen_payload, frozen_receipt,
             expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval, precommit_check,
+            operation_receipts,
         )
         operation_intent = attempt.operation_intent()
         try:
@@ -848,7 +849,8 @@ class _AuthorityTransitionAttempt:
     """State for one commit call, including any provider fence acquired in its write callback."""
 
     def __init__(self, verifier, target, operation_id, event_type, payload, receipt,
-                 expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval, precommit_check=None):
+                 expected, admission_target, receipt_id, writes, validated_freeze, prepared_approval, precommit_check=None,
+                 operation_receipts=()):
         self.verifier = verifier
         self.target = target
         self.operation_id = operation_id
@@ -862,6 +864,9 @@ class _AuthorityTransitionAttempt:
         self.validated_freeze = validated_freeze
         self.prepared_approval = prepared_approval
         self.precommit_check = precommit_check
+        self.operation_receipts = tuple(operation_receipts)
+        if self.operation_receipts and target.action != "context_frozen_bundle_publish":
+            raise AuthorityError("Receipt dependencies are not supported for this operation.")
         self.freeze_lease = None
         self.operation_lease = None
         self.dependencies = validated_freeze.source_inventory if self._is_planning_freeze(target) and self._has_validated_freeze(validated_freeze) else ()
@@ -904,10 +909,13 @@ class _AuthorityTransitionAttempt:
 
     def _admit_operation_lease(self):
         provider = self.verifier._host_verifier
-        acquire = getattr(provider, "acquire_operation_lease", None)
+        acquire = getattr(provider, "acquire_index_lease" if self.operation_receipts else "acquire_operation_lease", None)
+        if self.operation_receipts and not callable(acquire):
+            raise AuthorityError("Envelope publication needs a host dependency lease.")
         if not callable(acquire):
             return
-        lease = acquire(self.receipt, self.admission_target, operation_id=self.operation_id)
+        options = {"dependencies": list(self.operation_receipts)} if self.operation_receipts else {}
+        lease = acquire(self.receipt, self.admission_target, operation_id=self.operation_id, **options)
         self.operation_lease = lease
         self._validate_operation_lease(lease)
         if not provider.check_operation_lease(lease):

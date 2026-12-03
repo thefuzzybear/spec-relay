@@ -89,8 +89,10 @@ DESCRIPTIONS = {
     "context_task_source_delivery": "Record host-witnessed delivery of one required task source.",
     "context_task_delivery_readiness": "Check task-page and required-source delivery only. This does not establish run or dispatch readiness.",
     "context_frozen_bundle_identity": "Read an authorized derived identity for one exact frozen planning bundle.",
+    "context_frozen_bundle_publish": "Publish an exact frozen envelope with host authority.",
+    "context_frozen_bundle_get": "Read a published envelope with current host authority.",
 }
-READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
+READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -140,6 +142,11 @@ def _build_definition(name):
     if name == "context_frozen_bundle_identity":
         fields = {key: {"type": "string"} for key in ("stream", "revision_sha256", "operation_id")}
         fields.update({"target": {"type": "object"}, "receipt": {"type": "object"}})
+        properties["request"] = {"type": "object", "properties": fields,
+                                 "required": list(fields), "additionalProperties": False}
+    if name in {"context_frozen_bundle_publish", "context_frozen_bundle_get"}:
+        fields = {"identity_read": {"type": "object"}, "target": {"type": "object"},
+                  "operation_id": {"type": "string"}, "receipt": {"type": "object"}}
         properties["request"] = {"type": "object", "properties": fields,
                                  "required": list(fields), "additionalProperties": False}
     if name in {"context_task_source_delivery", "context_task_delivery_readiness"}:

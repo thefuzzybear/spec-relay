@@ -39,7 +39,8 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.bootstrap = self._key("bootstrap")
         self.host = self._key("host")
         actions = ("authority_delegation_revoke", "authority_receipt_revoke",
-                   "planning_freeze", "planning_update", "source_approval", "task_review")
+                   "planning_freeze", "planning_update", "source_approval", "task_review",
+                   "context_frozen_bundle_publish")
         scopes = ("authority:revoke", "feature:example", "planning:freeze", "planning:update", "source:approve")
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="test-host-authority",
@@ -644,6 +645,14 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         host_dependencies = provider.planning_freeze_dependencies(operation_id, receipt["receipt_id"])
         self.assertEqual([], host_dependencies["dependencies"])
         self.assertEqual(request.dependencies_sha256, host_dependencies["dependency_set_sha256"])
+        publish_target = {**target, "action": "context_frozen_bundle_publish", "scope": ["feature:example"]}
+        publish_sha = "a" * 64
+        publish = provider.issue_authority_receipt(publish_target, operation_id="publish-after-freeze", operation_sha256=publish_sha)
+        publish_lease = provider.acquire_index_lease(publish, {**publish_target, "operation_sha256": publish_sha},
+                                                     operation_id="publish-after-freeze", dependencies=[receipt])
+        with self.assertRaises(AuthorityError):
+            provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-published-freeze-revocation")
+        provider.release_operation_lease(publish_lease, status="committed", event_sha256="b" * 64)
         with self.assertRaises(AuthorityError):
             provider.planning_freeze_dependencies(operation_id, "wrong-receipt")
         with self.assertRaises(AuthorityError):
@@ -693,6 +702,50 @@ class LocalAuthoritySocketTests(unittest.TestCase):
         self.assertTrue(provider.release_planning_freeze_lease(
             lease, PlanningFreezeOutcome("aborted", request.operation_id,
                                          request.request_sha256, None)))
+
+    def test_publication_fence_requires_exact_committed_source_receipts(self):
+        from ub_execute.context_bundle.authority import SourceApprovalDependency
+        from ub_execute.context_bundle.contracts import ArtifactReference
+        source_ref = RecordRef("SOURCE-FENCE", 1, "source", 1, "a" * 64)
+        review_ref = RecordRef("REVIEW-FENCE", 1, "review", 1, "b" * 64)
+        source_target = self._target("source_approval", ("source:approve",))
+        source_target["target_record_ref"] = source_ref.to_mapping()
+        source = self.provider.issue_authority_receipt(source_target, operation_id="source-fence",
+                                                       operation_sha256="c" * 64)
+        dependency = SourceApprovalDependency(source_ref, ArtifactReference("d" * 64, "text/plain", 1),
+            self.policy.policy_sha256, ("source:approve",), review_ref, "e" * 64, source["receipt_id"],
+            "source-fence", self.policy.delegation_id, self.policy.delegation_version,
+            "source:fixture", 1, "f" * 64, "1" * 64)
+        target_ref = RecordRef("PLAN-FENCE", 1, "planning_bundle", 1, "2" * 64)
+        target = self._target("planning_freeze", ("planning:freeze",))
+        target.update({"target_record_ref": target_ref.to_mapping(), "source_record_refs": [source_ref.to_mapping()],
+                       "graph_binding_sha256": "4" * 64, "prior_manifest_sha256": "5" * 64,
+                       "report_set_sha256": "3" * 64})
+        dependencies = (dependency,)
+        request = PlanningFreezeApprovalRequest("freeze-with-source", "1" * 64, target_ref,
+            context_identity_sha256("authority_target", target), self.policy.delegation_id,
+            self.policy.delegation_version, "3" * 64, self.policy.policy_sha256, ("planning:freeze",),
+            dependencies, context_identity_sha256("freeze_dependencies", {"dependencies": [dependency.to_mapping()]}),
+            0, None, "4" * 64, "5" * 64, "fixture-validator-v1")
+        prepared = self.provider.approve_planning_freeze(request)
+        freeze = self.provider.issue_planning_freeze_receipt(prepared, target, operation_id=request.operation_id,
+                                                             operation_sha256="6" * 64)
+        lease = self.provider.admit_planning_freeze(prepared, freeze,
+            {"operation_id": request.operation_id, "operation_sha256": "6" * 64, "target": target}, dependencies)
+        self.provider.release_planning_freeze_lease(lease, PlanningFreezeOutcome("committed", request.operation_id,
+                                                                               request.request_sha256, "7" * 64))
+        publish_target = {**target, "action": "context_frozen_bundle_publish", "scope": ["feature:example"]}
+        publish = self.provider.issue_authority_receipt(publish_target, operation_id="publish-with-source", operation_sha256="8" * 64)
+        with self.assertRaises(AuthorityError):
+            self.provider.acquire_index_lease(publish, {**publish_target, "operation_sha256": "8" * 64},
+                operation_id="publish-with-source", dependencies=[freeze])
+        receipts = sorted([freeze, source], key=lambda item: item["receipt_id"])
+        publish_lease = self.provider.acquire_index_lease(publish, {**publish_target, "operation_sha256": "8" * 64},
+                                                          operation_id="publish-with-source", dependencies=receipts)
+        for receipt in receipts:
+            with self.assertRaises(AuthorityError):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-" + receipt["receipt_id"])
+        self.provider.release_operation_lease(publish_lease, status="committed", event_sha256="9" * 64)
 
     def test_delegation_revocation_is_durable_audited_and_idempotent(self):
         first = self.provider.revoke_delegation(self.policy, operation_id="revoke-policy-1")

@@ -632,6 +632,20 @@ class UnixAuthorityService:
             dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
             if expected.get("dependency_receipts_sha256") != dependency_sha:
                 raise AuthorityError("Index receipt does not bind its exact source dependencies.")
+        elif expected.get("action") == "context_frozen_bundle_publish":
+            if not dependencies or any(not isinstance(item, Mapping) for item in dependencies):
+                raise AuthorityError("Envelope publication needs its freeze and source receipts.")
+            dependency_ids = [item.get("receipt_id") for item in dependencies]
+            freezes = [item for item in dependencies if item.get("action") == "planning_freeze"]
+            if (any(not _text(item) for item in dependency_ids)
+                    or dependency_ids != sorted(set(dependency_ids)) or len(freezes) != 1
+                    or any(item.get("action") not in {"planning_freeze", "source_approval"} for item in dependencies)):
+                raise AuthorityError("Envelope publication dependencies are invalid.")
+            freeze_target = freezes[0].get("target", {})
+            if any(freeze_target.get(key) != expected.get(key) for key in
+                   ("target_record_ref", "source_record_refs", "graph_binding_sha256", "report_set_sha256", "policy_sha256")):
+                raise AuthorityError("Envelope publication does not match its freeze receipt.")
+            dependency_sha = sha256_bytes(b"spec-relay/index-receipt-dependencies/v1\0" + canonical_json(dependency_ids))
         elif expected.get("action") in {"profile_artifact_read", "profile_artifact_write"}:
             if len(dependencies) != 1 or not isinstance(dependencies[0], Mapping):
                 raise AuthorityError("Artifact reads need one exact host capability receipt.")
@@ -690,9 +704,31 @@ class UnixAuthorityService:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             principal = self._verified_receipt(db, peer_uid, receipt, expected, "write", operation_id)
+            if expected.get("action") == "context_frozen_bundle_publish":
+                freeze = freezes[0]
+                row = db.execute("SELECT * FROM local_authority_freezes WHERE operation_id=?",
+                                 (freeze.get("operation_id"),)).fetchone()
+                if row is None or row["status"] != "committed" or row["receipt_id"] != freeze["receipt_id"]:
+                    raise AuthorityError("Envelope publication needs a committed host freeze.")
+                host_lease = json.loads(row["lease_json"])
+                inventory = json.loads(row["dependencies_json"])
+                if (not _signed_object_valid(self.signer, host_lease)
+                        or host_lease.get("operation_id") != freeze["operation_id"]
+                        or host_lease.get("dependency_set_sha256") != row["dependency_set_sha256"]
+                        or context_identity_sha256("freeze_dependencies", {"dependencies": inventory}) != row["dependency_set_sha256"]
+                        or not any(isinstance(ref, list) and len(ref) == 4
+                                   and ref[0] == freeze["receipt_id"] and ref[1] == freeze["operation_id"]
+                                   for ref in host_lease.get("delegation_refs", ()))
+                        or sorted(item.get("receipt_id") for item in inventory) !=
+                           sorted(item["receipt_id"] for item in dependencies if item is not freeze)
+                        or sorted(canonical_json(item.get("source_ref")) for item in inventory) !=
+                           sorted(canonical_json(item) for item in freeze_target.get("source_record_refs", ()))):
+                    raise AuthorityError("Envelope publication dependencies differ from the host freeze.")
             for dependency in dependencies:
                 allowed = {"source_approval", "planning_freeze", "retrieval_source_read", "retrieval_profile_admission"}
-                if expected.get("action") in {"profile_artifact_read", "profile_artifact_write"}:
+                if expected.get("action") == "context_frozen_bundle_publish":
+                    allowed = {"planning_freeze", "source_approval"}
+                elif expected.get("action") in {"profile_artifact_read", "profile_artifact_write"}:
                     allowed = {"profile_artifact_grant" if expected.get("action") == "profile_artifact_read"
                                else "profile_artifact_write_grant"}
                 elif expected.get("action") == "retrieval_query_read":
@@ -730,6 +766,9 @@ class UnixAuthorityService:
                 if expected.get("action") in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run"}:
                     lease["operation_kind"] = expected["action"]
                     lease["expires_at"] = min(time.time() + 30, receipt["expires_at"],
+                                              *(item["expires_at"] for item in dependencies))
+                elif expected.get("action") == "context_frozen_bundle_publish":
+                    lease["expires_at"] = min(lease["expires_at"], receipt["expires_at"],
                                               *(item["expires_at"] for item in dependencies))
                 if dependency_sha is not None:
                     lease["dependency_receipts_sha256"] = dependency_sha

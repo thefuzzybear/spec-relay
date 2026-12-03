@@ -186,7 +186,7 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
                              "planning_freeze", "source_approval", "retrieval_profile_admission",
                              "retrieval_engine_launch", "retrieval_engine_qualification", "retrieval_engine_run", "retrieval_query",
                              "profile_artifact_grant", "profile_artifact_read", "profile_artifact_write_grant",
-                             "profile_artifact_write", "retrieval_query_read"),
+                             "profile_artifact_write", "retrieval_query_read", "context_frozen_bundle_publish"),
             allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope, self.advisory_scope,
                             "retrieval:profile:" + self.profile.sha256, self.engine_scope,
                             self.qualification_scope, self.view_scope, self.source_scope, self.source_set_scope, self.query_scope,
@@ -203,6 +203,24 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
         self.assertNotEqual(lexical, dense)
         with self.assertRaises(ValidationError):
             retrieval_query_digest(self.namespace, self.generation_id, self.profile.sha256, ("exact", "dense"), 100)
+
+    def test_publication_lease_rejects_uncommitted_freeze(self):
+        common = {"workflow_stream": "planning:fixture", "policy_sha256": self.policy.policy_sha256,
+                  "expected_parent_revision": 0, "expected_state_head_sha256": None,
+                  "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+                  "target_record_ref": {"id": "bundle"}, "source_record_refs": [{"id": "source"}],
+                  "graph_binding_sha256": sha("graph"), "report_set_sha256": sha("reports")}
+        freeze_target = {**common, "action": "planning_freeze", "scope": ["planning:freeze"]}
+        source_target = {**common, "action": "source_approval", "scope": ["source:approve"]}
+        publish_target = {**common, "action": "context_frozen_bundle_publish", "scope": [self.index_scope]}
+        freeze = self.provider.issue_authority_receipt(freeze_target, operation_id="pub-freeze", operation_sha256=sha("freeze"))
+        source = self.provider.issue_authority_receipt(source_target, operation_id="pub-source", operation_sha256=sha("source"))
+        publish_sha = sha("publish")
+        publish = self.provider.issue_authority_receipt(publish_target, operation_id="pub-operation", operation_sha256=publish_sha)
+        dependencies = sorted([freeze, source], key=lambda item: item["receipt_id"])
+        with self.assertRaises(AuthorityError):
+            self.provider.acquire_index_lease(publish, {**publish_target, "operation_sha256": publish_sha},
+                                               operation_id="pub-operation", dependencies=dependencies)
 
     def test_profile_artifact_read_holds_capability_through_operation(self):
         from ub_execute.context_bundle.authority import AuthorityVerifier

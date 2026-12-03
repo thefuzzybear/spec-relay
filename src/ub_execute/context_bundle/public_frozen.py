@@ -1,9 +1,13 @@
 """Read a derived identity for an authenticated frozen planning bundle."""
 
-from .authority import _current_admission, authority_operation_sha256
+from uuid import uuid4
+from dataclasses import replace
+
+from .authority import SourceApprovalDependency, _current_admission, authority_operation_sha256
 from .errors import AuthorityError
 from .identity import canonical_json, frozen_bundle_sha256, json_value, sha256_bytes
 from .public_planning import _closed, _target
+from .storage import ProfileArtifactBudgetV1
 
 
 def _check_freeze_admission(verifier, transition, target):
@@ -76,3 +80,154 @@ def read_frozen_identity(runtime, request):
     _check_freeze_admission(verifier, transition, freeze_target)
     verifier.verify(receipt, target, idempotency_key=request["operation_id"])
     return {**identity, "envelope_status": "derived_not_published"}
+
+
+def publish_frozen_envelope(runtime, request):
+    """Retain exact envelope bytes and an authenticated publication event."""
+    request = json_value(request)
+    _closed(request, {"identity_read", "target", "operation_id", "receipt"})
+    identity = read_frozen_identity(runtime, request["identity_read"])
+    identity.pop("envelope_status")
+    budget = getattr(runtime, "context_bundle_artifact_budget", None)
+    if (not isinstance(budget, ProfileArtifactBudgetV1)
+            or budget.policy_sha256 != identity["policy_sha256"]):
+        raise AuthorityError("Envelope publication needs a host artifact budget for the current policy.")
+    content = canonical_json({"schema": "frozen-envelope-v1", "identity": identity})
+    content_sha = sha256_bytes(content)
+    target = _target(request["target"])
+    read_target = _target(request["identity_read"]["target"])
+    stream = "context-frozen-envelope:" + identity["derived_envelope_sha256"]
+    expected_target = replace(read_target, action="context_frozen_bundle_publish", workflow_stream=stream,
+                              scope=("context:frozen-publish:" + content_sha,),
+                              expected_parent_revision=0, expected_state_head_sha256=None)
+    if target != expected_target:
+        raise AuthorityError("Publication target does not bind the exact frozen bundle.")
+    verifier = runtime._context_planning_store()
+    transitions = verifier._store.bounded_authority_transitions(identity["stream"], max_rows=1024,
+                                                               max_bytes=64 * 1024 * 1024)
+    matches = [item for item in transitions if item["event_sha256"] == identity["freeze_event_sha256"]]
+    if len(matches) != 1 or not isinstance(matches[0].get("operation_intent"), dict):
+        raise AuthorityError("Publication needs the retained freeze dependencies.")
+    freeze = matches[0]
+    freeze_target = _target(freeze["target"])
+    if (read_target.target_record_ref != freeze_target.target_record_ref
+            or read_target.source_record_refs != freeze_target.source_record_refs
+            or read_target.graph_binding_sha256 != freeze_target.graph_binding_sha256
+            or read_target.report_set_sha256 != freeze_target.report_set_sha256
+            or read_target.policy_sha256 != freeze_target.policy_sha256):
+        raise AuthorityError("Publication authority differs from the frozen plan.")
+    inventory = freeze["operation_intent"].get("source_dependencies")
+    if not isinstance(inventory, list):
+        raise AuthorityError("Publication needs the exact freeze source inventory.")
+    host_dependencies = getattr(verifier._host_verifier, "planning_freeze_dependencies", None)
+    if not callable(host_dependencies):
+        raise AuthorityError("Publication needs the host freeze dependency record.")
+    host_inventory = host_dependencies(freeze["idempotency_key"], freeze["receipt_id"])
+    if (not isinstance(host_inventory, dict) or host_inventory.get("dependencies") != inventory
+            or host_inventory.get("dependency_set_sha256") != freeze["operation_intent"].get("dependency_set_sha256")):
+        raise AuthorityError("Publication source inventory differs from the host freeze.")
+    parsed_inventory = [SourceApprovalDependency.from_mapping(item) for item in inventory]
+    if ({item.source_ref for item in parsed_inventory} != set(read_target.source_record_refs)
+            or len(parsed_inventory) != len(read_target.source_record_refs)):
+        raise AuthorityError("Publication source inventory does not match the frozen plan.")
+    receipts = [freeze["receipt"]]
+    for source in parsed_inventory:
+        source_rows = verifier._store.bounded_authority_transitions(source.event_stream, max_rows=1024,
+                                                                    max_bytes=64 * 1024 * 1024)
+        source_matches = [row for row in source_rows if row["event_sha256"] == source.event_sha256
+                          and row["receipt_id"] == source.receipt_id
+                          and row["event_revision"] == source.event_revision]
+        if len(source_matches) != 1:
+            raise AuthorityError("Publication needs every retained source approval.")
+        receipts.append(source_matches[0]["receipt"])
+    receipts.sort(key=lambda item: item["receipt_id"])
+    reference = verifier.write_profile_artifact(content, "application/json", budget,
+                                                 operation_id="frozen-write:" + uuid4().hex)
+    artifact = {"digest": reference.digest, "media_type": reference.media_type, "byte_length": reference.byte_length}
+    payload = {"schema": "frozen-envelope-publication-v1", "identity": identity, "artifact": artifact}
+    receipt = request["receipt"]
+    if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
+            != authority_operation_sha256(target, "frozen_envelope_published", payload)):
+        raise AuthorityError("Host receipt does not bind the exact envelope publication.")
+
+    def check_current():
+        current = read_frozen_identity(runtime, request["identity_read"])
+        current.pop("envelope_status")
+        if current != identity:
+            raise AuthorityError("Frozen bundle identity changed during publication.")
+        return True
+
+    result = verifier.commit_transition(receipt, target, idempotency_key=request["operation_id"],
+        event_type="frozen_envelope_published", payload=payload, precommit_check=check_current,
+        operation_receipts=receipts)
+    return {"identity": identity, "artifact": artifact, "publication_stream": stream,
+            "event_sha256": result.event.event_sha256, "replayed": result.replayed}
+
+
+def read_published_envelope(runtime, request):
+    """Read a retained envelope only while its publication remains authorized."""
+    from .contracts import ArtifactReference
+
+    request = json_value(request)
+    _closed(request, {"identity_read", "target", "operation_id", "receipt"})
+    identity = read_frozen_identity(runtime, request["identity_read"])
+    identity.pop("envelope_status")
+    budget = getattr(runtime, "context_bundle_artifact_budget", None)
+    if not isinstance(budget, ProfileArtifactBudgetV1) or budget.policy_sha256 != identity["policy_sha256"]:
+        raise AuthorityError("Envelope read needs a host artifact budget for the current policy.")
+    raw = canonical_json({"schema": "frozen-envelope-v1", "identity": identity})
+    reference = ArtifactReference(sha256_bytes(raw), "application/json", len(raw))
+    artifact = {"digest": reference.digest, "media_type": reference.media_type, "byte_length": reference.byte_length}
+    payload = {"schema": "frozen-envelope-publication-v1", "identity": identity, "artifact": artifact}
+    stream = "context-frozen-envelope:" + identity["derived_envelope_sha256"]
+    verifier = runtime._context_planning_store()
+    events = verifier._store.events(stream)
+    transitions = verifier._store.bounded_authority_transitions(stream, max_rows=1, max_bytes=1024 * 1024)
+    if len(events) != 1 or len(transitions) != 1:
+        raise AuthorityError("Envelope needs one authenticated publication event.")
+    event, transition = events[0], transitions[0]
+    saved_target = _target(transition["target"])
+    source_target = _target(request["identity_read"]["target"])
+    if (event["event_type"] != "frozen_envelope_published" or event["payload"] != payload
+            or event["event_sha256"] != transition["event_sha256"]
+            or saved_target.action != "context_frozen_bundle_publish" or saved_target.workflow_stream != stream
+            or saved_target.target_record_ref != source_target.target_record_ref
+            or saved_target.source_record_refs != source_target.source_record_refs
+            or saved_target.graph_binding_sha256 != source_target.graph_binding_sha256
+            or saved_target.report_set_sha256 != identity["report_set_sha256"]
+            or saved_target.policy_sha256 != identity["policy_sha256"]
+            or saved_target.scope != ("context:frozen-publish:" + reference.digest,)
+            or transition["receipt"].get("operation_sha256") != authority_operation_sha256(saved_target, event["event_type"], payload)):
+        raise AuthorityError("Envelope publication does not match its signed authority.")
+
+    def check_publication():
+        _check_freeze_admission(verifier, transition, saved_target)
+        if verifier._store.read_head(stream).event_sha256 != event["event_sha256"]:
+            raise AuthorityError("Envelope publication changed during the read.")
+
+    target = _target(request["target"])
+    if (target.action != "context_frozen_bundle_get" or target.workflow_stream != stream
+            or target.scope != ("context:frozen-get:" + reference.digest,)
+            or target.target_record_ref != saved_target.target_record_ref
+            or target.source_record_refs != saved_target.source_record_refs
+            or target.graph_binding_sha256 != saved_target.graph_binding_sha256
+            or target.policy_sha256 != saved_target.policy_sha256
+            or target.report_set_sha256 != saved_target.report_set_sha256
+            or target.expected_parent_revision != event["revision"]
+            or target.expected_state_head_sha256 != event["event_sha256"]):
+        raise AuthorityError("Envelope read target does not bind the exact publication.")
+    read_identity = {"identity": identity, "artifact": artifact, "publication_event_sha256": event["event_sha256"]}
+    receipt = request["receipt"]
+    if (not isinstance(receipt, dict) or receipt.get("operation_sha256")
+            != authority_operation_sha256(target, "context_frozen_bundle_get", read_identity)):
+        raise AuthorityError("Host receipt does not bind the exact envelope read.")
+    verifier.verify(receipt, target, idempotency_key=request["operation_id"])
+    check_publication()
+    content = verifier.read_profile_artifact(reference, budget, operation_id="frozen-read:" + uuid4().hex)
+    if content != raw:
+        raise AuthorityError("Retained envelope bytes do not match the frozen identity.")
+    if read_frozen_identity(runtime, request["identity_read"]) != {**identity, "envelope_status": "derived_not_published"}:
+        raise AuthorityError("Frozen bundle identity changed during the read.")
+    check_publication()
+    verifier.verify(receipt, target, idempotency_key=request["operation_id"])
+    return {**read_identity, "envelope": json_value({"schema": "frozen-envelope-v1", "identity": identity})}

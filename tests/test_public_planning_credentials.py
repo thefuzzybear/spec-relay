@@ -83,6 +83,20 @@ class KeyedTestProvider(core_authority.HostVerifier):
         self.leases[operation_id] = {"status": "held", "lease": lease}
         return lease
 
+    def acquire_index_lease(self, receipt, expected, *, operation_id, dependencies):
+        for dependency in dependencies:
+            self.verify_receipt(dependency)
+        lease = self.acquire_operation_lease(receipt, expected, operation_id=operation_id)
+        self.leases[operation_id]["dependencies"] = [item["receipt_id"] for item in dependencies]
+        return lease
+
+    def planning_freeze_dependencies(self, operation_id, receipt_id):
+        rows = self.fixture.store.bounded_authority_transitions("workflow:keyed-public", max_rows=32,
+                                                                max_bytes=8 * 1024 * 1024)
+        row = next(item for item in rows if item["idempotency_key"] == operation_id and item["receipt_id"] == receipt_id)
+        intent = row["operation_intent"]
+        return {"dependencies": intent["source_dependencies"], "dependency_set_sha256": intent["dependency_set_sha256"]}
+
     def check_operation_lease(self, lease):
         return self.leases[lease["operation_id"]]["status"] == "held"
 
@@ -262,6 +276,85 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
         self.assertEqual("derived_not_published", bundle_result["envelope_status"])
         from ub_execute.tools import call
         self.assertEqual(bundle_result, call(runtime, "context_frozen_bundle_identity", {"request": bundle_request}))
+        from ub_execute.context_bundle.storage import ProfileArtifactBudgetV1
+        runtime.context_bundle_artifact_budget = ProfileArtifactBudgetV1("bundle-test", policy, 65536, "bundle-profile")
+        envelope_bytes = canonical_json({"schema": "frozen-envelope-v1", "identity": bundle_identity})
+        envelope_digest = hashlib.sha256(envelope_bytes).hexdigest()
+        artifact = {"digest": envelope_digest, "media_type": "application/json", "byte_length": len(envelope_bytes)}
+        publish_payload = {"schema": "frozen-envelope-publication-v1", "identity": bundle_identity, "artifact": artifact}
+        publish_target = replace(bundle_target, action="context_frozen_bundle_publish",
+            workflow_stream="context-frozen-envelope:" + envelope,
+            scope=("context:frozen-publish:" + envelope_digest,), expected_parent_revision=0,
+            expected_state_head_sha256=None)
+        publish_op = "publish-frozen-envelope"
+        publish_sha = authority_operation_sha256(publish_target, "frozen_envelope_published", publish_payload)
+        publish_receipt = provider.sign(fixture._receipt(publish_target, "publish-receipt"),
+                                        "host:user-42", publish_op, publish_sha)
+        publish_request = {"identity_read": bundle_request, "target": publish_target.to_claim(),
+                           "operation_id": publish_op, "receipt": publish_receipt}
+        with patch.object(runtime, "context_bundle_artifact_budget", None):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_publish(publish_request)
+        with patch.object(provider, "planning_freeze_dependencies", return_value={"dependencies": [], "dependency_set_sha256": "0" * 64}):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_publish(publish_request)
+        changed_review = replace(publish_target, independent_intent_review_ref=RecordRef("OTHER", 1, "review", 1, "e" * 64))
+        with self.assertRaises(Exception):
+            runtime.context_frozen_bundle_publish({**publish_request, "target": changed_review.to_claim()})
+        from ub_execute.context_bundle import public_frozen
+        original_identity = public_frozen.read_frozen_identity
+        calls = {"count": 0}
+
+        def revoked_before_commit(runtime_value, request_value):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise PermissionError("freeze revoked")
+            return original_identity(runtime_value, request_value)
+
+        rejected_op = "publish-revoked"
+        rejected_receipt = provider.sign(fixture._receipt(publish_target, "rejected-publish-receipt"),
+                                         "host:user-42", rejected_op, publish_sha)
+        with patch.object(public_frozen, "read_frozen_identity", side_effect=revoked_before_commit):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_publish({**publish_request, "operation_id": rejected_op,
+                                                      "receipt": rejected_receipt})
+        self.assertIsNone(fixture.store.read_head(publish_target.workflow_stream))
+        used_artifact_operations = set()
+        original_artifact_admission = provider.admit_profile_artifact_access
+
+        @contextmanager
+        def one_use_artifact_lease(access):
+            if access.operation_id in used_artifact_operations:
+                raise PermissionError("artifact lease was already released")
+            used_artifact_operations.add(access.operation_id)
+            with original_artifact_admission(access) as admission:
+                yield admission
+
+        with patch.object(provider, "admit_profile_artifact_access", side_effect=one_use_artifact_lease):
+            result = call(runtime, "context_frozen_bundle_publish", {"request": publish_request})
+            self.assertTrue(runtime.context_frozen_bundle_publish(publish_request)["replayed"])
+        self.assertEqual(artifact, result["artifact"])
+        self.assertEqual(envelope_bytes, fixture.store.read_artifact(envelope_digest))
+        get_target = replace(publish_target, action="context_frozen_bundle_get",
+            scope=("context:frozen-get:" + envelope_digest,), expected_parent_revision=1,
+            expected_state_head_sha256=result["event_sha256"])
+        get_body = {"identity": bundle_identity, "artifact": artifact,
+                    "publication_event_sha256": result["event_sha256"]}
+        get_op = "get-frozen-envelope"
+        get_sha = authority_operation_sha256(get_target, "context_frozen_bundle_get", get_body)
+        get_receipt = provider.sign(fixture._receipt(get_target, "get-envelope-receipt"),
+                                    "host:user-42", get_op, get_sha)
+        get_request = {"identity_read": bundle_request, "target": get_target.to_claim(),
+                       "operation_id": get_op, "receipt": get_receipt}
+        self.assertEqual(bundle_identity, call(runtime, "context_frozen_bundle_get", {"request": get_request})["envelope"]["identity"])
+        with patch.object(verifier, "read_profile_artifact", return_value=b"changed"):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_get(get_request)
+        with patch.object(fixture.store, "authority_receipt_revoked", return_value=True):
+            with self.assertRaises(Exception):
+                runtime.context_frozen_bundle_get(get_request)
+        with self.assertRaises(Exception):
+            runtime.context_frozen_bundle_publish({**publish_request, "receipt": {**publish_receipt, "operation_sha256": "0" * 64}})
         with patch.object(runtime, "context_planning_authority_policy", None):
             with self.assertRaises(Exception):
                 runtime.context_frozen_bundle_identity(bundle_request)

@@ -12,6 +12,8 @@ The first 50 tool definitions remain pinned to the 0.6.0 compatibility fixture. 
 
 `context_frozen_bundle_identity` derives an envelope SHA from the exact reviewed content, report set, approval, policy, and authenticated freeze event. A host receipt authorizes the read. The tool rechecks the freeze and current source authority. It labels the envelope as derived and not published. It does not create a run or claim a retained frozen-envelope artifact.
 
+`context_frozen_bundle_publish` stores the exact envelope bytes and records a separate authenticated publication event. `context_frozen_bundle_get` verifies that event, the current freeze and source authority, and the stored bytes. Both require a host-configured `bundle_artifact_budget` and exact artifact capabilities. Publication requires a separate write grant. These operations do not create or authorize a run.
+
 The planning, baseline, budget, task map, retrieval, and walkthrough contracts are versioned Python interfaces. Current runtime wiring is partial:
 
 - Existing run tools remain the supported run lifecycle.
