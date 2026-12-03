@@ -6,6 +6,7 @@ import hashlib
 import signal
 import threading
 from typing import Mapping
+from types import MappingProxyType
 
 from .cryptokit_signer import QualifiedCryptoKitEd25519Key
 from .errors import AuthorityError, ValidationError
@@ -254,6 +255,29 @@ def prepare_host_recipient(runtime, registry, channel, thread_id, kind, request)
         raise
 
 
+def _configured_task_map_runs(value):
+    """Parse the host-selected run, plan and approved implementation area."""
+    from .task_map import _safe_relative_path
+
+    if not isinstance(value, list) or not 1 <= len(value) <= 256:
+        raise ValidationError("Task map runs need a bounded host-selected configuration.")
+    result = {}
+    for item in value:
+        if (not isinstance(item, dict) or set(item) != {"run_id", "plan_stream", "implementation_area_paths"}
+                or not isinstance(item["run_id"], str)
+                or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", item["run_id"]) is None
+                or item["run_id"] in result or not isinstance(item["plan_stream"], str)
+                or not item["plan_stream"].strip() or len(item["plan_stream"]) > 256
+                or any(ord(character) < 32 or ord(character) == 127 for character in item["plan_stream"])
+                or not isinstance(item["implementation_area_paths"], list)
+                or not 1 <= len(item["implementation_area_paths"]) <= 1024
+                or any(not _safe_relative_path(path) for path in item["implementation_area_paths"])
+                or len(set(item["implementation_area_paths"])) != len(item["implementation_area_paths"])):
+            raise ValidationError("Each task map run needs an exact run, plan stream, and implementation area.")
+        result[item["run_id"]] = (item["plan_stream"], tuple(sorted(item["implementation_area_paths"])))
+    return MappingProxyType(result)
+
+
 def compose_configured_host_event_server(config_path, config_sha256):
     """Load protected configuration and create the event service."""
     from .identity import parse_json_strict
@@ -268,11 +292,12 @@ def compose_configured_host_event_server(config_path, config_sha256):
               "socket_gid", "clients", "proof_public_key_path", "proof_public_key_sha256",
               "proof_private_key_path", "cryptokit"}
     if (not isinstance(config, dict) or not fields.issubset(config)
-            or set(config) - fields - {"delivery_observer"}
+            or set(config) - fields - {"delivery_observer", "task_map_runs"}
             or type(config["version"]) is not int or config["version"] != 1
             or not isinstance(config["clients"], list) or not 1 <= len(config["clients"]) <= 256):
         raise ValidationError("Event service configuration needs the exact version 1 fields.")
     observer_config = config.get("delivery_observer")
+    task_map_runs = _configured_task_map_runs(config["task_map_runs"]) if "task_map_runs" in config else None
     if "delivery_observer" in config and (not isinstance(observer_config, dict)
             or set(observer_config) != {"public_key_path", "public_key_sha256", "private_key_path"}
             or any(not isinstance(observer_config[key], str) or not observer_config[key]
@@ -310,13 +335,17 @@ def compose_configured_host_event_server(config_path, config_sha256):
     server = compose_host_event_server(
         planning, socket_path=config["socket_path"], socket_gid=config["socket_gid"], client_keys=client_keys,
         principal_ids_by_uid=principals, proof_signer=proof_signer, proof_verifier=proof_verifier)
-    if observer_signer is not None:
-        try:
+    try:
+        if task_map_runs is not None:
+            if not isinstance(getattr(server, "_task_map_admission", None), LocalTaskMapHistoryAdmission):
+                raise AuthorityError("Task map runs need host task-map admission permissions.")
+            server._task_map_runs = task_map_runs
+        if observer_signer is not None:
             server._delivery_recipients, server._delivery_read_registry = compose_host_delivery_observer(
                 planning, server.service, signer=observer_signer)
-        except BaseException:
-            server.close()
-            raise
+    except BaseException:
+        server.close()
+        raise
     return server
 
 

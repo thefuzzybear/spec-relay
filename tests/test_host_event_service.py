@@ -28,7 +28,7 @@ from ub_execute.context_bundle.host_event_admission import (
 )
 from ub_execute.context_bundle.host_event_service import (
     HostRecipientReadRegistry, compose_host_delivery_observer, compose_host_event_server,
-    compose_configured_host_event_server,
+    compose_configured_host_event_server, _configured_task_map_runs,
 )
 from ub_execute.context_bundle.host_config import _compose_host_event_ipc
 from ub_execute.context_bundle.identity import classification_target_sha256_for
@@ -186,6 +186,20 @@ class HostEventServiceCompositionTests(unittest.TestCase):
         protected = HostRecipientReadRegistry(prohibited_principal_id=signer_id)
         with self.assertRaises(AuthorityError):
             protected.register({"principal_id": signer_id}, "thread-1", "page", request)
+
+    def test_task_map_run_configuration_is_closed_and_immutable(self):
+        entry = {"run_id": "run-1", "plan_stream": "plan:1",
+                 "implementation_area_paths": ["tests", "src"]}
+        bindings = _configured_task_map_runs([entry])
+        entry["implementation_area_paths"].append("other")
+        self.assertEqual(("plan:1", ("src", "tests")), bindings["run-1"])
+        with self.assertRaises(TypeError):
+            bindings["other"] = ("plan:2", ("src",))
+        for value in ([], [entry, entry], [{**entry, "run_id": "../other"}],
+                      [{**entry, "implementation_area_paths": ["../secret"]}],
+                      [{**entry, "extra": True}]):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                _configured_task_map_runs(value)
 
     def test_delivery_composition_requires_qualified_matching_keys_and_host_permissions(self):
         from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
@@ -537,6 +551,8 @@ class HostEventServiceCompositionTests(unittest.TestCase):
                                "principal_id": self.client_principals[self.client_uid]}],
                   "proof_public_key_path": str(self.proof_public), "proof_public_key_sha256": "b" * 64,
                   "proof_private_key_path": str(self.proof_private), "cryptokit": {},
+                  "task_map_runs": [{"run_id": "run-1", "plan_stream": "plan:1",
+                                     "implementation_area_paths": ["tests"]}],
                   "delivery_observer": {"public_key_path": str(self.proof_public),
                                         "public_key_sha256": "b" * 64,
                                         "private_key_path": str(self.proof_private)}}
@@ -545,7 +561,8 @@ class HostEventServiceCompositionTests(unittest.TestCase):
         path.chmod(0o600)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         signing_key = SimpleNamespace(sign=lambda data: data, verify=lambda data, signature: data == signature)
-        server = SimpleNamespace(service=object(), close=Mock())
+        server = SimpleNamespace(service=object(), close=Mock(),
+                                 _task_map_admission=object.__new__(LocalTaskMapHistoryAdmission))
         recipients, registry = object(), object()
         with patch("ub_execute.context_bundle.workspace_writer_service._require_no_acl"), \
              patch("ub_execute.context_bundle.qualified_host_crypto.compose_qualified_host_crypto",
@@ -557,11 +574,17 @@ class HostEventServiceCompositionTests(unittest.TestCase):
             self.assertIs(server, compose_configured_host_event_server(path, digest))
             self.assertIs(recipients, server._delivery_recipients)
             self.assertIs(registry, server._delivery_read_registry)
+            self.assertEqual(("plan:1", ("tests",)), server._task_map_runs["run-1"])
             compose.assert_called_once_with(self.planning, server.service, signer=signing_key)
             compose.side_effect = AuthorityError("Observer unavailable.")
             with self.assertRaises(AuthorityError):
                 compose_configured_host_event_server(path, digest)
             server.close.assert_called_once_with()
+            compose.side_effect = None
+            server._task_map_admission = None
+            with self.assertRaisesRegex(AuthorityError, "task-map admission permissions"):
+                compose_configured_host_event_server(path, digest)
+            self.assertEqual(2, server.close.call_count)
 
     def test_configured_client_installs_run_scoped_event_adapter(self):
         from test_bundle_core_authority import AtomicAuthorityTransitionTests
