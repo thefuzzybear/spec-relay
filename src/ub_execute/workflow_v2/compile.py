@@ -6,6 +6,20 @@ from .contracts import WorkflowError, digest_json, exact_keys, normalized_repo_p
 
 TOP = {'schema', 'version', 'workflow_id', 'repository', 'spec', 'context', 'requirements', 'tests', 'tasks', 'routing', 'checks', 'walkthrough', 'constraints', 'canonicalization'}
 ROLES = ['intent_requirements', 'components_workflows', 'data_evidence', 'security_governance', 'implementation_resilience']
+_CREDENTIAL_MARKERS = {'password', 'passwd', 'pwd', 'secret', 'token', 'credential', 'credentials', 'authorization', 'auth', 'bearer'}
+_KEY_CONTEXTS = {'api', 'access', 'private', 'secret', 'session', 'client', 'consumer', 'signing', 'encryption', 'ssh', 'jwt', 'aws', 'azure', 'gcp', 'google', 'kms', 'oauth', 'db', 'database', 'tls', 'cert', 'certificate'}
+_KEY_COMPOUNDS = ('apikey', 'accesskey', 'privatekey', 'secretkey', 'sessionkey', 'clientkey', 'consumerkey', 'signingkey', 'encryptionkey', 'sshkey', 'jwtkey', 'awskey', 'azurekey', 'gcpkey', 'googlekey', 'kmskey', 'oauthkey', 'dbkey', 'databasekey', 'tlskey', 'certkey')
+
+
+def _credential_name(value):
+    parts = re.findall(r'[a-z0-9]+', value.casefold())
+    compact = ''.join(parts)
+    if any(part in _CREDENTIAL_MARKERS for part in parts):
+        return True
+    if any(marker in compact for marker in ('password', 'passwd', 'credential', 'authorization', 'bearertoken', 'accesstoken', 'refreshtoken', 'sessiontoken', 'sessionid')):
+        return True
+    has_key = 'key' in parts or any(compound in compact for compound in _KEY_COMPOUNDS)
+    return has_key and any(context in parts or context in compact for context in _KEY_CONTEXTS)
 
 
 def _list(value, label):
@@ -52,13 +66,15 @@ def _validate_check(check):
         raise WorkflowError("Check argv must be a non-empty string array")
     for index, argument in enumerate(check['argv']):
         option = argument[2:] if argument.startswith('--') else argument
-        sensitive = re.search(r'(?:^|[-_])(api[-_]?key|access[-_]?token|client[-_]?secret|password|passwd|secret|credential|authorization|auth)(?:$|[-_=])', option, re.I)
+        option_name = option.split('=', 1)[0]
+        sensitive = _credential_name(option_name)
         token_value = re.match(r'(?i)^(?:sk-[A-Za-z0-9_-]{12,}|gh[oprsu]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})$', argument)
-        if sensitive or token_value or (index > 0 and re.search(r'(?:^|[-_])(api[-_]?key|access[-_]?token|client[-_]?secret|password|passwd|secret|credential|authorization|auth)$', check['argv'][index - 1].lstrip('-'), re.I)):
+        previous_name = check['argv'][index - 1].lstrip('-').split('=', 1)[0] if index > 0 else ''
+        if sensitive or token_value or (index > 0 and _credential_name(previous_name)):
             raise WorkflowError("Check argv cannot contain credential flags or values")
     if check['cwd'] != '.':
         normalized_repo_path(check['cwd'], 'check cwd')
-    if not isinstance(check['environment'], dict) or any(not isinstance(k, str) or not k or '=' in k or '\x00' in k or not isinstance(v, str) or '\x00' in v or any(word in k.lower() for word in ('password', 'secret', 'token', 'credential', 'api_key', 'authorization')) or re.match(r'(?i)^(?:sk-[A-Za-z0-9_-]{12,}|gh[oprsu]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})$', v) for k, v in check['environment'].items()):
+    if not isinstance(check['environment'], dict) or any(not isinstance(k, str) or not k or '=' in k or '\x00' in k or not isinstance(v, str) or '\x00' in v or _credential_name(k) or re.match(r'(?i)^(?:sk-[A-Za-z0-9_-]{12,}|gh[oprsu]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})$', v) for k, v in check['environment'].items()):
         raise WorkflowError("Check environment must map strings to strings")
     string_list(check['prerequisites'], 'check prerequisites')
     if not isinstance(check['inputs'], list) or not check['inputs']:

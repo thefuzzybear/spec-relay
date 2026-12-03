@@ -147,6 +147,25 @@ class WorkflowContractTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             compile_workflow(value, self.root)
 
+    def test_rejects_common_credential_environment_names(self):
+        names = ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'PRIVATE_KEY',
+                 'SESSION_KEY', 'ACCESS_TOKEN', 'CLIENT_SECRET', 'GITHUB_TOKEN', 'GOOGLE_APPLICATION_CREDENTIALS')
+        for name in names:
+            with self.subTest(name=name):
+                value = fixture(self.root)
+                value['checks'][0]['environment'][name] = 'dummy-credential-value'
+                with self.assertRaises(WorkflowError):
+                    compile_workflow(value, self.root)
+
+    def test_preserves_nonsecret_key_environment_values(self):
+        value = fixture(self.root)
+        value['checks'][0]['environment']['CACHE_KEY'] = 'worker-cache-key'
+        result = compile_workflow(value, self.root)
+        self.assertEqual(result['input']['checks'][0]['environment']['CACHE_KEY'], 'worker-cache-key')
+        from ub_execute.workflow_v2 import build_task_packet, candidate_fingerprint
+        packet = build_task_packet(result, 'A', candidate_fingerprint(result, self.root))
+        self.assertEqual(packet['checks'][0]['environment']['CACHE_KEY'], 'worker-cache-key')
+
     def test_public_packet_revalidates_self_hashed_compiled_input(self):
         from copy import deepcopy
         from ub_execute.workflow_v2 import build_task_packet, digest_json

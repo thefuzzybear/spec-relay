@@ -95,6 +95,9 @@ A user with the same account can change or forge these files.
 The journal does not prove host identity or agent model use.
 It does not provide cryptographic signatures or protect against a local editor.
 Do not claim that it does.
+The input filter rejects recognized credential names.
+It cannot identify every private value stored under another name.
+Do not place credentials in workflow inputs.
 
 Keep credentials and raw command output out of packets and reports.
 Keep exact nonsecret check arguments and environment values in private worker packets.
