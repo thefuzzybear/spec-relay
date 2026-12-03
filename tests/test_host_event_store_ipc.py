@@ -23,7 +23,7 @@ from ub_execute.context_bundle.host_event_store_ipc import (
     _peer_uid,
 )
 from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC
-from ub_execute.context_bundle.identity import canonical_json
+from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
 
 
 class HostEventStoreIPCTests(unittest.TestCase):
@@ -42,6 +42,10 @@ class HostEventStoreIPCTests(unittest.TestCase):
         self.server.max_requests_per_window = 1000
         self.server.rate_window_seconds = 60.0
         self.server.admit_request = self._admit_request
+        self.server.request_timeout_seconds = 3.0
+        self.history_admissions = []
+        self.history_lease_current = True
+        self.server.admit_history = self._admit_history
         self.server._install_request_ledger()
         self.dispatch_calls = []
         self.key = b"k" * 32
@@ -78,8 +82,32 @@ class HostEventStoreIPCTests(unittest.TestCase):
             "authority_principal_id": principal_id,
         })
 
+    @contextmanager
+    def _admit_history(self, run_id, history, operation):
+        """Test-only disclosure authority bound to every event receipt in a snapshot."""
+        history_sha256 = sha256_bytes(canonical_json(history))
+        receipt_ids = tuple(sorted(proof["receipt_id"] for proof in history["proofs"]))
+        captured = {"run_id": run_id, "operation": operation,
+                    "history_sha256": history_sha256, "receipt_ids": receipt_ids}
+        self.history_admissions.append(captured)
+
+        class HistoryDisclosureLease:
+            guarantee = "through_disclosure"
+
+            def __init__(self):
+                self.history_sha256 = history_sha256
+                self.receipt_ids = receipt_ids
+
+            def current(inner_self):
+                return (self.history_lease_current is True
+                        and inner_self.history_sha256 == captured["history_sha256"]
+                        and inner_self.receipt_ids == captured["receipt_ids"])
+
+        lease = HistoryDisclosureLease()
+        yield lease
+
     def test_pending_request_retry_completes_after_crash_before_response_persist(self):
-        request = self.client.prepare_request("context_history.read",
+        request = self.client.prepare_request("context_event.commit",
                                               {"receipt": {"host_signature": "verified-fixture"}},
                                               request_id="a" * 64, nonce="b" * 32)
         original_complete = self.server._complete_request
@@ -116,7 +144,7 @@ class HostEventStoreIPCTests(unittest.TestCase):
         self.assertEqual({"value": "committed"}, json.loads(row[1]))
 
     def test_transient_history_failure_remains_retryable(self):
-        request = self.client.prepare_request("context_history.read",
+        request = self.client.prepare_request("context_event.commit",
             {"receipt": {"host_signature": "verified-fixture"}},
             request_id="2" * 64, nonce="3" * 32)
         with patch.object(self.server, "_dispatch", side_effect=[OSError("temporary"), {"ok": True}]):
@@ -265,7 +293,7 @@ class HostEventStoreIPCTests(unittest.TestCase):
         revoke_done = threading.Event()
         key = self.key
         request = self.client.prepare_request(
-            "context_history.read", {"receipt": {"host_signature": "verified-fixture"}},
+            "context_event.commit", {"receipt": {"host_signature": "verified-fixture"}},
             request_id="4" * 64, nonce="5" * 32,
         )
         frame = canonical_json(request)
@@ -342,6 +370,181 @@ class HostEventStoreIPCTests(unittest.TestCase):
         self.assertTrue(revoke_done.is_set())
         self.assertTrue(connection.sent)
 
+    def _history_read_request(self, *, request_id="6" * 64, nonce="7" * 32):
+        self._seed_two_event_history()
+        return self.client.prepare_request("context_history.read", {
+            "run_id": "run-1", "receipt": {"host_signature": "verified-fixture"},
+            "target": {}, "operation_id": "history-read-test",
+        }, request_id=request_id, nonce=nonce)
+
+    def _seed_two_event_history(self):
+        genesis = self.fixture._commit_genesis()
+        target = self.fixture._target(
+            action="context_task_claim", revision=1,
+            head=genesis["event"]["event_sha256"],
+        )
+        payload = {"run_id": "run-1", "task_id": "task-1", "actor": "fixture"}
+        receipt = self.fixture._receipt(target, "history-task-claim", "context_task_claimed", payload)
+        self.fixture.service.commit_context_event(
+            receipt, target, operation_id="history-task-claim",
+            event_type="context_task_claimed", payload=payload,
+        )
+
+    def test_history_disclosure_lease_binds_exact_snapshot_and_every_event_receipt(self):
+        request = self._history_read_request()
+        original_snapshot = self.service._history_snapshot
+        snapshots = []
+
+        def record_snapshot(run_id, stream):
+            snapshot = original_snapshot(run_id, stream)
+            snapshots.append(snapshot)
+            return snapshot
+
+        with patch.object(self.service, "_history_snapshot", side_effect=record_snapshot), \
+                patch.object(self.server, "_dispatch", return_value={"disclosed": True}) as dispatch:
+            result = self.server._process_request(os.geteuid(), self.key, request)
+
+        self.assertEqual({"disclosed": True}, result)
+        self.assertEqual("run-1", self.history_admissions[0]["run_id"])
+        self.assertEqual("context_history.read", self.history_admissions[0]["operation"])
+        self.assertEqual(sha256_bytes(canonical_json(snapshots[0])),
+                         self.history_admissions[0]["history_sha256"])
+        self.assertEqual(tuple(sorted(proof["receipt_id"] for proof in snapshots[0]["proofs"])),
+                         self.history_admissions[0]["receipt_ids"])
+        self.assertEqual(2, len(self.history_admissions[0]["receipt_ids"]))
+        self.assertGreaterEqual(len(snapshots), 3)
+        self.assertTrue(all(snapshot == snapshots[0] for snapshot in snapshots[1:]))
+        dispatch.assert_called_once()
+
+    def test_missing_or_revoked_history_lease_fails_closed_before_dispatch(self):
+        request = self._history_read_request(request_id="8" * 64, nonce="9" * 32)
+        self.server.admit_history = None
+        with patch.object(self.server, "_dispatch") as dispatch, \
+                patch.object(self.server, "_complete_request") as complete:
+            with self.assertRaises(AuthorityError):
+                self.server._process_request(os.geteuid(), self.key, request)
+            dispatch.assert_not_called()
+            complete.assert_not_called()
+
+        self.server.admit_history = self._admit_history
+        self.history_lease_current = False
+        request = self.client.prepare_request("context_history.read", {
+            "run_id": "run-1", "receipt": {"host_signature": "verified-fixture"},
+            "target": {}, "operation_id": "history-read-test",
+        }, request_id="a" * 64, nonce="b" * 32)
+        with patch.object(self.server, "_dispatch") as dispatch, \
+                patch.object(self.server, "_complete_request") as complete:
+            with self.assertRaises(AuthorityError):
+                self.server._process_request(os.geteuid(), self.key, request)
+            dispatch.assert_not_called()
+            complete.assert_not_called()
+
+    def test_history_change_under_disclosure_lease_is_rejected(self):
+        request = self._history_read_request(request_id="c" * 64, nonce="d" * 32)
+        original_snapshot = self.service._history_snapshot
+        first = original_snapshot("run-1", "context-run:run-1")
+        changed = dict(first, head={"revision": first["head"]["revision"],
+                                    "event_sha256": "f" * 64})
+        with patch.object(self.service, "_history_snapshot", side_effect=[first, changed]), \
+                patch.object(self.server, "_dispatch", return_value={"ignored": True}) as dispatch, \
+                patch.object(self.server, "_complete_request") as complete:
+            with self.assertRaises(AuthorityError):
+                self.server._process_request(os.geteuid(), self.key, request)
+            dispatch.assert_not_called()
+            complete.assert_not_called()
+
+    def test_history_disclosure_lease_is_held_through_socket_response_send(self):
+        self._seed_two_event_history()
+        request = self.client.prepare_request("context_history.read", {
+            "run_id": "run-1", "receipt": {"host_signature": "verified-fixture"},
+            "target": {}, "operation_id": "history-read-disclose",
+        }, request_id="e" * 64, nonce="f" * 32)
+        frame = canonical_json(request)
+        incoming = bytearray(struct.pack(">I", len(frame)) + frame)
+        gate = threading.Lock()
+
+        @contextmanager
+        def held_history_lease(run_id, history, operation):
+            self.assertEqual("run-1", run_id)
+            self.assertEqual("context_history.read", operation)
+            class Lease:
+                guarantee = "through_disclosure"
+                history_sha256 = sha256_bytes(canonical_json(history))
+                receipt_ids = tuple(sorted(proof["receipt_id"] for proof in history["proofs"]))
+
+                def current(inner_self):
+                    return gate.locked()
+
+            gate.acquire()
+            try:
+                yield Lease()
+            finally:
+                gate.release()
+
+        class FakeConnection:
+            def __init__(inner_self):
+                inner_self.sent = bytearray()
+
+            def settimeout(inner_self, _timeout):
+                pass
+
+            def recv(inner_self, size):
+                part = bytes(incoming[:size])
+                del incoming[:size]
+                return part
+
+            def sendall(inner_self, data):
+                if not gate.locked():
+                    raise AssertionError("History disclosure lease ended before response transmission.")
+                inner_self.sent.extend(data)
+
+        self.server.admit_history = held_history_lease
+        self.server.client_keys = {os.geteuid(): self.key}
+        self.server._check_socket_identity = lambda: None
+        self.server._dispatch = lambda _operation, _payload: {"authorized_history": True}
+        self.server._history_snapshot = lambda run_id, stream: self.fixture.service._history_snapshot(run_id, stream)
+        connection = FakeConnection()
+        with patch("ub_execute.context_bundle.host_event_store_ipc._peer_uid", return_value=os.geteuid()):
+            self.server._handle_connection(connection)
+        self.assertTrue(connection.sent)
+
+    def test_history_binding_also_requires_exact_history_disclosure_lease(self):
+        request = self._history_read_request(request_id="a" * 64, nonce="b" * 32)
+        unsigned = {key: value for key, value in request.items() if key != "signature"}
+        # Re-sign the exact envelope for the binding route. The payload receipt
+        # remains a test-only fixture receipt; the disclosure lease is exercised
+        # independently from route-level receipt validation.
+        unsigned["operation"] = "context_history.binding"
+        unsigned["payload"]["operation_id"] = "history-binding-test"
+        request = {**unsigned, "signature": self.client.prepare_request(
+            "context_history.binding", unsigned["payload"],
+            request_id="a" * 64, nonce="b" * 32,
+        )["signature"]}
+        with patch.object(self.server, "_dispatch", return_value={"binding": True}) as dispatch:
+            result = self.server._process_request(os.geteuid(), self.key, request)
+        self.assertEqual({"binding": True}, result)
+        self.assertEqual("context_history.binding", self.history_admissions[-1]["operation"])
+        self.assertEqual(tuple(sorted(proof["receipt_id"] for proof in
+                                       self.service._history_snapshot("run-1", "context-run:run-1")["proofs"])),
+                         self.history_admissions[-1]["receipt_ids"])
+        self.assertEqual(2, len(self.history_admissions[-1]["receipt_ids"]))
+        dispatch.assert_called_once()
+
+    def test_commit_requests_do_not_require_history_disclosure_lease(self):
+        target = self.fixture._target()
+        payload = {"run_id": "run-1", "schema": "context-run-genesis-v1"}
+        dependencies = self.fixture._genesis_dependencies()
+        self.fixture.expected_dependencies = dependencies
+        receipt = self.fixture._receipt(target, "genesis-no-history-lease", "runtime_initialized", payload)
+        request = self.client.prepare_request("context_event.commit", {
+            "receipt": receipt, "target": target.to_claim(),
+            "operation_id": "genesis-no-history-lease", "event_type": "runtime_initialized",
+            "payload": payload, "operation_receipts": list(dependencies),
+        }, request_id="1" * 64, nonce="2" * 32)
+        self.server.admit_history = None
+        result = self.server._process_request(os.geteuid(), self.key, request)
+        self.assertEqual("runtime_initialized", result["event"]["event_type"])
+
     def test_through_commit_lease_is_not_accepted_for_response_disclosure(self):
         class Lease:
             guarantee = "through_commit"
@@ -409,6 +612,7 @@ class HostEventStoreIPCTests(unittest.TestCase):
                 self.skipTest("Unix socket bind permissions are restricted by the current sandbox.")
             raise
         self.addCleanup(server.close)
+        server.admit_history = self._admit_history
         server.start()
         ipc_client = HostEventStoreIPCClient(socket_path, key=self.key,
                                              server_uid=os.geteuid())
@@ -477,6 +681,7 @@ class HostEventStoreIPCTests(unittest.TestCase):
                 self.skipTest("Unix socket bind permissions are restricted by the current sandbox.")
             raise
         self.addCleanup(server.close)
+        server.admit_history = self._admit_history
         server.start()
         client = HostEventStoreIPCClient(socket_path, key=self.key, server_uid=os.geteuid())
 

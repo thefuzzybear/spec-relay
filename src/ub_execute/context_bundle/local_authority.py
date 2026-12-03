@@ -611,11 +611,13 @@ class UnixAuthorityService:
         routes = {
             "receipt.issue": self._issue_receipt,
             "receipt.verify": self._verify_receipt_rpc,
+            "receipt.status": self._receipt_status,
             "authority.admit": self._admit_current,
             "authority.historical_read": self._admit_historical_read,
             "operation.acquire": self._acquire_operation,
             "observed_read.acquire": self._acquire_observed_read,
             "host_event_request.acquire": self._acquire_host_event_request,
+            "host_history_disclosure.acquire": self._acquire_host_history_disclosure,
             "operation.check": self._check_operation,
             "engine.native_check": self._native_engine_check,
             "engine.claim_start": self._claim_engine_start,
@@ -637,6 +639,78 @@ class UnixAuthorityService:
         if action is None:
             raise AuthorityError("Unknown local authority command.")
         return action(peer_uid, payload)
+
+    def _receipt_status(self, peer_uid, payload):
+        if (not isinstance(peer_uid, _KeyPeer)
+                or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
+                or set(payload) != {"receipt_id"} or not _text(payload.get("receipt_id"))):
+            raise AuthorityError("Receipt status needs an exact host-authorized identity.")
+        with self._connect() as db:
+            self._read_active_policy(db, peer_uid, _HOST_EVENT_REQUEST_PERMISSION,
+                                     ("host-event-ipc:receipt.status",))
+            row = db.execute("SELECT revoked_at FROM local_authority_receipts WHERE receipt_id=?",
+                             (payload["receipt_id"],)).fetchone()
+            if row is None:
+                raise AuthorityError("The exact receipt is not present in the host ledger.")
+            return {"receipt_id": payload["receipt_id"], "revoked": row["revoked_at"] is not None}
+
+    def _acquire_host_history_disclosure(self, peer_uid, payload):
+        """Fence every retained event receipt until a history response is sent."""
+        required = {"run_id", "history_sha256", "receipts", "operation", "operation_id"}
+        if (not isinstance(peer_uid, _KeyPeer)
+                or _HOST_EVENT_REQUEST_PERMISSION not in peer_uid.grant.allowed_actions
+                or not isinstance(payload, Mapping) or set(payload) != required
+                or not _text(payload["run_id"]) or len(payload["run_id"]) > 128
+                or not _is_sha(payload["history_sha256"])
+                or payload["operation"] not in {"context_history.binding", "context_history.read"}
+                or not _text(payload["operation_id"]) or len(payload["operation_id"]) > 128
+                or not isinstance(payload["receipts"], list) or not 1 <= len(payload["receipts"]) <= 4096
+                or any(not isinstance(item, Mapping) for item in payload["receipts"])):
+            raise AuthorityError("History disclosure needs an exact host-authorized receipt set.")
+        receipts = payload["receipts"]
+        ids = [item.get("receipt_id") for item in receipts]
+        if (any(not _text(item) for item in ids) or ids != sorted(set(ids))
+                or any(set(item) != {"receipt_id", "receipt_sha256"} or not _is_sha(item.get("receipt_sha256"))
+                       for item in receipts)):
+            raise AuthorityError("History disclosure receipts do not match the exact run.")
+        request_sha = sha256_bytes(canonical_json(payload))
+        operation_id = payload["operation_id"]
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._read_active_policy(db, peer_uid, _HOST_EVENT_REQUEST_PERMISSION,
+                                     ("host-event-ipc:" + payload["operation"],))
+            if db.execute("SELECT 1 FROM local_authority_operations WHERE operation_id=?", (operation_id,)).fetchone():
+                raise AuthorityError("History disclosure operation ID is already in use.")
+            if db.execute("SELECT COUNT(*) FROM local_authority_operations WHERE status='held'").fetchone()[0] >= _HOST_EVENT_REQUEST_LIMIT:
+                raise AuthorityError("Host event IPC authority capacity is exhausted.")
+            for descriptor in receipts:
+                row = db.execute("SELECT receipt_json FROM local_authority_receipts WHERE receipt_id=?",
+                                 (descriptor["receipt_id"],)).fetchone()
+                if row is None:
+                    raise AuthorityError("A history event receipt is absent from the host ledger.")
+                receipt = json.loads(row["receipt_json"])
+                if (sha256_bytes(canonical_json(receipt)) != descriptor["receipt_sha256"]
+                        or receipt.get("action") not in {"context_run_create", "context_task_claim", "context_task_submit", "context_task_accept"}
+                        or not isinstance(receipt.get("target"), Mapping)
+                        or receipt["target"].get("workflow_stream") != "context-run:" + payload["run_id"]):
+                    raise AuthorityError("History disclosure receipts do not match the exact run.")
+                self._verified_receipt(db, peer_uid, receipt,
+                    {**receipt["target"], "operation_sha256": receipt.get("operation_sha256")},
+                    "read", receipt.get("operation_id"))
+            lease = {"version": 1, "lease_id": uuid.uuid4().hex, "operation_id": operation_id,
+                     "operation_kind": "host_history_disclosure", "principal_id": _principal_id(peer_uid),
+                     "issuer": self.policy.issuer, "receipt_id": ids[0], "operation_sha256": request_sha,
+                     "target_sha256": payload["history_sha256"], "history_sha256": payload["history_sha256"],
+                     "run_id": payload["run_id"], "receipt_ids": ids,
+                     "expires_at": time.time() + 120, "deadline_semantics": "recovery_alert_only"}
+            _sign_object(self.signer, lease)
+            db.execute("INSERT INTO local_authority_operations VALUES (?,?,?,?,?,'held',NULL,?)",
+                       (operation_id, ids[0], request_sha, payload["history_sha256"],
+                        canonical_json(lease).decode(), time.time()))
+            db.executemany("INSERT INTO local_authority_operation_dependencies VALUES (?,?)",
+                           ((operation_id, receipt_id) for receipt_id in ids))
+            db.commit()
+        return lease
 
     def _acquire_observed_read(self, peer_uid, payload):
         if not isinstance(peer_uid, _KeyPeer):
@@ -1152,7 +1226,7 @@ class UnixAuthorityService:
         with self._connect() as db:
             matches = self._engine_lease_matches(db, saved, lease)
         return (matches and _signed_object_valid(self.signer, lease)
-                and (lease.get("operation_kind") in {"context_observed_read", "host_event_request"}
+                and (lease.get("operation_kind") in {"context_observed_read", "host_event_request", "host_history_disclosure"}
                      and lease.get("deadline_semantics") == "recovery_alert_only"
                      or time.time() < lease["expires_at"]))
 
@@ -1304,7 +1378,7 @@ class UnixAuthorityService:
         if (not isinstance(lease, Mapping) or status not in {"committed", "aborted", "released"}
                 or (status == "committed" and not _is_sha(event_sha))
                 or (status in {"aborted", "released"} and event_sha is not None)
-                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run", "context_observed_read", "host_event_request"})):
+                or (status == "released" and lease.get("operation_kind") not in {"profile_artifact_read", "profile_artifact_write", "retrieval_query_read", "retrieval_engine_run", "context_observed_read", "host_event_request", "host_history_disclosure"})):
             raise AuthorityError("Operation release needs an exact durable outcome.")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1983,6 +2057,21 @@ class UnixSocketPlanningFreezeProvider:
                                                       "operation_id": operation_id})
         _verify_signed_object(self.verifier, lease)
         return lease
+
+    def acquire_host_history_disclosure(self, *, run_id, history_sha256, receipts, operation, operation_id):
+        lease = self._call("host_history_disclosure.acquire", {
+            "run_id": run_id, "history_sha256": history_sha256, "receipts": list(receipts),
+            "operation": operation, "operation_id": operation_id,
+        })
+        _verify_signed_object(self.verifier, lease)
+        return lease
+
+    def receipt_revoked(self, receipt_id):
+        result = self._call("receipt.status", {"receipt_id": receipt_id})
+        if (not isinstance(result, Mapping) or set(result) != {"receipt_id", "revoked"}
+                or result["receipt_id"] != receipt_id or type(result["revoked"]) is not bool):
+            raise AuthorityError("The host receipt status response is invalid.")
+        return result["revoked"]
 
     def acquire_host_event_request(self, *, peer_uid, principal_id, request_id, nonce, operation,
                                   payload_sha256, receipt, target, permission,

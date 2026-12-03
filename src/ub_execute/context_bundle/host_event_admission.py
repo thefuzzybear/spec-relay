@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from typing import Mapping
+import uuid
 
 from .authority import authority_operation_sha256
 from .errors import AuthorityError, ValidationError
@@ -123,6 +124,86 @@ class LocalAuthorityHostEventRequestAdmission:
             # The provider's lease is released only after the IPC server sends
             # its response. A crashed process leaves a held, non-expiring fence.
             lease.__exit__(None, None, None)
+
+
+class _HistoryDisclosureLease:
+    guarantee = "through_disclosure"
+
+    def __init__(self, provider, token, history_sha256, receipt_ids):
+        self.provider, self.token = provider, token
+        self.history_sha256, self.receipt_ids = history_sha256, receipt_ids
+
+    def current(self):
+        return self.provider.check_operation_lease(self.token) is True
+
+
+class LocalAuthorityHostHistoryAdmission:
+    """Fence the exact event-receipt set through history response delivery."""
+
+    def __init__(self, provider, host_principal_id):
+        if (not isinstance(host_principal_id, str) or not host_principal_id.strip()
+                or not all(callable(getattr(provider, name, None)) for name in (
+                    "acquire_host_history_disclosure", "check_operation_lease",
+                    "release_operation_lease", "recover_operation_lease"))):
+            raise ValidationError("History disclosure needs a trusted host authority principal.")
+        self.provider, self.host_principal_id = provider, host_principal_id
+
+    @contextmanager
+    def __call__(self, run_id, history, operation):
+        if (not isinstance(run_id, str) or not run_id or len(run_id) > 128
+                or operation not in {"context_history.binding", "context_history.read"}
+                or not isinstance(history, Mapping) or history.get("run_id") != run_id
+                or history.get("stream") != "context-run:" + run_id
+                or not isinstance(history.get("proofs"), list) or not history["proofs"]):
+            raise AuthorityError("History disclosure needs the exact verified run history.")
+        try:
+            receipts = [json_value(proof["receipt"]) for proof in history["proofs"]]
+            receipts.sort(key=lambda item: item["receipt_id"])
+            receipt_ids = tuple(item["receipt_id"] for item in receipts)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuthorityError("History disclosure has invalid event receipts.") from exc
+        if (any(not isinstance(item, str) or not item for item in receipt_ids)
+                or len(receipt_ids) != len(set(receipt_ids))):
+            raise AuthorityError("History disclosure needs unique event receipts.")
+        digest = sha256_bytes(canonical_json(history))
+        operation_id = "host-history-disclosure-" + uuid.uuid4().hex
+        descriptors = [{"receipt_id": item["receipt_id"], "receipt_sha256": sha256_bytes(canonical_json(item))}
+                       for item in receipts]
+        request_sha = sha256_bytes(canonical_json({"run_id": run_id, "history_sha256": digest,
+            "receipts": descriptors, "operation": operation, "operation_id": operation_id}))
+        token = None
+        try:
+            token = self.provider.acquire_host_history_disclosure(
+                run_id=run_id, history_sha256=digest, receipts=descriptors,
+                operation=operation, operation_id=operation_id)
+            if (not isinstance(token, Mapping) or token.get("operation_kind") != "host_history_disclosure"
+                    or token.get("deadline_semantics") != "recovery_alert_only"
+                    or token.get("operation_id") != operation_id or token.get("run_id") != run_id
+                    or token.get("history_sha256") != digest or tuple(token.get("receipt_ids", ())) != receipt_ids
+                    or token.get("target_sha256") != digest or token.get("operation_sha256") != request_sha
+                    or token.get("principal_id") != self.host_principal_id):
+                raise AuthorityError("The host did not fence the exact history receipt set.")
+            lease = _HistoryDisclosureLease(self.provider, token, digest, receipt_ids)
+            if lease.current() is not True:
+                raise AuthorityError("The host history disclosure lease is not current.")
+            yield lease
+            if lease.current() is not True:
+                raise AuthorityError("The host history disclosure lease changed during delivery.")
+        except BaseException:
+            if token is None:
+                try:
+                    recovered = self.provider.recover_operation_lease(operation_id)
+                    candidate = recovered.get("lease") if recovered.get("status") == "held" else None
+                    if (isinstance(candidate, Mapping) and candidate.get("operation_id") == operation_id
+                            and candidate.get("history_sha256") == digest
+                            and candidate.get("principal_id") == self.host_principal_id):
+                        token = candidate
+                except Exception:
+                    pass
+            raise
+        finally:
+            if isinstance(token, Mapping):
+                self.provider.release_operation_lease(token, status="released", event_sha256=None)
 
 
 def _request_receipt(operation, payload):

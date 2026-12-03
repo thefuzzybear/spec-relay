@@ -15,16 +15,18 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
 from ub_execute.context_bundle.authority import AuthorityVerifier, authority_operation_sha256
 from ub_execute.context_bundle.errors import AuthorityError
-from ub_execute.context_bundle.host_event_admission import LocalAuthorityHostEventRequestAdmission
+from ub_execute.context_bundle.host_event_admission import LocalAuthorityHostEventRequestAdmission, LocalAuthorityHostHistoryAdmission
 from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC
 from ub_execute.context_bundle.host_event_store_ipc import (
     HostEventStoreIPCClient, HostEventStoreIPCServer,
 )
-from ub_execute.context_bundle.identity import classification_target_sha256_for
+from ub_execute.context_bundle.identity import canonical_json, classification_target_sha256_for, sha256_bytes
 from ub_execute.context_bundle.local_authority import (
     DelegationPolicyV1, OpenSSLEd25519Key, UnixAuthorityService,
     UnixSocketPlanningFreezeProvider,
@@ -49,7 +51,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             public_key_path=self.principal_signer.public_key_path, openssl=self.openssl,
         )
         actions = (
-            "context_task_claim", "context_run_history_binding", "context_run_history_read",
+            "context_task_claim", "context_run_history_binding", "context_run_history_read", "authority_receipt_revoke",
             "host_event_request.admit", "host_event_request.acquire", "operation.check",
             "operation.release", "receipt.issue", "receipt.verify",
         )
@@ -57,6 +59,7 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
             "task:claim:task-1", "context:run-history-binding:run-1",
             "context:run-history-run:run-1", "host-event-ipc:context_event.commit",
             "host-event-ipc:context_history.binding", "host-event-ipc:context_history.read",
+            "host-event-ipc:receipt.status", "authority:revoke",
         )
         self.policy = DelegationPolicyV1.approved(
             principal_uid=os.geteuid(), issuer="key-event-ipc-test",
@@ -135,10 +138,14 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
 
     def _server(self, name, admission):
         path = self.socket_dir / (name + ".sock")
+        @contextmanager
+        def fixture_history(run_id, history, operation):
+            yield SimpleNamespace(guarantee="through_disclosure", history_sha256=sha256_bytes(canonical_json(history)),
+                receipt_ids=tuple(sorted(proof["receipt_id"] for proof in history["proofs"])), current=lambda: True)
         try:
             server = HostEventStoreIPCServer(
                 path, self.fixture.service, {os.geteuid(): self.client_key},
-                socket_gid=os.getegid(), admit_request=admission,
+                socket_gid=os.getegid(), admit_request=admission, admit_history=fixture_history,
             )
         except PermissionError as exc:
             if exc.errno in {errno.EPERM, errno.EACCES}:
@@ -147,6 +154,30 @@ class KeyAuthorityHostEventIPCTests(unittest.TestCase):
         self.addCleanup(server.close)
         server.start()
         return HostEventStoreIPCClient(path, key=self.client_key, server_uid=os.geteuid())
+
+    def test_real_authority_fences_history_receipt_revocation(self):
+        target = self._target("context_task_claim", "task:claim:task-1", revision=1, head="a" * 64)
+        payload = {"run_id": "run-1", "task_id": "task-1"}
+        receipt = self._receipt(target, "context_task_claimed", payload, "history-fence-event")
+        history = {"run_id": "run-1", "stream": "context-run:run-1", "proofs": [{"receipt": receipt}]}
+        host = LocalAuthorityHostHistoryAdmission(self.provider, self.grant.principal_id)
+        self.assertFalse(self.provider.receipt_revoked(receipt["receipt_id"]))
+        with self.assertRaises(AuthorityError):
+            self.provider.receipt_revoked("missing-receipt")
+        with self.assertRaises(AuthorityError):
+            self.provider.acquire_host_history_disclosure(run_id="run-1", history_sha256="b" * 64,
+                receipts=[{"receipt_id": receipt["receipt_id"], "receipt_sha256": "0" * 64}],
+                operation="context_history.read", operation_id="wrong-receipt-digest")
+        with host("run-1", history, "context_history.read") as lease:
+            self.assertTrue(lease.current())
+            self.assertEqual((receipt["receipt_id"],), lease.receipt_ids)
+            with self.assertRaisesRegex(AuthorityError, "prevents receipt revocation"):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="held-revocation")
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="released-revocation")
+        self.assertTrue(self.provider.receipt_revoked(receipt["receipt_id"]))
+        with self.assertRaises(AuthorityError):
+            with host("run-1", history, "context_history.read"):
+                self.fail("Revoked event receipts cannot be disclosed.")
 
     def test_real_key_principal_commit_retry_and_scoped_history_over_socket(self):
         uid = os.geteuid()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import ctypes
 import json
 import os
@@ -120,7 +120,7 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
     block_on_close = False
     request_queue_size = 32
 
-    def __init__(self, socket_path, service, client_keys, *, socket_gid, admit_request,
+    def __init__(self, socket_path, service, client_keys, *, socket_gid, admit_request, admit_history=None,
                  request_timeout_seconds=5.0, max_requests_per_client=_MAX_REQUESTS_PER_CLIENT,
                  max_requests_per_window=_DEFAULT_RATE_LIMIT, rate_window_seconds=60.0):
         if not isinstance(service, HostContextEventCommitService):
@@ -161,6 +161,7 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
             raise AuthorityError("The host event IPC socket path already exists.")
         self.client_keys = keys
         self.admit_request = admit_request
+        self.admit_history = admit_history
         self.request_timeout_seconds = float(request_timeout_seconds)
         self.max_requests_per_client = max_requests_per_client
         self.socket_gid = socket_gid
@@ -355,20 +356,60 @@ class HostEventStoreIPCServer(socketserver.ThreadingUnixStreamServer):
                                     request["operation"], request["payload"]) as lease:
                 if lease.current() is not True:
                     raise AuthorityError("The host request authorization lease is not current.")
-                result = self._dispatch(request["operation"], request["payload"])
-                if lease.current() is not True:
-                    raise AuthorityError("The host request authorization lease changed during dispatch.")
-                if prior is None or prior[2] == "pending":
-                    self._complete_request(uid, request["request_id"], request_sha, result)
-                else:
-                    _check_replay_result(request["operation"], json.loads(prior[3]), result)
-                if on_result is not None:
+                fence = (self._history_disclosure(request["operation"], request["payload"])
+                         if request["operation"] in {"context_history.binding", "context_history.read"}
+                         else nullcontext())
+                with fence as history_lease:
+                    result = self._dispatch(request["operation"], request["payload"])
                     if lease.current() is not True:
-                        raise AuthorityError("The host request authorization lease changed before disclosure.")
-                    on_result(result)
-                    if lease.current() is not True:
-                        raise AuthorityError("The host request authorization lease changed during disclosure.")
-                return result
+                        raise AuthorityError("The host request authorization lease changed during dispatch.")
+                    if history_lease is not None:
+                        run_id = request["payload"]["run_id"]
+                        after_dispatch = self.service._history_snapshot(run_id, "context-run:" + run_id)
+                        if (hashlib.sha256(canonical_json(after_dispatch)).hexdigest() != history_lease.history_sha256
+                                or history_lease.current() is not True):
+                            raise AuthorityError("The run history changed during disclosure.")
+                    if prior is None or prior[2] == "pending":
+                        self._complete_request(uid, request["request_id"], request_sha, result)
+                    else:
+                        _check_replay_result(request["operation"], json.loads(prior[3]), result)
+                    if on_result is not None:
+                        if lease.current() is not True or (history_lease is not None and history_lease.current() is not True):
+                            raise AuthorityError("The host request authorization lease changed before disclosure.")
+                        on_result(result)
+                        if lease.current() is not True or (history_lease is not None and history_lease.current() is not True):
+                            raise AuthorityError("The host request authorization lease changed during disclosure.")
+                    return result
+
+    @contextmanager
+    def _history_disclosure(self, operation, payload):
+        admission = getattr(self, "admit_history", None)
+        if not callable(admission):
+            raise AuthorityError("History disclosure needs a trusted receipt-set lease.")
+        run_id = payload.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise AuthorityError("History disclosure needs an exact run ID.")
+        history = self.service._history_snapshot(run_id, "context-run:" + run_id)
+        digest = hashlib.sha256(canonical_json(history)).hexdigest()
+        try:
+            receipt_ids = tuple(sorted(proof["receipt_id"] for proof in history["proofs"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuthorityError("History disclosure has invalid event receipts.") from exc
+        if not receipt_ids or len(receipt_ids) != len(set(receipt_ids)):
+            raise AuthorityError("History disclosure needs unique event receipts.")
+        with admission(run_id, history, operation) as lease:
+            if (getattr(lease, "guarantee", None) != "through_disclosure"
+                    or getattr(lease, "history_sha256", None) != digest
+                    or getattr(lease, "receipt_ids", None) != receipt_ids
+                    or not callable(getattr(lease, "current", None)) or lease.current() is not True):
+                raise AuthorityError("The host history receipt-set lease is not current.")
+            fresh_history = self.service._history_snapshot(run_id, "context-run:" + run_id)
+            if (canonical_json(fresh_history) != canonical_json(history)
+                    or lease.current() is not True):
+                raise AuthorityError("The run history changed before disclosure.")
+            yield lease
+            if lease.current() is not True:
+                raise AuthorityError("The history receipt-set lease changed during disclosure.")
 
     @contextmanager
     def _request_lease(self, uid, request_id, nonce, operation, payload):
