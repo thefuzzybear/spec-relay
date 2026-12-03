@@ -188,6 +188,67 @@ def compose_host_delivery_observer(planning, event_service, *, signer):
     return recipients, registry
 
 
+def prepare_host_recipient(runtime, registry, channel, thread_id, kind, request):
+    """Bind a verified read to a host-selected channel before observed delivery.
+
+    This is a host-only operation. The caller must separately qualify and
+    isolate the channel launcher; this function does not establish isolation.
+    """
+    from .codex_host_channel import CodexHostChannel
+    from .identity import json_value
+    from .public_observer import (_abort_observation, _authority, _authorized_page, _authorized_source,
+                                  _check_read_lease, _read_lease)
+    from .public_planning import _closed
+
+    authority = _authority(runtime)
+    admission = getattr(authority, "_authority", None)
+    if (not isinstance(registry, HostRecipientReadRegistry)
+            or not isinstance(admission, LocalRecipientBindingAdmission)
+            or admission.planning.runtime is not runtime
+            or admission.resolve_authorized_read != registry.resolve
+            or not isinstance(channel, CodexHostChannel)
+            or not isinstance(thread_id, str) or not thread_id.strip()
+            or channel.thread_is_current(thread_id) is not True):
+        raise AuthorityError("Recipient preparation needs the composed host and a current channel.")
+    request = json_value(request)
+    if kind == "page":
+        _closed(request, {"run_id", "page"})
+        read = request["page"]
+        _closed(read, {"stream", "task_id", "revision_sha256", "packet_sha256", "page_index",
+                       "page_bytes", "target", "operation_id", "receipt"})
+        authorize = _authorized_page
+    elif kind == "source":
+        _closed(request, {"run_id", "task_id", "packet_sha256", "page_bytes", "source"})
+        read = request["source"]
+        _closed(read, {"stream", "source_id", "revision_sha256", "target", "operation_id", "receipt"})
+        authorize = _authorized_source
+    else:
+        raise ValidationError("Recipient preparation needs a page or source read.")
+    if not isinstance(request["run_id"], str) or not request["run_id"].strip():
+        raise ValidationError("Recipient preparation needs a run ID.")
+    bound = None
+    try:
+        with _read_lease(runtime, kind, request) as lease:
+            _check_read_lease(lease, kind, request)
+            verifier, principal, identity, content = authorize(runtime, request, read, lease)
+            _check_read_lease(lease, kind, request)
+            registry.register(identity, thread_id, kind, read)
+            if kind == "page":
+                authority.bind(identity, content, channel, thread_id)
+            else:
+                authority.bind_source(identity, content, channel, thread_id)
+            bound = identity
+            _check_read_lease(lease, kind, request)
+            if verifier._host_verifier.verify_receipt(read["receipt"]) != principal:
+                raise AuthorityError("The recipient principal changed during preparation.")
+            _check_read_lease(lease, kind, request)
+        return {"identity": identity, "thread_id": thread_id}
+    except BaseException:
+        if bound is not None:
+            _abort_observation(authority, bound)
+        raise
+
+
 def compose_configured_host_event_server(config_path, config_sha256):
     """Load protected configuration and create the event service."""
     from .identity import parse_json_strict

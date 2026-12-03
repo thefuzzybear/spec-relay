@@ -70,6 +70,21 @@ def observe_page(runtime, request):
 
 
 def _observe_page(runtime, request, page_request, authority, lease):
+    verifier, principal, identity, content = _authorized_page(runtime, request, page_request, lease)
+    observer = authority.observer(sha256_bytes(canonical_json(identity)))
+    _check_read_lease(lease, "page", request)
+    try:
+        witness = observer.deliver(identity, content)
+        _check_read_lease(lease, "page", request)
+        if verifier._host_verifier.verify_receipt(page_request["receipt"]) != principal:
+            raise AuthorityError("The recipient principal changed during observed delivery.")
+    except BaseException:
+        _abort_observation(authority, identity)
+        raise
+    return {"identity": identity, "witness": witness}
+
+
+def _authorized_page(runtime, request, page_request, lease):
     verifier, principal, base, _, _, packet, _, _ = _base(runtime, {**page_request, "run_id": request["run_id"]})
     if (getattr(lease, "recipient_principal_id", None), getattr(lease, "recipient_issuer", None)) != (
             principal.principal_id, principal.issuer):
@@ -80,17 +95,7 @@ def _observe_page(runtime, request, page_request, authority, lease):
             or page.get("page_index") != page_request["page_index"]):
         raise AuthorityError("The authorized page changed before observed delivery.")
     identity = {**base, "page_index": page["page_index"], "page_sha256": page["page_sha256"]}
-    observer = authority.observer(sha256_bytes(canonical_json(identity)))
-    _check_read_lease(lease, "page", request)
-    try:
-        witness = observer.deliver(identity, page["content"])
-        _check_read_lease(lease, "page", request)
-        if verifier._host_verifier.verify_receipt(page_request["receipt"]) != principal:
-            raise AuthorityError("The recipient principal changed during observed delivery.")
-    except BaseException:
-        _abort_observation(authority, identity)
-        raise
-    return {"identity": identity, "witness": witness}
+    return verifier, principal, identity, page["content"]
 
 
 def observe_source(runtime, request):
@@ -115,6 +120,21 @@ def observe_source(runtime, request):
 
 
 def _observe_source(runtime, request, source_request, authority, lease):
+    verifier, principal, identity, raw = _authorized_source(runtime, request, source_request, lease)
+    observer = authority.observer(sha256_bytes(canonical_json(identity)))
+    _check_read_lease(lease, "source", request)
+    try:
+        witness = observer.deliver_source(identity, raw)
+        _check_read_lease(lease, "source", request)
+        if verifier._host_verifier.verify_receipt(source_request["receipt"]) != principal:
+            raise AuthorityError("The recipient principal changed during observed delivery.")
+    except BaseException:
+        _abort_observation(authority, identity)
+        raise
+    return {"identity": identity, "witness": witness}
+
+
+def _authorized_source(runtime, request, source_request, lease):
     common = {"run_id": request["run_id"], "stream": source_request["stream"],
               "task_id": request["task_id"], "revision_sha256": source_request["revision_sha256"],
               "packet_sha256": request["packet_sha256"], "page_bytes": request["page_bytes"],
@@ -132,14 +152,4 @@ def _observe_source(runtime, request, source_request, authority, lease):
             or not isinstance(result.get("content"), str)):
         raise AuthorityError("The authorized source changed before observed delivery.")
     identity = {**base, "source_ref": result["source_ref"], "artifact_ref": result["artifact_ref"]}
-    observer = authority.observer(sha256_bytes(canonical_json(identity)))
-    _check_read_lease(lease, "source", request)
-    try:
-        witness = observer.deliver_source(identity, result["content"].encode("utf-8"))
-        _check_read_lease(lease, "source", request)
-        if verifier._host_verifier.verify_receipt(source_request["receipt"]) != principal:
-            raise AuthorityError("The recipient principal changed during observed delivery.")
-    except BaseException:
-        _abort_observation(authority, identity)
-        raise
-    return {"identity": identity, "witness": witness}
+    return verifier, principal, identity, result["content"].encode("utf-8")

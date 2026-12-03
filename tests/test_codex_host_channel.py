@@ -515,6 +515,8 @@ for line in sys.stdin:
         from unittest.mock import patch
         from ub_execute.context_bundle.authority import VerifiedPrincipal
         from ub_execute.context_bundle.codex_recipient_authority import CodexRecipientAuthority
+        from ub_execute.context_bundle.host_event_admission import LocalRecipientBindingAdmission
+        from ub_execute.context_bundle.host_event_service import HostRecipientReadRegistry, prepare_host_recipient
         from ub_execute.runtime import Runtime
         from ub_execute.tools import call
         executable, digest = self.server()
@@ -548,12 +550,15 @@ for line in sys.stdin:
                     recipient_principal_id="agent", recipient_issuer="host",
                     current=lambda: inner_self.current)
         signer, reads = Signer(), ReadHost()
-        authority = CodexRecipientAuthority(Dependencies(), signer)
-        authority.bind(page_identity, content, channel, "thread-test")
-        authority.bind_source(source_identity, raw, channel, "thread-test")
+        registry = HostRecipientReadRegistry()
+        admission = object.__new__(LocalRecipientBindingAdmission)
+        admission.admit_binding = Dependencies().admit_binding
+        admission.resolve_authorized_read = registry.resolve
+        authority = CodexRecipientAuthority(admission, signer)
         witness_verifier = HostBoundDeliveryWitnessVerifier(signer, authority, max_age_seconds=300)
         runtime = Runtime(self.root / "runtime", context_delivery_verifier=witness_verifier,
                           context_recipient_authority=authority, context_observed_read_host=reads)
+        admission.planning = SimpleNamespace(runtime=runtime)
         principal = VerifiedPrincipal("agent", "host")
         provider = SimpleNamespace(verify_receipt=lambda receipt: principal)
         verifier = SimpleNamespace(_host_verifier=provider)
@@ -575,10 +580,33 @@ for line in sys.stdin:
              patch("ub_execute.context_bundle.public_observer._source_records", return_value={"source-1": source}), \
              patch.object(runtime, "context_task_page", return_value=page_result), \
              patch.object(runtime, "context_source_read", return_value=source_result):
+            with self.assertRaises(AuthorityError):
+                prepare_host_recipient(runtime, HostRecipientReadRegistry(), channel,
+                                       "thread-test", "page", page_call)
+            self.assertEqual({}, authority._bindings)
+            self.assertEqual(page_identity, prepare_host_recipient(
+                runtime, registry, channel, "thread-test", "page", page_call)["identity"])
+            self.assertEqual(source_identity, prepare_host_recipient(
+                runtime, registry, channel, "thread-test", "source", source_call)["identity"])
+            self.assertEqual(page_request, registry.resolve(page_identity, "thread-test")["request"])
             page_witness = call(runtime, "context_observe_page", {"request": page_call})
             self.assertEqual(principal, witness_verifier.verify_delivery(page_witness["witness"], page_identity))
             source_witness = call(runtime, "context_observe_source", {"request": source_call})
             self.assertEqual(principal, witness_verifier.verify_delivery(source_witness["witness"], source_identity))
+            second = CodexHostChannel(executable, digest, cwd=self.root, model="fixture-model", launcher=FakeLauncher())
+            self.addCleanup(second.close)
+            second.start()
+            changed_content = {"text": "another page"}
+            changed_page = {**page_result, "content": changed_content,
+                            "page_sha256": sha256_bytes(canonical_json(changed_content))}
+            def expire_on_final_receipt(_receipt):
+                reads.current = False
+                return principal
+            with patch.object(runtime, "context_task_page", return_value=changed_page), \
+                 patch.object(provider, "verify_receipt", side_effect=expire_on_final_receipt):
+                with self.assertRaises(AuthorityError):
+                    prepare_host_recipient(runtime, registry, second, "thread-test", "page", page_call)
+            self.assertFalse(second.thread_is_current("thread-test"))
             reads.current = False
             self.log.write_text("no delivery")
             with self.assertRaises(AuthorityError):
