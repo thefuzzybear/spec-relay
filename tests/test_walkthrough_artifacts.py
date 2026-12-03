@@ -11,6 +11,7 @@ import json
 import sqlite3
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -75,6 +76,53 @@ class BrowserCleanupTests(unittest.TestCase):
         self.assertIsNone(host.process)
         self.assertIsNone(host.network_proxy)
         proxy.close.assert_called_once_with()
+
+    def test_exited_leader_does_not_hide_a_remaining_process_group(self):
+        from unittest.mock import Mock, patch
+        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
+
+        for leader_running in (False, True):
+            with self.subTest(leader_running=leader_running):
+                host = object.__new__(IsolatedDashboardBrowserHost)
+                host._lock = threading.RLock()
+                host._input = host._output = None
+                host.process = Mock(pid=12345)
+                host.process.poll.return_value = None if leader_running else 0
+                process = host.process
+                proxy = host.network_proxy = Mock()
+                with patch("ub_execute.context_bundle.dashboard_browser_host.os.killpg"):
+                    with self.assertRaisesRegex(ValidationError, "process group is still active"):
+                        host.close()
+                self.assertIs(host.process, process)
+                self.assertIsNone(host.network_proxy)
+                proxy.close.assert_called_once_with()
+
+    def test_cleanup_error_preserves_startup_error_as_cause(self):
+        from unittest.mock import Mock
+        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
+        host = object.__new__(IsolatedDashboardBrowserHost)
+        host._start = Mock(side_effect=ValueError("startup failed"))
+        host.close = Mock(side_effect=PermissionError("cleanup failed"))
+        with self.assertRaises(PermissionError) as caught:
+            host.start()
+        self.assertIsInstance(caught.exception.__cause__, ValueError)
+
+    def test_timeout_does_not_signal_group_after_leader_exit(self):
+        from unittest.mock import Mock, patch
+        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
+        host = object.__new__(IsolatedDashboardBrowserHost)
+        host._lock = threading.RLock()
+        host._input = host._output = None
+        host.process = Mock(pid=12345)
+        host.process.poll.side_effect = [None, 0]
+        host.process.wait.side_effect = [subprocess.TimeoutExpired("browser", 3), 0]
+        process = host.process
+        host.network_proxy = Mock()
+        with patch("ub_execute.context_bundle.dashboard_browser_host.os.killpg",
+                   side_effect=[None, ProcessLookupError()]) as signal_group:
+            host.close()
+        process.kill.assert_not_called()
+        self.assertEqual([signal.SIGTERM, 0], [call.args[1] for call in signal_group.call_args_list])
 
 
 class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):

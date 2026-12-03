@@ -34,6 +34,12 @@ gate remains open. The private full-run log SHA-256 is
 The run began before the lease-test timing correction and the added corruption
 test. Those two tests passed separately after the changes.
 
+The native browser cleanup now checks that its process group is absent before
+it reports success. If graceful shutdown times out, it sends a kill signal only
+to the owned `Popen` leader and checks the group again. `Popen.kill()` uses a
+PID, not an identity-bound macOS process handle. A narrow PID-reuse race remains.
+If the group remains or cannot be checked, cleanup fails and retains the handle.
+
 ## Local MLX and repository diagnostics, 2026-12-03
 
 These diagnostics do not qualify the engine or complete the release gates.

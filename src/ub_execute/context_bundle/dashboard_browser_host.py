@@ -91,8 +91,11 @@ class IsolatedDashboardBrowserHost:
     def start(self):
         try:
             return self._start()
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                raise cleanup_error from error
             raise
 
     def _start(self):
@@ -143,12 +146,8 @@ class IsolatedDashboardBrowserHost:
             finally:
                 os.close(high_read)
                 os.close(high_write)
-            try:
-                self._call("Browser.getVersion", timeout=self.timeout)
-                self._require_process()
-            except BaseException:
-                self.close()
-                raise
+            self._call("Browser.getVersion", timeout=self.timeout)
+            self._require_process()
             return self
 
     def close(self):
@@ -164,20 +163,23 @@ class IsolatedDashboardBrowserHost:
                     try: os.killpg(process.pid, signal.SIGTERM)
                     except ProcessLookupError: pass
                     except PermissionError:
-                        # A failing sandboxed browser may exit after the pipes close.
-                        # Do not claim cleanup while any process group remains.
                         try:
                             process.wait(timeout=3)
-                            os.killpg(process.pid, 0)
-                        except ProcessLookupError:
-                            pass
-                        else:
+                        except subprocess.TimeoutExpired:
                             raise
                     try: process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        try: os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError: pass
+                        if process.poll() is None:
+                            try: process.kill()
+                            except ProcessLookupError: pass
                         process.wait(timeout=3)
+                if process is not None:
+                    try:
+                        os.killpg(process.pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        raise ValidationError("The isolated browser process group is still active.")
                 self.process = None
             finally:
                 if self.network_proxy is not None:
@@ -249,8 +251,11 @@ class IsolatedDashboardBrowserHost:
     def capture_step(self, *, context, timeout):
         try:
             return self._capture_step(context=context, timeout=timeout)
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                raise cleanup_error from error
             raise
 
     def _capture_step(self, *, context, timeout):
