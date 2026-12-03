@@ -197,6 +197,17 @@ class RepositoryBaselineTests(unittest.TestCase):
                                             accepted_base=(history_lease, accepted["source"]))
             self.assertEqual(["run.sh"], result["source"]["scope_changed_paths"])
             self.assertEqual("c" * 64, result["source"]["scope_base"]["acceptance_event_sha256"])
+            payload["task_id"] = "second"
+            payload["candidate_sha256"] = sha256_bytes(canonical_json({
+                "schema": "context-task-candidate-v1", "task_id": "second",
+                "task_map_sha256": task_map.map_sha256,
+                "source_snapshot_sha256": accepted["source_snapshot_sha256"],
+            }))
+            with self.assertRaisesRegex(AuthorityError, "task dependency"):
+                inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64,
+                                       accepted_base=(history_lease, accepted["source"]))
+            payload["task_id"] = "first"
+            payload["candidate_sha256"] = accepted["candidate_sha256"]
             altered = dict(accepted["source"], head_commit="d" * 40)
             with self.assertRaises(AuthorityError):
                 inspect_task_candidate(lease, task_map, "second", approved_plan_sha256="a" * 64,

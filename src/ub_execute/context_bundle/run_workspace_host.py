@@ -278,7 +278,7 @@ def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256, ac
     scope_changed = changed
     base_binding = None
     if accepted_base is not None:
-        base_binding = _accepted_candidate_base(accepted_base, task_map, lease, object_format)
+        base_binding = _accepted_candidate_base(accepted_base, task_map, task_id, lease, object_format)
         reader._read(root, ("merge-base", "--is-ancestor", base_binding["head_commit"], head), 1)
         raw = reader._read(root, ("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
                                   base_binding["head_commit"], head, "--"), lease.max_inventory_bytes)
@@ -316,7 +316,7 @@ def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256, ac
             "source_snapshot_sha256": source_sha, "source": source, "candidate": candidate}
 
 
-def _accepted_candidate_base(accepted_base, task_map, workspace, object_format):
+def _accepted_candidate_base(accepted_base, task_map, task_id, workspace, object_format):
     """Bind a task starting commit to an accepted event under its history lease."""
     from .host_event_admission import _TaskMapHistoryLease
     from .identity import json_value
@@ -350,6 +350,16 @@ def _accepted_candidate_base(accepted_base, task_map, workspace, object_format):
         raise AuthorityError("The task starting revision needs one authenticated accepted candidate.")
     event = events[0]
     payload = event["payload"]
+    tasks = {task.task_id: task for task in task_map.tasks}
+    pending = list(tasks[task_id].depends_on)
+    dependencies = set()
+    while pending:
+        dependency = pending.pop()
+        if dependency not in dependencies:
+            dependencies.add(dependency)
+            pending.extend(tasks[dependency].depends_on)
+    if payload.get("task_id") not in dependencies:
+        raise AuthorityError("The accepted starting revision must belong to a task dependency.")
     candidate = {"schema": "context-task-candidate-v1", "task_id": payload.get("task_id"),
                  "task_map_sha256": payload.get("task_map_sha256"), "source_snapshot_sha256": digest}
     if (payload.get("run_id") != history_lease.run_id
