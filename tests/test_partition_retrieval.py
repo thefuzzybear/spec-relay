@@ -99,6 +99,36 @@ class PartitionRetrievalTests(unittest.TestCase):
         with self.assertRaises(AuthorityError):
             self.search([first, other])
 
+    def test_unauthorized_partition_blocks_the_model_call(self):
+        from unittest.mock import Mock
+        first = self.entry("c", "one", [])
+        second = self.entry("d", "two", [])
+        second[0].inner.authorizer.authorize = lambda request: SimpleNamespace(
+            namespace=self.namespace, generation_id="two", allowed_modes={"exact"}, expires_at_monotonic=10**20)
+        client = self.client()
+        client.embed_batch = Mock(side_effect=AssertionError("Model must not be called."))
+        retriever = PartitionedAdvisoryRetriever((first, second), client)
+        with self.assertRaises(AuthorityError):
+            retriever.search(namespace=self.namespace, query="source", query_kind="document", limit=2)
+        client.embed_batch.assert_not_called()
+        self.assertFalse(self.active)
+
+    def test_malformed_vector_count_and_result_identity_fail_closed(self):
+        first = self.entry("c", "one", [self.hit("a", 0.9)])
+        second = self.entry("d", "two", [self.hit("b", 0.8)])
+        client = self.client()
+        client.embed_batch = lambda texts, **kwargs: ()
+        retriever = PartitionedAdvisoryRetriever((first, second), client)
+        with self.assertRaises(ValidationError):
+            retriever.search(namespace=self.namespace, query="source", query_kind="document", limit=2)
+        original = second[0]._search_user_managed
+        def mismatched(*args, **kwargs):
+            return {**original(*args, **kwargs), "repository_complete": True}
+        second[0]._search_user_managed = mismatched
+        with self.assertRaises(AuthorityError):
+            self.search([first, second])
+        self.assertFalse(self.active)
+
     def test_revoked_lease_prevents_delivery_and_releases_other_leases(self):
         first = self.entry("c", "one", [self.hit("a", 0.9)])
         second = self.entry("d", "two", [self.hit("b", 0.8)])
