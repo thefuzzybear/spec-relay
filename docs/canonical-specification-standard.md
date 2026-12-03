@@ -34,6 +34,8 @@ Store each fact in its existing canonical record kind. Use exact revision and co
 
 The [queue draft example](examples/context-bundle/queue-standard-draft.json) shows five separate requirement and criterion records. It is an authoring example, not an approved or executable planning snapshot. Its ID links must be converted to pinned `GraphEdge` values and validated by the current compiler. Review, source authority, and freeze evidence are not included.
 
+The development MCP tool `context_authoring_inspect` projects either the record-based example or the grouped authoring draft into draft records. Pass the draft as the `bundle` argument. The response identifies the original draft by SHA-256 and lists fields missing from the grouped form. It does not fill missing scenarios or create source approvals. Pass its `records` to `context_bundle_validate` for separate draft validation. Retain the original draft for details that the projection does not map. Neither tool freezes a plan or records delivery to an agent.
+
 ## Task context
 
 For each task, deliver its full linked requirement and criterion bodies, relevant decisions and constraints, task scope, checks, dependencies, and exact repository anchors. Provide access to required source artifacts under the existing authorization rules. A locator and digest establish identity but do not deliver the source content. Report missing access or missing required content as a gap; do not silently substitute an advisory search result.

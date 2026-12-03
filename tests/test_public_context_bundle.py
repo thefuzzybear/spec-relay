@@ -18,6 +18,85 @@ ROOT = Path(__file__).parent
 
 
 class PublicContextBundleTest(unittest.TestCase):
+    def test_authoring_projection_reports_missing_information_and_no_authority(self):
+        draft = {
+            "format": "spec-relay-authoring-draft-example-v1",
+            "sources": [{"id": "SRC-1", "kind": "repository_observation", "path": "src/a.py",
+                         "revision": "abc", "sha256": "a" * 64}],
+            "requirements": [{"id": "REQ-1", "text": "Keep output stable.",
+                              "source_ids": ["SRC-1"], "criteria": ["AC-1"]}],
+            "acceptance_criteria": [{"id": "AC-1", "requirement": "REQ-1", "expected": "Output matches."}],
+            "tasks": [{"id": "TASK-1", "requirement_ids": ["REQ-1"], "criterion_ids": ["AC-1"],
+                       "scope": ["src/a.py"], "dependencies": [], "check": "python -m unittest",
+                       "constraints": ["Preserve output."]}],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Runtime(temporary)
+            request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "context_authoring_inspect", "arguments": {"bundle": draft}}}
+            source = io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                                 + "\n" + json.dumps(request) + "\n")
+            sink = io.StringIO()
+            serve(runtime, source, sink)
+            response = json.loads(sink.getvalue().splitlines()[1])["result"]
+            self.assertFalse(response["isError"])
+            projection = response["structuredContent"]
+            self.assertFalse(projection["freeze_ready"])
+            self.assertFalse(projection["authority_resolved"])
+            by_id = {item["id"]: item for item in projection["records"]}
+            self.assertEqual(by_id["SRC-1"]["authority"]["decision_status"], "observed")
+            self.assertEqual(by_id["SRC-1"]["source_content_sha256"], "a" * 64)
+            self.assertEqual(by_id["REQ-1"]["criterion_ids"], ["AC-1"])
+            self.assertEqual(by_id["TASK-1"]["constraints"], ["Preserve output."])
+            self.assertNotIn("action", by_id["AC-1"])
+            self.assertIn({"record_id": "AC-1", "field": "action"}, projection["missing_fields"])
+            validation = runtime.context_bundle_validate({"records": projection["records"]})
+            self.assertFalse(validation["freeze_ready"])
+            self.assertIn("source_authority_unverified", {item["code"] for item in validation["findings"]})
+
+    def test_authoring_projection_rejects_duplicate_ids(self):
+        from ub_execute.context_bundle.authoring import inspect_authoring_draft
+        from ub_execute.context_bundle.errors import ValidationError
+        draft = {"format": "spec-relay-authoring-draft-example-v1", "sources": [{"id": "SAME"}],
+                 "requirements": [{"id": "SAME"}], "acceptance_criteria": [], "tasks": []}
+        with self.assertRaisesRegex(ValidationError, "unique"):
+            inspect_authoring_draft(draft)
+
+    def test_authoring_projection_preserves_explicit_scenarios(self):
+        from ub_execute.context_bundle.authoring import inspect_authoring_draft
+        draft = {
+            "format": "spec-relay-authoring-draft-example-v1", "sources": [], "requirements": [],
+            "acceptance_criteria": [{"id": "AC-1", "action": "Run the check.", "expected": "It passes.",
+                                     "scenario_ids": ["SC-1"], "accountable_task": "TASK-1"}],
+            "scenarios": [{"id": "SC-1", "steps": ["Run the check."], "assertions": ["It passes."],
+                           "criterion_ids": ["AC-1"]}], "tasks": [],
+        }
+        result = inspect_authoring_draft(draft)
+        by_id = {item["id"]: item for item in result["records"]}
+        self.assertEqual(by_id["AC-1"]["accountable_task"], "TASK-1")
+        self.assertEqual(by_id["SC-1"]["criterion_ids"], ["AC-1"])
+        self.assertEqual(result["missing_fields"], [])
+        self.assertFalse(result["freeze_ready"])
+
+    def test_authoring_projection_accepts_record_example_without_approving_it(self):
+        from ub_execute.context_bundle.authoring import inspect_authoring_draft
+        from ub_execute.context_bundle.errors import ValidationError
+        path = ROOT.parent / "docs/examples/context-bundle/queue-standard-draft.json"
+        draft = json.loads(path.read_text())
+        projection = inspect_authoring_draft(draft)
+        self.assertEqual(len(projection["records"]), len(draft["records"]))
+        self.assertFalse(projection["authority_resolved"])
+        self.assertFalse(projection["freeze_ready"])
+        by_id = {record["id"]: record for record in projection["records"]}
+        self.assertEqual(by_id["REQ-QUEUE-01"]["criterion_ids"], ["AC-QUEUE-01"])
+        self.assertEqual(by_id["SRC-QUEUE"]["authority"]["decision_status"], "proposed")
+        bad = {**draft, "records": [{**draft["records"][0], "body": {"id": "OTHER"}}]}
+        with self.assertRaisesRegex(ValidationError, "identity"):
+            inspect_authoring_draft(bad)
+        with tempfile.TemporaryDirectory() as temporary:
+            result = Runtime(temporary).context_bundle_validate({"records": projection["records"]})
+        self.assertFalse(result["freeze_ready"])
+
     def test_legacy_catalog_definitions_are_pinned_and_extensions_are_additive(self):
         expected = json.loads((ROOT / "fixtures/context_bundle/legacy_tool_catalog_v060.json").read_text())
         actual = catalog()
@@ -35,6 +114,7 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_retrieve_user_managed", "context_index_build_user_managed",
             "context_retrieve_partitions_user_managed",
             "context_task_page_with_advisory",
+            "context_authoring_inspect",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

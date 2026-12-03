@@ -513,6 +513,12 @@ class Runtime(AgentPolicy, Lifecycle):
             response.update(repository_partition_sha256=partition, repository_complete=False)
         return response
 
+    def context_authoring_inspect(self, bundle):
+        """Project a supported authoring draft without granting authority."""
+        from .context_bundle.authoring import inspect_authoring_draft
+
+        return inspect_authoring_draft(bundle)
+
     def context_bundle_validate(self, bundle):
         """Inspect JSON draft records without asserting source authority."""
         from .context_bundle.contracts import validate_bundle
