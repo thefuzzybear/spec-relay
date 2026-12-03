@@ -403,6 +403,59 @@ class PublicPlanningCredentialsTest(unittest.TestCase):
                         payload=run_payload, operation_receipts=dependencies)
                     self.assertEqual("runtime_initialized", committed["event"]["event_type"])
                     self.assertTrue(service.verify_proof(committed["proof"]))
+
+                    # Connect the public run adapter to the real event core.
+                    # The direct transport and workspace isolation are fixtures.
+                    from ub_execute.context_bundle.host_event_runtime import HostEventRuntimeIPC
+                    from ub_execute.context_bundle.public_planning import _target
+                    from ub_execute.context_bundle.public_run import create_run
+                    remote_payload = {**run_payload, "run_id": "run-2"}
+                    remote_target = replace(run_target, workflow_stream="context-run:run-2",
+                                            scope=("context:run-create-run:run-2",))
+                    remote_op = "host-test-run-2"
+                    remote_receipt = provider.sign(fixture._receipt(remote_target, "run-receipt-2"),
+                        "host:user-42", remote_op,
+                        authority_operation_sha256(remote_target, "runtime_initialized", remote_payload))
+                    held = {"value": False, "count": 0}
+                    for name, value in {"repository_root": "/fixture", "snapshot": object(),
+                                        "budget": object(), "policy": object(), "baseline": object(),
+                                        "max_paths": 10, "max_inventory_bytes": 1024}.items():
+                        setattr(workspace_lease, name, value)
+
+                    @contextmanager
+                    def exclusive_workspace(*args):
+                        if held["value"]:
+                            raise PermissionError("Another writer holds this workspace.")
+                        held["value"], held["count"] = True, held["count"] + 1
+                        try:
+                            yield workspace_lease
+                        finally:
+                            held["value"] = False
+
+                    host.run_host = type("ExclusiveHost", (),
+                                         {"admit_run_start": staticmethod(exclusive_workspace)})()
+
+                    class DirectClient:
+                        def commit_context_event(self, receipt, target, **kwargs):
+                            return service.commit_context_event(receipt, _target(target), **kwargs)
+                        def history_read_binding(self, *args, **kwargs):
+                            raise AssertionError("History is not used during creation.")
+                        read_authenticated_history = history_read_binding
+
+                    remote = HostEventRuntimeIPC(DirectClient(), key,
+                        authorize_history_binding=lambda _: None, authorize_history_read=lambda _: None)
+                    remote_request = {"run_id": "run-2", "project_id": "project-1",
+                        "envelope_read": {"target": get_target.to_claim()}, "target": remote_target.to_claim(),
+                        "operation_id": remote_op, "receipt": remote_receipt}
+                    with patch.object(runtime, "context_run_host", host.run_host), \
+                            patch.object(runtime, "context_host_event_ipc", remote, create=True), \
+                            patch("ub_execute.context_bundle.public_run.read_published_envelope", return_value=host_envelope), \
+                            patch("ub_execute.context_bundle.public_run.inspect_starting_tree", return_value=object()), \
+                            patch("ub_execute.context_bundle.public_run.validate_run_start_baseline", return_value=baseline):
+                        created = create_run(runtime, remote_request)
+                    self.assertEqual(remote_payload, created["identity"])
+                    self.assertEqual(3, held["count"])
+                    self.assertFalse(created["dispatch_ready"])
                 finally:
                     service.close()
         get_body = {"identity": bundle_identity, "artifact": artifact,
