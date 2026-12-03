@@ -82,6 +82,67 @@ class RepositoryBaselineTests(unittest.TestCase):
         result = subprocess.run(["git", "-C", str(self.root), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return result.stdout
 
+    def test_candidate_inspection_binds_committed_source_and_task_scope(self):
+        import hashlib
+        import time
+        from types import SimpleNamespace
+        from ub_execute.context_bundle.baseline_git_index import _PinnedGitReader
+        from ub_execute.context_bundle.run_workspace_host import _RunStartLease, inspect_task_candidate
+        from ub_execute.context_bundle.task_map import TaskMapTaskV1, _make_task_map
+
+        executable = Path(shutil.which("git")).resolve()
+        if str(executable) == "/usr/bin/git" and os.uname().sysname == "Darwin":
+            result = subprocess.run(["/usr/bin/xcrun", "--find", "git"], capture_output=True, text=True)
+            if result.returncode:
+                self.skipTest("The test needs a pinned Git executable.")
+            executable = Path(result.stdout.strip()).resolve()
+        (self.root / "ignored.cache").rename(Path(self.temp.name) / "ignored.cache")
+        policy = TestCapturePolicy()
+        baseline = capture_repository_baseline(self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="candidate-baseline", operation_id="candidate-capture", idempotency_key="candidate-capture")
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                            operation_id="candidate-read")
+        (self.root / "tracked.txt").write_text("candidate content", encoding="utf-8")
+        self._git("add", "tracked.txt")
+        self._git("commit", "-qm", "candidate")
+        reader = _PinnedGitReader(executable, time.monotonic() + 30)
+        reader._digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        spec = SimpleNamespace(repository_root=str(self.root), snapshot=snapshot, budget=self.budget,
+                               policy=policy, baseline=baseline, max_paths=100, max_inventory_bytes=65536)
+        workspace = SimpleNamespace(current=lambda: True)
+        writer = SimpleNamespace(guarantee="through_commit", binding_sha256="binding",
+                                 resource_sha256="resource", current=lambda: True)
+        lease = _RunStartLease(spec, workspace, writer, "binding", "resource", reader)
+        task = TaskMapTaskV1("task", "task", "owner", ("req",), ("criterion",), (),
+                             ("tracked.txt",), ("unit",), state="active")
+        task_map = _make_task_map(0, "a" * 64, None, ("tracked.txt",), ("req",),
+                                  ("criterion",), (task,), ())
+        result = inspect_task_candidate(lease, task_map, "task", approved_plan_sha256="a" * 64)
+        self.assertEqual(["tracked.txt"], result["source"]["changed_paths"])
+        self.assertEqual(self._git("rev-parse", "HEAD").decode().strip(), result["source"]["head_commit"])
+        self.assertEqual(64, len(result["candidate_sha256"]))
+        ignored = Path(self.temp.name) / "ignored.cache"
+        ignored.rename(self.root / "ignored.cache")
+        with self.assertRaisesRegex(AuthorityError, "complete current source inventory"):
+            inspect_task_candidate(lease, task_map, "task", approved_plan_sha256="a" * 64)
+        (self.root / "ignored.cache").rename(ignored)
+        (self.root / "tracked.txt").write_text("uncommitted", encoding="utf-8")
+        with self.assertRaises(AuthorityError):
+            inspect_task_candidate(lease, task_map, "task", approved_plan_sha256="a" * 64)
+        self._git("add", "tracked.txt")
+        self._git("commit", "-qm", "another candidate")
+        self._git("update-index", "--assume-unchanged", "tracked.txt")
+        (self.root / "tracked.txt").write_text("hidden modification", encoding="utf-8")
+        with self.assertRaises(ValidationError):
+            inspect_task_candidate(lease, task_map, "task", approved_plan_sha256="a" * 64)
+        self._git("update-index", "--no-assume-unchanged", "tracked.txt")
+        (self.root / "tracked.txt").write_text("uncommitted", encoding="utf-8")
+        (self.root / "run.sh").write_text("outside scope", encoding="utf-8")
+        self._git("add", "run.sh")
+        self._git("commit", "-qm", "outside scope")
+        with self.assertRaisesRegex(AuthorityError, "outside the task"):
+            inspect_task_candidate(lease, task_map, "task", approved_plan_sha256="a" * 64)
+
     def test_verified_baseline_builds_run_workspace_with_exact_policy(self):
         from ub_execute.context_bundle.run_workspace_host import compose_verified_run_workspace
         from ub_execute.context_bundle.workspace_writer_ipc import WorkspaceWriterIPCClient

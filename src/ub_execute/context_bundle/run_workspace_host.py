@@ -198,6 +198,78 @@ class _RunStartLease:
                 and self._writer.current() is True and self._workspace.current() is True)
 
 
+def inspect_task_candidate(lease, task_map, task_id, *, approved_plan_sha256):
+    """Inspect a committed candidate while the workspace writer fence is held.
+
+    This is a host-only operation. The trusted host must create the lease and
+    select the task map and approved plan identity. This inspection does not
+    authorize a task or a check.
+    """
+    from .baseline import _inspect_entry_at, inspect_starting_tree
+    from .baseline_git_index import _parse_index, _read_index_blobs, _validate_index_flags
+    from .task_map import TaskMapRevisionV1
+
+    if (not isinstance(lease, _RunStartLease) or lease.current() is not True
+            or not isinstance(task_map, TaskMapRevisionV1)
+            or task_map.source_plan_sha256 != approved_plan_sha256
+            or not isinstance(task_id, str) or not task_id):
+        raise AuthorityError("Candidate inspection needs the current workspace and exact approved task map.")
+    task = next((item for item in task_map.tasks if item.task_id == task_id), None)
+    if task is None or task.state not in {"pending", "active"} or not task.paths:
+        raise AuthorityError("Candidate inspection needs an unfinished task with an exact path scope.")
+    reader = lease.git_reader
+    root = reader.repository_root(lease.repository_root)
+    object_format, head = reader.identity(root)
+    index_raw = reader._read(root, ("ls-files", "--stage", "-z"), lease.max_inventory_bytes)
+    entries = _parse_index(index_raw, object_format, lease.max_paths)
+    flags_raw = reader._read(root, ("ls-files", "--debug", "-z"), lease.max_inventory_bytes)
+    _validate_index_flags(flags_raw, entries)
+    reader._read(root, ("diff", "--cached", "--quiet", "HEAD", "--"), 1)
+    if reader._read(root, ("status", "--porcelain=v1", "-z", "--untracked-files=all"),
+                    lease.max_inventory_bytes):
+        raise AuthorityError("Candidate inspection needs a clean committed workspace.")
+    _verify_git_executable(reader.git, reader._digest)
+    blobs = _read_index_blobs(reader.git, root, entries, object_format, lease.policy,
+                              lease.budget.byte_ceiling, reader.deadline)
+    _verify_git_executable(reader.git, reader._digest)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        total = 0
+        for path, mode, oid in entries:
+            item, _signature, used, reason = _inspect_entry_at(fd, path, lease.budget, lease.policy, total)
+            total += used
+            expected_kind = "symlink" if mode == "120000" else "file"
+            if (reason or item.kind != expected_kind or item.raw_sha256 != sha256_bytes(blobs[oid])
+                    or expected_kind == "file" and bool(item.mode & 0o111) != (mode == "100755")):
+                raise AuthorityError("Candidate source differs from its committed Git content.")
+    finally:
+        os.close(fd)
+    inspection = inspect_starting_tree(root, lease.snapshot, lease.budget, lease.policy,
+        max_paths=lease.max_paths, max_inventory_bytes=lease.max_inventory_bytes, git_reader=reader)
+    if (inspection.object_format != object_format or inspection.head_commit != head
+            or inspection.unsupported_capabilities or inspection.drift.gaps):
+        raise AuthorityError("Candidate inspection needs a complete current source inventory.")
+    changed = tuple(sorted(set(inspection.drift.added) | set(inspection.drift.removed)
+                           | set(inspection.drift.changed)))
+    if any(not any(path == scope or path.startswith(scope + "/") for scope in task.paths) for path in changed):
+        raise AuthorityError("Candidate changes are outside the task path scope.")
+    if (reader.identity(root) != (object_format, head)
+            or reader._read(root, ("ls-files", "--stage", "-z"), lease.max_inventory_bytes) != index_raw
+            or reader._read(root, ("ls-files", "--debug", "-z"), lease.max_inventory_bytes) != flags_raw
+            or reader._read(root, ("diff", "--cached", "--quiet", "HEAD", "--"), 1)
+            or reader._read(root, ("status", "--porcelain=v1", "-z", "--untracked-files=all"),
+                            lease.max_inventory_bytes) or lease.current() is not True):
+        raise AuthorityError("The candidate changed during inspection.")
+    source = {"schema": "context-task-source-snapshot-v1", "object_format": object_format,
+              "head_commit": head, "tree_sha256": inspection.tree_sha256,
+              "baseline_sha256": lease.baseline.baseline_sha256, "changed_paths": list(changed)}
+    source_sha = sha256_bytes(canonical_json(source))
+    candidate = {"schema": "context-task-candidate-v1", "task_id": task_id,
+                 "task_map_sha256": task_map.map_sha256, "source_snapshot_sha256": source_sha}
+    return {"candidate_sha256": sha256_bytes(canonical_json(candidate)),
+            "source_snapshot_sha256": source_sha, "source": source, "candidate": candidate}
+
+
 class ProtectedRunWorkspaceHost:
     """Admit a workspace while its host writer fence is held.
 
