@@ -163,6 +163,16 @@ class IsolatedDashboardBrowserHost:
                 if process is not None and process.poll() is None:
                     try: os.killpg(process.pid, signal.SIGTERM)
                     except ProcessLookupError: pass
+                    except PermissionError:
+                        # A failing sandboxed browser may exit after the pipes close.
+                        # Do not claim cleanup while any process group remains.
+                        try:
+                            process.wait(timeout=3)
+                            os.killpg(process.pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        else:
+                            raise
                     try: process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         try: os.killpg(process.pid, signal.SIGKILL)

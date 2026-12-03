@@ -59,6 +59,23 @@ class BrowserCleanupTests(unittest.TestCase):
         self.assertIsNone(host.network_proxy)
         proxy.close.assert_called_once_with()
 
+    def test_failed_group_signal_accepts_only_confirmed_process_exit(self):
+        from unittest.mock import Mock, patch
+        from ub_execute.context_bundle.dashboard_browser_host import IsolatedDashboardBrowserHost
+
+        host = object.__new__(IsolatedDashboardBrowserHost)
+        host._lock = threading.RLock()
+        host._input = host._output = None
+        host.process = Mock(pid=12345)
+        host.process.poll.return_value = None
+        proxy = host.network_proxy = Mock()
+        with patch("ub_execute.context_bundle.dashboard_browser_host.os.killpg",
+                   side_effect=[PermissionError(), ProcessLookupError()]):
+            host.close()
+        self.assertIsNone(host.process)
+        self.assertIsNone(host.network_proxy)
+        proxy.close.assert_called_once_with()
+
 
 class DashboardWalkthroughArtifactIntegrationTests(unittest.TestCase):
     def setUp(self):
