@@ -331,6 +331,29 @@ class CryptoKitSignerTests(unittest.TestCase):
                         self.assertFalse(event_server.service.receipt_revoked(protected["receipt_id"]))
                     finally:
                         event_server.close()
+                    from ub_execute.context_bundle.host_event_service import compose_configured_host_event_server
+                    client_ipc_key = work / "event-client.key"
+                    client_ipc_key.write_bytes(b"c" * 32)
+                    client_ipc_key.chmod(0o600)
+                    event_config = {"version": 1, "planning_state": str(state_root),
+                        "runtime_config_path": str(client_config_path), "runtime_config_sha256": digest(client_config_path),
+                        "socket_path": str(event_dir / "events.sock"), "socket_gid": os.getgid(),
+                        "clients": [{"uid": foreign_uid, "key_path": str(client_ipc_key),
+                                     "key_sha256": digest(client_ipc_key), "principal_id": grant.principal_id}],
+                        "proof_public_key_path": str(user_key.public_key_path),
+                        "proof_public_key_sha256": digest(user_key.public_key_path),
+                        "proof_private_key_path": str(user_key.private_key_path), "cryptokit": config["cryptokit"]}
+                    event_config_path = work / "event-config.json"
+                    event_config_path.write_text(json.dumps(event_config))
+                    event_config_path.chmod(0o600)
+                    with patch("ub_execute.context_bundle.workspace_writer_service._require_no_acl"), \
+                         patch.object(HostPlanningRuntimeComposition, "compose_configured", return_value=planning):
+                        configured_server = compose_configured_host_event_server(event_config_path, digest(event_config_path))
+                        try:
+                            configured_server.start()
+                            self.assertFalse(configured_server.service.receipt_revoked(protected["receipt_id"]))
+                        finally:
+                            configured_server.close()
             client_config["native_mlx"] = {}
             client_config_path.write_text(json.dumps(client_config))
             with self.assertRaisesRegex(Exception, "cannot start browser, engine, or partition"):
