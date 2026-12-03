@@ -145,6 +145,10 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             "read", self.artifact_ref, "fixture-budget", sha("placeholder"), 1024,
             "fixture-profile", "profile_artifact", "fixture-operation"))
         self.artifact_scope = "profile:artifact:" + self.artifact_digest
+        self.write_digest = profile_artifact_access_sha256(ProfileArtifactAccessRequestV1(
+            "write", self.artifact_ref, "fixture-budget", sha("placeholder"), 1024,
+            "fixture-profile", "profile_artifact", "fixture-operation"))
+        self.write_scope = "profile:artifact:" + self.write_digest
         if self._testMethodName in {"test_full_repository_signed_lexical_build", "test_full_repository_live_mlx_index", "test_spark_partition_live_mlx_index"}:
             refs = tuple(item.ref for item in self.full_repo_items)
         else:
@@ -181,11 +185,12 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             allowed_actions=("authority_receipt_revoke", "retrieval_source_read", "retrieval_index_build",
                              "planning_freeze", "source_approval", "retrieval_profile_admission",
                              "retrieval_engine_launch", "retrieval_engine_qualification", "retrieval_engine_run", "retrieval_query",
-                             "profile_artifact_grant", "profile_artifact_read", "retrieval_query_read"),
+                             "profile_artifact_grant", "profile_artifact_read", "profile_artifact_write_grant",
+                             "profile_artifact_write", "retrieval_query_read"),
             allowed_scopes=("authority:revoke", "planning:freeze", "source:approve", self.index_scope, self.lexical_index_scope, self.advisory_scope,
                             "retrieval:profile:" + self.profile.sha256, self.engine_scope,
                             self.qualification_scope, self.view_scope, self.source_scope, self.source_set_scope, self.query_scope,
-                            self.artifact_scope, *((self.full_repo_scope,) if self.full_repo_scope and self.full_repo_scope != self.source_set_scope else ())),
+                            self.artifact_scope, self.write_scope, *((self.full_repo_scope,) if self.full_repo_scope and self.full_repo_scope != self.source_set_scope else ())),
             expires_at=time.time() + 3600, bootstrap_signer=bootstrap)
         self.service = UnixAuthorityService(root / "host.sock", root / "host.sqlite", signer=host,
             bootstrap_verifier=bootstrap, bootstrap_policy=self.policy).start()
@@ -235,6 +240,44 @@ class LocalRetrievalAuthorityTest(unittest.TestCase):
             self.provider.revoke_receipt(replacement["receipt_id"], operation_id="expired-artifact-revoke")
             with self.assertRaises(AuthorityError):
                 manager.__exit__(None, None, None)
+
+    def test_profile_artifact_write_requires_distinct_host_grant_and_lease(self):
+        from ub_execute.context_bundle.authority import AuthorityVerifier
+        from ub_execute.context_bundle.storage import BundleStore, ProfileArtifactAccessRequestV1, ProfileArtifactBudgetV1
+        budget = ProfileArtifactBudgetV1("fixture-budget", self.policy.policy_sha256, 1024, "fixture-profile")
+        target = {"action": "profile_artifact_write_grant", "workflow_stream": "host:artifact",
+            "policy_sha256": self.policy.policy_sha256, "scope": [self.write_scope],
+            "expected_parent_revision": 0, "expected_state_head_sha256": None,
+            "delegation_id": self.policy.delegation_id, "delegation_version": self.policy.delegation_version,
+            "artifact_access_sha256": self.write_digest}
+        receipt = self.provider.issue_authority_receipt(target, operation_id="write-grant", operation_sha256=sha("write-grant"))
+        writer = UnixSocketPlanningFreezeProvider(Path(self.temp.name) / "host.sock", self.host,
+                                                 profile_artifact_receipts={self.write_digest: receipt})
+        store = BundleStore(Path(self.temp.name) / "writes.sqlite")
+        verifier = AuthorityVerifier(writer, store)
+        self.assertEqual(self.artifact_ref, verifier.write_profile_artifact(self.artifact_bytes, "text/plain", budget, operation_id="write-one"))
+        with self.assertRaises(AuthorityError):
+            verifier.read_profile_artifact(self.artifact_ref, budget, operation_id="read-with-write-grant")
+        read_target = {**target, "action": "profile_artifact_grant", "scope": [self.artifact_scope],
+                       "artifact_access_sha256": self.artifact_digest}
+        read_receipt = self.provider.issue_authority_receipt(read_target, operation_id="read-grant-for-write",
+                                                             operation_sha256=sha("read-grant-for-write"))
+        forged_target = {**read_target, "action": "profile_artifact_write",
+                         "artifact_capability_receipt_id": read_receipt["receipt_id"]}
+        forged_sha = sha("write-with-read-capability")
+        forged_receipt = self.provider.issue_authority_receipt(forged_target, operation_id="forged-write",
+                                                               operation_sha256=forged_sha)
+        with self.assertRaises(AuthorityError):
+            self.provider.acquire_index_lease(forged_receipt, {**forged_target, "operation_sha256": forged_sha},
+                                              operation_id="forged-write", dependencies=[read_receipt])
+        request = ProfileArtifactAccessRequestV1("write", self.artifact_ref, budget.budget_id, budget.policy_sha256,
+                                                budget.byte_ceiling, budget.profile_scope, "profile_artifact", "held-write")
+        with writer.admit_profile_artifact_access(request):
+            with self.assertRaises(AuthorityError):
+                self.provider.revoke_receipt(receipt["receipt_id"], operation_id="blocked-write-revoke")
+        self.provider.revoke_receipt(receipt["receipt_id"], operation_id="revoke-write")
+        with self.assertRaises(AuthorityError):
+            verifier.write_profile_artifact(self.artifact_bytes, "text/plain", budget, operation_id="write-revoked")
 
     def test_host_fenced_lexical_publication_and_query_with_fixture_source(self):
         from ub_execute.context_bundle.index_sources import RepositoryIndexSourceLoader
