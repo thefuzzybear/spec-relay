@@ -42,7 +42,9 @@ class HostDaemonSupervisor:
     def __init__(self, *, executable, executable_sha256, socket_path,
                  lease_socket_path, state_directory, service_uid,
                  host_service_uid=None, host_service_gid=None, agent_uid=None, daemon_uid=None,
-                 argv=(), startup_timeout=10.0, test_only_same_uid=False):
+                 daemon_socket_group_gid=None, result_verifier=None,
+                 result_public_key_sha256=None, argv=(), startup_timeout=10.0,
+                 test_only_same_uid=False):
         if host_service_uid is None:
             host_service_uid = service_uid
         if daemon_uid is None:
@@ -53,6 +55,8 @@ class HostDaemonSupervisor:
                 or type(host_service_uid) is not int or host_service_uid < 0
                 or type(host_service_gid) not in (int, type(None))
                 or host_service_gid is not None and host_service_gid < 0
+                or type(daemon_socket_group_gid) not in (int, type(None))
+                or daemon_socket_group_gid is not None and daemon_socket_group_gid < 0
                 or type(agent_uid) not in (int, type(None)) or agent_uid is not None and agent_uid < 0
                 or type(daemon_uid) is not int or daemon_uid < 0
                 or type(test_only_same_uid) is not bool
@@ -92,6 +96,8 @@ class HostDaemonSupervisor:
         self.service_uid = service_uid
         self.host_service_uid = host_service_uid
         self.host_service_gid = host_service_gid
+        self.daemon_socket_group_gid = daemon_socket_group_gid
+        self._result_store = None
         self.agent_uid = agent_uid
         self.daemon_uid = daemon_uid
         self._test_only_same_uid = test_only_same_uid
@@ -114,6 +120,16 @@ class HostDaemonSupervisor:
         self._lease_socket_created_identity = None
 
         self._check_state_directory()
+        if result_verifier is not None or result_public_key_sha256 is not None:
+            if result_verifier is None or result_public_key_sha256 is None:
+                raise ValidationError("Result verification needs both a verifier and its operator pin.")
+            from .host_check_result import HostCheckResultStore
+            result_directory = self.state_directory / "provisional-check-results"
+            if not os.path.lexists(result_directory):
+                result_directory.mkdir(mode=0o700)
+            self._result_store = HostCheckResultStore(
+                result_directory, service_uid=self.service_uid, verifier=result_verifier,
+                public_key_sha256=result_public_key_sha256)
         self._acquire_supervisor_lock()
         if os.path.lexists(self._marker):
             self._release_supervisor_lock()
@@ -189,6 +205,7 @@ class HostDaemonSupervisor:
             "executable": str(self.executable), "executable_sha256": self.executable_sha256,
             "argv": command[1:], "service_uid": self.service_uid,
             "daemon_uid": self.daemon_uid, "socket_path": str(self.socket_path),
+            "daemon_socket_group_gid": self.daemon_socket_group_gid,
         }))
         environment = {"PATH": "/usr/bin:/bin", "HOME": str(self.state_directory), "LANG": "C"}
         try:
@@ -206,12 +223,13 @@ class HostDaemonSupervisor:
                     raise AuthorityError("The supervised daemon exited during startup.")
                 try:
                     self._record_daemon_socket_identity()
-                    identity = _verify_socket_owner(self.socket_path, self.service_uid,
-                                                    expected_pid=child.pid)
+                    identity = _verify_socket_owner(
+                        self.socket_path, self.service_uid, expected_pid=child.pid,
+                        socket_group_gid=self.daemon_socket_group_gid)
                     socket_info = self.socket_path.lstat()
                     verified_node = (socket_info.st_dev, socket_info.st_ino, socket_info.st_uid,
-                                     stat.S_IMODE(socket_info.st_mode))
-                    if identity[:4] != verified_node:
+                                     socket_info.st_gid, stat.S_IMODE(socket_info.st_mode))
+                    if identity[:5] != verified_node:
                         raise AuthorityError("The supervised daemon socket changed during peer verification.")
                     break
                 except (FileNotFoundError, ConnectionRefusedError, AuthorityError):
@@ -254,8 +272,19 @@ class HostDaemonSupervisor:
             info = self.socket_path.lstat()
         except FileNotFoundError:
             return
+        if self.daemon_socket_group_gid is not None:
+            try:
+                os.chown(self.socket_path, self.service_uid, self.daemon_socket_group_gid,
+                         follow_symlinks=False)
+                os.chmod(self.socket_path, 0o660, follow_symlinks=False)
+            except OSError as exc:
+                raise AuthorityError("The daemon socket cannot be placed in its protected client group.") from exc
+            info = self.socket_path.lstat()
         observed = (info.st_dev, info.st_ino, info.st_uid, stat.S_IFMT(info.st_mode))
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.service_uid:
+        expected_mode = 0o600 if self.daemon_socket_group_gid is None else 0o660
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.service_uid
+                or self.daemon_socket_group_gid is not None and info.st_gid != self.daemon_socket_group_gid
+                or stat.S_IMODE(info.st_mode) != expected_mode):
             raise AuthorityError("The daemon created an unsafe socket node.")
         if self._daemon_socket_created_identity is None:
             self._daemon_socket_created_identity = observed
@@ -369,36 +398,56 @@ class HostDaemonSupervisor:
         self._client_socket_identity = None
 
     def _handle_request(self, peer_uid, peer_pid, request):
-        if (not isinstance(request, dict) or set(request) not in (
-                {"operation", "operation_id", "request_sha256"},
-                {"operation", "token"}) or peer_pid <= 0 or peer_uid not in self._allowed_worker_uids()):
+        acquire_schemas = ({"operation", "operation_id", "request_sha256"},
+                           {"operation", "operation_id", "request_sha256", "request_binding"})
+        if (not isinstance(request, dict) or peer_pid <= 0
+                or peer_uid not in self._allowed_worker_uids()):
             raise AuthorityError("The daemon lease request has an unauthorized peer or schema.")
         operation = request["operation"]
         if operation == "acquire":
+            if set(request) not in acquire_schemas:
+                raise AuthorityError("The daemon lease request has an unauthorized peer or schema.")
             operation_id = request["operation_id"]
             request_sha = request["request_sha256"]
+            request_binding = request.get("request_binding")
             if (not isinstance(operation_id, str) or not operation_id or len(operation_id) > _MAX_OPERATION_ID
                     or not isinstance(request_sha, str) or len(request_sha) != 64
-                    or any(char not in "0123456789abcdef" for char in request_sha)):
+                    or any(char not in "0123456789abcdef" for char in request_sha)
+                    or request_binding is not None and (
+                        not isinstance(request_binding, dict)
+                        or sha256_bytes(canonical_json(request_binding)) != request_sha)):
                 raise ValidationError("The daemon lease operation binding is invalid.")
             with self._state_lock:
                 if self._closing:
                     raise AuthorityError("The daemon supervisor is closing.")
+                # Do not create a durable lease that this deliberately
+                # unqualified supervisor cannot issue to production callers.
+                if not self.production_qualified and not self._test_only_same_uid:
+                    raise AuthorityError("The daemon supervisor is not production-qualified.")
                 self._assert_daemon_current()
                 if os.path.lexists(self._marker):
                     raise AuthorityError("A daemon operation lease is already held.")
                 token = secrets.token_hex(32)
                 record = {"schema": "host-daemon-operation-v1", "token_sha256": sha256_bytes(token.encode()),
                           "operation_id": operation_id, "request_sha256": request_sha,
+                          "request_binding": request_binding,
                           "peer_uid": peer_uid, "peer_pid": peer_pid,
-                          "daemon_pid": self._daemon.pid, "daemon_socket": list(self._socket_identity),
-                          "daemon_config_sha256": self._daemon_config_sha256}
+                          "daemon_pid": self._daemon.pid, "daemon_uid": self.daemon_uid,
+                          "daemon_socket": list(self._socket_identity),
+                          "daemon_config_sha256": self._daemon_config_sha256,
+                          "daemon_socket_path": str(self.socket_path),
+                          "daemon_socket_group_gid": self.daemon_socket_group_gid}
                 _write_exclusive_json(self._marker, record, self.service_uid)
                 return {"token": token, "daemon_pid": self._daemon.pid,
+                        "daemon_uid": self.daemon_uid,
                         "socket_identity": list(self._socket_identity),
+                        "operation_id": operation_id, "request_sha256": request_sha,
                         "daemon_config_sha256": self._daemon_config_sha256,
-                        "production_qualified": False}
-        if operation not in {"current", "release"} or "token" not in request:
+                        "production_qualified": self.production_qualified}
+        if operation == "stage_result":
+            if set(request) != {"operation", "token", "result_sha256", "envelope"}:
+                raise ValidationError("The provisional check result request has an invalid schema.")
+        elif operation not in {"current", "release"} or set(request) != {"operation", "token"}:
             raise ValidationError("The daemon lease operation is unsupported.")
         token = request["token"]
         if not isinstance(token, str) or len(token) != 64:
@@ -412,6 +461,18 @@ class HostDaemonSupervisor:
                 self._marker.unlink()
                 _fsync_directory(self.state_directory)
                 return {"released": True}
+            if operation == "stage_result":
+                if self._result_store is None:
+                    raise AuthorityError("The operator-pinned host result verifier is not configured.")
+                self._assert_daemon_current()
+                operation_record = {key: record[key] for key in (
+                    "operation_id", "request_sha256", "request_binding", "daemon_pid", "daemon_socket",
+                    "daemon_uid", "daemon_config_sha256", "daemon_socket_path", "daemon_socket_group_gid",
+                )}
+                staged = self._result_store.stage(
+                    operation_record, request["result_sha256"], request["envelope"])
+                self._assert_daemon_current()
+                return staged
             try:
                 self._assert_daemon_current()
             except AuthorityError:
@@ -429,13 +490,14 @@ class HostDaemonSupervisor:
         if (self._daemon is None or self._daemon.poll() is not None
                 or _inspect_executable(str(self.executable), self.executable_sha256) != self._executable_identity
                 or _verify_socket_owner(self.socket_path, self.service_uid,
-                                        expected_pid=self._daemon.pid) != self._socket_identity
+                                        expected_pid=self._daemon.pid,
+                                        socket_group_gid=self.daemon_socket_group_gid) != self._socket_identity
                 or _socket_node_identity(self.lease_socket_path, self.service_uid, self.host_service_gid
                                           if self.host_service_uid != self.service_uid else None)
                    != self._client_socket_identity):
             raise AuthorityError("The supervised daemon, executable, or lease endpoint changed.")
 
-    def acquire(self, operation_id, request_sha256):
+    def acquire(self, operation_id, request_sha256, *, request_binding=None):
         """Acquire a bounded lease over the real supervisor IPC socket."""
         client = HostDaemonLeaseClient(self.lease_socket_path, service_uid=self.service_uid,
                                        host_service_uid=self.host_service_uid,
@@ -443,7 +505,7 @@ class HostDaemonSupervisor:
                                        expected_supervisor_pid=os.getpid(),
                                        socket_identity=self._client_socket_identity,
                                        allow_unqualified_test=self._test_only_same_uid)
-        return client.acquire(operation_id, request_sha256)
+        return client.acquire(operation_id, request_sha256, request_binding=request_binding)
 
     def restart_daemon(self):
         """Restart only when no durable operation lease is present."""
@@ -464,13 +526,16 @@ class HostDaemonSupervisor:
 
 
 class _DaemonLeaseBase:
-    def __init__(self, connection, token, operation_id, request_sha256, daemon_pid, socket_identity):
+    def __init__(self, connection, token, operation_id, request_sha256, daemon_pid, daemon_uid,
+                 socket_identity, daemon_config_sha256):
         self._connection = connection
         self._token = token
         self.operation_id = operation_id
         self.request_sha256 = request_sha256
         self.daemon_pid = daemon_pid
+        self.daemon_uid = daemon_uid
         self.socket_identity = socket_identity
+        self.daemon_config_sha256 = daemon_config_sha256
         self._active = True
 
     def current(self):
@@ -494,6 +559,30 @@ class _DaemonLeaseBase:
             self._active = False
         finally:
             self._connection.close()
+
+    def abandon(self):
+        """Close this client while preserving the supervisor's durable fence."""
+        if self._active:
+            self._active = False
+            self._connection.close()
+
+    def stage_result(self, result_sha256, envelope):
+        if not self._active:
+            raise AuthorityError("The daemon operation lease is no longer active.")
+        if (not isinstance(result_sha256, str) or len(result_sha256) != 64
+                or not isinstance(envelope, dict)):
+            raise ValidationError("The provisional result transfer is invalid.")
+        _send(self._connection, {"operation": "stage_result", "token": self._token,
+                                 "result_sha256": result_sha256, "envelope": envelope})
+        response = _receive(self._connection)
+        if response.get("ok") is not True:
+            raise AuthorityError(response.get("error", "The supervisor rejected the provisional result."))
+        if (response.get("result", {}).get("result_sha256") != result_sha256
+                or response.get("result", {}).get("operation_id") != self.operation_id
+                or response.get("result", {}).get("envelope_sha256")
+                   != sha256_bytes(canonical_json(envelope))):
+            raise AuthorityError("The supervisor did not stage the exact check result.")
+        return response["result"]
 
     def __enter__(self):
         if self.current() is not True:
@@ -538,7 +627,7 @@ class HostDaemonLeaseClient:
         self.socket_identity = socket_identity
         self.allow_unqualified_test = allow_unqualified_test
 
-    def acquire(self, operation_id, request_sha256):
+    def acquire(self, operation_id, request_sha256, *, request_binding=None):
         if (os.geteuid() != self.host_service_uid
                 or self.host_service_uid == self.service_uid and not self.allow_unqualified_test):
             raise AuthorityError("The daemon lease client must be the separate trusted host service UID.")
@@ -546,6 +635,10 @@ class HostDaemonLeaseClient:
                 or not isinstance(request_sha256, str) or len(request_sha256) != 64
                 or any(char not in "0123456789abcdef" for char in request_sha256)):
             raise ValidationError("The daemon operation binding is invalid.")
+        if request_binding is not None and (
+                not isinstance(request_binding, dict)
+                or sha256_bytes(canonical_json(request_binding)) != request_sha256):
+            raise ValidationError("The exact daemon operation binding differs from its digest.")
         before = _socket_node_identity(self.socket_path, self.service_uid, self.host_service_gid
                                        if self.host_service_uid != self.service_uid else None)
         if self.socket_identity is not None and before != self.socket_identity:
@@ -560,22 +653,42 @@ class HostDaemonLeaseClient:
                     or before != after
                     or self.socket_identity is not None and after != self.socket_identity):
                 raise AuthorityError("The daemon lease endpoint peer or identity changed.")
-            _send(connection, {"operation": "acquire", "operation_id": operation_id,
-                               "request_sha256": request_sha256})
+            acquire_request = {"operation": "acquire", "operation_id": operation_id,
+                              "request_sha256": request_sha256}
+            if request_binding is not None:
+                acquire_request["request_binding"] = request_binding
+            _send(connection, acquire_request)
             response = _receive(connection)
             if response.get("ok") is not True:
                 raise AuthorityError(response.get("error", "The daemon supervisor denied the lease."))
             result = response["result"]
-            if result.get("production_qualified") is not True and not self.allow_unqualified_test:
-                raise AuthorityError("An unqualified daemon supervisor cannot issue production leases.")
             if (type(result.get("production_qualified")) is not bool
                     or type(result.get("daemon_pid")) is not int
-                    or not isinstance(result.get("socket_identity"), list)):
+                    or type(result.get("daemon_uid")) is not int
+                    or not isinstance(result.get("daemon_config_sha256"), str)
+                    or len(result["daemon_config_sha256"]) != 64
+                    or not isinstance(result.get("socket_identity"), list)
+                    or result.get("operation_id") != operation_id
+                    or result.get("request_sha256") != request_sha256):
                 raise AuthorityError("The daemon supervisor returned an invalid lease response.")
+            if result.get("production_qualified") is not True and not self.allow_unqualified_test:
+                # Defensively release only if an older supervisor did mutate
+                # state before returning an unqualified result.
+                token = result.get("token")
+                if isinstance(token, str) and len(token) == 64:
+                    try:
+                        _send(connection, {"operation": "release", "token": token})
+                        released = _receive(connection)
+                        if released.get("ok") is not True or released.get("result", {}).get("released") is not True:
+                            raise AuthorityError("The unqualified daemon lease could not be released.")
+                    except BaseException as exc:
+                        raise AuthorityError("The unqualified daemon lease could not be safely released.") from exc
+                raise AuthorityError("An unqualified daemon supervisor cannot issue production leases.")
             lease_type = (_UnqualifiedTestDaemonLease if self.allow_unqualified_test
                           else _RemoteDaemonLease)
             return lease_type(connection, result["token"], operation_id, request_sha256,
-                              result["daemon_pid"], tuple(result["socket_identity"]))
+                              result["daemon_pid"], result["daemon_uid"],
+                              tuple(result["socket_identity"]), result["daemon_config_sha256"])
         except BaseException:
             connection.close()
             raise
@@ -602,19 +715,12 @@ def _peer_identity(connection):
     raise AuthorityError("The operating system cannot authenticate the local peer PID.")
 
 
-def _verify_socket_owner(path, service_uid, *, expected_pid):
+def _verify_socket_owner(path, service_uid, *, expected_pid, socket_group_gid=None):
     from .host_check_runner import _verify_docker_socket
-
-    identity = _verify_docker_socket(Path(path), service_uid)
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        connection.connect(str(path))
-        uid, pid = _peer_identity(connection)
-        if uid != service_uid or pid != expected_pid:
-            raise AuthorityError("The daemon socket peer is not the supervised process.")
-    finally:
-        connection.close()
-    return (*identity, pid)
+    return _verify_docker_socket(
+        Path(path), service_uid, socket_owner_uid=service_uid,
+        socket_group_gid=socket_group_gid, expected_peer_uid=service_uid,
+        expected_peer_pid=expected_pid)
 
 
 def _socket_node_identity(path, owner_uid, group_gid=None):

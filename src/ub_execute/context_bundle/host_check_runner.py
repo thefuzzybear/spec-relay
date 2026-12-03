@@ -37,7 +37,9 @@ class HostIsolatedCheckRunner:
     """Run one current candidate check inside an immutable image."""
 
     def __init__(self, planning_host, task_map_admission, *, docker_executable,
-                 docker_sha256, docker_socket_path, service_uid):
+                 docker_sha256, docker_socket_path, service_uid, daemon_lease_client=None,
+                 daemon_owner_uid=None, daemon_socket_group_gid=None, runtime_identity=None,
+                 result_signer=None, result_verifier=None, result_public_key_sha256=None):
         from .host_event_admission import LocalTaskMapHistoryAdmission, _TaskMapHistoryLease
         from .host_event_commit import HostContextEventCommitService
         from .host_planning_runtime import HostPlanningRuntimeComposition
@@ -60,8 +62,50 @@ class HostIsolatedCheckRunner:
         self.docker_sha256 = docker_sha256
         self.docker_socket = Path(docker_socket_path)
         self.service_uid = service_uid
+        self.daemon_owner_uid = service_uid if daemon_owner_uid is None else daemon_owner_uid
+        self.daemon_socket_group_gid = daemon_socket_group_gid
+        if (type(self.daemon_owner_uid) is not int or self.daemon_owner_uid < 0
+                or type(daemon_socket_group_gid) not in (int, type(None))
+                or daemon_socket_group_gid is not None and daemon_socket_group_gid < 0):
+            raise ValidationError("The protected Docker daemon socket identity is invalid.")
+        from .host_daemon_lease import HostDaemonLeaseClient
+        if daemon_lease_client is not None and not isinstance(daemon_lease_client, HostDaemonLeaseClient):
+            raise AuthorityError("Check execution needs the configured supervisor lease client.")
+        if daemon_lease_client is not None and (
+                daemon_lease_client.host_service_uid != service_uid
+                or daemon_lease_client.service_uid != self.daemon_owner_uid):
+            raise AuthorityError("The daemon lease client does not bind the host and daemon UIDs.")
+        self.daemon_lease_client = daemon_lease_client
+        self._active_daemon_lease = None
+        if runtime_identity is not None:
+            raise AuthorityError("A bounded, protected runtime identity provider is not available.")
+        self.runtime_identity = None
+        self._active_runtime_lease = None
+        result_key_values = (result_signer, result_verifier, result_public_key_sha256)
+        if any(value is not None for value in result_key_values):
+            if any(value is None for value in result_key_values):
+                raise ValidationError("Check result signing needs a separate pinned key pair.")
+            if (not isinstance(result_signer, QualifiedCryptoKitEd25519Key)
+                    or result_signer.private_key_path is None
+                    or not isinstance(result_verifier, QualifiedCryptoKitEd25519Key)
+                    or result_verifier.private_key_path is not None
+                    or result_signer.public_key != result_verifier.public_key
+                    or result_signer.public_key == self.event_service.signer.public_key
+                    or not isinstance(result_public_key_sha256, str)
+                    or hashlib.sha256(bytes.fromhex("302a300506032b6570032100")
+                                      + result_signer.public_key).hexdigest() != result_public_key_sha256):
+                raise AuthorityError("Check results need a separate operator-pinned CryptoKit key.")
+        self._result_signer = result_signer
+        self._result_verifier = result_verifier
+        self._result_public_key_sha256 = result_public_key_sha256
+        self._active_daemon_binding = None
+        self._startup_recovery_complete = False
         self._docker_identity = _verify_host_executable(self.docker, docker_sha256)
-        self._socket_identity = _verify_docker_socket(self.docker_socket, service_uid)
+        self._socket_identity = _verify_docker_socket(
+            self.docker_socket, service_uid, socket_owner_uid=self.daemon_owner_uid,
+            socket_group_gid=daemon_socket_group_gid,
+            expected_peer_uid=self.daemon_owner_uid,
+        )
         state_root = planning_host.runtime.store.root / "context-check-results"
         from .host_planning_runtime import _prepare_state_root, _check_private_directory
         _prepare_state_root(state_root)
@@ -71,16 +115,132 @@ class HostIsolatedCheckRunner:
                 or state_root.stat().st_uid != service_uid
                 or stat.S_IMODE(state_root.stat().st_mode) & 0o077):
             raise AuthorityError("Docker snapshots need a private host directory shared by Docker Desktop.")
-        self._signer = self.event_service.signer
-        self._verifier = self.event_service.verifier
-        # No trusted daemon identity/admission provider is configured in this repository.
-        self._daemon_trust_qualified = False
+        self._signer = result_signer
+        self._verifier = result_verifier
+        if self.daemon_lease_client is not None and self.runtime_identity is not None:
+            try:
+                with self._exclusive_execution_lock():
+                    with self._runtime_operation_lease() as runtime_sha:
+                        with self._daemon_operation_lease(
+                                "startup-recovery",
+                                {"schema": "context-check-startup-recovery-v1",
+                                 "result_directory": str(self.result_directory),
+                                 "daemon_socket": str(self.docker_socket),
+                                 "daemon_owner_uid": self.daemon_owner_uid,
+                                 "daemon_socket_group_gid": self.daemon_socket_group_gid,
+                                 "runtime_identity_sha256": runtime_sha}):
+                            self._check_runner_identity()
+                            self._reconcile_container_intents()
+                            self._startup_recovery_complete = True
+            except AuthorityError:
+                # An absent or unqualified supervisor leaves execution closed.
+                self._startup_recovery_complete = False
 
     def run(self, history_lease, candidate_lease, check_id):
-        if self._daemon_trust_qualified is not True:
-            raise AuthorityError("A host-qualified Docker daemon provider is required before check execution.")
+        if getattr(self, "daemon_lease_client", None) is None or getattr(self, "runtime_identity", None) is None:
+            raise AuthorityError("Qualified runtime and supervisor leases are required before check execution.")
         with self._exclusive_execution_lock():
-            return self._run_locked(history_lease, candidate_lease, check_id)
+            with self._runtime_operation_lease() as runtime_sha:
+                binding = self._check_request_binding(history_lease, candidate_lease, check_id,
+                                                      runtime_sha)
+                operation_id = "check-" + uuid.uuid4().hex
+                with self._daemon_operation_lease(operation_id, binding):
+                    self._check_runner_identity()
+                    if not self._startup_recovery_complete:
+                        self._reconcile_container_intents()
+                        self._startup_recovery_complete = True
+                    return self._run_locked(history_lease, candidate_lease, check_id)
+
+    @contextmanager
+    def _runtime_operation_lease(self):
+        raise AuthorityError("A bounded, protected runtime identity provider is not available.")
+        yield  # pragma: no cover - keeps this fail-closed method a context manager
+
+    def _check_request_binding(self, history_lease, candidate_lease, check_id, runtime_sha):
+        from .host_event_admission import _TaskMapHistoryLease
+        from .run_workspace_host import _TaskCandidateLease, _RunStartLease
+
+        if (not isinstance(history_lease, _TaskMapHistoryLease)
+                or history_lease.owner is not self.task_map_admission
+                or not isinstance(candidate_lease, _TaskCandidateLease)
+                or not isinstance(candidate_lease._workspace_lease, _RunStartLease)
+                or history_lease.current() is not True or candidate_lease.current() is not True
+                or not isinstance(check_id, str) or not check_id):
+            raise AuthorityError("A daemon lease needs the exact current task and candidate bindings.")
+        evidence = candidate_lease.evidence
+        candidate = evidence.get("candidate")
+        if (not isinstance(candidate, dict)
+                or candidate.get("task_map_sha256") != history_lease.task_map.map_sha256
+                or candidate.get("task_id") not in {task.task_id for task in history_lease.task_map.tasks}
+                or evidence.get("candidate_sha256") != sha256_bytes(canonical_json(candidate))):
+            raise AuthorityError("The daemon lease needs the current host-inspected candidate.")
+        task = next(item for item in history_lease.task_map.tasks if item.task_id == candidate["task_id"])
+        if check_id not in task.checks:
+            raise AuthorityError("The current task map does not declare this check.")
+        resolved = self._resolver().resolve(history_lease.plan_stream, task.task_id, check_id)
+        config_sha = sha256_bytes(canonical_json(json_value(resolved.execution_config)))
+        return {
+            "schema": "context-check-daemon-operation-v1",
+            "run_id": history_lease.run_id, "task_id": task.task_id,
+            "candidate_sha256": evidence["candidate_sha256"],
+            "source_snapshot_sha256": evidence["source_snapshot_sha256"],
+            "check_id": check_id, "plan_stream": resolved.plan_stream,
+            "plan_sha256": resolved.plan_sha256, "catalog_sha256": resolved.catalog_sha256,
+            "check_sha256": resolved.check_sha256, "execution_config_sha256": config_sha,
+            "daemon_socket": str(self.docker_socket),
+            "daemon_owner_uid": self.daemon_owner_uid,
+            "daemon_socket_group_gid": self.daemon_socket_group_gid,
+            "runtime_identity_sha256": runtime_sha,
+        }
+
+    @contextmanager
+    def _daemon_operation_lease(self, operation_id, binding):
+        from .host_daemon_lease import _RemoteDaemonLease, _UnqualifiedTestDaemonLease
+
+        if self.daemon_lease_client is None:
+            raise AuthorityError("The supervisor daemon lease client is unavailable.")
+        request_sha = sha256_bytes(canonical_json(binding))
+        lease = self.daemon_lease_client.acquire(operation_id, request_sha, request_binding=binding)
+        if (type(lease) is not _RemoteDaemonLease or lease.guarantee != "through_operation"
+                or lease.operation_id != operation_id or lease.request_sha256 != request_sha
+                or lease.daemon_uid != self.daemon_owner_uid
+                or lease.socket_identity != self._socket_identity
+                or type(lease.daemon_pid) is not int or lease.daemon_pid <= 0
+                or lease.current() is not True):
+            if type(lease) is _UnqualifiedTestDaemonLease:
+                lease.release()
+            elif type(lease) is _RemoteDaemonLease:
+                lease.abandon()
+            raise AuthorityError("Only a qualified, exact production daemon lease can run checks.")
+        if self._active_daemon_lease is not None:
+            lease.release()
+            raise AuthorityError("A daemon operation lease is already active in this runner.")
+        self._active_daemon_lease = lease
+        self._active_daemon_binding = binding
+        completed = False
+        try:
+            if lease.current() is not True:
+                raise AuthorityError("The production daemon lease is not current.")
+            yield lease
+            if lease.current() is not True:
+                raise AuthorityError("The production daemon lease changed before operation completion.")
+            completed = True
+        finally:
+            self._active_daemon_lease = None
+            self._active_daemon_binding = None
+            if completed:
+                try:
+                    lease.release()
+                except BaseException:
+                    # A lost release acknowledgement leaves the supervisor
+                    # outcome unknown. Any stored result remains provisional;
+                    # result admission requires an authenticated completion receipt.
+                    lease.abandon()
+                    raise
+            else:
+                # Keep the durable supervisor marker if execution, cleanup, or
+                # currentness failed. A caller must not clear an uncertain job.
+                lease.abandon()
 
     @contextmanager
     def _exclusive_execution_lock(self):
@@ -198,6 +358,14 @@ class HostIsolatedCheckRunner:
             "image_ref": image, "image_digest": config["runtime"]["image_digest"],
             "container_executable": config["runtime"]["executable"],
             "container_executable_sha256": config["runtime"]["executable_sha256"],
+            "host_runtime_identity_sha256": self._active_runtime_lease.binding_sha256,
+            "daemon_operation_id": self._active_daemon_lease.operation_id,
+            "daemon_request_sha256": self._active_daemon_lease.request_sha256,
+            "daemon_request_binding": self._active_daemon_binding,
+            "daemon_pid": self._active_daemon_lease.daemon_pid,
+            "daemon_uid": self._active_daemon_lease.daemon_uid,
+            "daemon_config_sha256": self._active_daemon_lease.daemon_config_sha256,
+            "daemon_socket_identity": list(self._active_daemon_lease.socket_identity),
             "effective_environment_sha256": sha256_bytes(canonical_json(effective_env)),
             "verified_container_configuration": container_configuration,
             "exit_code": exit_code, "timed_out": timeout, "outcome": outcome,
@@ -209,6 +377,15 @@ class HostIsolatedCheckRunner:
             raise AuthorityError("A run or candidate lease changed before check evidence was signed.")
         self._check_runner_identity()
         result_sha = self._save_result(body)
+        lease = self._active_daemon_lease
+        if lease is None or lease.current() is not True:
+            raise AuthorityError("The daemon lease changed before the result could be staged.")
+        self._check_runner_identity()
+        staged = lease.stage_result(result_sha, self._last_signed_envelope)
+        if (staged.get("operation_id") != lease.operation_id
+                or staged.get("result_sha256") != result_sha or lease.current() is not True):
+            raise AuthorityError("The supervisor did not retain the exact provisional result.")
+        self._check_runner_identity()
         return {"check_id": check_id, "status": outcome,
                 "candidate_sha256": evidence["candidate_sha256"],
                 "source_snapshot_sha256": evidence["source_snapshot_sha256"],
@@ -251,9 +428,27 @@ class HostIsolatedCheckRunner:
         self._check_runner_identity()
 
     def _check_runner_identity(self):
+        # Runtime admission is a separate required gate. Keep the daemon and
+        # socket checks below intact so a future qualified runtime provider
+        # does not replace their independent identity checks.
+        if (getattr(self, "runtime_identity", None) is None
+                or getattr(self, "_active_runtime_lease", None) is None):
+            raise AuthorityError("A bounded, protected runtime identity provider is not available.")
+        from .host_daemon_lease import _RemoteDaemonLease
+        lease = getattr(self, "_active_daemon_lease", None)
+        if (type(lease) is not _RemoteDaemonLease or lease.guarantee != "through_operation"
+                or lease.daemon_uid != self.daemon_owner_uid or lease.current() is not True):
+            raise AuthorityError("A current production daemon lease is required for Docker access.")
+        socket_identity = _verify_docker_socket(
+            self.docker_socket, self.service_uid, socket_owner_uid=self.daemon_owner_uid,
+            socket_group_gid=self.daemon_socket_group_gid,
+            expected_peer_uid=lease.daemon_uid, expected_peer_pid=lease.daemon_pid,
+        )
         if (_verify_host_executable(self.docker, self.docker_sha256) != self._docker_identity
-                or _verify_docker_socket(self.docker_socket, self.service_uid) != self._socket_identity):
+                or socket_identity != lease.socket_identity
+                or self._socket_identity is not None and socket_identity != self._socket_identity):
             raise AuthorityError("The Docker client or protected daemon socket changed.")
+        self._socket_identity = socket_identity
 
     def _docker_env(self, config_directory):
         return {"PATH": "/usr/bin:/bin", "HOME": str(config_directory),
@@ -646,8 +841,9 @@ class HostIsolatedCheckRunner:
 
     def _save_result(self, body):
         from .host_planning_runtime import _check_private_directory
-        if self._daemon_trust_qualified is not True:
-            raise AuthorityError("A host-qualified Docker daemon provider is required before signing results.")
+        self._check_runner_identity()
+        if self._signer is None or self._verifier is None:
+            raise AuthorityError("A separate operator-pinned check result key is not configured.")
         self.planning_host._check_state()
         directory_fd = os.open(self.result_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         temp_name = "." + uuid.uuid4().hex + ".tmp"
@@ -657,7 +853,10 @@ class HostIsolatedCheckRunner:
         if self._verifier.verify(canonical_json(body), base64.b64decode(signature, validate=True)) is not True:
             os.close(directory_fd)
             raise AuthorityError("The host result signature did not verify.")
-        encoded = canonical_json({"body": body, "signature": signature})
+        self._check_runner_identity()
+        envelope = {"body": body, "signature": signature}
+        self._last_signed_envelope = envelope
+        encoded = canonical_json(envelope)
         file_fd = None
         try:
             _check_private_directory(self.result_directory, self._result_directory_identity)
@@ -689,6 +888,10 @@ class HostIsolatedCheckRunner:
         return result_sha
 
     def read_result(self, result_sha256):
+        # Results are not admissible until a bounded runtime identity and a
+        # durable supervisor completion receipt are available.
+        self._check_runner_identity()
+        self._verify_completion_receipt(result_sha256)
         from .host_planning_runtime import _check_private_directory
         if not re.fullmatch(r"[0-9a-f]{64}", result_sha256):
             raise ValidationError("Check result identity must use SHA-256.")
@@ -718,6 +921,10 @@ class HostIsolatedCheckRunner:
                 or self._verifier.verify(canonical_json(body), signature) is not True):
             raise AuthorityError("The durable check result signature or digest is invalid.")
         return {"body": body, "signature": envelope["signature"], "result_sha256": result_sha256}
+
+    def _verify_completion_receipt(self, result_sha256):
+        """Fail closed until the supervisor exposes an authenticated durable completion proof."""
+        raise AuthorityError("A durable supervisor completion receipt verifier is not available.")
 
 
 def _materialize_git_candidate(candidate_lease, evidence, *, snapshot_parent):
@@ -886,8 +1093,19 @@ def _verify_host_executable(path, expected_sha256):
     return _inspect_executable(str(path), expected_sha256)
 
 
-def _verify_docker_socket(path, service_uid):
-    if (not path.is_absolute() or os.path.normpath(str(path)) != str(path)
+def _verify_docker_socket(path, service_uid, *, socket_owner_uid=None,
+                          socket_group_gid=None, expected_peer_uid=None,
+                          expected_peer_pid=None):
+    socket_owner_uid = service_uid if socket_owner_uid is None else socket_owner_uid
+    expected_peer_uid = socket_owner_uid if expected_peer_uid is None else expected_peer_uid
+    if (type(service_uid) is not int or service_uid < 0
+            or type(socket_owner_uid) is not int or socket_owner_uid < 0
+            or type(socket_group_gid) not in (int, type(None))
+            or socket_group_gid is not None and socket_group_gid < 0
+            or type(expected_peer_uid) is not int or expected_peer_uid < 0
+            or type(expected_peer_pid) not in (int, type(None))
+            or expected_peer_pid is not None and expected_peer_pid <= 0
+            or not path.is_absolute() or os.path.normpath(str(path)) != str(path)
             or not stat.S_ISSOCK(path.lstat().st_mode)):
         raise AuthorityError("The Docker daemon endpoint must be a direct Unix socket.")
     library = __import__("ub_execute.context_bundle.protected_workspace", fromlist=["_libc", "_require_no_acl"])
@@ -897,29 +1115,43 @@ def _verify_docker_socket(path, service_uid):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
         descriptors.append(os.open("/", flags))
-        for component in path.parts[1:-1]:
+        parent_components = path.parts[1:-1]
+        for index, component in enumerate(parent_components):
             descriptors.append(os.open(component, flags, dir_fd=descriptors[-1]))
             info = os.fstat(descriptors[-1])
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, service_uid}
-                    or stat.S_IMODE(info.st_mode) & 0o022):
+            mode = stat.S_IMODE(info.st_mode)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, service_uid, socket_owner_uid}
+                    or mode & 0o022):
                 raise AuthorityError("A Docker socket parent is not protected.")
-            library._require_no_acl(libc, descriptors[-1])
+            if socket_group_gid is not None and index == len(parent_components) - 1:
+                if (info.st_uid != socket_owner_uid or info.st_gid != socket_group_gid
+                        or mode != 0o710):
+                    raise AuthorityError("The daemon socket parent does not match its protected group policy.")
+                library._require_no_acl(libc, descriptors[-1])
+            else:
+                library._require_no_acl(libc, descriptors[-1])
         info = os.stat(path.name, dir_fd=descriptors[-1], follow_symlinks=False)
-        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != service_uid
-                or stat.S_IMODE(info.st_mode) & 0o077):
-            raise AuthorityError("The Docker socket must be private to the host service UID.")
+        expected_mode = 0o600 if socket_group_gid is None else 0o660
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != socket_owner_uid
+                or socket_group_gid is not None and info.st_gid != socket_group_gid
+                or stat.S_IMODE(info.st_mode) != expected_mode):
+            raise AuthorityError("The Docker socket owner, group, or mode is invalid.")
         _require_socket_no_acl(libc, path)
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.connect(str(path))
-        from .local_authority import _peer_uid
-        peer_uid = _peer_uid(connection)
+        from .host_daemon_lease import _peer_identity
+        peer_uid, peer_pid = _peer_identity(connection)
         _require_socket_no_acl(libc, path)
         path_after = os.stat(path.name, dir_fd=descriptors[-1], follow_symlinks=False)
-        if ((path_after.st_dev, path_after.st_ino, path_after.st_uid, path_after.st_mode, path_after.st_ctime_ns)
-                != (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_ctime_ns)
-                or peer_uid != service_uid):
-            raise AuthorityError("The Docker daemon socket identity or peer UID changed.")
-        return (info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode), peer_uid)
+        if ((path_after.st_dev, path_after.st_ino, path_after.st_uid, path_after.st_gid,
+             path_after.st_mode, path_after.st_ctime_ns)
+                != (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                    info.st_mode, info.st_ctime_ns)
+                or peer_uid != expected_peer_uid
+                or expected_peer_pid is not None and peer_pid != expected_peer_pid):
+            raise AuthorityError("The Docker daemon socket identity or peer PID/UID changed.")
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                stat.S_IMODE(info.st_mode), str(info.st_ctime_ns), peer_uid, peer_pid)
     except OSError as exc:
         raise AuthorityError("The protected Docker daemon socket is unavailable.") from exc
     finally:

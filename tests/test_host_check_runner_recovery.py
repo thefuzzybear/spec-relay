@@ -55,11 +55,21 @@ class HostCheckRunnerRecoveryTests(unittest.TestCase):
 
     def test_runner_does_not_execute_or_sign_without_host_daemon_admission(self):
         runner = object.__new__(HostIsolatedCheckRunner)
-        runner._daemon_trust_qualified = False
-        with self.assertRaisesRegex(AuthorityError, "qualified Docker daemon provider"):
+        runner.daemon_lease_client = None
+        runner.runtime_identity = None
+        with self.assertRaisesRegex(AuthorityError, "Qualified runtime and supervisor leases"):
             runner.run(None, None, "CHECK-1")
-        with self.assertRaisesRegex(AuthorityError, "qualified Docker daemon provider"):
+        runner._active_runtime_lease = None
+        with self.assertRaisesRegex(AuthorityError, "bounded, protected runtime identity"):
             runner._save_result({"outcome": "passed"})
+        with self.assertRaisesRegex(AuthorityError, "bounded, protected runtime identity"):
+            runner.read_result("a" * 64)
+
+    def test_result_read_requires_durable_supervisor_completion_receipt(self):
+        runner = object.__new__(HostIsolatedCheckRunner)
+        runner._check_runner_identity = lambda: None
+        with self.assertRaisesRegex(AuthorityError, "completion receipt verifier"):
+            runner.read_result("b" * 64)
 
     def test_lost_create_with_no_observed_container_keeps_durable_intent(self):
         with tempfile.TemporaryDirectory() as directory:

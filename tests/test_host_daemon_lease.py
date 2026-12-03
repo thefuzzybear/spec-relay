@@ -12,13 +12,17 @@ import unittest
 import sys
 from unittest.mock import patch
 import fcntl
+import base64
+import shutil
 
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
-from ub_execute.context_bundle.errors import AuthorityError
+from ub_execute.context_bundle.errors import AuthorityError, ValidationError
 from ub_execute.context_bundle.host_daemon_lease import (
     HostDaemonLeaseClient, HostDaemonSupervisor, _RemoteDaemonLease, _check_group_socket_parent,
     _receive, _send, _socket_node_identity,
 )
+from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
+from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
 
 
 class HostDaemonLeaseTests(unittest.TestCase):
@@ -31,15 +35,159 @@ class HostDaemonLeaseTests(unittest.TestCase):
         ))
         self.enterContext(patch("ub_execute.context_bundle.protected_workspace._require_no_acl"))
         self.enterContext(patch("ub_execute.context_bundle.host_check_runner._require_socket_no_acl"))
-        def socket_node_only(path, uid):
+        def socket_node_only(path, uid, *, socket_owner_uid=None, socket_group_gid=None,
+                             expected_peer_uid=None, expected_peer_pid=None):
             info = Path(path).lstat()
-            if not info.st_mode & 0o170000 == 0o140000 or info.st_uid != uid:
+            owner = uid if socket_owner_uid is None else socket_owner_uid
+            if not info.st_mode & 0o170000 == 0o140000 or info.st_uid != owner:
                 raise AuthorityError("The test child did not create the expected Unix socket.")
-            return info.st_dev, info.st_ino, info.st_uid, stat.S_IMODE(info.st_mode), uid
+            peer_uid = owner if expected_peer_uid is None else expected_peer_uid
+            peer_pid = os.getpid() if expected_peer_pid is None else expected_peer_pid
+            return (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                    stat.S_IMODE(info.st_mode), str(info.st_ctime_ns), peer_uid, peer_pid)
         self.enterContext(patch(
             "ub_execute.context_bundle.host_check_runner._verify_docker_socket",
             side_effect=socket_node_only,
         ))
+
+    def test_unqualified_production_admission_does_not_create_a_durable_marker(self):
+        from threading import RLock
+
+        with tempfile.TemporaryDirectory(prefix="dlu-", dir="/private/tmp") as directory:
+            supervisor = object.__new__(HostDaemonSupervisor)
+            supervisor._state_lock = RLock()
+            supervisor._closing = False
+            supervisor._test_only_same_uid = False
+            supervisor.service_uid = os.geteuid()
+            supervisor.host_service_uid = os.geteuid() + 101
+            supervisor.agent_uid = os.geteuid() + 202
+            supervisor._marker = Path(directory) / "lease.json"
+            self.assertFalse(supervisor.production_qualified)
+            with self.assertRaisesRegex(AuthorityError, "not production-qualified"):
+                supervisor._handle_request(supervisor.host_service_uid, 10001, {
+                    "operation": "acquire", "operation_id": "operation",
+                    "request_sha256": "a" * 64,
+                })
+            self.assertFalse(os.path.lexists(supervisor._marker))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires the qualified macOS process identity adapter.")
+    def test_signed_result_transfer_is_authenticated_bound_and_idempotent(self):
+        from ub_execute.context_bundle.cryptokit_signer import QualifiedCryptoKitEd25519Key
+        from ub_execute.context_bundle.cryptokit_signer import _PUBLIC_PREFIX, _pem_key
+
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            self.skipTest("OpenSSL is required for the disposable Ed25519 test key.")
+        supervisor = self._new_supervisor("result-transfer-")
+        with tempfile.TemporaryDirectory(prefix="result-key-", dir="/private/tmp") as key_directory:
+            key_root = Path(key_directory)
+            os.chmod(key_root, 0o700)
+            private, public = key_root / "private.pem", key_root / "public.pem"
+            subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+                           check=True, capture_output=True)
+            private.chmod(0o600)
+            subprocess.run([openssl, "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+                           check=True, capture_output=True)
+            signer = OpenSSLEd25519Key(public_key_path=public, private_key_path=private, openssl=openssl)
+            verifier = OpenSSLEd25519Key(public_key_path=public, openssl=openssl)
+            qualified_verifier = object.__new__(QualifiedCryptoKitEd25519Key)
+            qualified_verifier.public_key = _pem_key(public.read_bytes(), b"PUBLIC KEY", _PUBLIC_PREFIX)
+            qualified_verifier.private_key_path = None
+            qualified_verifier.verify = verifier.verify
+            pin = hashlib.sha256(_PUBLIC_PREFIX + qualified_verifier.public_key).hexdigest()
+            result_directory = supervisor.state_directory / "provisional-check-results"
+            # Reconfigure only this disposable test supervisor before any acquisition.
+            from ub_execute.context_bundle.host_check_result import HostCheckResultStore
+            result_directory.mkdir(mode=0o700)
+            supervisor._result_store = HostCheckResultStore(
+                result_directory, service_uid=os.geteuid(), verifier=qualified_verifier,
+                public_key_sha256=pin)
+
+            operation_id = "check-" + "a" * 32
+            binding = {
+                "schema": "context-check-daemon-operation-v1", "run_id": "run-1", "task_id": "task-1",
+                "candidate_sha256": "1" * 64, "source_snapshot_sha256": "2" * 64,
+                "check_id": "check-1", "plan_stream": "plan-1", "plan_sha256": "3" * 64,
+                "catalog_sha256": "4" * 64, "check_sha256": "5" * 64,
+                "execution_config_sha256": "6" * 64,
+                "daemon_socket": str(supervisor.socket_path), "daemon_owner_uid": os.geteuid(),
+                "daemon_socket_group_gid": None, "runtime_identity_sha256": "7" * 64,
+            }
+            request_sha = sha256_bytes(canonical_json(binding))
+            lease = supervisor.acquire(operation_id, request_sha, request_binding=binding)
+            self.addCleanup(lambda: lease.release() if lease._active else None)
+            body = {
+                "schema": "context-check-execution-result-v1", "operation_id": "check-" + "b" * 32,
+                "run_id": "run-1", "task_id": "task-1", "check_id": "check-1",
+                "plan_stream": "plan-1", "plan_sha256": "3" * 64, "catalog_sha256": "4" * 64,
+                "check_sha256": "5" * 64, "candidate_sha256": "1" * 64,
+                "source_snapshot_sha256": "2" * 64, "candidate_head_commit": "8" * 40,
+                "candidate_tree_sha256": "9" * 64, "materialized_snapshot_sha256": "a" * 64,
+                "execution_config_sha256": "6" * 64, "isolation_policy_sha256": "b" * 64,
+                "image_ref": "image@sha256:" + "c" * 64, "image_digest": "c" * 64,
+                "container_executable": "/bin/check", "container_executable_sha256": "d" * 64,
+                "host_runtime_identity_sha256": "7" * 64, "daemon_operation_id": operation_id,
+                "daemon_request_sha256": request_sha, "daemon_request_binding": binding,
+                "daemon_pid": lease.daemon_pid, "daemon_uid": lease.daemon_uid,
+                "daemon_config_sha256": lease.daemon_config_sha256,
+                "daemon_socket_identity": list(lease.socket_identity),
+                "effective_environment_sha256": "e" * 64, "verified_container_configuration": {},
+                "exit_code": 0, "timed_out": False, "outcome": "passed",
+                "stdout_sha256": "f" * 64, "stdout_bytes": 0,
+                "stderr_sha256": "0" * 64, "stderr_bytes": 0,
+                "started_at": 1.0, "finished_at": 2.0,
+            }
+            signature = base64.b64encode(signer.sign(canonical_json(body))).decode("ascii")
+            envelope = {"body": body, "signature": signature}
+            result_sha = sha256_bytes(canonical_json(body))
+            operation_marker = __import__(
+                "ub_execute.context_bundle.host_daemon_lease", fromlist=["_read_protected_json"]
+            )._read_protected_json(supervisor._marker, os.geteuid())
+            operation_record = {key: operation_marker[key] for key in (
+                "operation_id", "request_sha256", "request_binding", "daemon_pid", "daemon_uid",
+                "daemon_socket", "daemon_config_sha256", "daemon_socket_path", "daemon_socket_group_gid",
+            )}
+            other_private, other_public = key_root / "other.private.pem", key_root / "other.public.pem"
+            subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(other_private)],
+                           check=True, capture_output=True)
+            other_private.chmod(0o600)
+            subprocess.run([openssl, "pkey", "-in", str(other_private), "-pubout", "-out", str(other_public)],
+                           check=True, capture_output=True)
+            wrong_signer = OpenSSLEd25519Key(public_key_path=other_public,
+                                             private_key_path=other_private, openssl=openssl)
+            bad_signature = base64.b64encode(wrong_signer.sign(canonical_json(body))).decode("ascii")
+            with self.assertRaisesRegex(AuthorityError, "signature does not match"):
+                supervisor._result_store.stage(operation_record, result_sha,
+                                               {"body": body, "signature": bad_signature})
+            with self.assertRaisesRegex(ValidationError, "envelope schema"):
+                supervisor._result_store.stage(operation_record, result_sha, {"body": body})
+            oversized = dict(body, verified_container_configuration={"extra": "x" * 13_000})
+            oversized_signature = base64.b64encode(signer.sign(canonical_json(oversized))).decode("ascii")
+            with self.assertRaisesRegex(ValidationError, "size or digest"):
+                supervisor._result_store.stage(
+                    operation_record, sha256_bytes(canonical_json(oversized)),
+                    {"body": oversized, "signature": oversized_signature})
+            first = lease.stage_result(result_sha, envelope)
+            self.assertFalse(first["replayed"])
+            retry = lease.stage_result(result_sha, envelope)
+            self.assertTrue(retry["replayed"])
+
+            changed = dict(body, outcome="failed", exit_code=1)
+            changed_signature = base64.b64encode(signer.sign(canonical_json(changed))).decode("ascii")
+            changed_envelope = {"body": changed, "signature": changed_signature}
+            with self.assertRaisesRegex(AuthorityError, "changed retry"):
+                supervisor._result_store.stage(operation_record,
+                                               sha256_bytes(canonical_json(changed)), changed_envelope)
+
+            wrong_operation = dict(body, daemon_operation_id="check-" + "c" * 32)
+            wrong_signature = base64.b64encode(signer.sign(canonical_json(wrong_operation))).decode("ascii")
+            with self.assertRaisesRegex(AuthorityError, "exact supervisor operation"):
+                supervisor._result_store.stage(
+                    operation_record, sha256_bytes(canonical_json(wrong_operation)),
+                    {"body": wrong_operation, "signature": wrong_signature})
+            provisional = result_directory / (operation_id + ".json")
+            self.assertTrue(provisional.is_file())
+            lease.release()
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires the qualified macOS process identity adapter.")
     def test_real_child_socket_lease_serializes_restart_and_is_not_production_qualification(self):

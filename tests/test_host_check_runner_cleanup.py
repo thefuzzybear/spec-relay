@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import test_bundle_core  # noqa: F401 -- loads the approved context dependency overlay
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.host_check_runner import HostIsolatedCheckRunner
+from ub_execute.context_bundle.host_daemon_lease import _RemoteDaemonLease
 from ub_execute.context_bundle.identity import canonical_json, sha256_bytes
 
 
@@ -23,8 +24,73 @@ class HostCheckRunnerCleanupTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.runner = object.__new__(HostIsolatedCheckRunner)
         self.runner.result_directory = self.root
+        self.runner._socket_identity = (1, 2, 700, 700, 0o600, "3", 700, 701)
+        self.runner._active_runtime_lease = SimpleNamespace(binding_sha256="r" * 64)
         # This fixture mocks the host admission and isolates cleanup behavior only.
         self.runner._daemon_trust_qualified = True
+
+    def _daemon_lease_fixture(self, socket_identity):
+        lease = object.__new__(_RemoteDaemonLease)
+        lease.guarantee = "through_operation"
+        lease.operation_id = "op-1"
+        lease.request_sha256 = sha256_bytes(canonical_json({"request": 1}))
+        lease.daemon_uid = 700
+        lease.daemon_pid = 701
+        lease.daemon_config_sha256 = "d" * 64
+        lease.socket_identity = socket_identity
+        lease.current = Mock(return_value=True)
+        lease.release = Mock()
+        lease.abandon = Mock()
+        self.runner.daemon_owner_uid = 700
+        self.runner._socket_identity = (1, 2, 700, 700, 0o600, "3", 700, 701)
+        self.runner.daemon_lease_client = SimpleNamespace(acquire=Mock(return_value=lease))
+        self.runner._active_daemon_lease = None
+        return lease
+
+    def test_exact_socket_identity_mismatch_abandons_and_keeps_fence(self):
+        lease = self._daemon_lease_fixture((9, 2, 700, 700, 0o600, "3", 700, 701))
+        with self.assertRaisesRegex(AuthorityError, "exact production daemon lease"):
+            with self.runner._daemon_operation_lease("op-1", {"request": 1}):
+                self.fail("mismatched daemon must not enter operation")
+        lease.release.assert_not_called()
+        lease.abandon.assert_called_once()
+
+    def test_daemon_operation_context_releases_only_after_success(self):
+        lease = self._daemon_lease_fixture(self.runner._socket_identity)
+        with self.runner._daemon_operation_lease("op-1", {"request": 1}):
+            pass
+        lease.release.assert_called_once()
+        lease.abandon.assert_not_called()
+
+        lease = self._daemon_lease_fixture(self.runner._socket_identity)
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            with self.runner._daemon_operation_lease("op-1", {"request": 1}):
+                raise RuntimeError("cleanup failed")
+        lease.release.assert_not_called()
+        lease.abandon.assert_called_once()
+
+        lease = self._daemon_lease_fixture(self.runner._socket_identity)
+        lease.current = Mock(side_effect=[True, True, False])
+        with self.assertRaisesRegex(AuthorityError, "changed before operation completion"):
+            with self.runner._daemon_operation_lease("op-1", {"request": 1}):
+                pass
+        lease.release.assert_not_called()
+        lease.abandon.assert_called_once()
+
+        lease = self._daemon_lease_fixture(self.runner._socket_identity)
+        lease.release = Mock(side_effect=AuthorityError("release acknowledgement lost"))
+        with self.assertRaisesRegex(AuthorityError, "release acknowledgement lost"):
+            with self.runner._daemon_operation_lease("op-1", {"request": 1}):
+                pass
+        lease.release.assert_called_once()
+        lease.abandon.assert_called_once()
+
+    def test_existing_content_addressed_result_is_not_deleted_on_failed_admission(self):
+        result_sha = "e" * 64
+        (self.root / (result_sha + ".json")).write_text("staged signed result")
+        with self.assertRaisesRegex(AuthorityError, "Qualified runtime and supervisor leases"):
+            self.runner.run(None, None, "check-1")
+        self.assertTrue((self.root / (result_sha + ".json")).exists())
 
     def test_remove_failure_keeps_durable_container_intent(self):
         name = "context-check-" + "a" * 32
@@ -139,6 +205,11 @@ class HostCheckRunnerCleanupTests(unittest.TestCase):
         self.runner._verify_run_candidate_binding = Mock()
         self.runner._resolver = Mock(return_value=SimpleNamespace(resolve=Mock(return_value=candidate_result)))
         self.runner._check_runner_identity = Mock()
+        self.runner._active_daemon_lease = SimpleNamespace(
+            operation_id="daemon-op", request_sha256="s" * 64, daemon_pid=701,
+            daemon_uid=700, daemon_config_sha256="d" * 64,
+            socket_identity=self.runner._socket_identity)
+        self.runner._active_daemon_binding = {"schema": "context-check-daemon-operation-v1"}
         self.runner._verify_image_and_executable = Mock(return_value=({}, "image-id"))
         self.runner._effective_environment = Mock(return_value={})
         self.runner._create_container = Mock(return_value=("a" * 64, {"image_id": "image-id"}))
@@ -151,7 +222,7 @@ class HostCheckRunnerCleanupTests(unittest.TestCase):
                    return_value=(snapshot, "d" * 64)), \
              patch("ub_execute.context_bundle.host_check_runner._remove_snapshot") as remove_snapshot:
             with self.assertRaisesRegex(AuthorityError, "container cleanup failed"):
-                self.runner.run(history_lease, candidate_lease, "check-1")
+                self.runner._run_locked(history_lease, candidate_lease, "check-1")
         remove_snapshot.assert_called_once_with(snapshot)
 
         current = [True]
@@ -162,7 +233,7 @@ class HostCheckRunnerCleanupTests(unittest.TestCase):
                    return_value=(snapshot, "d" * 64)), \
              patch("ub_execute.context_bundle.host_check_runner._remove_snapshot"):
             with self.assertRaisesRegex(AuthorityError, "before check evidence was signed"):
-                self.runner.run(history_lease, candidate_lease, "check-1")
+                self.runner._run_locked(history_lease, candidate_lease, "check-1")
         self.runner._save_result.assert_not_called()
 
 
