@@ -171,6 +171,9 @@ def verify_qualification(record, *, executable, verifier, now=None):
     instant = time.time() if now is None else now
     if not claims["issued_at"] <= instant < claims["expires_at"]:
         raise AuthorityError("The signing helper qualification is not current.")
+    platform_identity = current_platform()
+    if claims["platform"] != platform_identity:
+        raise AuthorityError("The signing helper qualification does not match this host.")
     try:
         signature = base64.b64decode(record["signature"], validate=True)
         if verifier.verify(_DOMAIN + canonical_json(claims), signature) is not True:
@@ -187,6 +190,6 @@ def verify_qualification(record, *, executable, verifier, now=None):
             raise AuthorityError("The signing helper changed during qualification.")
     except (OSError, ValueError, TypeError) as exc:
         raise AuthorityError("The signing helper qualification cannot be verified.") from exc
-    if claims["image"] != inspect_helper_image(content) or claims["platform"] != current_platform():
+    if claims["image"] != inspect_helper_image(content):
         raise AuthorityError("The signing helper qualification does not match this host.")
     return claims

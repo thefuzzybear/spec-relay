@@ -65,6 +65,7 @@ class CryptoKitEd25519Key:
                 self.public_key = _pem_key(content, b"PUBLIC KEY", _PUBLIC_PREFIX)
         except OSError as exc:
             raise AuthorityError("The host public key is unavailable.") from exc
+        self._check_public_key()
         self.private_key_path = None if private_key_path is None else Path(private_key_path)
         if self.private_key_path is not None:
             if (not self.private_key_path.is_absolute() or ".." in self.private_key_path.parts
@@ -75,6 +76,9 @@ class CryptoKitEd25519Key:
             challenge = b"spec-relay/cryptokit-key-match/v1"
             if not self.verify(challenge, self.sign(challenge)):
                 raise AuthorityError("The host private key does not match its pinned public key.")
+
+    def _check_public_key(self):
+        pass
 
     def _check_executable(self):
         _check_private_directory(self.executable.parent, self._executable_parent, require_private_leaf=False)
@@ -178,6 +182,12 @@ class QualifiedCryptoKitEd25519Key(CryptoKitEd25519Key):
         self._qualification_sha256 = hashlib.sha256(canonical_json(qualification_record)).hexdigest()
         self._admit_qualification = admit_qualification
         super().__init__(**kwargs)
+
+    def _check_public_key(self):
+        provisioning_key = getattr(self._qualification_verifier, "public_key", None)
+        if (not isinstance(provisioning_key, bytes) or len(provisioning_key) != 32
+                or provisioning_key == self.public_key):
+            raise AuthorityError("The qualification needs a distinct pinned provisioning key.")
 
     def _check_executable(self):
         from .cryptokit_qualification import current_build

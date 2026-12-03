@@ -19,6 +19,7 @@ from ub_execute.context_bundle.cryptokit_qualification import (
     _DOMAIN, current_platform, inspect_helper_image, verify_qualification,
 )
 from ub_execute.context_bundle.cryptokit_qualification_authority import LocalCryptoKitQualificationAuthority
+from ub_execute.context_bundle.cryptokit_provisioning_verifier import SystemSSHProvisioningVerifier
 from ub_execute.context_bundle.errors import AuthorityError
 from ub_execute.context_bundle.identity import canonical_json
 from ub_execute.context_bundle.local_authority import OpenSSLEd25519Key
@@ -104,6 +105,19 @@ class CryptoKitSignerTests(unittest.TestCase):
             bad_image = executable.read_bytes().replace(b"/usr/lib/libobjc.A.dylib", b"/tmp/lib/libobjc.A.dylib", 1)
             with self.assertRaises(AuthorityError):
                 inspect_helper_image(bad_image)
+            provisioning_key = work / "provisioning-key"
+            subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(provisioning_key)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ssh_parts = Path(str(provisioning_key) + ".pub").read_text().split()
+            allowed = work / "allowed-signers"
+            allowed.write_text("spec-relay-qualification " + " ".join(ssh_parts[:2]) + "\n")
+            qualification_message = work / "qualification-message"
+            qualification_message.write_bytes(_DOMAIN + canonical_json(claims))
+            subprocess.run(["/usr/bin/ssh-keygen", "-Y", "sign", "-f", str(provisioning_key),
+                            "-n", "spec-relay-cryptokit", str(qualification_message)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            provisioned_record = {"claims": claims, "signature": base64.b64encode(
+                Path(str(qualification_message) + ".sig").read_bytes()).decode()}
             subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(private)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             private.chmod(0o600)
@@ -114,12 +128,21 @@ class CryptoKitSignerTests(unittest.TestCase):
                     patch("ub_execute.context_bundle.cryptokit_signer._require_no_acl"), \
                     patch("ub_execute.context_bundle.cryptokit_qualification.current_build",
                           return_value={"product_version": "test", "build_version": "test"}):
+                provisioning_verifier = SystemSSHProvisioningVerifier(allowed_signers_path=allowed,
+                    allowed_signers_sha256=hashlib.sha256(allowed.read_bytes()).hexdigest(), scratch_directory=work)
                 authority = LocalCryptoKitQualificationAuthority(work / "qualification.sqlite3",
-                    qualification_record=record, executable=executable, verifier=TestProvisioningVerifier())
+                    qualification_record=provisioned_record, executable=executable, verifier=provisioning_verifier)
                 key = CryptoKitEd25519Key(public_key_path=public, public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(), private_key_path=private,
                     executable=executable, executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
-                qualified = QualifiedCryptoKitEd25519Key(qualification_record=record,
-                    qualification_verifier=TestProvisioningVerifier(), admit_qualification=authority.admit,
+                with patch.object(provisioning_verifier, "public_key", key.public_key):
+                    with self.assertRaises(AuthorityError):
+                        QualifiedCryptoKitEd25519Key(qualification_record=provisioned_record,
+                            qualification_verifier=provisioning_verifier, admit_qualification=authority.admit,
+                            public_key_path=public, public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(),
+                            private_key_path=private, executable=executable,
+                            executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
+                qualified = QualifiedCryptoKitEd25519Key(qualification_record=provisioned_record,
+                    qualification_verifier=provisioning_verifier, admit_qualification=authority.admit,
                     public_key_path=public,
                     public_key_sha256=hashlib.sha256(public.read_bytes()).hexdigest(), private_key_path=private,
                     executable=executable, executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
