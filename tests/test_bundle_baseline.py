@@ -13,7 +13,7 @@ from unittest.mock import patch
 from ub_execute.context_bundle.baseline import (capture_repository_baseline, read_repository_baseline,
                                                 read_repository_baseline_inventory, read_repository_baseline_partition,
                                                 inspect_starting_tree, validate_run_start_baseline)
-from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity
+from ub_execute.context_bundle.capture import CapturePolicyDenied, CapturePolicyIdentity, ExplicitBaselineCapturePolicy
 from ub_execute.context_bundle.errors import AuthorityError, DigestMismatchError, ValidationError
 from ub_execute.context_bundle.identity import sha256_bytes
 from ub_execute.context_bundle.storage import BundleStore, ProfileArtifactBudgetV1
@@ -112,6 +112,32 @@ class RepositoryBaselineTests(unittest.TestCase):
             compose_verified_run_workspace(**{**args, "policy": ChangedPolicy()})
         with self.assertRaises(AuthorityError):
             compose_verified_run_workspace(**{**args, "host_uid": os.geteuid()})
+
+    def test_explicit_baseline_policy_binds_paths_and_excludes_unapproved_files(self):
+        paths = ("tracked.txt", ".gitignore", "link.txt", "run.sh")
+        policy = ExplicitBaselineCapturePolicy("approved-paths", paths)
+        self.assertEqual(policy.identity(), ExplicitBaselineCapturePolicy("approved-paths", tuple(reversed(paths))).identity())
+        self.assertNotEqual(policy.identity(), ExplicitBaselineCapturePolicy("approved-paths", paths[:-1]).identity())
+        self.assertFalse(policy.admit_paths(("private.txt",)))
+        self.assertFalse(policy.admit_file("private.txt", b"private source bytes"))
+        with self.assertRaises(ValidationError):
+            ExplicitBaselineCapturePolicy("approved-paths", ("../secret",))
+        for unsafe in ("a/./b", ".git/config", "a\x00b", None):
+            with self.assertRaises(ValidationError):
+                ExplicitBaselineCapturePolicy("approved-paths", (unsafe,))
+        baseline = capture_repository_baseline(
+            self.root, self.store, self.writer, self.budget, policy,
+            baseline_id="explicit-baseline", operation_id="explicit-capture",
+            idempotency_key="explicit-capture",
+        )
+        snapshot = read_repository_baseline(self.store, self.writer, baseline.manifest, self.budget,
+                                            operation_id="explicit-read")
+        self.assertEqual(snapshot.entries["private.txt"].exclusion_reason, "host_policy_denied")
+        self.assertNotIn("private.txt", snapshot.raw_artifacts)
+        self.assertEqual(snapshot.manifest["capture_policy"]["policy_sha256"], policy.identity().policy_sha256)
+        inspection = inspect_starting_tree(self.root, snapshot, self.budget, policy,
+                                           max_paths=100, max_inventory_bytes=65536)
+        self.assertEqual(inspection.tree_sha256, baseline.tree_sha256)
 
     def test_full_eligible_baseline_records_git_identity_inventory_and_raw_artifacts(self):
         """The manifest captures tracked, untracked, binary, executable, and symlink state."""

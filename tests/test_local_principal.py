@@ -122,11 +122,15 @@ class KeyPrincipalSocketTests(unittest.TestCase):
             "proof_public_key_sha256": hashlib.sha256(public.read_bytes()).hexdigest(),
             "history_target": event_target.to_claim(),
         }
+        config["baseline_capture_policy"] = {"policy_id": "test-baseline", "allowed_paths": ["src/main.py"]}
         path.write_text(json.dumps(config))
         routed = compose_host_runtime(self.root / "routed-runtime", False, config_path=path,
                                       config_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(routed.context_host_event_ipc.client.server_uid, self.policy.principal_uid + 1000)
+        self.assertTrue(routed.context_baseline_capture_policy.admit_paths(("src/main.py",)))
+        self.assertFalse(routed.context_baseline_capture_policy.admit_paths(("private.env",)))
         del config["host_event_ipc"]
+        del config["baseline_capture_policy"]
         path.write_text(json.dumps(config))
         from types import SimpleNamespace
         from ub_execute.context_bundle.local_observed_read import LocalObservedReadHost

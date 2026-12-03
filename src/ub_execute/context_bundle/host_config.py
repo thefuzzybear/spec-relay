@@ -129,7 +129,7 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
     fields = {"version", "socket_path", "host_public_key_path", "host_public_key_sha256",
               "openssl_path", "openssl_sha256", "check_catalog", "check_catalog_sha256"}
     if (not isinstance(config, dict) or not fields <= set(config)
-            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit", "host_event_ipc"}
+            or set(config) - fields - {"retrieval_query", "profile_artifact_receipts", "profile_artifact_receipts_file", "source_retrieval", "source_artifact_budget", "bundle_artifact_budget", "planning_authority", "delivery_witness", "principal", "walkthrough", "native_mlx", "user_managed_mlx", "advisory_partition_hosts", "authority_socket", "authority_cryptokit", "host_event_ipc", "baseline_capture_policy"}
             or type(config["version"]) is not int or config["version"] != 1):
         raise ValidationError("Host configuration must use the exact version 1 fields.")
     if not _allow_partition_hosts and any(config.get(name) is not None for name in
@@ -249,6 +249,14 @@ def compose_host_runtime(state, performance_details, *, config_path, config_sha2
         runtime.context_host_crypto_qualification = qualification
     native_host = None
     try:
+        capture_policy = config.get("baseline_capture_policy")
+        if capture_policy is not None:
+            from .capture import ExplicitBaselineCapturePolicy
+            if (not isinstance(capture_policy, dict) or set(capture_policy) != {"policy_id", "allowed_paths"}
+                    or not isinstance(capture_policy["allowed_paths"], list)):
+                raise ValidationError("Baseline capture policy needs an ID and explicit path list.")
+            runtime.context_baseline_capture_policy = ExplicitBaselineCapturePolicy(
+                capture_policy["policy_id"], tuple(capture_policy["allowed_paths"]))
         if config.get("host_event_ipc") is not None:
             _compose_host_event_ipc(runtime, config["host_event_ipc"], config["openssl_path"],
                                     config["openssl_sha256"], principal_grant, qualified_key)

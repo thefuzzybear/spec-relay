@@ -5,7 +5,7 @@ from enum import StrEnum
 import base64
 import fcntl
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import tempfile
@@ -70,6 +70,52 @@ class CaptureExclusionPolicy(Protocol):
     def admit_paths(self, requested: tuple[str, ...]) -> bool: ...
     def admit_packet(self, packet: bytes) -> bool: ...
     def admit_file(self, path: str, content: bytes) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ExplicitBaselineCapturePolicy:
+    """Admit only the exact paths selected by the host for baseline capture.
+
+    This policy does not inspect content for secrets. The host must approve
+    every selected path before it constructs the policy.
+    """
+
+    policy_id: str
+    allowed_paths: tuple[str, ...]
+    _policy_identity: CapturePolicyIdentity = field(init=False, repr=False)
+    _allowed: frozenset[str] = field(init=False, repr=False)
+
+    def __post_init__(self):
+        from .baseline import _validate_repo_path
+
+        if (not isinstance(self.policy_id, str) or not self.policy_id.strip()
+                or len(self.policy_id) > 128 or not isinstance(self.allowed_paths, tuple)
+                or not self.allowed_paths or len(self.allowed_paths) > 250000):
+            raise ValidationError("Baseline policy needs an ID and explicit bounded paths.")
+        for path in self.allowed_paths:
+            if (not isinstance(path, str) or "\x00" in path or str(PurePosixPath(path)) != path
+                    or any(part.casefold() == ".git" for part in PurePosixPath(path).parts)):
+                raise ValidationError("Baseline policy paths must be normalized repository paths.")
+            _validate_repo_path(path)
+        paths = tuple(sorted(self.allowed_paths))
+        if len(paths) != len(set(paths)):
+            raise ValidationError("Baseline policy paths must be unique.")
+        body = {"schema": "explicit-baseline-capture-policy-v1", "policy_id": self.policy_id,
+                "allowed_paths": list(paths)}
+        digest = sha256_bytes(_canonical_json_with_limit(body, 64 * 1024 * 1024))
+        object.__setattr__(self, "allowed_paths", paths)
+        object.__setattr__(self, "_allowed", frozenset(paths))
+        object.__setattr__(self, "_policy_identity", CapturePolicyIdentity(self.policy_id, "1", digest))
+
+    def identity(self):
+        return self._policy_identity
+
+    def admit_paths(self, requested):
+        return (isinstance(requested, tuple) and bool(requested)
+                and all(isinstance(path, str) and path in self._allowed for path in requested))
+
+    def admit_file(self, path, content):
+        return isinstance(content, bytes) and self.admit_paths((path,))
 
 
 class GitWorkingTreeCaptureAdapter:
