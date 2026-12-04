@@ -35,6 +35,10 @@ Check that every changed path matches the exact task scope.
 Before handoff, run a schema type matrix. Use null, boolean, number, string, list, and object values for path, command, limit, and identity fields. Require a workflow error for each invalid input. Require exit status 2 for each invalid CLI request. Check malformed journal, approval, review, and evidence JSON frames. Check types before filesystem use. Do not hide boundary errors with a catch-all exception handler.
 The workflow does not provide operating system write isolation.
 
+## Plan acceptance before coding
+
+Before coding, state the acceptance journey from the first task step to the user outcome. Name the existing runner and required checks. Check their prerequisites early. Build the candidate and prove one representative acceptance path early. For an application, check that the running build matches the candidate revision. Give verifier repairs a separate, bounded scope and budget. Reserve enough time and resources for all required checks, reviews, and walkthroughs. Mark evidence from an earlier revision as historical. It cannot satisfy a current gate. Keep every required check, all six reviews, and the walkthrough gate.
+
 ## Build packets and check state
 
 Get the current candidate hash from the status result.
@@ -83,6 +87,9 @@ Use a unique idempotency key for each state event.
 Reuse a key only for an exact retry of the same event.
 Keep the repair count at or below the approved retry limit.
 The workflow blocks an extra repair when no bounded authorization exists.
+Use a recorded recovery authorization only after independent diagnosis.
+The authorization must bind the workflow, original owner, and diagnosed candidate.
+It can add one repair and cannot exceed four repairs or five candidate cycles.
 
 ## Read results and trust limits
 

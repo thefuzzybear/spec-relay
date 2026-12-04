@@ -197,6 +197,12 @@ class StateTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             record_transition(self.workflow, self.root / 'bad-key.jsonl', None, {},
                               {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'})
+        path = self.root / 'bad-walkthrough-path.jsonl'
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, path, None, 'walkthrough',
+                              {'type': 'walkthrough', 'candidate_hash': self.candidate,
+                               'artifact_path': 'acceptance\x00.json', 'artifact_sha256': '0' * 64})
+        self.assertFalse(path.with_suffix(path.suffix + '.lock').exists())
 
     def test_malformed_journal_rows_raise_workflow_error(self):
         for raw in (b'[]\n', b'null\n', b'{"sequence":true}\n', b'{"sequence":1,"event":[]}\n'):
@@ -218,6 +224,136 @@ class StateTests(unittest.TestCase):
         evidence['evidence_hash'] = digest_json(evidence)
         with self.assertRaises(WorkflowError):
             self.add({'type': 'check', 'evidence': evidence}, 'malformed-status')
+
+    def recovery_reference(self, prefix, mutate=None, mutate_diagnosis=None):
+        def save(relative, value):
+            raw = canonical_bytes(value)
+            digest = sha256(raw)
+            directory = (self.root / relative).parent
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = directory / f'{digest}.json'
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            return {'path': path.relative_to(self.root).as_posix(), 'sha256': digest}
+
+        policy = {'schema': 'workflow-v2-user-budget-policy', 'version': 1,
+                  'implementation_authorization': 'User approved implementation within the bounded budget.',
+                  'source_kind': 'user_conversation', 'source_text': 'Three initial cycles plus approved recovery after diagnosis.',
+                  'maximum_candidate_cycles': 5}
+        policy_ref = save(f'.state/{prefix}-policy.json', policy)
+        diagnosis_refs = []
+        for index, role in enumerate(('components_workflows', 'implementation_resilience')):
+            diagnosis = {'schema': 'workflow-v2-review-report', 'version': 1,
+                         'candidate_hash': self.candidate, 'role': role, 'agent_id': f'diagnoser-{index}',
+                         'passed': False, 'requested_model': 'gpt-6-luna', 'reported_model': None,
+                         'report_source': 'agent', 'cost': 'unknown', 'finding_ids': [f'F-{index}']}
+            if mutate_diagnosis and index == 0:
+                mutate_diagnosis(diagnosis)
+            diagnosis_refs.append(save(f'.state/{prefix}-diagnosis-{index}.json', diagnosis))
+        authorization = {'schema': 'workflow-v2-recovery-authorization', 'version': 1, 'decision': 'approved',
+                         'authority': 'orchestrator_with_user_preapproved_budget', 'workflow_hash': self.workflow['workflow_hash'],
+                         'owner_agent_id': 'owner', 'orchestrator_id': '/root', 'diagnosed_candidate_hash': self.candidate,
+                         'prior_repair_limit': 3, 'approved_repair_limit': 4, 'maximum_candidate_cycles': 5,
+                         'observed_at_unix_ns': 1796343612757886000, 'policy_ref': policy_ref,
+                         'diagnosis_refs': diagnosis_refs}
+        if mutate:
+            mutate(authorization)
+        authorization_ref = save(f'.state/{prefix}-authorization.json', authorization)
+        return authorization_ref
+
+    def test_recovery_authorization_allows_only_one_bounded_increment(self):
+        state = self.root / 'recovery.jsonl'
+        record_transition(self.workflow, state, None, 'recovery-candidate',
+                          {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'})
+        for index in range(3):
+            head = workflow_status(self.workflow, state)['head']
+            record_transition(self.workflow, state, head, f'base-repair-{index}',
+                              {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': [f'F-{index}'], 'candidate_hash': self.candidate})
+        (self.root / 'src/one.py').write_text('maintenance candidate change\n')
+        ref = self.recovery_reference('valid-recovery')
+        head = workflow_status(self.workflow, state)['head']
+        repair = {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F-recovery'],
+                  'candidate_hash': self.candidate, 'recovery_authorization_ref': ref}
+        record_transition(self.workflow, state, head, 'authorized-repair', repair)
+        changed_candidate = candidate_fingerprint(self.workflow, self.root)
+        record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], 'recovery-next-candidate',
+                          {'type': 'candidate', 'candidate_hash': changed_candidate, 'owner_agent_id': 'owner'})
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], 'over-cap',
+                              {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F-extra'], 'candidate_hash': self.candidate})
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], 'reuse-auth', repair)
+        self.assertEqual(len([r for r in state.read_text().splitlines() if '"type":"repair"' in r]), 4)
+
+    def test_recovery_authorization_rejects_bad_binding_and_excess_ceiling(self):
+        mutations = [
+            ('wrong-workflow', lambda a: a.update(workflow_hash='0' * 64)),
+            ('wrong-owner', lambda a: a.update(owner_agent_id='other')),
+            ('same-orchestrator', lambda a: a.update(orchestrator_id='owner')),
+            ('wrong-candidate', lambda a: a.update(diagnosed_candidate_hash='0' * 64)),
+            ('too-many-repairs', lambda a: a.update(approved_repair_limit=5, maximum_candidate_cycles=6)),
+            ('wrong-prior', lambda a: a.update(prior_repair_limit=2)),
+            ('bad-orchestrator-type', lambda a: a.update(orchestrator_id=[])),
+            ('bad-limit-type', lambda a: a.update(prior_repair_limit=True)),
+            ('bad-diagnosis-list-type', lambda a: a.update(diagnosis_refs=None)),
+            ('passed-diagnosis', lambda a: None),
+        ]
+        for name, mutation in mutations:
+            with self.subTest(name=name):
+                state = self.root / f'{name}.jsonl'
+                record_transition(self.workflow, state, None, f'{name}-candidate',
+                                  {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'})
+                for index in range(3):
+                    record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], f'{name}-repair-{index}',
+                                      {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': [f'F-{index}'], 'candidate_hash': self.candidate})
+                diagnosis_mutation = (lambda diagnosis: diagnosis.update(passed=True)) if name == 'passed-diagnosis' else None
+                ref = self.recovery_reference(name, mutation, diagnosis_mutation)
+                before = state.read_bytes()
+                event = {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F-recovery'],
+                         'candidate_hash': self.candidate, 'recovery_authorization_ref': ref}
+                with self.assertRaises(WorkflowError):
+                    record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], f'{name}-authorized', event)
+                self.assertEqual(state.read_bytes(), before)
+
+    def test_recovery_reference_type_and_digest_are_checked_before_state_write(self):
+        state = self.root / 'bad-recovery-ref.jsonl'
+        record_transition(self.workflow, state, None, 'ref-candidate',
+                          {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'})
+        for reference in (None, [], {}, {'path': '.state/a.json', 'sha256': []}):
+            event = {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F'],
+                     'candidate_hash': self.candidate, 'recovery_authorization_ref': reference}
+            with self.subTest(reference=reference):
+                with self.assertRaises(WorkflowError):
+                    record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], 'bad-ref', event)
+        self.assertEqual(len(state.read_text().splitlines()), 1)
+
+    def test_recovery_authorization_rejects_tampered_content_digest(self):
+        state = self.root / 'tampered-recovery.jsonl'
+        record_transition(self.workflow, state, None, 'tampered-candidate',
+                          {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'})
+        for index in range(3):
+            record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], f'tampered-base-{index}',
+                              {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': [f'F-{index}'], 'candidate_hash': self.candidate})
+        reference = self.recovery_reference('tampered')
+        reference['sha256'] = '0' * 64
+        event = {'type': 'repair', 'owner_agent_id': 'owner', 'finding_ids': ['F-recovery'],
+                 'candidate_hash': self.candidate, 'recovery_authorization_ref': reference}
+        before = state.read_bytes()
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, state, workflow_status(self.workflow, state)['head'], 'tampered-attempt', event)
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_unchanged_pilot_approval_loads_and_reports_stale_runtime_evidence(self):
+        from ub_execute.workflow_v2 import strict_loads
+        project = Path(__file__).resolve().parents[1]
+        pilot_state = project / '.state/delegation-v2-pilot/.state'
+        workflow = strict_loads((pilot_state / 'final-workflow.json').read_bytes())
+        journal = pilot_state / 'final-pilot-journal.jsonl'
+        before = journal.read_bytes()
+        status = workflow_status(workflow, journal)
+        self.assertFalse(status['required_gates']['candidate_current'])
+        self.assertTrue(any('stale' in blocker.lower() for blocker in status['blockers']))
+        self.assertEqual(journal.read_bytes(), before)
 
 
 if __name__ == '__main__':

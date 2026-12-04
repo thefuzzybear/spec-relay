@@ -119,6 +119,93 @@ def _review_artifact(event, root):
     return artifact == expected
 
 
+def _load_recovery_ref(root, reference, label):
+    if not isinstance(reference, dict) or set(reference) != {'path', 'sha256'}:
+        raise WorkflowError(f"{label} reference fields are invalid")
+    path = normalized_repo_path(reference['path'], f"{label} path")
+    digest = reference['sha256']
+    if not isinstance(digest, str) or len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest):
+        raise WorkflowError(f"{label} digest is invalid")
+    if Path(path).name != f'{digest}.json':
+        raise WorkflowError(f"{label} path is not content-addressed")
+    target = root / path
+    resolved = target.resolve()
+    if target.is_symlink() or root not in resolved.parents or not resolved.is_file() or resolved.stat().st_size > 1_048_576:
+        raise WorkflowError(f"{label} file is unsafe or too large")
+    raw = resolved.read_bytes()
+    if sha256(raw) != digest:
+        raise WorkflowError(f"{label} file does not match its digest")
+    value = strict_loads(raw)
+    if not isinstance(value, dict):
+        raise WorkflowError(f"{label} frame must be an object")
+    return value
+
+
+def _validate_recovery_authorization(workflow, event, records, root, owner, attempts):
+    reference = event.get('recovery_authorization_ref')
+    authorization = _load_recovery_ref(root, reference, 'Recovery authorization')
+    fields = {'schema', 'version', 'decision', 'authority', 'workflow_hash', 'owner_agent_id', 'orchestrator_id',
+              'diagnosed_candidate_hash', 'prior_repair_limit', 'approved_repair_limit', 'maximum_candidate_cycles',
+              'observed_at_unix_ns', 'policy_ref', 'diagnosis_refs'}
+    if set(authorization) != fields or authorization.get('schema') != 'workflow-v2-recovery-authorization' or type(authorization.get('version')) is not int or authorization['version'] != 1:
+        raise WorkflowError("Recovery authorization fields are invalid")
+    orchestrator = authorization.get('orchestrator_id')
+    diagnosed_candidate = authorization.get('diagnosed_candidate_hash')
+    if authorization.get('decision') != 'approved' or authorization.get('authority') != 'orchestrator_with_user_preapproved_budget':
+        raise WorkflowError("Recovery authorization is not approved")
+    if authorization.get('workflow_hash') != workflow['workflow_hash'] or authorization.get('owner_agent_id') != owner or event.get('owner_agent_id') != owner:
+        raise WorkflowError("Recovery authorization does not bind this workflow and owner")
+    if not isinstance(orchestrator, str) or not orchestrator.strip() or orchestrator == owner:
+        raise WorkflowError("Recovery authorization needs a distinct orchestrator identity")
+    if not isinstance(diagnosed_candidate, str) or len(diagnosed_candidate) != 64 or any(char not in '0123456789abcdef' for char in diagnosed_candidate):
+        raise WorkflowError("Recovery diagnosis candidate hash is invalid")
+    if type(authorization.get('observed_at_unix_ns')) is not int or authorization['observed_at_unix_ns'] < 1:
+        raise WorkflowError("Recovery authorization timestamp is invalid")
+    policy = _load_recovery_ref(root, authorization.get('policy_ref'), 'Recovery budget policy')
+    policy_fields = {'schema', 'version', 'implementation_authorization', 'maximum_candidate_cycles', 'source_kind', 'source_text'}
+    if set(policy) != policy_fields or policy.get('schema') != 'workflow-v2-user-budget-policy' or type(policy.get('version')) is not int or policy['version'] != 1:
+        raise WorkflowError("Recovery budget policy is invalid")
+    if (policy.get('source_kind') != 'user_conversation' or not isinstance(policy.get('source_text'), str) or not policy['source_text'].strip() or
+            not isinstance(policy.get('implementation_authorization'), str) or not policy['implementation_authorization'].strip()):
+        raise WorkflowError("Recovery budget policy source is invalid")
+    if type(policy.get('maximum_candidate_cycles')) is not int or policy['maximum_candidate_cycles'] != 5 or type(authorization['maximum_candidate_cycles']) is not int or authorization['maximum_candidate_cycles'] != 5:
+        raise WorkflowError("Recovery authorization exceeds the hard candidate-cycle limit")
+    base_limit = min(task['retry_limit'] for task in workflow['input']['tasks'])
+    if (type(authorization.get('prior_repair_limit')) is not int or type(authorization.get('approved_repair_limit')) is not int or
+            authorization['prior_repair_limit'] != base_limit or authorization['approved_repair_limit'] != base_limit + 1 or
+            authorization['approved_repair_limit'] > 4 or attempts != authorization['prior_repair_limit']):
+        raise WorkflowError("Recovery authorization must approve one increment at the exhausted baseline")
+    if any(record['event'].get('recovery_authorization_ref') for record in records if record['event'].get('type') == 'repair'):
+        raise WorkflowError("Recovery authorization was already used")
+    diagnosis_refs = authorization.get('diagnosis_refs')
+    if not isinstance(diagnosis_refs, list) or not diagnosis_refs:
+        raise WorkflowError("Recovery authorization needs independent failed diagnoses")
+    agents, roles = set(), set()
+    for reference in diagnosis_refs:
+        diagnosis = _load_recovery_ref(root, reference, 'Recovery diagnosis')
+        required = {'schema', 'version', 'candidate_hash', 'role', 'agent_id', 'passed', 'requested_model',
+                    'reported_model', 'report_source', 'cost', 'finding_ids'}
+        agent_id = diagnosis.get('agent_id')
+        role = diagnosis.get('role')
+        finding_ids = diagnosis.get('finding_ids')
+        if (set(diagnosis) != required or diagnosis.get('schema') != 'workflow-v2-review-report' or
+                type(diagnosis.get('version')) is not int or diagnosis['version'] != 1 or
+                diagnosis.get('candidate_hash') != diagnosed_candidate or diagnosis.get('passed') is not False or
+                not isinstance(agent_id, str) or not agent_id.strip() or agent_id in {owner, orchestrator} or agent_id in agents or
+                not isinstance(role, str) or not role.strip() or role in roles or
+                not isinstance(diagnosis.get('requested_model'), str) or
+                (diagnosis.get('reported_model') is not None and not isinstance(diagnosis.get('reported_model'), str)) or
+                not isinstance(diagnosis.get('report_source'), str) or diagnosis['report_source'] not in {'agent', 'host'} or
+                not (diagnosis.get('cost') == 'unknown' or type(diagnosis.get('cost')) is int and diagnosis['cost'] >= 0) or
+                not isinstance(finding_ids, list) or not finding_ids or any(not isinstance(item, str) or not item for item in finding_ids)):
+            raise WorkflowError("Recovery diagnosis is not an independent failed report for the approved candidate")
+        agents.add(agent_id)
+        roles.add(role)
+    recorded_candidate = next((record['event'].get('candidate_hash') for record in reversed(records) if record['event'].get('type') == 'candidate'), None)
+    if diagnosed_candidate != recorded_candidate or event.get('candidate_hash') != recorded_candidate:
+        raise WorkflowError("Recovery authorization does not bind the recorded candidate")
+
+
 def _state_view(workflow, path, records, root):
     current = candidate_fingerprint(workflow, root)
     owner = None
@@ -247,10 +334,14 @@ def _validate_event_types(event):
                 'terra_review': {'type', 'candidate_hash', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'},
                 'repair': {'type', 'owner_agent_id', 'finding_ids', 'candidate_hash'},
                 'walkthrough': {'type', 'candidate_hash', 'artifact_path', 'artifact_sha256'}}
-    if kind not in required or set(event) != required[kind]:
+    allowed = dict(required)
+    allowed['repair'] = required['repair'] | {'recovery_authorization_ref'}
+    if kind not in required or set(event) not in (required[kind], allowed[kind]):
         raise WorkflowError("Transition event fields are invalid")
     if any(not isinstance(event[field], str) or not event[field].strip() for field in string_fields[kind]):
         raise WorkflowError("Transition identity and string fields must be non-empty strings")
+    if kind == 'walkthrough':
+        normalized_repo_path(event['artifact_path'], 'walkthrough artifact path')
     if kind in {'luna_review', 'terra_review'}:
         if type(event['passed']) is not bool or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)):
             raise WorkflowError("Review result fields have invalid types")
@@ -262,6 +353,14 @@ def _validate_event_types(event):
             raise WorkflowError("Review report reference fields are invalid")
     if kind == 'repair' and (not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) or not item for item in event['finding_ids'])):
         raise WorkflowError("Repair findings must be string identifiers")
+    if kind == 'repair' and 'recovery_authorization_ref' in event:
+        reference = event['recovery_authorization_ref']
+        if not isinstance(reference, dict) or set(reference) != {'path', 'sha256'} or any(not isinstance(reference[key], str) for key in ('path', 'sha256')):
+            raise WorkflowError("Recovery authorization reference fields are invalid")
+        path = normalized_repo_path(reference['path'], 'recovery authorization path')
+        digest = reference['sha256']
+        if len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest) or Path(path).name != f'{digest}.json':
+            raise WorkflowError("Recovery authorization reference is not content-addressed")
 
 
 def _validate_transition(workflow, event, records, root):
@@ -308,14 +407,19 @@ def _validate_transition(workflow, event, records, root):
         if not owner or event['agent_id'] == owner or event['agent_id'] in identities:
             raise WorkflowError("Terra identity must differ from the owner and all Luna reviewers")
     elif kind == 'repair':
-        if set(event) != {'type', 'owner_agent_id', 'finding_ids', 'candidate_hash'} or event['owner_agent_id'] != owner or event['candidate_hash'] != current or not isinstance(event['finding_ids'], list):
+        if event['owner_agent_id'] != owner or not isinstance(event['finding_ids'], list):
             raise WorkflowError("Repair must route to the original owner")
         if not event['finding_ids'] or any(not isinstance(item, str) or not item for item in event['finding_ids']):
             raise WorkflowError("Repair must include finding identifiers")
         attempts = sum(1 for record in records if record['event'].get('type') == 'repair')
         maximum = min(task['retry_limit'] for task in workflow['input']['tasks'])
-        if attempts >= maximum:
-            raise WorkflowError("Approved repair limit is exhausted")
+        if attempts < maximum:
+            if 'recovery_authorization_ref' in event or event['candidate_hash'] != current:
+                raise WorkflowError("A baseline repair must bind the current candidate and needs no recovery authorization")
+        else:
+            if attempts >= 4 or 'recovery_authorization_ref' not in event:
+                raise WorkflowError("Approved repair limit is exhausted")
+            _validate_recovery_authorization(workflow, event, records, root, owner, attempts)
     elif kind == 'walkthrough':
         if set(event) != {'type', 'candidate_hash', 'artifact_path', 'artifact_sha256'} or event['candidate_hash'] != current:
             raise WorkflowError("Walkthrough evidence is invalid")

@@ -225,6 +225,55 @@ class WorkflowContractTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             compile_workflow(value, self.root)
 
+    def test_rejects_nul_in_every_repository_path_field(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from ub_execute.workflow_v2.__main__ import main
+        fields = [
+            (('spec', 'path'), '.specs/spec.md\x00'),
+            (('context', 0, 'path'), 'context.md\x00'),
+            (('tests', 0, 'path'), 'tests/test_one.py\x00'),
+            (('tasks', 0, 'scope', 0), 'src/one.py\x00'),
+            (('checks', 0, 'inputs', 0), 'src/one.py\x00'),
+            (('checks', 0, 'cwd'), 'src\x00'),
+        ]
+        for path, replacement in fields:
+            with self.subTest(path=path):
+                value = fixture(self.root)
+                target = value
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = replacement
+                with self.assertRaises(WorkflowError):
+                    compile_workflow(value, self.root)
+        error = StringIO()
+        with redirect_stderr(error):
+            result = main(['compile', '--input', str(self.root / 'bad\x00.json'), '--repo-root', str(self.root)])
+        self.assertEqual(result, 2)
+        self.assertNotIn('Traceback', error.getvalue())
+
+    def test_approval_schema_list_and_object_return_cli_error(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from ub_execute.workflow_v2.__main__ import main
+        for schema in ([], {}):
+            with self.subTest(schema_type=type(schema).__name__):
+                value = fixture(self.root)
+                approval = {'schema': schema, 'version': 1, 'decision': 'approved',
+                            'reviewed_artifacts': {'spec': {'path': '.specs/spec.md', 'sha256': value['spec']['sha256']}}}
+                raw = canonical_bytes(approval)
+                (self.root / '.state/approval.json').write_bytes(raw)
+                value['spec']['approval_ref'] = 'sha256:' + digest(raw)
+                with self.assertRaises(WorkflowError):
+                    compile_workflow(value, self.root)
+                source = self.root / 'malformed-approval.json'
+                source.write_bytes(canonical_bytes(value))
+                error = StringIO()
+                with redirect_stderr(error):
+                    result = main(['compile', '--input', str(source), '--repo-root', str(self.root)])
+                self.assertEqual(result, 2)
+                self.assertNotIn('Traceback', error.getvalue())
+
     def test_preserves_nonsecret_key_environment_values(self):
         value = fixture(self.root)
         value['checks'][0]['environment']['CACHE_KEY'] = 'worker-cache-key'

@@ -102,6 +102,8 @@ def string_list(value, label, allow_empty=False):
 
 def normalized_repo_path(value, label):
     string(value, label)
+    if '\x00' in value:
+        raise WorkflowError(f"{label} cannot contain a NUL character")
     path = PurePosixPath(value)
     if value.startswith("/") or "\\" in value or any(part in ("", ".", "..") for part in value.split("/")) or path.as_posix() != value:
         raise WorkflowError(f"{label} must be a normalized repository-relative path")

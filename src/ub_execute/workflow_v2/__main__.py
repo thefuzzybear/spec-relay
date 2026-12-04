@@ -4,10 +4,11 @@ import sys
 from pathlib import Path
 
 from . import WorkflowError, build_repair_packet, build_task_packet, canonical_bytes, compile_workflow, record_transition, run_check, strict_loads, workflow_status
+from .contracts import filesystem_path
 
 
 def _read(path):
-    return strict_loads(Path(path).read_text(encoding='utf-8'))
+    return strict_loads(Path(filesystem_path(path, 'Input file path')).read_text(encoding='utf-8'))
 
 
 def _emit(value):

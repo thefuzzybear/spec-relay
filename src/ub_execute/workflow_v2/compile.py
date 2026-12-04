@@ -142,7 +142,10 @@ def compile_workflow(value, repo_root='.'):
         spec_binding = artifacts.get('spec')
         if not isinstance(spec_binding, dict):
             continue
-        if record.get('schema') in {'delegation-plan-review', 'delegation-plan-clarification-review'} and type(record.get('version')) is int and record.get('version') == 1 and record.get('decision') == 'approved' and spec_binding.get('path') == spec_path and spec_binding.get('sha256') == value['spec']['sha256']:
+        schema = record.get('schema')
+        version_valid = (schema == 'delegation-pilot-spec-approval-v1' and 'version' not in record) or (type(record.get('version')) is int and record.get('version') == 1)
+        approved_schemas = {'delegation-plan-review', 'delegation-plan-clarification-review', 'delegation-pilot-spec-approval-v1'}
+        if isinstance(schema, str) and schema in approved_schemas and version_valid and record.get('decision') == 'approved' and spec_binding.get('path') == spec_path and spec_binding.get('sha256') == value['spec']['sha256']:
             approval_found = True
             break
     if not approval_found:
