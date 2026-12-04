@@ -105,6 +105,13 @@ def candidate_fingerprint(workflow, repository_root='.'):
     paths.update(test['path'] for test in inp['tests'])
     for check in inp['checks']:
         paths.update(check['inputs'])
+    safeguards = inp.get('safeguards_profile')
+    if safeguards is not None:
+        for contract in safeguards['proof_contracts']:
+            paths.update(contract[key]['path'] for key in ('fixture', 'oracle'))
+        for profile in safeguards['standards_profiles']:
+            for case in profile['sql_cases']:
+                paths.update(case[key] for key in ('query_path', 'schema_path', 'data_path'))
     paths.add(workflow['spec_path'])
     paths.update(context['path'] for context in inp['context'])
     parts = {path: _hash_path(root / path, root) for path in sorted(paths)}
@@ -142,6 +149,8 @@ def _parse_report(check, output, exit_code):
     if kind == 'command' and fmt == 'process-exit-and-help-usage':
         passed = bool(output.strip()) and 'usage' in output.lower()
         return passed, {'format': fmt, 'tests': 0, 'reason': None if passed else 'missing_help_usage'}
+    if kind == 'command' and fmt == 'exit-zero':
+        return True, {'format': fmt, 'tests': 0, 'reason': None}
     if kind == 'quality-suite' and fmt == 'quality-suite-json':
         try:
             report = json.loads(output)

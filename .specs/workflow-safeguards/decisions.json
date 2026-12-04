@@ -1,0 +1,117 @@
+{
+  "schema": "workflow-safeguards-decisions",
+  "version": 1,
+  "decisions": [
+    {
+      "id": "D1",
+      "status": "agent-selected",
+      "choice": "Keep all safeguards behind an opt-in, content-bound profile. Preserve the current APIs, defaults, saved runs, and core qualification behavior when the profile is absent.",
+      "source_ids": [
+        "user-request:backward-compatible-additional-safeguards"
+      ],
+      "rationale": "An opt-in profile preserves existing contracts. The user did not select its technical encoding.",
+      "confidence": "high",
+      "reversible": true,
+      "affected_requirements": [
+        "R1",
+        "R2",
+        "R3",
+        "R4"
+      ],
+      "reconsider_when": "Only if the user authorizes a default-on or breaking policy."
+    },
+    {
+      "id": "D2",
+      "status": "agent-selected",
+      "choice": "Flag a progress loop after two identical outcome fingerprints with unchanged input fingerprints.",
+      "source_ids": [
+        "spec:progress-guard",
+        "src/ub_execute/workflow_v2/state.py:235-295"
+      ],
+      "rationale": "Two matching outcomes provide a small, reversible trigger for independent diagnosis without waiting for the full candidate ceiling.",
+      "confidence": "medium",
+      "uncertainty": "A deterministic infrastructure fault can repeat across two attempts. Block and classify the cause rather than retry again.",
+      "reversible": true,
+      "affected_requirements": [
+        "R2"
+      ],
+      "reconsider_when": "Evidence shows that one repeated result causes excessive false alarms or misses a loop."
+    },
+    {
+      "id": "D3",
+      "status": "user-confirmed",
+      "choice": "Use a hard limit of five total candidate cycles. Count the initial candidate and every repair candidate. Never reset the history or counter.",
+      "source_ids": [
+        "user-instructions:total-ceiling-five",
+        "src/ub_execute/workflow_v2/state.py:164-180"
+      ],
+      "rationale": "This preserves the requested bounded recovery ceiling and the existing append-only history.",
+      "confidence": "high",
+      "reversible": false,
+      "affected_requirements": [
+        "R2"
+      ],
+      "reconsider_when": "Only with a new explicit user-approved limit."
+    },
+    {
+      "id": "D4",
+      "status": "agent-selected",
+      "choice": "Require a target build identity in proof evidence. Use the executable and loaded source identity for a process test. Use an observed build ID for a running application.",
+      "source_ids": [
+        "user-instructions:source-and-running-build-identity",
+        "src/ub_execute/workflow_v2/checks.py:96-129"
+      ],
+      "rationale": "Source fingerprints do not show which build a live application serves. Exact process and application identities close that gap.",
+      "confidence": "medium",
+      "uncertainty": "Some existing runners may not expose loaded module identities. Such proof remains blocked until a supported runner provides them.",
+      "reversible": true,
+      "affected_requirements": [
+        "R1"
+      ],
+      "reconsider_when": "An existing runner provides a stronger or simpler observed build identity."
+    },
+    {
+      "id": "D5",
+      "status": "agent-selected",
+      "choice": "Make Python, TypeScript, and SQL profiles explicit. Mark a profile not applicable only when no matching file is in task scope. Block an applicable profile when its required check is unsupported.",
+      "source_ids": [
+        "user-instructions:initial-python-typescript-sql-profiles",
+        "pyproject.toml:9-16",
+        "context-packet:repository-search"
+      ],
+      "rationale": "The repository has Python tooling and no declared TypeScript or SQL runner. Applicability prevents false passes and false blockers for unrelated files.",
+      "confidence": "high",
+      "uncertainty": "A future feature may add a supported TypeScript or SQL runner.",
+      "reversible": true,
+      "affected_requirements": [
+        "R3"
+      ],
+      "reconsider_when": "The repository adds a supported exact runner and fixture for a profile."
+    },
+    {
+      "id": "D6",
+      "status": "agent-selected",
+      "choice": "Use existing test runners and fixtures. Do not add a generic test framework, host, VM, RAG index, service, or real database.",
+      "source_ids": [
+        "user-instructions:reuse-existing-runners",
+        "pyproject.toml:9-16",
+        "context-packet:verified-anchors"
+      ],
+      "rationale": "This keeps the slice small and uses repository evidence that already binds commands and reports.",
+      "confidence": "high",
+      "reversible": true,
+      "affected_requirements": [
+        "R1",
+        "R3",
+        "R4"
+      ],
+      "reconsider_when": "A required proof cannot run with any existing runner or fixture."
+    }
+  ],
+  "open_decisions": [],
+  "implementation_authority": {
+    "source": "latest user instruction",
+    "text": "Stop using the old UB execute work flow to implement my changes.",
+    "execution_mode": "direct native implementation with focused tests; preserve product runtime gates"
+  }
+}

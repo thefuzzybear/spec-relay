@@ -53,7 +53,7 @@ def _acyclic(tasks):
         raise WorkflowError("Task dependency graph does not cover every task")
 
 
-def _validate_check(check):
+def _validate_check(check, *, safeguards_enabled=False):
     exact_keys(check, {'id', 'kind', 'argv', 'cwd', 'environment', 'prerequisites', 'inputs', 'report', 'timeout_seconds', 'runner'}, 'check')
     string(check['id'], 'check id')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', check['id']):
@@ -85,6 +85,8 @@ def _validate_check(check):
         raise WorkflowError("Check input paths must be unique")
     exact_keys(check['report'], {'format', 'minimum_tests'}, 'check report')
     formats = {'unittest': {'unittest-text'}, 'command': {'process-exit-and-help-usage'}, 'quality-suite': {'quality-suite-json'}}
+    if safeguards_enabled:
+        formats['command'].add('exit-zero')
     if not isinstance(check['report']['format'], str) or check['report']['format'] not in formats[check['kind']]:
         raise WorkflowError("Unsupported report format for check kind")
     if type(check['report']['minimum_tests']) is not int or check['report']['minimum_tests'] < 0:
@@ -97,7 +99,7 @@ def _validate_check(check):
 def compile_workflow(value, repo_root='.'):
     """Validate input and bind every mandatory context item to bytes on disk."""
     canonical_bytes(value)
-    exact_keys(value, TOP, 'workflow input')
+    exact_keys(value, TOP, 'workflow input', optional={'safeguards_profile'})
     if not isinstance(value['schema'], str) or type(value['version']) is not int or value['schema'] != 'spec-relay-workflow-v2-input' or value['version'] != 2:
         raise WorkflowError("Unsupported workflow schema or version")
     string(value['workflow_id'], 'workflow id')
@@ -233,7 +235,7 @@ def compile_workflow(value, repo_root='.'):
         raise WorkflowError("At least one required check is required")
     unique_ids(checks, 'check')
     for check in checks:
-        _validate_check(check)
+        _validate_check(check, safeguards_enabled='safeguards_profile' in value)
         if check['timeout_seconds'] > min(task['resource_ceiling']['max_command_timeout_seconds'] for task in tasks):
             raise WorkflowError("Check timeout exceeds the declared resource ceiling")
     exact_keys(value['walkthrough'], {'required', 'reason'}, 'walkthrough')
@@ -250,6 +252,11 @@ def compile_workflow(value, repo_root='.'):
             raise WorkflowError("Every task must link requirements and tests")
         if any(not set(test_map[test_id]['requirement_ids']) & set(task['requirement_ids']) for test_id in task['test_ids']):
             raise WorkflowError("Task and test links must share a linked requirement")
+    if 'safeguards_profile' in value:
+        from .proofs import validate_profile
+        from .standards import validate_profiles
+        validate_profile(value['safeguards_profile'], value, root)
+        validate_profiles(value['safeguards_profile']['standards_profiles'], value, root)
     return {'schema': 'spec-relay-workflow-v2-compiled', 'version': 2, 'workflow_id': value['workflow_id'], 'revision': value['repository']['base_revision'],
             'workflow_hash': digest_json(value), 'repository_root': str(root), 'input': value, 'context_contents': context_contents, 'spec_path': spec_path}
 

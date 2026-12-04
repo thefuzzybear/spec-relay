@@ -1,0 +1,3205 @@
+[
+  {
+    "name": "agent_requirements",
+    "description": "Read the required model, role, target revision, and native spawn settings before agent creation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "role",
+        "target_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "agent_register",
+    "description": "Record a native agent ID, requested model, role, current target, and optional reported model source.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "requested_model": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reported_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "agent_id",
+        "requested_model",
+        "role",
+        "target_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_escalate",
+    "description": "Escalate one pending implementation task from Luna to Terra after prior attempts stop and remain preserved.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "orchestrator_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id",
+        "orchestrator_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "workspace_attach",
+    "description": "Attach a prepared parent workspace and check its dependencies and local database.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "parent_path": {
+          "type": "string"
+        },
+        "config": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "parent_path",
+        "config",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "workspace_context",
+    "description": "Read parent identity, environment generations, and leases without credentials.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "workspace_refresh",
+    "description": "Refresh a clean reconciled child against its current parent environment.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "attempt_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "schema_change_request",
+    "description": "Request independent review and parent application of a committed schema-only proposal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "attempt_id": {
+          "type": "string"
+        },
+        "proposal": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "proposal",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "schema_review",
+    "description": "Record an independent review of a schema proposal. The coordinator CLI applies the proposal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "proposal_id": {
+          "type": "string"
+        },
+        "reviewer_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "reviewer_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "cleanup_plan",
+    "description": "Inspect completed owned worktrees and return a removal plan with blocked conditions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "cleanup_authorize",
+    "description": "Authorize cleanup for one exact reviewed plan digest.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string"
+        },
+        "plan_digest": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_id",
+        "plan_digest",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "cleanup_apply",
+    "description": "Start authorized cleanup. Archive and restore-check each eligible worktree before removal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "cleanup_status",
+    "description": "Inspect cleanup progress and reconcile released child resources.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cleanup_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cleanup_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "cleanup_restore",
+    "description": "Restore checked Git history and files into a new destination.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "archive_id": {
+          "type": "string"
+        },
+        "destination": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "archive_id",
+        "destination"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "writer_release",
+    "description": "Attest that native writers, reviewers, and owned services released an exact resource revision.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "resource_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "resource_id",
+        "agent_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "artifact_register",
+    "description": "Register exact generated file hashes after an owned producing operation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "resource_id": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "resource_id",
+        "paths",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "service_register",
+    "description": "Register a running child service and retain its shared environment leases.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "attempt_id": {
+          "type": "string"
+        },
+        "service": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "service",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "service_release",
+    "description": "Release a stopped child service after its process ends.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "service_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "action_record",
+    "description": "Record an agent action and its reason. This audit entry does not change acceptance state.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "run_id",
+        "agent_id",
+        "action",
+        "reason",
+        "details"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plan_validate",
+    "description": "Check an execution bundle for missing requirements, invalid paths, and dependency cycles.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_create",
+    "description": "Snapshot a ready bundle. Create an integration worktree or use the attached prepared parent.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bundle",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "run_status",
+    "description": "Read task progress, job status, and requirement references for one run.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_events",
+    "description": "Read ordered actions after a sequence number. Results include recorded reasons.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "after": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_control",
+    "description": "Pause, resume, or cancel a run. Pausing cancels active checks and preserves worktrees.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "action",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_claim",
+    "description": "Claim a ready task for one native agent and create its isolated worktree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id",
+        "agent_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_context",
+    "description": "Read the task packet, spec snapshot, check definitions, and instruction paths.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "check_start",
+    "description": "Start a detached configured check. Return a job ID for later status requests.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "check_id": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "check_id",
+        "phase",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "job_status",
+    "description": "Read a check result and bounded log tails. Detect an interrupted check worker.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "tail_bytes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "job_cancel",
+    "description": "Cancel a detached check. Preserve its logs and source worktree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "red_confirm",
+    "description": "Record the worker's explanation of an observed failing assertion. A reviewer must assess this explanation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "explanation",
+        "agent_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_submit",
+    "description": "Submit a clean committed candidate with current checks and a valid TDD cycle or recorded exception.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "attempt_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "review_record",
+    "description": "Record a fresh-context review against the submitted candidate. Agent IDs are audit labels, not authentication.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "reviewer_id": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "attempt_id",
+        "reviewer_id",
+        "decision",
+        "findings",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_accept",
+    "description": "Accept a submitted candidate only when its checks and latest independent review remain current.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "attempt_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_integrate",
+    "description": "Apply accepted commits to the run's integration branch. Preserve conflicts for inspection.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_abandon",
+    "description": "Retire an unfinished attempt and preserve its worktree. Allow a new isolated attempt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "attempt_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_recover",
+    "description": "Inspect unfinished attempts, check workers, and integration state without discarding work.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_complete",
+    "description": "Complete a run only after every task integrates and all final checks pass on the combined revision.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "integration_reconcile",
+    "description": "Reconcile a recorded integration intent after a completed or aborted cherry-pick. Preserve unresolved conflicts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_review_record",
+    "description": "Record a fresh final review of all requirements against the combined integration revision.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "reviewer_id": {
+          "type": "string"
+        },
+        "verified_requirements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "reviewer_id",
+        "verified_requirements",
+        "findings",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "tool_timing_report",
+    "description": "Report start times, finish times, and duration summaries for UB tool calls. No arguments are retained.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "performance_report",
+    "description": "Read opt-in performance detail, historical gaps, and reconstructed task timing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "after": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "bundle_advice",
+    "description": "Check a bundle and return advisory findings without certifying test completeness.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_readiness",
+    "description": "Read independent submission blockers for one current task attempt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "attempt_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "attempt_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "workflow_activity",
+    "description": "Record an explicit workflow phase start or finish without retaining the reason.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activity_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "agent_id",
+        "phase",
+        "action",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "workflow_report",
+    "description": "Read phase timing, estimated action gaps, and advisory repeated-input findings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "after": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "workflow_status",
+    "description": "Read current evidence, blockers, and the next guarded action for one task.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "coordination_batch",
+    "description": "Execute ordered allowed coordination calls. Stop on failure and preserve completed operations.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "operations",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "task_scope_amend",
+    "description": "Add authorized exact file paths to an unfinished task. Preserve its candidate and require current checks and fresh review.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expected_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orchestrator_id": {
+          "type": "string"
+        },
+        "authorization": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id",
+        "paths",
+        "expected_scope",
+        "orchestrator_id",
+        "authorization",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_attempt_extend",
+    "description": "Add a bounded task retry allowance after an authorized failed-premise diagnosis. Preserve prior attempts and validation gates.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "additional_attempts": {
+          "type": "integer"
+        },
+        "expected_limit": {
+          "type": "integer"
+        },
+        "expected_attempts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orchestrator_id": {
+          "type": "string"
+        },
+        "authorization": {
+          "type": "string"
+        },
+        "diagnosis": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id",
+        "additional_attempts",
+        "expected_limit",
+        "expected_attempts",
+        "orchestrator_id",
+        "authorization",
+        "diagnosis",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_qualification_configure",
+    "description": "Configure audited per-case qualification commands on unchanged source. Retain existing checks and require fresh evidence and independent review.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "config": {
+          "type": "object"
+        },
+        "expected_attempts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orchestrator_id": {
+          "type": "string"
+        },
+        "authorization": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "expected_qualification": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id",
+        "config",
+        "expected_attempts",
+        "orchestrator_id",
+        "authorization",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_dispatch_ready",
+    "description": "Read dispatch blockers, remaining attempts, dependencies, concurrency, and required model before native agent creation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "task_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_walkthrough_start",
+    "description": "Start a pinned app walkthrough for one required scenario.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "scenario_id": {
+          "type": "string"
+        },
+        "frontend_build_id": {
+          "type": "string"
+        },
+        "backend_build_id": {
+          "type": "string"
+        },
+        "fixture_build_id": {
+          "type": "string"
+        },
+        "environment_sha256": {
+          "type": "string"
+        },
+        "fixture_id": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "starting_state_sha256": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "scenario_id",
+        "frontend_build_id",
+        "backend_build_id",
+        "fixture_build_id",
+        "environment_sha256",
+        "fixture_id",
+        "role",
+        "starting_state_sha256",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_walkthrough_record",
+    "description": "Record one actual step observation with its source, artifact, and served build IDs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "walkthrough_id": {
+          "type": "string"
+        },
+        "observation": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "walkthrough_id",
+        "observation",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_walkthrough_finish",
+    "description": "Finish a walkthrough and derive its criterion status from current observations.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "walkthrough_id": {
+          "type": "string"
+        },
+        "frontend_build_id": {
+          "type": "string"
+        },
+        "backend_build_id": {
+          "type": "string"
+        },
+        "fixture_build_id": {
+          "type": "string"
+        },
+        "environment_sha256": {
+          "type": "string"
+        },
+        "fixture_id": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "walkthrough_id",
+        "frontend_build_id",
+        "backend_build_id",
+        "fixture_build_id",
+        "environment_sha256",
+        "fixture_id",
+        "role",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_bundle_capabilities",
+    "description": "Report which context bundle components are integrated and which remain unavailable.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_bundle_validate",
+    "description": "Inspect a draft context bundle for structural and obligation findings. Draft source authority remains unverified.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_state",
+    "description": "Read an exact planning state with a current host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "type": "string"
+            },
+            "state_sha256": {
+              "type": "string"
+            },
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "stream",
+            "state_sha256",
+            "target",
+            "operation_id",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_retrieve",
+    "description": "Search an authorized, versioned context index through the configured retrieval adapter.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_revision",
+    "description": "Commit a plan revision with an exact host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "snapshot": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "snapshot",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_checkpoint",
+    "description": "Start a planning review checkpoint with an exact host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "checkpoint": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "checkpoint",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_report",
+    "description": "Record an independent planning review with an exact host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "report": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "report",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_freeze",
+    "description": "Freeze a reviewed plan with an exact host approval and lease.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "source_inventory": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "validator_version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "source_inventory",
+            "validator_version"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_conflict",
+    "description": "Record a review conflict with an exact host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "conflict": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "conflict",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_disposition",
+    "description": "Record a finding disposition with an exact host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "disposition": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "disposition",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_reopening",
+    "description": "Reopen a resolved finding with an exact host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "reopening": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "reopening",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_planning_recover",
+    "description": "Reconcile one exact held planning operation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "receipt": {
+              "type": "object"
+            },
+            "event_type": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "operation_id",
+            "receipt",
+            "event_type",
+            "payload"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_index_build",
+    "description": "Build an index from host-authorized source records.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_page",
+    "description": "Read one exact frozen task page with a current host-signed receipt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "revision_sha256": {
+              "type": "string"
+            },
+            "packet_sha256": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "page_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            },
+            "page_index": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "stream",
+            "task_id",
+            "revision_sha256",
+            "packet_sha256",
+            "operation_id",
+            "page_bytes",
+            "target",
+            "receipt",
+            "page_index"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_delivery",
+    "description": "Record one host-witnessed task page delivery.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "revision_sha256": {
+              "type": "string"
+            },
+            "packet_sha256": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "page_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "page_index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "witness": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "stream",
+            "task_id",
+            "revision_sha256",
+            "packet_sha256",
+            "operation_id",
+            "page_bytes",
+            "target",
+            "receipt",
+            "run_id",
+            "page_index",
+            "witness"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_readiness",
+    "description": "Check authenticated delivery of every required task page.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "revision_sha256": {
+              "type": "string"
+            },
+            "packet_sha256": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "page_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "stream",
+            "task_id",
+            "revision_sha256",
+            "packet_sha256",
+            "operation_id",
+            "page_bytes",
+            "target",
+            "receipt",
+            "run_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_walkthrough_capture_browser",
+    "description": "Capture one approved browser step through the trusted host.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "walkthrough_id": {
+          "type": "string"
+        },
+        "step_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "walkthrough_id",
+        "step_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_retrieve_user_managed",
+    "description": "Search authorized sources with an unsandboxed, unqualified server. Results are not acceptance evidence.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_index_build_user_managed",
+    "description": "Build an isolated unqualified advisory index from authorized sources.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_retrieve_partitions_user_managed",
+    "description": "Search configured partitions with an unqualified local server. Results are not acceptance evidence.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_page_with_advisory",
+    "description": "Read a signed task page with separate unqualified advisory context. Advisory context is not acceptance evidence.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_authoring_inspect",
+    "description": "Project a supported authoring draft into unapproved planning records. Report missing fields.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_authoring_compile",
+    "description": "Compile explicit draft records and links. Return exact identities and unresolved readiness blockers.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_source_read",
+    "description": "Read a bounded UTF-8 source artifact from an exact frozen plan with current host authorization.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "type": "string"
+            },
+            "source_id": {
+              "type": "string"
+            },
+            "revision_sha256": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "stream",
+            "source_id",
+            "revision_sha256",
+            "operation_id",
+            "target",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_source_delivery",
+    "description": "Record host-witnessed delivery of one required task source.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "stream": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "revision_sha256": {
+              "type": "string"
+            },
+            "packet_sha256": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "page_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            },
+            "source_id": {
+              "type": "string"
+            },
+            "witness": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "run_id",
+            "stream",
+            "task_id",
+            "revision_sha256",
+            "packet_sha256",
+            "operation_id",
+            "page_bytes",
+            "target",
+            "receipt",
+            "source_id",
+            "witness"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_delivery_readiness",
+    "description": "Check task-page and required-source delivery only. This does not establish run or dispatch readiness.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "page": {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "type": "string"
+                },
+                "stream": {
+                  "type": "string"
+                },
+                "task_id": {
+                  "type": "string"
+                },
+                "revision_sha256": {
+                  "type": "string"
+                },
+                "packet_sha256": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "type": "string"
+                },
+                "page_bytes": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65536
+                },
+                "target": {
+                  "type": "object"
+                },
+                "receipt": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "run_id",
+                "stream",
+                "task_id",
+                "revision_sha256",
+                "packet_sha256",
+                "operation_id",
+                "page_bytes",
+                "target",
+                "receipt"
+              ],
+              "additionalProperties": false
+            },
+            "source": {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "type": "string"
+                },
+                "stream": {
+                  "type": "string"
+                },
+                "task_id": {
+                  "type": "string"
+                },
+                "revision_sha256": {
+                  "type": "string"
+                },
+                "packet_sha256": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "type": "string"
+                },
+                "page_bytes": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65536
+                },
+                "target": {
+                  "type": "object"
+                },
+                "receipt": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "run_id",
+                "stream",
+                "task_id",
+                "revision_sha256",
+                "packet_sha256",
+                "operation_id",
+                "page_bytes",
+                "target",
+                "receipt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "page",
+            "source"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_frozen_bundle_identity",
+    "description": "Read an authorized derived identity for one exact frozen planning bundle.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "type": "string"
+            },
+            "revision_sha256": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "stream",
+            "revision_sha256",
+            "operation_id",
+            "target",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_frozen_bundle_publish",
+    "description": "Publish an exact frozen envelope with host authority.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "identity_read": {
+              "type": "object"
+            },
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "identity_read",
+            "target",
+            "operation_id",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_frozen_bundle_get",
+    "description": "Read a published envelope with current host authority.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "identity_read": {
+              "type": "object"
+            },
+            "target": {
+              "type": "object"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "identity_read",
+            "target",
+            "operation_id",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_authoring_compile_with_baseline",
+    "description": "Compile a draft with an exact proposed repository baseline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "type": "object"
+        },
+        "baseline_ref": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "bundle",
+        "baseline_ref"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_run_create",
+    "description": "Initialize a context run under an exclusive host start lease.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "envelope_read": {
+              "type": "object"
+            },
+            "target": {
+              "type": "object"
+            },
+            "receipt": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "run_id",
+            "project_id",
+            "operation_id",
+            "envelope_read",
+            "target",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_observe_page",
+    "description": "Deliver an authorized task page to its host-bound recipient.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "page": {
+              "type": "object",
+              "properties": {
+                "stream": {
+                  "type": "string"
+                },
+                "task_id": {
+                  "type": "string"
+                },
+                "revision_sha256": {
+                  "type": "string"
+                },
+                "packet_sha256": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "type": "string"
+                },
+                "page_index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "page_bytes": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65536
+                },
+                "target": {
+                  "type": "object"
+                },
+                "receipt": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "stream",
+                "task_id",
+                "revision_sha256",
+                "packet_sha256",
+                "operation_id",
+                "page_index",
+                "page_bytes",
+                "target",
+                "receipt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "run_id",
+            "page"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_observe_source",
+    "description": "Deliver an authorized required source to its host-bound recipient.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": "string"
+            },
+            "packet_sha256": {
+              "type": "string"
+            },
+            "page_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65536
+            },
+            "source": {
+              "type": "object",
+              "properties": {
+                "stream": {
+                  "type": "string"
+                },
+                "source_id": {
+                  "type": "string"
+                },
+                "revision_sha256": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "object"
+                },
+                "receipt": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "stream",
+                "source_id",
+                "revision_sha256",
+                "operation_id",
+                "target",
+                "receipt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "run_id",
+            "task_id",
+            "packet_sha256",
+            "page_bytes",
+            "source"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_claim",
+    "description": "Claim one frozen-plan task in a context run with current signed host authority.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_state",
+    "description": "Read one context task lifecycle state with current signed host authority.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_submit",
+    "description": "Submit a context task candidate with current host-verified checks and TDD evidence.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "context_task_accept",
+    "description": "Accept a context task with current checks and five independent reviewer attestations.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  }
+]

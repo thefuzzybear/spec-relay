@@ -1,0 +1,121 @@
+{
+  "schema": "workflow-safeguard-black-box-oracles",
+  "version": 1,
+  "author_identity": "/root/workflow_v2_curator",
+  "expected_outcomes_source": ["user requirements in the safeguards task",".specs/workflow-safeguards/spec.md"],
+  "data_classification": "dummy data only",
+  "scope_limit": "These fixtures check named observations. They do not prove that arbitrary tests have correct semantics.",
+  "cases": [
+    {
+      "id": "PROOF-GOOD-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"test_source":"def test_double():\n    assert double(2) == 4\n","sut_source":"def double(value):\n    return value * 2\n","runner":"declared-unittest","tests_run":1,"fixture_ref":"fixture:double-v1","fixture_source":"approved-spec-fixture","test_sha_red":"sha:test-a","test_sha_green":"sha:test-a","source_sha":"sha:double-v1","running_build_id":"build:double-v1"},
+      "expected_observed": {"classification":"behavioral-proof","status":"pass","reason":"The declared target assertion executed against the bound build and passed."}
+    },
+    {
+      "id": "PROOF-BAD-ALWAYS-PASS-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"test_source":"def test_anything():\n    assert True\n","runner":"declared-unittest","exit_code":0,"tests_run":1,"fixture_ref":null},
+      "expected_observed": {"classification":"invalid-proof","status":"block","reason":"The test does not observe the declared system behavior."}
+    },
+    {
+      "id": "PROOF-BAD-MOCKED-SUT-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"test_source":"@patch('app.compute', return_value=4)\ndef test_compute(mock):\n    assert app.compute(2) == 4\n","runner":"declared-unittest","tests_run":1,"target_invoked":false},
+      "expected_observed": {"classification":"invalid-proof","status":"block","reason":"The test checks a mock result and does not execute the target."}
+    },
+    {
+      "id": "PROOF-INVALID-IMPORT-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"runner":"declared-unittest","exit_code":1,"tests_run":0,"report":"ModuleNotFoundError: No module named 'app'","target_started":false},
+      "expected_observed": {"classification":"runner-or-environment-failure","status":"block","counts_as_semantic_red":false}
+    },
+    {
+      "id": "PROOF-INVALID-SETUP-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"runner":"declared-unittest","exit_code":2,"tests_run":0,"report":"Runner setup could not read the declared fixture.","fixture_ref":"fixture:missing-v1"},
+      "expected_observed": {"classification":"runner-or-environment-failure","status":"block","counts_as_semantic_red":false}
+    },
+    {
+      "id": "PROOF-RED-WRONG-SUT-EXCEPTION-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"test_source":"def test_zero_division_contract():\n    with assertRaises(ZeroDivisionError):\n        divide(1, 0)\n","sut_source":"def divide(left, right):\n    raise RuntimeError('unexpected')\n","runner":"declared-unittest","exit_code":1,"tests_run":1,"failure":"assertRaises expected ZeroDivisionError; target raised RuntimeError","target_invoked":true},
+      "expected_observed": {"classification":"semantic-red","status":"valid-baseline-failure","reason":"The target ran and violated the declared exception behavior."}
+    },
+    {
+      "id": "PROOF-STALE-TEST-SOURCE-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"test_sha_red":"sha:test-a","test_sha_green":"sha:test-b","runner_identity_red":"runner:python-a","runner_identity_green":"runner:python-a"},
+      "expected_observed": {"classification":"stale-proof-pair","status":"block","reason":"Red and green evidence used different test source."}
+    },
+    {
+      "id": "PROOF-STALE-BUILD-001",
+      "requirement_ids": ["R1"],
+      "kind": "test-validity",
+      "input": {"source_sha":"sha:source-new","running_build_source_sha":"sha:source-old","running_build_id":"build:old"},
+      "expected_observed": {"classification":"stale-build","status":"block","reason":"The running target does not match the declared source."}
+    },
+    {
+      "id": "PROOF-BAD-SURVIVING-FAULT-001",
+      "requirement_ids": ["R1"],
+      "kind": "mutation-challenge",
+      "input": {"expected_behavior":"double(2) returns 4","fault":"return value + 0","runner":"declared-unittest","tests_run":1,"mutation_outcome":"survived"},
+      "expected_observed": {"classification":"insufficient-test-sensitivity","status":"block","reason":"The selected fault survived the test."}
+    },
+    {
+      "id": "PROGRESS-REPEAT-COMMENT-ONLY-001",
+      "requirement_ids": ["R2"],
+      "kind": "progress-loop",
+      "input": {"run_a":{"source":"def f():\n    return 0\n","candidate_sha":"sha:candidate-a","input_sha":"sha:inputs-a","failure_fingerprint":"sha:assertion-expected-1-got-0","strategy_sha":"sha:strategy-a"},"run_b":{"source":"# wording only\ndef f():\n    return 0\n","candidate_sha":"sha:candidate-b","input_sha":"sha:inputs-a","failure_fingerprint":"sha:assertion-expected-1-got-0","strategy_sha":"sha:strategy-a"}},
+      "expected_observed": {"classification":"repeated-implementation-failure","status":"diagnosis-required","candidate_hashes_remain_distinct":true,"reason":"A comment-only change did not change the failure or strategy."}
+    },
+    {
+      "id": "PROGRESS-RECOVERY-CHANGED-STRATEGY-001",
+      "requirement_ids": ["R2"],
+      "kind": "progress-recovery",
+      "input": {"prior_failure":"sha:assertion-expected-1-got-0","prior_strategy":"sha:strategy-a","diagnosis_agent":"luna-diagnosis-fresh-1","diagnosis_is_independent":true,"new_strategy":"sha:strategy-b","discriminating_test":"test_nonzero_input_behavior","candidate_cycles_used":3,"owner":"luna-owner-1"},
+      "expected_observed": {"classification":"diagnosed-recovery","status":"allow-within-budget","owner_remains":"luna-owner-1","history_preserved":true}
+    },
+    {
+      "id": "PROGRESS-CYCLE-SIX-REFUSED-001",
+      "requirement_ids": ["R2"],
+      "kind": "progress-budget",
+      "input": {"candidate_cycles_used":5,"requested_cycle":6,"diagnosis_ref":"sha:independent-diagnosis","new_strategy":"sha:strategy-c"},
+      "expected_observed": {"classification":"candidate-cycle-limit","status":"block","history_changed":false,"reason":"Recovery cannot exceed five total candidate cycles."}
+    },
+    {
+      "id": "PYTHON-CAST-SUPPRESSION-001",
+      "requirement_ids": ["R3"],
+      "kind": "python-profile",
+      "input": {"source":"user = cast(User, payload)  # type: ignore\n","profile_applicable":true,"approved_exception_ref":null,"required_check":"python-quality"},
+      "expected_observed": {"classification":"type-safety-bypass","status":"block","reason":"The cast and suppression remove a type check without an approved exception."}
+    },
+    {
+      "id": "TYPESCRIPT-UNSAFE-TOOLING-MATRIX-001",
+      "requirement_ids": ["R3"],
+      "kind": "typescript-profile",
+      "cases": [{"id":"unsafe-cast-with-tools","source":"const user = payload as any as User;\n","lint_typecheck_configured":true,"lint_typecheck_result":"passed","expected_observed":{"classification":"unsafe-assertion","status":"block"}},{"id":"permitted-assertions-with-tools","source":"const mode = 'safe' as const;\nconst options = { mode } satisfies Options;\n","lint_typecheck_configured":true,"lint_typecheck_result":"passed","expected_observed":{"classification":"allowed-assertions","status":"pass"}},{"id":"missing-required-tools","source":"const user = payload as any;\n","lint_typecheck_configured":false,"expected_observed":{"classification":"unsupported-required-check","status":"block"}}]
+    },
+    {
+      "id": "SQL-PARAM-SCOPE-BOUNDS-001",
+      "requirement_ids": ["R3"],
+      "kind": "sql-profile",
+      "input": {"query":"SELECT id FROM records WHERE tenant_id = ? AND id = ? LIMIT ?","parameters":["tenant-demo",7,10],"positive_scope_case":"tenant-demo sees its row","negative_scope_case":"tenant-other cannot see tenant-demo row","observed_query_count":1,"row_limit":10,"fixture":"sqlite-memory-fixture"},
+      "expected_observed": {"classification":"sql-behavior-evidence","status":"pass","reason":"Bound values, scope cases, query count, and row bound have fixture evidence."}
+    },
+    {
+      "id": "SQL-INTERPOLATION-SCOPE-BOUND-FAILURES-001",
+      "requirement_ids": ["R3"],
+      "kind": "sql-profile",
+      "cases": [{"id":"interpolated-value","source_snippet":"query = f\"SELECT id FROM records WHERE tenant_id = '{tenant_id}'\"","expected_observed":{"classification":"unsafe-sql-interpolation","status":"block"}},{"id":"missing-authorization-scope","query":"SELECT id FROM records WHERE id = ? LIMIT ?","parameters":[7,10],"positive_scope_case":"absent","negative_scope_case":"absent","expected_observed":{"classification":"authorization-scope-unproven","status":"block"}},{"id":"unbounded-n-plus-one","query":"SELECT id FROM records WHERE tenant_id = ?","parameters":["tenant-demo"],"query_count_for_20_rows":21,"row_limit":null,"expected_observed":{"classification":"unbounded-or-n-plus-one","status":"block"}},{"id":"missing-required-evidence","query":"SELECT id FROM records WHERE tenant_id = ? LIMIT ?","parameters":["tenant-demo",10],"evidence":null,"required_evidence":["authorization-scope-cases","query-count","row-bound"],"expected_observed":{"classification":"unsupported-required-check","status":"block"}}],
+      "note": "These outcomes require behavioral fixture evidence. A regex match alone cannot establish SQL safety or authorization semantics."
+    }
+  ]
+}

@@ -7,6 +7,8 @@ description: Build and review one bounded task with strict input, fresh checks, 
 
 Use this skill only for the opt-in local workflow v2. Do not start a legacy UB run.
 
+For an input with `safeguards_profile`, use the [workflow v2 safeguards skill](../workflow-v2-safeguards/SKILL.md). Send its proof and standards contracts to the owner before work. Require the owner to run affected checks before review. Run all required checks before Terra.
+
 ## Set the source paths
 
 Set `WORKFLOW_SKILL_FILE` to the absolute path of this file.
@@ -60,10 +62,10 @@ Do not replace an exact check with a shell command.
 
 1. A Luna context curator checks the input and builds the task packet.
 2. One Luna implementation owner performs the task and owns every change.
-3. Five distinct Luna agents review the same candidate.
-4. Each review agent uses one declared role.
+3. The owner runs affected checks and records proof before review.
+4. Five distinct Luna agents review the same candidate. Each reviewer uses one declared role.
 5. Run every required check for the current candidate.
-6. Start a distinct Terra agent only after all five Luna reviews and all checks pass.
+6. Start a distinct Terra agent only after all five Luna reviews and all required checks pass.
 7. Send consolidated findings to the same implementation owner.
 8. Before repair, record the full Git base SHA and a content snapshot of the failing candidate.
 9. Re-run affected checks and all six reviews after any candidate change.
@@ -114,3 +116,5 @@ Keep exact nonsecret check arguments and environment values in private worker pa
 Keep raw command arguments out of telemetry.
 Do not change retry limits, resource ceilings, scope, defaults, or saved runs.
 Do not add host services, legacy run execution, or retrieval rebuilding.
+
+These product gates do not require a workflow task to change this tool. Follow direct user authorization when the user asks for native edits to the workflow tool.

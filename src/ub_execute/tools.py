@@ -99,10 +99,16 @@ DESCRIPTIONS = {
     "context_task_state": "Read one context task lifecycle state with current signed host authority.",
     "context_task_submit": "Submit a context task candidate with current host-verified checks and TDD evidence.",
     "context_task_accept": "Accept a context task with current checks and five independent reviewer attestations.",
+    "workflow_v2_proof_run": "Run one declared named Python unittest proof phase and return candidate-bound evidence.",
+    "workflow_v2_proof_check": "Check requirement-linked red and green proof evidence against the current candidate.",
+    "workflow_v2_progress_check": "Check repeated failure history and the fixed candidate-cycle limit.",
+    "workflow_v2_standards_check": "Check the current task-specific language profile using current runner evidence.",
+    "workflow_v2_context": "Return the compiled workflow, deterministic task packet, and current workflow status.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
 READ_ONLY.add("context_task_state")
+READ_ONLY.update({"workflow_v2_proof_check", "workflow_v2_progress_check", "workflow_v2_standards_check", "workflow_v2_context"})
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "baseline_ref", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -136,6 +142,14 @@ def _definition_json(name):
 
 
 def _build_definition(name):
+    if name in WORKFLOW_V2_SCHEMAS:
+        optional = WORKFLOW_V2_OPTIONAL.get(name, set())
+        return {"name": name, "description": DESCRIPTIONS[name],
+                "inputSchema": {"type": "object", "properties": WORKFLOW_V2_SCHEMAS[name],
+                                "required": [key for key in WORKFLOW_V2_SCHEMAS[name] if key not in optional], "additionalProperties": False},
+                "annotations": {"readOnlyHint": name in READ_ONLY,
+                                "destructiveHint": name == "workflow_v2_proof_run",
+                                "openWorldHint": False}}
     parameters = {key: value for key, value in inspect.signature(getattr(Runtime, name)).parameters.items() if key != "self"}
     properties = {key: _parameter_schema(key, value) for key, value in parameters.items()}
     if name == "context_planning_state":
@@ -277,7 +291,44 @@ def _dispatch_call(runtime, name, arguments, run_id, span_id):
                                    correlation_id=span_id if isinstance(span_id, str) else None,
                                    tool=name) if recorder else _empty_span()
     with operation_span:
+        if name in WORKFLOW_V2_SCHEMAS:
+            return _dispatch_workflow_v2(name, arguments)
         return getattr(runtime, name)(**arguments)
+
+
+WORKFLOW_V2_SCHEMAS = {
+    "workflow_v2_proof_run": {"workflow": {"type": "object"}, "contract_id": {"type": "string"},
+                              "phase": {"type": "string"}, "repository_root": {"type": "string"}},
+    "workflow_v2_proof_check": {"workflow": {"type": "object"}, "evidence": {"type": "array"},
+                                "repository_root": {"type": "string"}},
+    "workflow_v2_progress_check": {"workflow": {"type": "object"}, "events": {"type": "array"},
+                                   "candidate_cycles": {"type": "integer"}, "repository_root": {"type": "string"}},
+    "workflow_v2_standards_check": {"workflow": {"type": "object"}, "task_id": {"type": "string"},
+                                    "repository_root": {"type": "string"}, "check_evidence": {"type": "array"},
+                                    "candidate_cycle": {"type": "integer"}},
+    "workflow_v2_context": {"workflow_input": {"type": "object"}, "repository_root": {"type": "string"},
+                            "task_id": {"type": "string"}, "state_path": {"type": "string"}},
+}
+WORKFLOW_V2_OPTIONAL = {"workflow_v2_standards_check": {"candidate_cycle"}}
+
+
+def _dispatch_workflow_v2(name, arguments):
+    from .workflow_v2 import (build_task_packet, candidate_fingerprint, check_standards, compile_workflow,
+                              evaluate_progress, run_python_proof, validate_proof_evidence, workflow_status)
+    if name == "workflow_v2_proof_run":
+        return run_python_proof(arguments["workflow"], arguments["contract_id"], arguments["phase"], arguments["repository_root"])
+    if name == "workflow_v2_proof_check":
+        return validate_proof_evidence(arguments["workflow"], arguments["evidence"], arguments["repository_root"])
+    if name == "workflow_v2_progress_check":
+        return evaluate_progress(arguments["workflow"], arguments["events"], arguments["candidate_cycles"], arguments["repository_root"])
+    if name == "workflow_v2_standards_check":
+        return check_standards(arguments["workflow"], arguments["task_id"], arguments["repository_root"],
+                               arguments["check_evidence"], arguments.get("candidate_cycle", 1))
+    compiled = compile_workflow(arguments["workflow_input"], arguments["repository_root"])
+    candidate = candidate_fingerprint(compiled, arguments["repository_root"])
+    packet = build_task_packet(compiled, arguments["task_id"], candidate)
+    status = workflow_status(compiled, arguments["state_path"])
+    return {"compiled_workflow": compiled, "task_packet": packet, "status": status}
 
 
 def _validate_tool_arguments(name, arguments):

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from test_workflow_v2_contracts import fixture
@@ -344,13 +345,18 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state.read_bytes(), before)
 
     def test_unchanged_pilot_approval_loads_and_reports_stale_runtime_evidence(self):
-        from ub_execute.workflow_v2 import strict_loads
-        project = Path(__file__).resolve().parents[1]
-        pilot_state = project / '.state/delegation-v2-pilot/.state'
-        workflow = strict_loads((pilot_state / 'final-workflow.json').read_bytes())
-        journal = pilot_state / 'final-pilot-journal.jsonl'
+        # Preserve the approved workflow and journal while the runtime changes.
+        journal = self.root / 'runtime-upgrade.jsonl'
+        with patch('ub_execute.workflow_v2.checks._runtime_digest', return_value={'engine': 'previous-release'}):
+            candidate = candidate_fingerprint(self.workflow, self.root)
+            record_transition(self.workflow, journal, None, 'previous-candidate',
+                              {'type': 'candidate', 'candidate_hash': candidate, 'owner_agent_id': 'owner'})
+            evidence = run_check(self.workflow, 'core', self.root, log_dir=self.root / 'previous-logs')
+            head = workflow_status(self.workflow, journal)['head']
+            record_transition(self.workflow, journal, head, 'previous-check', {'type': 'check', 'evidence': evidence})
         before = journal.read_bytes()
-        status = workflow_status(workflow, journal)
+        with patch('ub_execute.workflow_v2.checks._runtime_digest', return_value={'engine': 'current-release'}):
+            status = workflow_status(self.workflow, journal)
         self.assertFalse(status['required_gates']['candidate_current'])
         self.assertTrue(any('stale' in blocker.lower() for blocker in status['blockers']))
         self.assertEqual(journal.read_bytes(), before)

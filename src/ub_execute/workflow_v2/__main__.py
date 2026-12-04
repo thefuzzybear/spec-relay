@@ -3,7 +3,9 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import WorkflowError, build_repair_packet, build_task_packet, canonical_bytes, compile_workflow, record_transition, run_check, strict_loads, workflow_status
+from . import (WorkflowError, build_repair_packet, build_task_packet, canonical_bytes, check_standards,
+               compile_workflow, evaluate_progress, record_transition, run_check, run_python_proof,
+               strict_loads, validate_proof_evidence, workflow_status)
 from .contracts import filesystem_path
 
 
@@ -47,6 +49,26 @@ def main(argv=None):
     check_parser.add_argument('--check-id', required=True)
     check_parser.add_argument('--repo-root', required=True)
     check_parser.add_argument('--log-dir')
+    proof_run = sub.add_parser('proof-run', help='Run one named unittest proof phase.')
+    proof_run.add_argument('--workflow', required=True)
+    proof_run.add_argument('--contract-id', required=True)
+    proof_run.add_argument('--phase', required=True, choices=['red', 'green', 'known-good', 'known-bad'])
+    proof_run.add_argument('--repo-root', required=True)
+    proof_check = sub.add_parser('proof-check', help='Check red/green proof evidence.')
+    proof_check.add_argument('--workflow', required=True)
+    proof_check.add_argument('--evidence', required=True)
+    proof_check.add_argument('--repo-root', required=True)
+    progress_check = sub.add_parser('progress-check', help='Check persistent repeated-outcome history.')
+    progress_check.add_argument('--workflow', required=True)
+    progress_check.add_argument('--history', required=True)
+    progress_check.add_argument('--candidate-cycles', required=True, type=int)
+    progress_check.add_argument('--repo-root', required=True)
+    standards_check = sub.add_parser('standards-check', help='Check one task language profile.')
+    standards_check.add_argument('--workflow', required=True)
+    standards_check.add_argument('--task-id', required=True)
+    standards_check.add_argument('--repo-root', required=True)
+    standards_check.add_argument('--check-evidence')
+    standards_check.add_argument('--candidate-cycle', type=int, default=1)
     args = parser.parse_args(argv)
     try:
         if args.operation == 'compile':
@@ -63,6 +85,15 @@ def main(argv=None):
             _emit(record_transition(_read(args.workflow), args.state, args.expected_head, args.idempotency_key, _read(args.event)))
         elif args.operation == 'run-check':
             _emit(run_check(_read(args.workflow), args.check_id, args.repo_root, args.log_dir))
+        elif args.operation == 'proof-run':
+            _emit(run_python_proof(_read(args.workflow), args.contract_id, args.phase, args.repo_root))
+        elif args.operation == 'proof-check':
+            _emit(validate_proof_evidence(_read(args.workflow), _read(args.evidence), args.repo_root))
+        elif args.operation == 'progress-check':
+            _emit(evaluate_progress(_read(args.workflow), _read(args.history), args.candidate_cycles, args.repo_root))
+        elif args.operation == 'standards-check':
+            evidence = _read(args.check_evidence) if args.check_evidence else []
+            _emit(check_standards(_read(args.workflow), args.task_id, args.repo_root, evidence, args.candidate_cycle))
         return 0
     except (WorkflowError, OSError) as exc:
         print(str(exc), file=sys.stderr)

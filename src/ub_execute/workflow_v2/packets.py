@@ -57,6 +57,17 @@ def build_task_packet(workflow, task_id, candidate_revision, evidence=None):
         'limits': _limits(task), 'evidence': evidence, 'evidence_validity': {'valid': not blockers, 'blockers': blockers},
         'blockers': blockers,
     }
+    safeguards = workflow['input'].get('safeguards_profile')
+    if safeguards is not None:
+        task_requirements = set(task['requirement_ids'])
+        packet['safeguards'] = {
+            'profile_id': safeguards['profile_id'],
+            'profile_revision': safeguards['profile_revision'],
+            'proof_contracts': [item for item in safeguards['proof_contracts'] if item['requirement_id'] in task_requirements],
+            'progress_policy': safeguards['progress'],
+            'standards_profiles': [item for item in safeguards['standards_profiles'] if task_id in item['task_ids']],
+            'required_action': 'Run and record proof, progress, and standards checks before review.',
+        }
     packet['packet_hash'] = digest_json(packet)
     return packet
 

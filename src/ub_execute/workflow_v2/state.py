@@ -220,11 +220,21 @@ def _state_view(workflow, path, records, root):
     terra = None
     repairs = []
     walkthrough = None
+    proof_evidence = []
+    standards_reports = {}
+    progress_events = []
     blockers = []
     for item in records:
         event = item['event']
         evidence = event.get('evidence')
-        bound_candidate = event.get('candidate_hash') or (evidence.get('candidate_hash') if isinstance(evidence, dict) else None)
+        report = event.get('report')
+        bound_candidate = (event.get('candidate_hash') or
+                           (evidence.get('candidate_hash') if isinstance(evidence, dict) else None) or
+                           (report.get('candidate_hash') if isinstance(report, dict) else None))
+        if event.get('type') == 'proof_evidence':
+            proof_evidence.append(event['evidence'])
+        if event.get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}:
+            progress_events.append(event)
         if not candidate_is_current or bound_candidate != current:
             continue
         if event.get('type') == 'check':
@@ -241,6 +251,8 @@ def _state_view(workflow, path, records, root):
             repairs.append(event)
         elif event.get('type') == 'walkthrough':
             walkthrough = event
+        elif event.get('type') == 'standards_evidence':
+            standards_reports[event['report']['task_id']] = event['report']
     if not candidate_event:
         blockers.append("No implementation candidate is recorded.")
     elif not candidate_is_current:
@@ -267,6 +279,35 @@ def _state_view(workflow, path, records, root):
         blockers.append("Terra identity must differ from the owner and all Luna reviewers.")
     if workflow['input']['walkthrough']['required'] and (walkthrough is None or walkthrough.get('passed') is not True):
         blockers.append("Required app walkthrough lacks passing current evidence.")
+    safeguards_gates = {}
+    safeguards_freshness = {}
+    if workflow['input'].get('safeguards_profile') is not None:
+        from .progress import evaluate_progress
+        from .proofs import validate_proof_evidence
+        from .standards import check_standards
+        proof_result = validate_proof_evidence(workflow, proof_evidence, root)
+        if not proof_result['valid']:
+            blockers.extend(proof_result['blockers'])
+        safeguards_gates['proofs_pass'] = proof_result['valid']
+        standards_pass = True
+        standards_current = {}
+        cycle_count = sum(1 for record in records if record['event'].get('type') == 'candidate')
+        for task in workflow['input']['tasks']:
+            task_report = standards_reports.get(task['id'])
+            expected = check_standards(workflow, task['id'], root, list(checks.values()), max(1, cycle_count))
+            current_report = (isinstance(task_report, dict) and task_report == expected and
+                              task_report.get('candidate_hash') == current and task_report.get('status') == 'passed')
+            standards_current[task['id']] = current_report
+            standards_pass = standards_pass and current_report
+            if not current_report:
+                blockers.append(f"Current task-specific standards evidence is missing or blocked for {task['id']}.")
+        safeguards_gates['standards_pass'] = standards_pass
+        progress_result = evaluate_progress(workflow, progress_events, cycle_count, root)
+        safeguards_gates['progress_clear'] = progress_result['clear']
+        if not progress_result['clear']:
+            blockers.extend(progress_result['blockers'])
+        safeguards_freshness = {'proofs_valid': proof_result['valid'], 'standards_by_task': standards_current,
+                                'progress_clear': progress_result['clear'], 'candidate_cycles': cycle_count}
     failed_luna = [reviews[role] for role in roles if role in reviews and reviews[role].get('passed') is False]
     failed_checks = [item for item in checks.values() if item.get('status') == 'blocked']
     failed_terra = terra if terra is not None and terra.get('passed') is False else None
@@ -285,10 +326,14 @@ def _state_view(workflow, path, records, root):
         'terra_review_pass': bool(terra and terra.get('passed')),
         'walkthrough_pass': not workflow['input']['walkthrough']['required'] or bool(walkthrough and walkthrough.get('passed')),
     }
+    gates.update(safeguards_gates)
     complete = all(gates.values()) and not blockers
     next_action = ('record_candidate' if not candidate_event else
                    'refresh_candidate' if not candidate_is_current else
                    'repair' if failed_checks or failed_luna or failed_terra else
+                   'record_proof' if safeguards_gates and not safeguards_gates.get('proofs_pass') else
+                   'record_standards' if safeguards_gates and not safeguards_gates.get('standards_pass') else
+                   'diagnose_repeated_failure' if safeguards_gates and not safeguards_gates.get('progress_clear') else
                    'run_required_checks' if not gates['required_checks_pass'] else
                    'obtain_luna_reviews' if roles and any(role not in reviews for role in roles) else
                    'record_walkthrough' if not gates['walkthrough_pass'] else
@@ -296,7 +341,8 @@ def _state_view(workflow, path, records, root):
     return {'schema': 'workflow-v2-status', 'version': 1, 'workflow_id': workflow['workflow_id'], 'head': _head(records),
             'candidate': current, 'recorded_candidate': candidate_event.get('candidate_hash') if candidate_event else None,
             'owner_agent_id': owner, 'blockers': blockers, 'required_gates': gates,
-            'evidence_freshness': {'checks': {key: item['status'] for key, item in checks.items()}, 'candidate_current': candidate_is_current},
+            'evidence_freshness': {'checks': {key: item['status'] for key, item in checks.items()}, 'candidate_current': candidate_is_current,
+                                   **({'safeguards': safeguards_freshness} if safeguards_freshness else {})},
             'missing_luna_roles': [role for role in roles if role not in reviews],
             'failed_luna_roles': [event['role'] for event in failed_luna], 'repair_findings': repair_findings,
             'complete': complete, 'repair_owner_agent_id': owner, 'next_permitted_action': next_action}
@@ -318,6 +364,29 @@ def _validate_event_types(event):
     if not isinstance(event, dict) or not isinstance(event.get('type'), str):
         raise WorkflowError("Transition event needs a type")
     kind = event['type']
+    if kind == 'proof_evidence':
+        if set(event) != {'type', 'evidence'} or not isinstance(event['evidence'], dict):
+            raise WorkflowError("Proof evidence event fields are invalid")
+        return
+    if kind == 'standards_evidence':
+        if set(event) != {'type', 'report'} or not isinstance(event['report'], dict):
+            raise WorkflowError("Standards evidence event fields are invalid")
+        return
+    if kind == 'progress_outcome':
+        if set(event) != {'type', 'candidate_hash', 'outcome'} or not isinstance(event.get('candidate_hash'), str) or not isinstance(event.get('outcome'), dict):
+            raise WorkflowError("Progress outcome event fields are invalid")
+        from .progress import outcome_fingerprint
+        outcome_fingerprint(event['outcome'])
+        return
+    if kind == 'progress_recovery':
+        required = {'type', 'candidate_hash', 'outcome_fingerprint', 'diagnosis_ref', 'strategy_fingerprint', 'discriminating_test_id'}
+        if set(event) != required or any(not isinstance(event.get(field), str) or not event[field].strip() for field in ('candidate_hash', 'outcome_fingerprint', 'strategy_fingerprint', 'discriminating_test_id')):
+            raise WorkflowError("Progress recovery event fields are invalid")
+        reference = event['diagnosis_ref']
+        if not isinstance(reference, dict) or set(reference) != {'path', 'sha256'} or any(not isinstance(reference.get(field), str) for field in ('path', 'sha256')):
+            raise WorkflowError("Progress diagnosis reference is invalid")
+        normalized_repo_path(reference['path'], 'progress diagnosis path')
+        return
     string_fields = {
         'candidate': {'candidate_hash', 'owner_agent_id'},
         'luna_review': {'candidate_hash', 'role', 'agent_id', 'requested_model', 'report_source'},
@@ -370,6 +439,13 @@ def _validate_transition(workflow, event, records, root):
     view = _state_view(workflow, Path(''), records, root)
     owner = view['owner_agent_id']
     if kind == 'candidate':
+        if workflow['input'].get('safeguards_profile') is not None:
+            from .progress import evaluate_progress
+            cycles = sum(1 for record in records if record['event'].get('type') == 'candidate') + 1
+            history = [record['event'] for record in records if record['event'].get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}]
+            progress = evaluate_progress(workflow, history, cycles, root)
+            if not progress['clear']:
+                raise WorkflowError("A repeated failure needs recorded independent recovery before another candidate")
         if event['candidate_hash'] != current:
             raise WorkflowError("Candidate event must bind the current file-content hash and an owner")
         if owner and event['owner_agent_id'] != owner:
@@ -382,6 +458,39 @@ def _validate_transition(workflow, event, records, root):
     elif kind == 'check':
         if set(event) != {'type', 'evidence'} or not _check_evidence(workflow, event['evidence'], root, current) or not view['recorded_candidate'] == current:
             raise WorkflowError("Check transition needs verifiable fresh evidence for the current candidate")
+    elif kind == 'proof_evidence':
+        evidence = event['evidence']
+        claimed_hash = evidence.get('evidence_hash')
+        unhashed = dict(evidence)
+        unhashed.pop('evidence_hash', None)
+        if (workflow['input'].get('safeguards_profile') is None or claimed_hash != digest_json(unhashed) or
+                evidence.get('schema') != 'workflow-v2-proof-evidence' or type(evidence.get('version')) is not int or evidence.get('version') != 1 or
+                evidence.get('workflow_hash') != workflow['workflow_hash'] or evidence.get('candidate_hash') != current or
+                evidence.get('phase') not in {'red', 'green', 'known-good', 'known-bad'} or evidence.get('status') not in {'passed', 'blocked'}):
+            raise WorkflowError("Proof evidence must be hash-bound to a current declared run")
+    elif kind == 'standards_evidence':
+        from .standards import check_standards
+        report = event['report']
+        task_id = report.get('task_id')
+        if (workflow['input'].get('safeguards_profile') is None or not isinstance(task_id, str) or
+                task_id not in {task['id'] for task in workflow['input']['tasks']}):
+            raise WorkflowError("Standards evidence must name a current task")
+        cycle_count = sum(1 for record in records if record['event'].get('type') == 'candidate')
+        expected = check_standards(workflow, task_id, root, [record['event']['evidence'] for record in records
+                                    if record['event'].get('type') == 'check' and isinstance(record['event'].get('evidence'), dict)], max(1, cycle_count))
+        if report != expected or report.get('candidate_hash') != current:
+            raise WorkflowError("Standards evidence must match the current exact runner results")
+    elif kind == 'progress_outcome':
+        if workflow['input'].get('safeguards_profile') is None or event['candidate_hash'] != current or event['outcome'].get('candidate_hash') != current:
+            raise WorkflowError("Progress outcome must bind the current candidate and safeguards profile")
+    elif kind == 'progress_recovery':
+        from .progress import evaluate_progress
+        if workflow['input'].get('safeguards_profile') is None or event['candidate_hash'] != current:
+            raise WorkflowError("Progress recovery must bind the current candidate and safeguards profile")
+        history = [record['event'] for record in records if record['event'].get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}]
+        progress = evaluate_progress(workflow, history + [event], sum(1 for record in records if record['event'].get('type') == 'candidate'), root)
+        if not progress['recovery_ready']:
+            raise WorkflowError("Progress recovery needs a fresh diagnosis and changed strategy or test")
     elif kind == 'luna_review':
         fields = {'type', 'candidate_hash', 'role', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'}
         if set(event) != fields or event['candidate_hash'] != current or event['role'] not in workflow['input']['routing']['luna_review_roles'] or not isinstance(event['agent_id'], str) or not event['agent_id'] or type(event['passed']) is not bool:
@@ -399,8 +508,12 @@ def _validate_transition(workflow, event, records, root):
         if set(event) != fields or event['candidate_hash'] != current or not isinstance(event['agent_id'], str) or not event['agent_id'] or type(event['passed']) is not bool:
             raise WorkflowError("Terra report fields or candidate binding are invalid")
         status = _state_view(workflow, Path(''), records, root)
-        if not status['required_gates']['required_checks_pass'] or not status['required_gates']['five_luna_reviews_pass']:
-            raise WorkflowError("Terra review cannot start before checks and five Luna reviews pass")
+        missing_safeguards = any(not status['required_gates'].get(gate, True) for gate in ('proofs_pass', 'standards_pass', 'progress_clear'))
+        if not status['required_gates']['required_checks_pass'] or not status['required_gates']['five_luna_reviews_pass'] or missing_safeguards:
+            message = ("Terra review cannot start before all required checks, safeguards, and five Luna reviews pass"
+                       if workflow['input'].get('safeguards_profile') is not None
+                       else "Terra review cannot start before checks and five Luna reviews pass")
+            raise WorkflowError(message)
         if event['requested_model'] != workflow['input']['routing']['terra_adversarial_model'] or event['report_source'] not in {'agent', 'host'} or not (event['cost'] == 'unknown' or type(event['cost']) is int and event['cost'] >= 0) or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)) or not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) for item in event['finding_ids']) or (not event['passed'] and not event['finding_ids']) or not _review_artifact(event, root):
             raise WorkflowError("Terra report provenance is invalid")
         identities = {r['event']['agent_id'] for r in records if r['event'].get('type') == 'luna_review' and r['event'].get('candidate_hash') == current}

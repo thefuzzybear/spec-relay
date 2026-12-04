@@ -1,0 +1,254 @@
+import hashlib
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_workflow_v2_contracts import fixture
+from test_workflow_v2_proofs import add_proof_contract
+from ub_execute.workflow_v2 import WorkflowError, compile_workflow, run_check
+from ub_execute.workflow_v2.contracts import digest_json
+from ub_execute.workflow_v2.standards import check_standards, validate_profiles
+
+
+class StandardsProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        value = add_proof_contract(fixture(self.root), self.root)
+        target = self.root / 'src/one.py'
+        target.write_text('def double(value):\n    return value * 2\n', encoding='utf-8')
+        value['safeguards_profile']['standards_profiles'] = [{
+            'language': 'python', 'task_ids': ['A'], 'paths': ['src/one.py', 'tests/test_one.py'],
+            'rule_ids': ['PY.CAST', 'PY.ANY', 'PY.SUPPRESSION'],
+            'checks': [{'id': 'core', 'role': 'unit'}], 'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
+        }]
+        profile = value['safeguards_profile']
+        profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
+        self.value = value
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_python_ast_profile_blocks_cast_any_and_suppressions_after_real_check(self):
+        source = self.root / 'src/one.py'
+        source.write_text(
+            'from typing import Any, cast\n'
+            'def double(value: Any):\n'
+            '    result = cast(int, value)  # type: ignore\n'
+            '    return result * 2\n', encoding='utf-8')
+        workflow = compile_workflow(self.value, self.root)
+        evidence = run_check(workflow, 'core', self.root)
+        self.assertEqual(evidence['status'], 'passed')
+        report = check_standards(workflow, 'A', self.root, [evidence])
+        self.assertEqual(report['status'], 'blocked')
+        self.assertEqual({finding['rule_id'] for finding in report['findings']}, {'PY.CAST', 'PY.ANY', 'PY.SUPPRESSION'})
+
+    def test_clean_python_profile_passes_with_current_named_check_evidence(self):
+        workflow = compile_workflow(self.value, self.root)
+        evidence = run_check(workflow, 'core', self.root)
+        report = check_standards(workflow, 'A', self.root, [evidence])
+        self.assertEqual(report['status'], 'passed', report['findings'])
+
+    def test_stale_or_missing_runner_evidence_blocks_language_profile(self):
+        workflow = compile_workflow(self.value, self.root)
+        report = check_standards(workflow, 'A', self.root, [])
+        self.assertEqual(report['status'], 'blocked')
+        self.assertEqual(report['findings'][0]['status'], 'blocked')
+
+    def test_language_profiles_cannot_omit_core_rules_or_waive_core_bans(self):
+        from ub_execute.workflow_v2.standards import validate_profiles
+        profile = dict(self.value['safeguards_profile']['standards_profiles'][0])
+        profile['rule_ids'] = ['PY.PUBLIC-ANNOTATIONS']
+        with self.assertRaisesRegex(WorkflowError, 'omits one or more required safety rules'):
+            validate_profiles([profile], self.value, self.root.resolve())
+        profile['rule_ids'] = ['PY.CAST', 'PY.ANY', 'PY.SUPPRESSION']
+        profile['exceptions'] = [{'rule_id': 'PY.ANY', 'path': 'src/one.py', 'reason': 'test', 'approval_ref': 'approval-1', 'expires_after_candidate_cycle': 1}]
+        with self.assertRaisesRegex(WorkflowError, 'cannot waive a core'):
+            validate_profiles([profile], self.value, self.root.resolve())
+
+    def test_typescript_blocks_when_target_repo_has_no_parser_lint_or_typecheck(self):
+        value = self.value
+        value['tasks'][0]['scope'].append('src/example.ts')
+        (self.root / 'src/example.ts').write_text('const user = payload as any as User;\n', encoding='utf-8')
+        value['safeguards_profile']['standards_profiles'].append({
+            'language': 'typescript', 'task_ids': ['A'], 'paths': ['src/example.ts'],
+            'rule_ids': ['TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'],
+            'checks': [],
+            'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
+            'parser_module': str(Path(__file__).resolve().parents[4] / 'backkr-staging/node_modules/typescript/lib/typescript.js'),
+        })
+        profile = value['safeguards_profile']
+        profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
+        workflow = compile_workflow(value, self.root)
+        checks = [run_check(workflow, 'core', self.root)]
+        report = check_standards(workflow, 'A', self.root, checks)
+        self.assertEqual(report['status'], 'blocked')
+        self.assertTrue(report['unsupported'])
+        self.assertIn('unsupported', {finding['status'] for finding in report['findings']})
+        self.assertIn('TS.ANY', {finding.get('rule_id') for finding in report['findings']})
+
+    def test_typescript_ast_allows_as_const_and_satisfies(self):
+        from ub_execute.workflow_v2.standards import _typescript_violations
+        module = Path(__file__).resolve().parents[4] / 'backkr-staging/node_modules/typescript/lib/typescript.js'
+        if not module.is_file():
+            self.skipTest('Existing TypeScript parser module is unavailable on this host.')
+        source = self.root / 'permitted.ts'
+        source.write_text("const mode = 'safe' as const;\nconst options = { mode } satisfies Options;\n", encoding='utf-8')
+        result = _typescript_violations(source, str(module), {'TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'})
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], [])
+
+    def test_typescript_ast_blocks_any_double_assertion_nonnull_and_suppression(self):
+        from ub_execute.workflow_v2.standards import _typescript_violations
+        module = Path(__file__).resolve().parents[4] / 'backkr-staging/node_modules/typescript/lib/typescript.js'
+        if not module.is_file():
+            self.skipTest('Existing TypeScript parser module is unavailable on this host.')
+        source = self.root / 'unsafe.ts'
+        source.write_text('const user = payload as any as User; // @ts-ignore\nconst value = maybe!;\n', encoding='utf-8')
+        selected = {'TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'}
+        result = _typescript_violations(source, str(module), selected)
+        self.assertIsNotNone(result)
+        self.assertTrue({'TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'} <=
+                        {item['rule_id'] for item in result[0]})
+
+    def test_configured_typescript_parser_linter_and_typecheck_use_current_evidence(self):
+        source_root = Path(__file__).resolve().parents[4]
+        node_root = source_root / 'backkr-staging/node_modules'
+        parser = node_root / 'typescript/lib/typescript.js'
+        tsc = node_root / 'typescript/bin/tsc'
+        eslint = node_root / 'eslint/bin/eslint.js'
+        ts_parser = node_root / '@typescript-eslint/parser/dist/index.js'
+        ts_plugin = node_root / '@typescript-eslint/eslint-plugin/dist/index.js'
+        if not all(path.is_file() for path in (parser, tsc, eslint, ts_parser, ts_plugin)) or not shutil.which('node'):
+            self.skipTest('Existing TypeScript parser, lint, or typecheck tools are unavailable on this host.')
+        source = self.root / 'src/example.ts'
+        config = self.root / 'eslint.config.mjs'
+        source.write_text("interface Options { mode: 'safe' }\nconst mode = 'safe' as const;\nconst options = { mode } satisfies Options;\n", encoding='utf-8')
+        config.write_text(
+            f"import parser from {json.dumps(str(ts_parser))};\n"
+            f"import plugin from {json.dumps(str(ts_plugin))};\n"
+            "export default [{ files: ['**/*.ts'], languageOptions: { parser }, "
+            "plugins: { '@typescript-eslint': plugin }, "
+            "rules: { '@typescript-eslint/no-explicit-any': 'error' } }];\n",
+            encoding='utf-8')
+        self.value['tasks'][0]['scope'].extend(['src/example.ts', 'eslint.config.mjs'])
+        parser_script = ('const ts=require(process.argv[1]);const fs=require("fs");'
+                         'const f=ts.createSourceFile(process.argv[2],fs.readFileSync(process.argv[2],"utf8"),'
+                         'ts.ScriptTarget.Latest,true);process.exit(f.parseDiagnostics.length?1:0)')
+        self.value['checks'].extend([
+            {'id': 'ts-parser', 'kind': 'command', 'argv': ['node', '-e', parser_script, str(parser), 'src/example.ts'],
+             'cwd': '.', 'environment': {}, 'prerequisites': ['Node.js', 'TypeScript parser'],
+             'inputs': ['src/example.ts'], 'report': {'format': 'exit-zero', 'minimum_tests': 0},
+             'timeout_seconds': 30, 'runner': 'command'},
+            {'id': 'ts-lint', 'kind': 'command', 'argv': ['node', str(eslint), '--config', 'eslint.config.mjs', 'src/example.ts'],
+             'cwd': '.', 'environment': {}, 'prerequisites': ['Node.js', 'ESLint', 'TypeScript ESLint parser'],
+             'inputs': ['src/example.ts', 'eslint.config.mjs'], 'report': {'format': 'exit-zero', 'minimum_tests': 0},
+             'timeout_seconds': 30, 'runner': 'command'},
+            {'id': 'ts-typecheck', 'kind': 'command', 'argv': ['node', str(tsc), '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2020', 'src/example.ts'],
+             'cwd': '.', 'environment': {}, 'prerequisites': ['Node.js', 'TypeScript compiler'],
+             'inputs': ['src/example.ts'], 'report': {'format': 'exit-zero', 'minimum_tests': 0},
+             'timeout_seconds': 30, 'runner': 'command'},
+        ])
+        self.value['safeguards_profile']['standards_profiles'].append({
+            'language': 'typescript', 'task_ids': ['A'], 'paths': ['src/example.ts'],
+            'rule_ids': ['TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'],
+            'checks': [{'id': 'ts-parser', 'role': 'parser'}, {'id': 'ts-lint', 'role': 'lint'},
+                       {'id': 'ts-typecheck', 'role': 'typecheck'}],
+            'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [], 'parser_module': str(parser),
+        })
+        profile = self.value['safeguards_profile']
+        profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
+        workflow = compile_workflow(self.value, self.root)
+        evidence = [run_check(workflow, check_id, self.root) for check_id in ('core', 'ts-parser', 'ts-lint', 'ts-typecheck')]
+        report = check_standards(workflow, 'A', self.root, evidence)
+        self.assertEqual(report['status'], 'passed', report['findings'])
+
+        source.write_text('const user = payload as any as User;\n', encoding='utf-8')
+        changed_workflow = compile_workflow(self.value, self.root)
+        changed_evidence = [run_check(changed_workflow, check_id, self.root)
+                            for check_id in ('core', 'ts-parser', 'ts-lint', 'ts-typecheck')]
+        blocked = check_standards(changed_workflow, 'A', self.root, changed_evidence)
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertTrue(any(item.get('rule_id') == 'TS.ANY' for item in blocked['findings']))
+
+    def test_sql_profile_executes_bound_positive_negative_cases_and_plan(self):
+        query = self.root / 'queries/visible.sql'
+        schema = self.root / 'queries/schema.sql'
+        data = self.root / 'queries/data.sql'
+        query.parent.mkdir()
+        query.write_text('SELECT id FROM records WHERE tenant_id = ? AND id = ? LIMIT ?', encoding='utf-8')
+        schema.write_text('CREATE TABLE records (id INTEGER, tenant_id TEXT);', encoding='utf-8')
+        data.write_text("INSERT INTO records VALUES (7, 'tenant-demo'); INSERT INTO records VALUES (8, 'tenant-other');", encoding='utf-8')
+        profile = {'sql_cases': [{
+            'id': 'tenant-visibility', 'query_path': 'src/visible.sql',
+            'schema_path': 'queries/schema.sql', 'data_path': 'queries/data.sql',
+            'params_positive': ['tenant-demo', 7, 10], 'expected_positive': [[7]],
+            'params_negative': ['tenant-other', 7, 10], 'expected_negative': [],
+            'max_rows': 10, 'max_fixture_rows': 10, 'require_plan': True,
+        }]}
+        query_destination = self.root / 'src/visible.sql'
+        query_destination.parent.mkdir(exist_ok=True)
+        query_destination.write_text(query.read_text(encoding='utf-8'), encoding='utf-8')
+        from ub_execute.workflow_v2.standards import _sql_case
+        result = _sql_case(self.root, profile['sql_cases'][0])
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(result['fixture_statement_count'], 2)
+        self.assertEqual(result['plan_statement_count'], 1)
+        self.assertEqual(result['negative_rows'], 0)
+
+    def test_sql_query_missing_bound_tenant_scope_fails_negative_fixture(self):
+        query = self.root / 'src/unsafe.sql'
+        schema = self.root / 'queries/schema.sql'
+        data = self.root / 'queries/data.sql'
+        query.parent.mkdir(exist_ok=True)
+        (self.root / 'queries').mkdir(exist_ok=True)
+        query.write_text("SELECT id FROM records WHERE tenant_id = 'tenant-demo' AND id = ? LIMIT ?", encoding='utf-8')
+        schema.write_text('CREATE TABLE records (id INTEGER, tenant_id TEXT);', encoding='utf-8')
+        data.write_text("INSERT INTO records VALUES (7, 'tenant-demo'); INSERT INTO records VALUES (8, 'tenant-other');", encoding='utf-8')
+        case = {
+            'id': 'tenant-scope-missing', 'query_path': 'src/unsafe.sql', 'schema_path': 'queries/schema.sql',
+            'data_path': 'queries/data.sql', 'params_positive': [7, 10], 'expected_positive': [[7]],
+            'params_negative': ['tenant-other', 7, 10], 'expected_negative': [],
+            'max_rows': 10, 'max_fixture_rows': 10, 'require_plan': False,
+        }
+        from ub_execute.workflow_v2.standards import _sql_case
+        result = _sql_case(self.root, case)
+        self.assertEqual(result['status'], 'blocked')
+
+    def test_sql_fixture_cannot_attach_a_file_database(self):
+        from ub_execute.workflow_v2.standards import _sql_case
+        external_database = self.root.parent / (self.root.name + '-forbidden.db')
+        (self.root / 'queries').mkdir()
+        (self.root / 'queries/schema.sql').write_text(f"ATTACH DATABASE '{external_database}' AS external;", encoding='utf-8')
+        (self.root / 'queries/data.sql').write_text('', encoding='utf-8')
+        (self.root / 'src/attach.sql').parent.mkdir(exist_ok=True)
+        (self.root / 'src/attach.sql').write_text('SELECT 1', encoding='utf-8')
+        case = {'id': 'attach-denied', 'query_path': 'src/attach.sql', 'schema_path': 'queries/schema.sql',
+                'data_path': 'queries/data.sql', 'params_positive': [1], 'expected_positive': [[1]],
+                'params_negative': [2], 'expected_negative': [], 'max_rows': 10,
+                'max_fixture_rows': 10, 'require_plan': False}
+        result = _sql_case(self.root, case)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertFalse(external_database.exists())
+
+    def test_sql_recursive_query_stops_at_virtual_machine_instruction_limit(self):
+        from ub_execute.workflow_v2.standards import _sql_case
+        (self.root / 'queries').mkdir()
+        (self.root / 'queries/schema.sql').write_text('CREATE TABLE records (id INTEGER);', encoding='utf-8')
+        (self.root / 'queries/data.sql').write_text('', encoding='utf-8')
+        (self.root / 'src/recursive.sql').parent.mkdir(exist_ok=True)
+        (self.root / 'src/recursive.sql').write_text(
+            'WITH RECURSIVE countup(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM countup) SELECT x FROM countup WHERE x = -1',
+            encoding='utf-8')
+        case = {'id': 'bounded-recursive-query', 'query_path': 'src/recursive.sql', 'schema_path': 'queries/schema.sql',
+                'data_path': 'queries/data.sql', 'params_positive': [], 'expected_positive': [],
+                'params_negative': [], 'expected_negative': [], 'max_rows': 10,
+                'max_fixture_rows': 10, 'require_plan': False}
+        result = _sql_case(self.root, case)
+        self.assertEqual(result['status'], 'blocked')
+
+
+if __name__ == '__main__':
+    unittest.main()
