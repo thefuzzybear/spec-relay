@@ -16,6 +16,7 @@ import sys
 import time
 
 from .contracts import WorkflowError
+from ..store import WorkflowError as StoreWorkflowError
 
 
 _POLICY = "ast-chunks-v2"
@@ -33,6 +34,11 @@ _MAX_QUERY_CHARS = 4096
 _MAX_RESULT_COUNT = 100
 _MAX_RESULT_CHARS = 100000
 _MAX_TIMEOUT_SECONDS = 120
+_DEFAULT_SEARCH_TIMEOUT_MS = 5000
+
+
+class _HistoricalGenerationRequired(WorkflowError, StoreWorkflowError):
+    """Share one boundary error type across API and tool callers."""
 
 
 def _sha(raw):
@@ -468,17 +474,69 @@ def _database(path):
         raise WorkflowError("Code context database is unavailable.") from exc
 
 
-def _readonly_database(path):
+def _deadline_expired(deadline):
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _check_deadline(deadline):
+    if _deadline_expired(deadline):
+        raise WorkflowError("Code context search timed out.")
+
+
+def _remaining_timeout_ms(deadline):
+    _check_deadline(deadline)
+    if deadline is None:
+        return _DEFAULT_SEARCH_TIMEOUT_MS
+    return max(1, math.ceil((deadline - time.monotonic()) * 1000))
+
+
+def _close_readonly_database(connection):
+    try:
+        connection.set_progress_handler(None, 0)
+    except (AttributeError, sqlite3.Error):
+        pass
+    connection.close()
+
+
+def _execute_query(connection, deadline, statement, parameters=()):
+    if deadline is None:
+        return connection.execute(statement, parameters)
+    _check_deadline(deadline)
+    connection.execute(f"PRAGMA busy_timeout={_remaining_timeout_ms(deadline)}")
+    _check_deadline(deadline)
+    try:
+        cursor = connection.execute(statement, parameters)
+        _check_deadline(deadline)
+        return cursor
+    except sqlite3.Error as exc:
+        if _deadline_expired(deadline):
+            raise WorkflowError("Code context search timed out.") from exc
+        raise
+
+
+def _readonly_database(path, *, deadline=None):
+    _check_deadline(deadline)
     _check_database_path(path)
     if not path.is_file():
         raise WorkflowError("Code context index does not exist.")
     uri = path.as_uri() + "?mode=ro"
+    connection = None
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+        remaining_ms = _remaining_timeout_ms(deadline)
+        connection = sqlite3.connect(uri, uri=True, timeout=remaining_ms / 1000)
+        if deadline is not None:
+            connection.set_progress_handler(lambda: int(_deadline_expired(deadline)), 1000)
         connection.execute("PRAGMA query_only=ON")
-        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute(f"PRAGMA busy_timeout={_remaining_timeout_ms(deadline)}")
+        _check_deadline(deadline)
         return connection
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, WorkflowError) as exc:
+        if connection is not None:
+            _close_readonly_database(connection)
+        if isinstance(exc, WorkflowError):
+            raise
+        if _deadline_expired(deadline):
+            raise WorkflowError("Code context search timed out.") from exc
         raise WorkflowError("Code context index cannot be read.") from exc
 
 
@@ -754,25 +812,34 @@ def _embed_chunks(chunks, state, profile, client, deadline):
         return {}, {}, requests, "unavailable"
 
 
-def _read_generation(root, state, generation_sha256):
+def _read_generation(root, state, generation_sha256, *, deadline=None):
+    _check_deadline(deadline)
     database = state / "code-context.sqlite3"
-    connection = _readonly_database(database)
+    connection = _readonly_database(database, deadline=deadline)
     try:
         if generation_sha256 is None:
-            row = connection.execute("SELECT generation_sha256 FROM active_generation WHERE singleton=1").fetchone()
+            row = _execute_query(connection, deadline,
+                "SELECT generation_sha256 FROM active_generation WHERE singleton=1").fetchone()
+            _check_deadline(deadline)
             if row is None:
                 raise WorkflowError("Code context index has no active generation.")
             generation_sha256 = row[0]
         if not isinstance(generation_sha256, str) or len(generation_sha256) != 64:
             raise WorkflowError("Generation ID must be a SHA256 value.")
-        metadata_row = connection.execute("SELECT metadata_json FROM generations WHERE generation_sha256=?",
-                                          (generation_sha256,)).fetchone()
+        metadata_row = _execute_query(connection, deadline,
+            "SELECT metadata_json FROM generations WHERE generation_sha256=?",
+            (generation_sha256,)).fetchone()
+        _check_deadline(deadline)
         if metadata_row is None:
             raise WorkflowError("Requested code context generation does not exist.")
         metadata = json.loads(metadata_row[0])
         return generation_sha256, metadata
+    except sqlite3.Error as exc:
+        if _deadline_expired(deadline):
+            raise WorkflowError("Code context search timed out.") from exc
+        raise WorkflowError("Code context generation query failed.") from exc
     finally:
-        connection.close()
+        _close_readonly_database(connection)
 
 
 def _freshness(root, path, source_sha):
@@ -784,6 +851,8 @@ def _freshness(root, path, source_sha):
 
 def get_code_chunk(repository_root, state_dir, generation_sha256, chunk_id, *, historical=False):
     """Read one exact code chunk and report current source freshness."""
+    if historical and generation_sha256 is None:
+        raise _HistoricalGenerationRequired("Historical code reads require an exact generation SHA.")
     root = _repository(repository_root)
     state = _state_path(root, state_dir)
     if not isinstance(chunk_id, str) or not chunk_id or "\0" in chunk_id or type(historical) is not bool:
@@ -796,7 +865,7 @@ def get_code_chunk(repository_root, state_dir, generation_sha256, chunk_id, *, h
             start_line,end_line,source_sha256,chunk_sha256,parser_version FROM chunks
             WHERE generation_sha256=? AND chunk_id=?""", (generation, chunk_id)).fetchone()
     finally:
-        connection.close()
+        _close_readonly_database(connection)
     if row is None:
         raise WorkflowError("Code chunk does not exist in the requested generation.")
     fresh = _freshness(root, row[1], row[10])
@@ -813,52 +882,67 @@ def get_code_chunk(repository_root, state_dir, generation_sha256, chunk_id, *, h
 def search_code(repository_root, state_dir, query, *, generation_sha256=None, profile_path=None,
                 parser_cache_dir=None, embedding_client=None, max_candidates=None, max_result_chars=None):
     """Search exact symbols and lexical code chunks in one generation."""
+    started = time.monotonic()
     root = _repository(repository_root)
     state = _state_path(root, state_dir)
     if not isinstance(query, str) or not query.strip() or "\0" in query or len(query) > _MAX_QUERY_CHARS:
         raise WorkflowError("Search query must be a non-empty bounded string.")
     profile, configured_client, profile_reason = _profile(profile_path)
     profile, client = _with_injected_client(profile, configured_client, embedding_client)
+    timeout_ms = profile.timeout_ms if profile is not None else _DEFAULT_SEARCH_TIMEOUT_MS
+    deadline = started + timeout_ms / 1000
+    _check_deadline(deadline)
     if profile is not None and len(query) > profile.max_query_chars:
         raise WorkflowError("Search query exceeds the configured profile character limit.")
     limit = _bounded_int(max_candidates if max_candidates is not None else (profile.max_result_count if profile else 20),
                          "max_candidates", 1, min(_MAX_RESULT_COUNT, profile.max_result_count if profile else _MAX_RESULT_COUNT))
     char_limit = _bounded_int(max_result_chars if max_result_chars is not None else (profile.max_result_chars if profile else 12000),
                               "max_result_chars", 1, min(_MAX_RESULT_CHARS, profile.max_result_chars if profile else _MAX_RESULT_CHARS))
-    generation, metadata = _read_generation(root, state, generation_sha256)
-    active_generation, _ = _read_generation(root, state, None)
+    generation, metadata = _read_generation(root, state, generation_sha256, deadline=deadline)
+    active_generation, _ = _read_generation(root, state, None, deadline=deadline)
     if generation_sha256 is not None and generation != generation_sha256:
         raise WorkflowError("Requested generation identity changed.")
     if profile is not None and metadata.get("profile_sha256") != profile.sha256:
         raise WorkflowError("Search profile does not match the generation's embedding identity.")
     candidate_limit = min(profile.max_candidate_records if profile else 4096, 4096)
     database = state / "code-context.sqlite3"
-    connection = _readonly_database(database)
+    connection = _readonly_database(database, deadline=deadline)
     candidate_truncated = False
     try:
+        _check_deadline(deadline)
         fields = "chunk_id,path,symbol,qualified_symbol,language,text,start_byte,end_byte,start_line,end_line,source_sha256,chunk_sha256,parser_version"
-        exact_count = connection.execute("SELECT COUNT(*) FROM chunks WHERE generation_sha256=? AND (symbol=? COLLATE NOCASE OR qualified_symbol=? COLLATE NOCASE)",
-                                         (generation, query, query)).fetchone()[0]
-        exact = connection.execute(f"SELECT {fields} FROM chunks WHERE generation_sha256=? AND (symbol=? COLLATE NOCASE OR qualified_symbol=? COLLATE NOCASE) LIMIT ?",
-                                   (generation, query, query, candidate_limit)).fetchall()
+        exact_count = _execute_query(connection, deadline,
+            "SELECT COUNT(*) FROM chunks WHERE generation_sha256=? AND (symbol=? COLLATE NOCASE OR qualified_symbol=? COLLATE NOCASE)",
+            (generation, query, query)).fetchone()[0]
+        _check_deadline(deadline)
+        exact = _execute_query(connection, deadline,
+            f"SELECT {fields} FROM chunks WHERE generation_sha256=? AND (symbol=? COLLATE NOCASE OR qualified_symbol=? COLLATE NOCASE) LIMIT ?",
+            (generation, query, query, candidate_limit)).fetchall()
+        _check_deadline(deadline)
         candidates = {row[0]: row for row in exact}
         candidate_truncated = exact_count > candidate_limit
         lexical_ids = []
         stop_words = {"the", "that", "for", "and", "with", "from", "this", "into", "one", "its", "how", "what", "where", "which"}
         terms = [term for term in re.findall(r"[A-Za-z0-9_]+", query) if len(term) > 1 and term.casefold() not in stop_words]
         if terms:
+            _check_deadline(deadline)
             phrase = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:32])
             lexical_budget = max(0, candidate_limit - len(exact)) if exact else max(1, candidate_limit // 2)
-            found = connection.execute("SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? AND generation_sha256=? "
+            found = _execute_query(connection, deadline,
+                "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? AND generation_sha256=? "
                 "ORDER BY bm25(chunks_fts,0.0,0.0,0.0,12.0,8.0,1.0) LIMIT ?",
                 (phrase, generation, lexical_budget + 1)).fetchall()
+            _check_deadline(deadline)
             candidate_truncated = candidate_truncated or len(found) > lexical_budget
             lexical_ids = [item[0] for item in found[:lexical_budget]]
         all_ids = list(dict.fromkeys([*candidates, *lexical_ids]))[:candidate_limit]
         if all_ids:
+            _check_deadline(deadline)
             placeholders = ",".join("?" for _ in all_ids)
-            result_rows = connection.execute(f"SELECT {fields} FROM chunks WHERE generation_sha256=? AND chunk_id IN ({placeholders}) LIMIT ?",
+            result_rows = _execute_query(connection, deadline,
+                f"SELECT {fields} FROM chunks WHERE generation_sha256=? AND chunk_id IN ({placeholders}) LIMIT ?",
                 (generation, *all_ids, candidate_limit)).fetchall()
+            _check_deadline(deadline)
             candidates.update({row[0]: row for row in result_rows})
         dense_ids = []
         semantic_state = "unavailable"
@@ -866,59 +950,79 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
         dense_budget = max(0, candidate_limit - len(candidates)) if not exact else 0
         if not exact and dense_budget and profile is not None and client is not None:
             try:
+                _check_deadline(deadline)
+                remaining_ms = _remaining_timeout_ms(deadline)
                 query_vector = client.embed_batch([query], prefix=profile.code_query_prefix,
-                    max_tokens=profile.max_query_tokens, timeout_ms=profile.timeout_ms,
-                    cancellation=lambda: False)[0]
-            except Exception:
+                    max_tokens=profile.max_query_tokens, timeout_ms=remaining_ms,
+                    cancellation=lambda: _deadline_expired(deadline))[0]
+                _check_deadline(deadline)
+            except Exception as exc:
+                if _deadline_expired(deadline):
+                    raise WorkflowError("Code context search timed out.") from exc
                 query_vector = None
+            _check_deadline(deadline)
             if not _valid_vector(query_vector, profile.dimension):
                 semantic_state = "unavailable"
             else:
-                dense_count = connection.execute("SELECT COUNT(*) FROM chunk_embedding ce JOIN embedding_cache ec "
+                dense_count = _execute_query(connection, deadline,
+                    "SELECT COUNT(*) FROM chunk_embedding ce JOIN embedding_cache ec "
                     "ON ec.cache_key=ce.cache_key WHERE ce.generation_sha256=? AND ec.profile_sha256=?",
                     (generation, profile.sha256)).fetchone()[0]
+                _check_deadline(deadline)
                 candidate_truncated = candidate_truncated or dense_count > dense_budget
-                vector_rows = connection.execute("""SELECT c.chunk_id,ec.vector_json,c.path,c.symbol,
+                vector_rows = _execute_query(connection, deadline, """SELECT c.chunk_id,ec.vector_json,c.path,c.symbol,
                     c.qualified_symbol,c.language,c.text,c.start_byte,c.end_byte,c.start_line,c.end_line,
                     c.source_sha256,c.chunk_sha256,c.parser_version FROM chunks c
                     JOIN chunk_embedding ce ON ce.generation_sha256=c.generation_sha256 AND ce.chunk_id=c.chunk_id
                     JOIN embedding_cache ec ON ec.cache_key=ce.cache_key
                     WHERE c.generation_sha256=? AND ec.profile_sha256=?
                     ORDER BY c.chunk_id LIMIT ?""", (generation, profile.sha256, dense_budget)).fetchall()
+                _check_deadline(deadline)
                 scores = []
                 for row in vector_rows:
+                    _check_deadline(deadline)
                     vector = json.loads(row[1])
                     if _valid_vector(vector, profile.dimension):
                         score = sum(float(left) * float(right) for left, right in zip(query_vector, vector))
+                        _check_deadline(deadline)
                         scores.append((score, row[0]))
                         if row[0] not in candidates and len(candidates) < candidate_limit:
                             candidates[row[0]] = (row[0], *row[2:])
                 dense_ids = [item[1] for item in sorted(scores, reverse=True)[:candidate_limit]]
+                _check_deadline(deadline)
                 semantic_state = "unqualified" if scores else "unavailable"
                 semantic_reason = "unqualified_local_embeddings" if scores else "no_index_vectors"
     except sqlite3.Error as exc:
+        if _deadline_expired(deadline):
+            raise WorkflowError("Code context search timed out.") from exc
         raise WorkflowError("Code context search index query failed.") from exc
     finally:
-        connection.close()
+        _close_readonly_database(connection)
+    _check_deadline(deadline)
     if generation_sha256 is None:
-        active_generation, _ = _read_generation(root, state, None)
+        active_generation, _ = _read_generation(root, state, None, deadline=deadline)
         if active_generation != generation:
             raise WorkflowError("Active generation changed during search.")
+    _check_deadline(deadline)
     is_historical_generation = generation != active_generation
     ranks = {}
     for ranking in (exact, [candidates[key] for key in lexical_ids if key in candidates],
                     [candidates[key] for key in dense_ids if key in candidates]):
         for position, row in enumerate(ranking, 1):
+            _check_deadline(deadline)
             ranks[row[0]] = ranks.get(row[0], 0.0) + 1.0 / (60 + position)
     exact_ids = {row[0] for row in exact}
     order = sorted(ranks, key=lambda item: (item not in exact_ids, -ranks[item], candidates[item][1], item))
     hits, used_chars, truncated = [], 0, candidate_truncated
     for chunk_id in order:
+        _check_deadline(deadline)
         if len(hits) >= limit:
             truncated = True
             break
         row = candidates[chunk_id]
+        _check_deadline(deadline)
         freshness = _freshness(root, row[1], row[10])
+        _check_deadline(deadline)
         if freshness != "current" and not is_historical_generation:
             raise WorkflowError("Indexed source changed. Rebuild before searching current code.")
         remaining = char_limit - used_chars
@@ -936,6 +1040,7 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
                      "chunk_sha256": row[11], "parser_version": row[12], "freshness": freshness,
                      "historical": is_historical_generation,
                      "relation_edges": []})
+    _check_deadline(deadline)
     return {"generation_sha256": generation, "hits": hits, "semantic_state": semantic_state,
             "semantic_reason": semantic_reason, "dense_used": bool(dense_ids),
             "status": "incomplete-budget" if truncated else "complete", "truncated": truncated,

@@ -185,6 +185,232 @@ class CodeContextEdgeTests(CodeContextCase):
         self.assertTrue(all(hit["freshness"] == "stale-for-deleted-or-edited-source"
                             for hit in historical["hits"]))
 
+    def test_historical_reads_require_explicit_generation_at_all_entrypoints(self):
+        self.write_source("src/history.py", "def history_target():\n    return 'indexed source'\n")
+        self.commit_sources()
+        built = self.build(["src/history.py"])
+        chunk_id = search_code(str(self.root), str(self.state), "history_target")["hits"][0]["chunk_id"]
+        (self.root / "src/history.py").write_text(
+            "def history_target():\n    return 'edited source'\n", encoding="utf-8")
+
+        with self.assertRaises(WorkflowError):
+            get_code_chunk(str(self.root), str(self.state), None, chunk_id, historical=True)
+        with self.assertRaises(ToolWorkflowError):
+            call_tool(Runtime(str(self.root / ".state" / "historical-runtime.sqlite3")),
+                "workflow_v2_get_code_chunk", {
+                    "repository_root": str(self.root), "state_dir": str(self.state),
+                    "generation_sha256": None, "chunk_id": chunk_id, "historical": True,
+                })
+
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPATH=str(REPO / "src") + os.pathsep + str(REPO / "tests"))
+        common = [sys.executable, "-m", "ub_execute.workflow_v2", "get-code-chunk",
+                  "--repo-root", str(self.root), "--state-dir", str(self.state),
+                  "--chunk-id", chunk_id, "--historical"]
+        rejected = subprocess.run(common, cwd=REPO, env=env, capture_output=True, check=False)
+        self.assertEqual(rejected.returncode, 2, rejected.stdout.decode())
+
+        api_result = get_code_chunk(str(self.root), str(self.state), built["generation_sha256"],
+                                    chunk_id, historical=True)
+        self.assertTrue(api_result["historical"])
+        self.assertEqual(api_result["freshness"], "stale-for-deleted-or-edited-source")
+        mcp_result = call_tool(Runtime(str(self.root / ".state" / "historical-runtime.sqlite3")),
+            "workflow_v2_get_code_chunk", {
+                "repository_root": str(self.root), "state_dir": str(self.state),
+                "generation_sha256": built["generation_sha256"], "chunk_id": chunk_id,
+                "historical": True,
+            })
+        self.assertTrue(mcp_result["historical"])
+        self.assertEqual(mcp_result["freshness"], "stale-for-deleted-or-edited-source")
+        accepted = subprocess.run(common + ["--generation-sha256", built["generation_sha256"]],
+                                  cwd=REPO, env=env, capture_output=True, check=False)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr.decode())
+        cli_result = json.loads(accepted.stdout)
+        self.assertTrue(cli_result["historical"])
+        self.assertEqual(cli_result["freshness"], "stale-for-deleted-or-edited-source")
+
+    def test_search_profile_deadline_includes_lexical_freshness(self):
+        from ub_execute.workflow_v2 import code_context
+
+        profile = SimpleNamespace(**vars(profile_fixture()))
+        profile.timeout_ms = 1000
+        client = FakeEmbedder(profile)
+        self.write_source("src/tasks.py",
+            "def task_alpha():\n    return 'pending work item'\n\n"
+            "def task_beta():\n    return 'pending work item'\n")
+        self.commit_sources()
+        with patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(profile, client)):
+            code_index(str(self.root), str(self.state), paths=["src/tasks.py"], embedding_client=client)
+        client.calls.clear()
+
+        class Clock:
+            now = 10.0
+
+            def monotonic(self):
+                return self.now
+
+            def advance(self, seconds):
+                self.now += seconds
+
+        clock = Clock()
+        real_readonly_database = code_context._readonly_database
+        real_freshness = code_context._freshness
+
+        class TimedConnection:
+            def __init__(self, connection, **kwargs):
+                self.connection = connection
+
+            def execute(self, *args, **kwargs):
+                return self.connection.execute(*args, **kwargs)
+
+            def close(self):
+                return self.connection.close()
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+        def timed_freshness(*args, **kwargs):
+            result = real_freshness(*args, **kwargs)
+            clock.advance(1.1)
+            return result
+
+        with patch.object(code_context.time, "monotonic", clock.monotonic), \
+                patch.object(code_context, "_readonly_database",
+                             side_effect=lambda path, **kwargs: TimedConnection(
+                                 real_readonly_database(path, **kwargs), **kwargs)), \
+                patch.object(code_context, "_freshness", side_effect=timed_freshness), \
+                patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(profile, None)):
+            with self.assertRaisesRegex(WorkflowError, "(?i)timeout|timed out"):
+                search_code(str(self.root), str(self.state), "task_alpha")
+        self.assertEqual(client.calls, [])
+
+    def test_search_deadline_covers_generation_metadata_and_lexical_sql(self):
+        from ub_execute.workflow_v2 import code_context
+
+        profile = SimpleNamespace(**vars(profile_fixture()))
+        profile.timeout_ms = 1000
+        self.write_source("src/lexical.py", "def lexical_target():\n    return 'pending work item'\n")
+        self.commit_sources()
+        with patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(profile, None)):
+            code_index(str(self.root), str(self.state), paths=["src/lexical.py"])
+
+        class Clock:
+            now = 30.0
+
+            def monotonic(self):
+                return self.now
+
+            def advance(self):
+                self.now += 1.1
+
+        clock = Clock()
+        real_readonly_database = code_context._readonly_database
+
+        class TimedConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def execute(self, statement, *args, **kwargs):
+                if phase[0] == "metadata" and "metadata_json" in statement:
+                    clock.advance()
+                if phase[0] == "lexical" and "chunks_fts MATCH" in statement:
+                    clock.advance()
+                return self.connection.execute(statement, *args, **kwargs)
+
+            def close(self):
+                self.connection.close()
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+        phase = [None]
+        with patch.object(code_context.time, "monotonic", clock.monotonic), \
+                patch.object(code_context, "_readonly_database", side_effect=lambda path, **kwargs:
+                             TimedConnection(real_readonly_database(path, **kwargs))), \
+                patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(profile, None)):
+            for selected_phase in ("metadata", "lexical"):
+                with self.subTest(phase=selected_phase):
+                    phase[0] = selected_phase
+                    clock.now = 30.0
+                    with self.assertRaisesRegex(WorkflowError, "(?i)timeout|timed out"):
+                        search_code(str(self.root), str(self.state), "pending work item")
+
+    def test_search_deadline_bounds_dense_scoring_and_embedding_cancellation(self):
+        from ub_execute.workflow_v2 import code_context
+
+        profile = SimpleNamespace(**vars(profile_fixture()))
+        profile.timeout_ms = 1000
+        self.write_source("src/tasks.py",
+            "def task_alpha():\n    return 'pending work item'\n\n"
+            "def task_beta():\n    return 'pending work item'\n")
+        self.commit_sources()
+        build_client = FakeEmbedder(profile)
+        with patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(profile, build_client)):
+            code_index(str(self.root), str(self.state), paths=["src/tasks.py"], embedding_client=build_client)
+
+        class Clock:
+            now = 20.0
+
+            def monotonic(self):
+                self.now += 0.001
+                return self.now
+
+            def advance(self, seconds):
+                self.now += seconds
+
+        clock = Clock()
+        real_valid_vector = code_context._valid_vector
+        dense_calls = [0]
+
+        class SearchEmbedder(FakeEmbedder):
+            def __init__(self, phase):
+                super().__init__(profile)
+                self.phase = phase
+                self.cancelled = False
+
+            def embed_batch(self, texts, *, prefix, max_tokens, timeout_ms, cancellation):
+                self.calls.append((tuple(texts), prefix, timeout_ms))
+                self.asserted_cancellation = callable(cancellation)
+                if self.phase == "embedding":
+                    clock.advance(1.1)
+                    self.cancelled = cancellation()
+                    if self.cancelled:
+                        raise TimeoutError("fixture deadline")
+                vector = [0.0] * profile.dimension
+                vector[0] = 1.0
+                return tuple(tuple(vector) for _ in texts)
+
+        def timed_valid_vector(*args, **kwargs):
+            result = real_valid_vector(*args, **kwargs)
+            dense_calls[0] += 1
+            if dense_calls[0] > 1:
+                clock.advance(1.1)
+            return result
+
+        with patch.object(code_context.time, "monotonic", clock.monotonic), \
+                patch.object(code_context, "_valid_vector", side_effect=timed_valid_vector), \
+                patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client",
+                             side_effect=lambda current, configured, injected: (current, injected)):
+            for phase in ("embedding", "dense"):
+                with self.subTest(phase=phase):
+                    clock.now = 20.0
+                    dense_calls[0] = 0
+                    search_client = SearchEmbedder(phase)
+                    with self.assertRaisesRegex(WorkflowError, "(?i)timeout|timed out"):
+                        search_code(str(self.root), str(self.state), "find pending work item",
+                                    embedding_client=search_client)
+                    self.assertTrue(search_client.calls)
+                    self.assertLess(search_client.calls[-1][2], profile.timeout_ms)
+                    self.assertTrue(search_client.asserted_cancellation)
+                    if phase == "embedding":
+                        self.assertTrue(search_client.cancelled)
+
     def test_paths_skip_sensitive_generated_symlink_and_unknown_language(self):
         self.write_source("src/app.py", "def app():\n    return True\n")
         self.write_source(".env", "TOKEN=fixture\n")
