@@ -220,7 +220,7 @@ def _state_view(workflow, path, records, root):
     terra = None
     repairs = []
     walkthrough = None
-    proof_evidence = []
+    proof_evidence = {}
     standards_reports = {}
     progress_events = []
     blockers = []
@@ -232,7 +232,9 @@ def _state_view(workflow, path, records, root):
                            (evidence.get('candidate_hash') if isinstance(evidence, dict) else None) or
                            (report.get('candidate_hash') if isinstance(report, dict) else None))
         if event.get('type') == 'proof_evidence':
-            proof_evidence.append(event['evidence'])
+            proof = event['evidence']
+            if isinstance(proof.get('contract_id'), str) and isinstance(proof.get('phase'), str):
+                proof_evidence[(proof['contract_id'], proof['phase'])] = proof
         if event.get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}:
             progress_events.append(event)
         if not candidate_is_current or bound_candidate != current:
@@ -285,7 +287,7 @@ def _state_view(workflow, path, records, root):
         from .progress import evaluate_progress
         from .proofs import validate_proof_evidence
         from .standards import check_standards
-        proof_result = validate_proof_evidence(workflow, proof_evidence, root)
+        proof_result = validate_proof_evidence(workflow, list(proof_evidence.values()), root)
         if not proof_result['valid']:
             blockers.extend(proof_result['blockers'])
         safeguards_gates['proofs_pass'] = proof_result['valid']

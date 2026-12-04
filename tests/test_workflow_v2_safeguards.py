@@ -28,6 +28,29 @@ class SafeguardsIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_fresh_proof_retry_keeps_history_and_replaces_the_previous_phase(self):
+        workflow = compile_workflow(self.value, self.root)
+        state = self.root / '.state/proof-retry.jsonl'
+        head = None
+
+        def record(key, event):
+            nonlocal head
+            head = record_transition(workflow, state, head, key, event)['head']
+
+        candidate = candidate_fingerprint(workflow, self.root)
+        record('baseline', {'type': 'candidate', 'candidate_hash': candidate, 'owner_agent_id': 'owner'})
+        record('red', {'type': 'proof_evidence', 'evidence': run_python_proof(workflow, 'proof-double', 'red', self.root)})
+        record('repair', {'type': 'repair', 'candidate_hash': candidate, 'owner_agent_id': 'owner', 'finding_ids': ['wrong-result']})
+        (self.root / 'src/one.py').write_text('def double(value):\n    return value * 2\n')
+        record('implementation', {'type': 'candidate', 'candidate_hash': candidate_fingerprint(workflow, self.root), 'owner_agent_id': 'owner'})
+        for phase in ('green', 'known-good', 'known-bad'):
+            record(phase, {'type': 'proof_evidence', 'evidence': run_python_proof(workflow, 'proof-double', phase, self.root)})
+        self.assertTrue(workflow_status(workflow, state)['required_gates']['proofs_pass'])
+        before = state.read_bytes()
+        record('fresh-green', {'type': 'proof_evidence', 'evidence': run_python_proof(workflow, 'proof-double', 'green', self.root)})
+        self.assertTrue(state.read_bytes().startswith(before))
+        self.assertTrue(workflow_status(workflow, state)['required_gates']['proofs_pass'])
+
     def test_mcp_catalog_keeps_all_original_entries_and_appends_only_new_tools(self):
         legacy_path = Path(__file__).parent / 'fixtures/workflow_v2_legacy_catalog.json'
         legacy = json.loads(legacy_path.read_text(encoding='utf-8'))
