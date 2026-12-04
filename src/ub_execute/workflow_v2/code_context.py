@@ -498,7 +498,8 @@ def _verify_snapshot(root, selected_paths, tracked_paths, files, requested, dead
             raise WorkflowError("Source changed during indexing. No generation was published.")
 
 
-def _generation_sha(files, chunks, parser_states, profile_sha, chunking_policy_sha256, embedding_snapshot_sha256):
+def _generation_sha(files, chunks, parser_states, profile_sha, chunking_policy_sha256,
+                    embedding_snapshot_sha256, tracked_path_inventory_sha256):
     body = {"files": [{"path": item["path"], "source_sha256": item["source_sha256"],
                        "language": item["language"], "parser_state": item["parser_state"],
                        "parser_version": item.get("parser_version")} for item in files],
@@ -506,7 +507,8 @@ def _generation_sha(files, chunks, parser_states, profile_sha, chunking_policy_s
             "parser_states": parser_states, "parser_identities": sorted({item.get("parser_version", "unsupported") for item in files}),
             "profile_sha256": profile_sha, "chunking_policy": _POLICY,
             "chunking_policy_sha256": chunking_policy_sha256, "embedding_frame": _EMBEDDING_FRAME,
-            "embedding_snapshot_sha256": embedding_snapshot_sha256, "ranking_policy": _RANKING}
+            "embedding_snapshot_sha256": embedding_snapshot_sha256, "ranking_policy": _RANKING,
+            "tracked_path_inventory_sha256": tracked_path_inventory_sha256}
     return _sha(_json_bytes(body))
 
 
@@ -519,6 +521,7 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
     bounds = _limits(limits, profile)
     requested = paths if paths is not None else (limits.get("paths") if isinstance(limits, dict) else None)
     tracked, selected = _tracked_paths(root, requested)
+    tracked_path_inventory_sha256 = _sha(_json_bytes(sorted(tracked)))
     if len(selected) > bounds["max_files"]:
         raise WorkflowError("Selected paths exceed max_files.")
     deadline = time.monotonic() + bounds["timeout_seconds"]
@@ -571,7 +574,8 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
     vectors, cache_keys, embedding_requests, semantic_state = _embed_chunks(chunks, state, profile, client, deadline)
     embedding_snapshot_sha = (_sha(_json_bytes(sorted((chunk_id, _sha(_json_bytes(list(vector))))
         for chunk_id, vector in vectors.items()))) if vectors else None)
-    generation = _generation_sha(files, chunks, parser_states, profile_sha, policy_sha, embedding_snapshot_sha)
+    generation = _generation_sha(files, chunks, parser_states, profile_sha, policy_sha,
+                                 embedding_snapshot_sha, tracked_path_inventory_sha256)
     if time.monotonic() > deadline:
         raise WorkflowError("Code indexing exceeded its time limit.")
     # Recheck every selected source and the tracked inventory before publication.
@@ -579,6 +583,7 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
     metadata = {"generation_sha256": generation, "profile_sha256": profile_sha,
                 "ranking_policy": _RANKING, "chunking_policy": _POLICY,
                 "tracked_file_count": len(tracked), "selected_file_count": len(files),
+                "tracked_path_inventory_sha256": tracked_path_inventory_sha256,
                 "coverage": {"full_tracked_source_files": sum(1 for item in tracked
                     if Path(item).suffix.lower() in _EXTENSIONS and _allowed_path(item)),
                     "selected_source_files": len(files)},
@@ -677,32 +682,46 @@ def _valid_vector(vector, dimension):
 def _embed_chunks(chunks, state, profile, client, deadline):
     if profile is None or client is None or not chunks:
         return {}, {}, 0, "unavailable"
-    cache_path = state / "code-context.sqlite3"
-    if cache_path.exists():
-        connection = _readonly_database(cache_path)
-        try:
-            cache = {}
-            for row in connection.execute("SELECT cache_key,profile_sha256,chunk_sha256,path_prefix,vector_json FROM embedding_cache"):
-                try:
-                    vector = json.loads(row[4])
-                except (TypeError, ValueError):
-                    continue
-                if _valid_vector(vector, profile.dimension):
-                    cache[(row[1], row[2], row[3])] = (row[0], vector)
-        finally:
-            connection.close()
-    else:
-        cache = {}
     vectors, cache_keys = {}, {}
-    pending = []
+    records_by_key = {}
     for record in chunks:
         embed_text = f"File: {record['path']}\nSymbol: {record['qualified_symbol']}\nOwner context: {record['embedding_context']}\n{record['text']}"
         key = _sha(_json_bytes([profile.sha256, _sha(embed_text.encode("utf-8")), record["path"],
                                 record["chunking_policy_sha256"], record["parser_version"], _EMBEDDING_FRAME]))
         cache_keys[_chunk_id(record)] = key
-        old = cache.get((profile.sha256, record["chunk_sha256"], record["path"]))
-        if old is not None and old[0] == key:
-            vectors[_chunk_id(record)] = tuple(old[1])
+        records_by_key[key] = record
+    cache = {}
+    cache_path = state / "code-context.sqlite3"
+    if cache_path.exists():
+        connection = _readonly_database(cache_path)
+        try:
+            cache_keys_to_read = sorted(records_by_key)
+            for start in range(0, len(cache_keys_to_read), 256):
+                if time.monotonic() >= deadline:
+                    raise WorkflowError("Code indexing exceeded its time limit during embedding-cache lookup.")
+                batch_keys = cache_keys_to_read[start:start + 256]
+                placeholders = ",".join("?" for _ in batch_keys)
+                statement = ("SELECT cache_key,profile_sha256,chunk_sha256,path_prefix,vector_json "
+                             f"FROM embedding_cache WHERE cache_key IN ({placeholders})")
+                for row in connection.execute(statement, tuple(batch_keys)):
+                    try:
+                        vector = json.loads(row[4])
+                    except (TypeError, ValueError):
+                        continue
+                    record = records_by_key.get(row[0])
+                    if (record is not None and row[1] == profile.sha256
+                            and row[2] == record["chunk_sha256"] and row[3] == record["path"]
+                            and _valid_vector(vector, profile.dimension)):
+                        cache[row[0]] = tuple(vector)
+        except sqlite3.Error as exc:
+            raise WorkflowError("Embedding cache cannot be read safely.") from exc
+        finally:
+            connection.close()
+    pending = []
+    for key, record in records_by_key.items():
+        cached = cache.get(key)
+        if cached is not None:
+            vectors[_chunk_id(record)] = cached
         else:
             pending.append(record)
     requests = 0
@@ -872,16 +891,15 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
                 dense_ids = [item[1] for item in sorted(scores, reverse=True)[:candidate_limit]]
                 semantic_state = "unqualified" if scores else "unavailable"
                 semantic_reason = "unqualified_local_embeddings" if scores else "no_index_vectors"
-    except sqlite3.Error:
-        exact, lexical_ids, dense_ids, candidates = [], [], [], {}
-        semantic_state = "unavailable"
-        semantic_reason = "lexical_index_error"
+    except sqlite3.Error as exc:
+        raise WorkflowError("Code context search index query failed.") from exc
     finally:
         connection.close()
     if generation_sha256 is None:
         active_generation, _ = _read_generation(root, state, None)
         if active_generation != generation:
             raise WorkflowError("Active generation changed during search.")
+    is_historical_generation = generation != active_generation
     ranks = {}
     for ranking in (exact, [candidates[key] for key in lexical_ids if key in candidates],
                     [candidates[key] for key in dense_ids if key in candidates]):
@@ -896,8 +914,7 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
             break
         row = candidates[chunk_id]
         freshness = _freshness(root, row[1], row[10])
-        is_historical = generation_sha256 is not None and generation != active_generation
-        if freshness != "current" and not is_historical:
+        if freshness != "current" and not is_historical_generation:
             raise WorkflowError("Indexed source changed. Rebuild before searching current code.")
         remaining = char_limit - used_chars
         if remaining <= 0:
@@ -912,11 +929,11 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
                      "language": row[4], "text": text, "start_byte": row[6], "end_byte": row[7],
                      "start_line": row[8], "end_line": row[9], "source_sha256": row[10],
                      "chunk_sha256": row[11], "parser_version": row[12], "freshness": freshness,
-                     "historical": is_historical,
+                     "historical": is_historical_generation,
                      "relation_edges": []})
     return {"generation_sha256": generation, "hits": hits, "semantic_state": semantic_state,
             "semantic_reason": semantic_reason, "dense_used": bool(dense_ids),
             "status": "incomplete-budget" if truncated else "complete", "truncated": truncated,
             "candidate_count": len(candidates), "candidate_budget_exceeded": candidate_truncated,
             "result_chars": used_chars,
-            "historical": generation_sha256 is not None}
+            "historical": is_historical_generation}

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 from types import SimpleNamespace
 import sys
@@ -56,6 +57,101 @@ class DeadlineEmbedder(FakeEmbedder):
 
 
 class CodeContextEdgeTests(CodeContextCase):
+    def test_generation_binds_complete_canonical_tracked_inventory(self):
+        self.write_source("src/selected.py", "def selected():\n    return 1\n")
+        self.write_source("docs/first.txt", "tracked one\n")
+        self.commit_sources()
+        first = self.build(["src/selected.py"])
+        first_inventory = first["tracked_path_inventory_sha256"]
+
+        (self.root / "docs/first.txt").unlink()
+        subprocess.run(["git", "rm", "--cached", "-q", "--", "docs/first.txt"], cwd=self.root, check=True)
+        self.write_source("docs/second.txt", "tracked two\n")
+        self.commit_sources()
+        second = self.build(["src/selected.py"])
+
+        self.assertNotEqual(first_inventory, second["tracked_path_inventory_sha256"])
+        self.assertNotEqual(first["generation_sha256"], second["generation_sha256"])
+        self.assertEqual(first["selected_file_count"], second["selected_file_count"])
+        self.assertEqual(first["tracked_file_count"], second["tracked_file_count"])
+
+    def test_embedding_cache_reads_only_bounded_requested_keys(self):
+        self.write_source("src/cache.py", "def cache_target():\n    return 'fixture'\n")
+        self.commit_sources()
+        client = FakeEmbedder()
+        from ub_execute.workflow_v2 import code_context
+        with patch.object(code_context, "_profile", return_value=(client.profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(client.profile, client)):
+            first = code_index(str(self.root), str(self.state), paths=["src/cache.py"], embedding_client=client)
+            database = self.state / "code-context.sqlite3"
+            connection = sqlite3.connect(database)
+            connection.execute("INSERT INTO embedding_cache VALUES(?,?,?,?,?)",
+                ("historical-unrequested-key", "old-profile", "old-chunk", "old/path.py", "not-json"))
+            connection.commit()
+            connection.close()
+
+            original = code_context._readonly_database
+            statements = []
+
+            class RecordingConnection:
+                def __init__(self, wrapped):
+                    self.wrapped = wrapped
+
+                def execute(self, statement, parameters=()):
+                    statements.append((statement, tuple(parameters)))
+                    return self.wrapped.execute(statement, parameters)
+
+                def close(self):
+                    self.wrapped.close()
+
+            def recording_database(path):
+                return RecordingConnection(original(path))
+
+            with patch.object(code_context, "_readonly_database", side_effect=recording_database):
+                second = code_index(str(self.root), str(self.state), paths=["src/cache.py"], embedding_client=client)
+
+        cache_reads = [(sql, params) for sql, params in statements if "FROM embedding_cache" in sql]
+        self.assertTrue(cache_reads)
+        self.assertTrue(all("WHERE cache_key IN" in sql for sql, _ in cache_reads))
+        self.assertTrue(all(len(params) <= 256 for _, params in cache_reads))
+        self.assertEqual(second["generation_sha256"], first["generation_sha256"])
+        self.assertEqual(second["embedding_requests"], 0)
+
+    def test_sqlite_query_failure_is_not_reported_as_complete_empty_search(self):
+        self.write_source("src/search.py", "def searchable_target():\n    return 'known hit'\n")
+        self.commit_sources()
+        self.build(["src/search.py"])
+        connection = sqlite3.connect(self.state / "code-context.sqlite3")
+        connection.execute("DROP TABLE chunks_fts")
+        connection.commit()
+        connection.close()
+
+        with self.assertRaises(WorkflowError):
+            search_code(str(self.root), str(self.state), "unrelated lexical phrase")
+
+    def test_search_historical_flag_tracks_generation_not_source_freshness(self):
+        self.write_source("src/history.py", "def history_target():\n    return 'old source'\n")
+        self.commit_sources()
+        old = self.build(["src/history.py"])
+        old_hit = search_code(str(self.root), str(self.state), "history_target", generation_sha256=old["generation_sha256"])
+        self.assertFalse(old_hit["historical"])
+        self.assertTrue(all(hit["historical"] is False for hit in old_hit["hits"]))
+
+        self.write_source("src/history.py", "def history_target():\n    return 'new source'\n")
+        self.commit_sources()
+        active = self.build(["src/history.py"])
+        active_result = search_code(str(self.root), str(self.state), "history_target",
+                                    generation_sha256=active["generation_sha256"])
+        self.assertFalse(active_result["historical"])
+        self.assertTrue(all(hit["historical"] is False for hit in active_result["hits"]))
+
+        historical = search_code(str(self.root), str(self.state), "history_target",
+                                 generation_sha256=old["generation_sha256"])
+        self.assertTrue(historical["historical"])
+        self.assertTrue(all(hit["historical"] is True for hit in historical["hits"]))
+        self.assertTrue(all(hit["freshness"] == "stale-for-deleted-or-edited-source"
+                            for hit in historical["hits"]))
+
     def test_paths_skip_sensitive_generated_symlink_and_unknown_language(self):
         self.write_source("src/app.py", "def app():\n    return True\n")
         self.write_source(".env", "TOKEN=fixture\n")
