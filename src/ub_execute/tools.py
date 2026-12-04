@@ -104,11 +104,15 @@ DESCRIPTIONS = {
     "workflow_v2_progress_check": "Check repeated failure history and the fixed candidate-cycle limit.",
     "workflow_v2_standards_check": "Check the current task-specific language profile using current runner evidence.",
     "workflow_v2_context": "Return the compiled workflow, deterministic task packet, and current workflow status.",
+    "workflow_v2_code_index": "Build a bounded local code index from tracked source paths.",
+    "workflow_v2_search_code": "Search exact symbols, lexical chunks, and optional unqualified local Gemma results.",
+    "workflow_v2_get_code_chunk": "Read one exact code chunk from an active or named historical generation.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
 READ_ONLY.add("context_task_state")
 READ_ONLY.update({"workflow_v2_proof_check", "workflow_v2_progress_check", "workflow_v2_standards_check", "workflow_v2_context"})
+READ_ONLY.update({"workflow_v2_search_code", "workflow_v2_get_code_chunk"})
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "baseline_ref", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -308,8 +312,32 @@ WORKFLOW_V2_SCHEMAS = {
                                     "candidate_cycle": {"type": "integer"}},
     "workflow_v2_context": {"workflow_input": {"type": "object"}, "repository_root": {"type": "string"},
                             "task_id": {"type": "string"}, "state_path": {"type": "string"}},
+    "workflow_v2_code_index": {"repository_root": {"type": "string"}, "state_dir": {"type": "string"},
+                               "parser_cache_dir": {"type": ["string", "null"]},
+                               "profile_path": {"type": ["string", "null"]},
+                               "paths": {"type": ["array", "null"], "items": {"type": "string"}},
+                               "limits": {"type": ["object", "null"], "additionalProperties": False,
+                                          "properties": {"max_files": {"type": "integer"},
+                                                         "max_file_bytes": {"type": "integer"},
+                                                         "max_total_bytes": {"type": "integer"},
+                                                         "max_chunks": {"type": "integer"},
+                                                         "max_chunk_bytes": {"type": "integer"},
+                                                         "timeout_seconds": {"type": "integer"}}}},
+    "workflow_v2_search_code": {"repository_root": {"type": "string"}, "state_dir": {"type": "string"},
+                                "query": {"type": "string"}, "generation_sha256": {"type": ["string", "null"]},
+                                "profile_path": {"type": ["string", "null"]},
+                                "max_candidates": {"type": ["integer", "null"]},
+                                "max_result_chars": {"type": ["integer", "null"]}},
+    "workflow_v2_get_code_chunk": {"repository_root": {"type": "string"}, "state_dir": {"type": "string"},
+                                   "generation_sha256": {"type": ["string", "null"]}, "chunk_id": {"type": "string"},
+                                   "historical": {"type": "boolean"}},
 }
-WORKFLOW_V2_OPTIONAL = {"workflow_v2_standards_check": {"candidate_cycle"}}
+WORKFLOW_V2_OPTIONAL = {
+    "workflow_v2_standards_check": {"candidate_cycle"},
+    "workflow_v2_code_index": {"parser_cache_dir", "profile_path", "paths", "limits"},
+    "workflow_v2_search_code": {"generation_sha256", "profile_path", "max_candidates", "max_result_chars"},
+    "workflow_v2_get_code_chunk": {"generation_sha256", "historical"},
+}
 
 
 def _dispatch_workflow_v2(name, arguments):
@@ -324,6 +352,20 @@ def _dispatch_workflow_v2(name, arguments):
     if name == "workflow_v2_standards_check":
         return check_standards(arguments["workflow"], arguments["task_id"], arguments["repository_root"],
                                arguments["check_evidence"], arguments.get("candidate_cycle", 1))
+    if name == "workflow_v2_code_index":
+        from .workflow_v2.code_context import code_index
+        return code_index(arguments["repository_root"], arguments["state_dir"],
+            arguments.get("profile_path"), arguments.get("parser_cache_dir"),
+            paths=arguments.get("paths"), limits=arguments.get("limits"))
+    if name == "workflow_v2_search_code":
+        from .workflow_v2.code_context import search_code
+        return search_code(arguments["repository_root"], arguments["state_dir"], arguments["query"],
+            generation_sha256=arguments.get("generation_sha256"), profile_path=arguments.get("profile_path"),
+            max_candidates=arguments.get("max_candidates"), max_result_chars=arguments.get("max_result_chars"))
+    if name == "workflow_v2_get_code_chunk":
+        from .workflow_v2.code_context import get_code_chunk
+        return get_code_chunk(arguments["repository_root"], arguments["state_dir"],
+            arguments.get("generation_sha256"), arguments["chunk_id"], historical=arguments.get("historical", False))
     compiled = compile_workflow(arguments["workflow_input"], arguments["repository_root"])
     candidate = candidate_fingerprint(compiled, arguments["repository_root"])
     packet = build_task_packet(compiled, arguments["task_id"], candidate)
@@ -343,7 +385,7 @@ def _validate_tool_arguments(name, arguments):
 
 
 def _validate_value(key, value, kind):
-    types = {"string": str, "integer": int, "object": dict, "array": list, "null": type(None)}
+    types = {"string": str, "integer": int, "object": dict, "array": list, "boolean": bool, "null": type(None)}
     allowed = kind if isinstance(kind, list) else [kind]
     valid = any(isinstance(value, types[item]) for item in allowed)
     if "integer" in allowed and isinstance(value, bool):

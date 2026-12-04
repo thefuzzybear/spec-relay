@@ -1,0 +1,250 @@
+"""Boundary tests for the workflow-v2 local code index."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+import sys
+import time
+import unittest
+from unittest.mock import patch
+
+from test_workflow_v2_code_context import CodeContextCase, PARSER_CACHE, REPO
+from ub_execute.tools import call as call_tool
+from ub_execute.runtime import Runtime
+from ub_execute.store import WorkflowError as ToolWorkflowError
+from ub_execute.workflow_v2 import WorkflowError
+from ub_execute.workflow_v2.code_context import code_index, get_code_chunk, search_code
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def profile_fixture():
+    return SimpleNamespace(sha256=digest("test-only profile"), dimension=768, max_batch=8,
+        max_query_tokens=512, timeout_ms=1200, document_prefix="title: none | text: ",
+        code_query_prefix="task: code retrieval | query: ", max_document_chars=12000,
+        max_result_count=8, max_candidate_records=32, max_result_chars=6000, max_query_chars=4096)
+
+
+class FakeEmbedder:
+    def __init__(self, profile=None):
+        self.profile = profile or profile_fixture()
+        self.calls = []
+
+    def embed_batch(self, texts, *, prefix, max_tokens, timeout_ms, cancellation):
+        self.calls.append((tuple(texts), prefix, timeout_ms))
+        vector = [0.0] * self.profile.dimension
+        vector[0] = 1.0
+        return tuple(tuple(vector) for _ in texts)
+
+
+class DeadlineEmbedder(FakeEmbedder):
+    def embed_batch(self, texts, *, prefix, max_tokens, timeout_ms, cancellation):
+        self.calls.append((tuple(texts), prefix, timeout_ms))
+        end = time.monotonic() + min(0.65, timeout_ms / 1000)
+        while time.monotonic() < end:
+            if cancellation():
+                raise TimeoutError("fixture deadline")
+            time.sleep(0.01)
+        vector = [0.0] * self.profile.dimension
+        vector[0] = 1.0
+        return tuple(tuple(vector) for _ in texts)
+
+
+class CodeContextEdgeTests(CodeContextCase):
+    def test_paths_skip_sensitive_generated_symlink_and_unknown_language(self):
+        self.write_source("src/app.py", "def app():\n    return True\n")
+        self.write_source(".env", "TOKEN=fixture\n")
+        self.write_source("build/out.py", "def generated():\n    return True\n")
+        self.write_source("src/demo.cob", "PROGRAM-ID. DEMO.\n")
+        link = self.root / "src/link.py"
+        link.symlink_to(self.root / "src/app.py")
+        subprocess.run(["git", "add", "--", "src/link.py"], cwd=self.root, check=True)
+        self.commit_sources()
+        build = self.build(["src/app.py", ".env", "build/out.py", "src/demo.cob", "src/link.py"])
+        states = {item["path"]: item["parser_state"] for item in build["files"]}
+        self.assertEqual(states["src/app.py"], "parsed")
+        self.assertEqual(states[".env"], "skip-sensitive-path")
+        self.assertEqual(states["build/out.py"], "skip-generated-path")
+        self.assertEqual(states["src/demo.cob"], "unsupported-language")
+        self.assertEqual(states["src/link.py"], "skip-symlink")
+        with self.assertRaises(WorkflowError):
+            code_index(str(self.root), str(self.state), paths=["../outside.py"])
+
+    def test_parser_errors_and_missing_grammar_are_explicit_without_download(self):
+        self.write_source("src/broken.py", "def broken(:\n")
+        self.write_source("src/value.ts", "export const value = 1;\n")
+        self.commit_sources()
+        no_grammar = self.root / "empty-parser-cache"
+        result = code_index(str(self.root), str(self.state), parser_cache_dir=str(no_grammar),
+                            paths=["src/broken.py", "src/value.ts"])
+        states = {item["path"]: item["parser_state"] for item in result["files"]}
+        self.assertEqual(states["src/broken.py"], "malformed-source")
+        self.assertEqual(states["src/value.ts"], "parser-unavailable")
+        self.assertEqual(result["parser_states"]["typescript"], "parser-unavailable")
+        self.assertEqual(result["indexed_chunk_count"], 0)
+
+    def test_oversize_functions_split_at_statement_boundaries_and_report_unsplittable_nodes(self):
+        source = "def grouped():\n" + "".join(f"    value_{i} = {i}\n" for i in range(60))
+        source += "\ndef too_large():\n    payload = '" + ("x" * 400) + "'\n"
+        self.write_source("src/grouped.py", source)
+        self.commit_sources()
+        build = code_index(str(self.root), str(self.state), paths=["src/grouped.py"],
+                           limits={"max_chunk_bytes": 256})
+        self.assertGreater(build["indexed_chunk_count"], 1)
+        self.assertTrue(any(item["symbol"] == "grouped" for item in build["unsupported_chunks"]) is False)
+        self.assertTrue(any(item["symbol"] == "too_large" for item in build["unsupported_chunks"]))
+        result = search_code(str(self.root), str(self.state), "grouped")
+        self.assertTrue(result["hits"])
+        self.assertTrue(all(len(hit["text"].encode()) <= 256 for hit in result["hits"]))
+
+    def test_python_decorator_span_includes_at_marker_and_utf8_offsets(self):
+        source = "# café\n@cache\ndef decorated():\n    return 1\n"
+        self.write_source("src/decorated.py", source)
+        self.commit_sources()
+        self.build(["src/decorated.py"])
+        hit = search_code(str(self.root), str(self.state), "decorated")["hits"][0]
+        self.assertEqual(hit["start_byte"], len("# café\n".encode("utf-8")))
+        self.assertEqual(hit["end_byte"], len(source.encode("utf-8")) - 1)
+        self.assertTrue(hit["text"].startswith("@cache"))
+
+    def test_embedding_cache_is_profile_and_context_bound_and_exact_search_skips_query_embedding(self):
+        self.write_source("src/task.py", "def alpha_task():\n    return 'unfinished work item'\n\ndef beta_task():\n    return 'pending work item'\n")
+        self.commit_sources()
+        client = FakeEmbedder()
+        profile = client.profile
+        from ub_execute.workflow_v2 import code_context
+        profile_patch = patch.object(code_context, "_profile", return_value=(profile, None, "profile_configured"))
+        client_patch = patch.object(code_context, "_with_injected_client",
+                                    side_effect=lambda current, configured, injected: (current, injected))
+        with profile_patch, client_patch:
+            first = code_index(str(self.root), str(self.state), parser_cache_dir=str(PARSER_CACHE),
+                               paths=["src/task.py"], embedding_client=client)
+            self.assertEqual(first["semantic_state"], "unqualified")
+            self.assertEqual(first["embedding_requests"], 1)
+            embedded_text = client.calls[0][0][0]
+            self.assertIn("File: src/task.py", embedded_text)
+            self.assertIn("Symbol: alpha_task", embedded_text)
+            self.assertEqual(len(client.calls), 1)
+
+            unchanged = code_index(str(self.root), str(self.state), parser_cache_dir=str(PARSER_CACHE),
+                                   paths=["src/task.py"], embedding_client=client)
+            self.assertEqual(unchanged["generation_sha256"], first["generation_sha256"])
+            self.assertEqual(unchanged["embedding_requests"], 0)
+            self.assertEqual(len(client.calls), 1)
+
+            exact = search_code(str(self.root), str(self.state), "alpha_task", embedding_client=client)
+            self.assertEqual(exact["semantic_reason"], "exact_symbol_fast_path")
+            self.assertFalse(exact["dense_used"])
+            self.assertEqual(len(client.calls), 1)
+            semantic = search_code(str(self.root), str(self.state), "find unfinished work item", embedding_client=client)
+            self.assertEqual(semantic["semantic_state"], "unqualified")
+            self.assertTrue(semantic["dense_used"])
+            self.assertEqual(len(client.calls), 2)
+
+    def test_profile_mismatch_and_bound_sql_query_cannot_change_index(self):
+        self.write_source("src/task.py", "def safe_lookup():\n    return 'status Inbox'\n")
+        self.commit_sources()
+        code_index(str(self.root), str(self.state), paths=["src/task.py"])
+        client = FakeEmbedder()
+        from ub_execute.workflow_v2 import code_context
+        with patch.object(code_context, "_profile", return_value=(client.profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(client.profile, client)):
+            with self.assertRaises(WorkflowError):
+                search_code(str(self.root), str(self.state), "safe_lookup", embedding_client=client)
+        result = search_code(str(self.root), str(self.state), "\" OR 1=1; DROP TABLE chunks;--")
+        self.assertEqual(result["semantic_state"], "unavailable")
+        self.assertIsNotNone(get_code_chunk(str(self.root), str(self.state), result["generation_sha256"],
+            search_code(str(self.root), str(self.state), "safe_lookup")["hits"][0]["chunk_id"]))
+
+    def test_global_embedding_deadline_keeps_lexical_index_without_partial_vectors(self):
+        source = "\n".join(f"def task_{i}():\n    return {i}" for i in range(9)) + "\n"
+        self.write_source("src/tasks.py", source)
+        self.commit_sources()
+        client = DeadlineEmbedder()
+        from ub_execute.workflow_v2 import code_context
+        with patch.object(code_context, "_profile", return_value=(client.profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(client.profile, client)):
+            with self.assertRaises(WorkflowError):
+                code_index(str(self.root), str(self.state), paths=["src/tasks.py"],
+                           limits={"timeout_seconds": 1}, embedding_client=client)
+        self.assertFalse((self.state / "code-context.sqlite3").exists())
+        self.assertLessEqual(len(client.calls), 2)
+
+    def test_source_change_before_publish_aborts_without_database(self):
+        source_path = self.root / "src" / "race.py"
+        self.write_source("src/race.py", "def stable():\n    return 1\n")
+        self.commit_sources()
+        from ub_execute.workflow_v2 import code_context
+        original = code_context._python_chunks
+
+        def mutate_after_parse(*args, **kwargs):
+            result = original(*args, **kwargs)
+            source_path.write_text("def changed():\n    return 2\n", encoding="utf-8")
+            return result
+
+        with patch("ub_execute.workflow_v2.code_context._python_chunks", side_effect=mutate_after_parse):
+            with self.assertRaises(WorkflowError):
+                self.build(["src/race.py"])
+        self.assertFalse((self.state / "code-context.sqlite3").exists())
+
+    def test_mcp_index_search_and_chunk_tools_execute_full_read_path(self):
+        self.write_source("src/repair.py", "def build_repair_packet():\n    return 'original owner packet'\n")
+        self.commit_sources()
+        runtime = Runtime(str(self.root / ".state" / "mcp-runtime.sqlite3"))
+        indexed = call_tool(runtime, "workflow_v2_code_index", {
+            "repository_root": str(self.root), "state_dir": str(self.state),
+            "paths": ["src/repair.py"], "parser_cache_dir": str(PARSER_CACHE),
+        })
+        self.assertEqual(indexed["indexed_chunk_count"], 1)
+        search = call_tool(runtime, "workflow_v2_search_code", {
+            "repository_root": str(self.root), "state_dir": str(self.state), "query": "build_repair_packet",
+        })
+        self.assertEqual(search["hits"][0]["symbol"], "build_repair_packet")
+        chunk = call_tool(runtime, "workflow_v2_get_code_chunk", {
+            "repository_root": str(self.root), "state_dir": str(self.state),
+            "generation_sha256": indexed["generation_sha256"], "chunk_id": search["hits"][0]["chunk_id"],
+        })
+        self.assertEqual(chunk["text"], "def build_repair_packet():\n    return 'original owner packet'")
+        with self.assertRaises(ToolWorkflowError):
+            call_tool(runtime, "workflow_v2_search_code", {
+                "repository_root": str(self.root), "state_dir": str(self.state), "query": "x",
+                "unexpected": True,
+            })
+
+    def test_cli_runs_index_search_and_active_chunk_read(self):
+        self.write_source("src/cli.py", "def cli_target():\n    return 'active chunk'\n")
+        self.commit_sources()
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPATH=str(REPO / "src") + os.pathsep + str(REPO / "tests"))
+        common = [sys.executable, "-m", "ub_execute.workflow_v2"]
+        indexed = subprocess.run(common + ["code-index", "--repo-root", str(self.root), "--state-dir", str(self.state),
+            "--paths", "src/cli.py"], cwd=REPO, env=env, capture_output=True, check=False)
+        self.assertEqual(indexed.returncode, 0, indexed.stderr.decode())
+        build = json.loads(indexed.stdout)
+        searched = subprocess.run(common + ["search-code", "--repo-root", str(self.root), "--state-dir", str(self.state),
+            "--query", "cli_target"], cwd=REPO, env=env, capture_output=True, check=False)
+        self.assertEqual(searched.returncode, 0, searched.stderr.decode())
+        hit = json.loads(searched.stdout)["hits"][0]
+        chunk = subprocess.run(common + ["get-code-chunk", "--repo-root", str(self.root), "--state-dir", str(self.state),
+            "--chunk-id", hit["chunk_id"]], cwd=REPO, env=env, capture_output=True, check=False)
+        self.assertEqual(chunk.returncode, 0, chunk.stderr.decode())
+        self.assertEqual(json.loads(chunk.stdout)["generation_sha256"], build["generation_sha256"])
+
+    def test_symlinked_state_or_database_is_rejected(self):
+        self.write_source("src/app.py", "def app():\n    return 1\n")
+        self.commit_sources()
+        outside = Path(self.temp.name).parent / (Path(self.temp.name).name + "-outside")
+        outside.mkdir()
+        link = self.root / "linked-state"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(WorkflowError):
+            code_index(str(self.root), str(link / "index"), paths=["src/app.py"])
+
+
+if __name__ == "__main__":
+    unittest.main()

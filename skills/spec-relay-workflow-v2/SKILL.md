@@ -9,6 +9,30 @@ Use this skill only for the opt-in local workflow v2. Do not start a legacy UB r
 
 For an input with `safeguards_profile`, use the [workflow v2 safeguards skill](../workflow-v2-safeguards/SKILL.md). Send its proof and standards contracts to the owner before work. Require the owner to run affected checks before review. Run all required checks before Terra.
 
+## Find code before broad search
+
+First complete the `Set the source paths` section below.
+Use the local code index to find source paths and symbols before broad code search. Build it only when the task needs code discovery. The index uses tracked Python, TypeScript, TSX, and JavaScript files.
+
+```sh
+CODE_STATE="$TARGET_ROOT/.state/code-context"
+PARSER_CACHE="/absolute/path/to/the/existing/tree-sitter-cache"
+workflow_v2 code-index --repo-root "$TARGET_ROOT" --state-dir "$CODE_STATE" \
+  --parser-cache-dir "$PARSER_CACHE"
+workflow_v2 search-code --repo-root "$TARGET_ROOT" --state-dir "$CODE_STATE" \
+  --query "repair task packet owner"
+workflow_v2 get-code-chunk --repo-root "$TARGET_ROOT" --state-dir "$CODE_STATE" \
+  --chunk-id CHUNK_ID
+```
+
+Use an existing retrieval profile only when the task repository already has one. Pass its exact file with `--profile`. Do not add model or artifact digests. Do not start the model service.
+
+The index can return exact symbol and lexical results without a model. It can return local Gemma results when the configured service responds. The tools mark these results as unqualified discovery aids. They are not test results or acceptance evidence.
+
+The active generation is the default. Name an exact generation SHA to read historical source. A current read fails after the source changes. Rebuild the index to discover current source.
+
+Check the returned path and source span before you rely on a result. Run the declared task checks against the candidate. Keep code context out of review or acceptance evidence.
+
 ## Set the source paths
 
 Set `WORKFLOW_SKILL_FILE` to the absolute path of this file.

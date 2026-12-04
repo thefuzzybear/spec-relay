@@ -36,6 +36,7 @@ class SafeguardsIntegrationTests(unittest.TestCase):
         self.assertEqual([tool['name'] for tool in current[len(legacy):]], [
             'workflow_v2_proof_run', 'workflow_v2_proof_check', 'workflow_v2_progress_check',
             'workflow_v2_standards_check', 'workflow_v2_context',
+            'workflow_v2_code_index', 'workflow_v2_search_code', 'workflow_v2_get_code_chunk',
         ])
 
     def test_mcp_context_endpoint_returns_compiled_packet_and_status(self):

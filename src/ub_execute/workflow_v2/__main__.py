@@ -69,6 +69,32 @@ def main(argv=None):
     standards_check.add_argument('--repo-root', required=True)
     standards_check.add_argument('--check-evidence')
     standards_check.add_argument('--candidate-cycle', type=int, default=1)
+    index_parser = sub.add_parser('code-index', help='Build or update a local AST code index.')
+    index_parser.add_argument('--repo-root', required=True)
+    index_parser.add_argument('--state-dir', required=True)
+    index_parser.add_argument('--profile')
+    index_parser.add_argument('--parser-cache-dir')
+    index_parser.add_argument('--paths', nargs='*')
+    index_parser.add_argument('--max-files', type=int)
+    index_parser.add_argument('--max-file-bytes', type=int)
+    index_parser.add_argument('--max-total-bytes', type=int)
+    index_parser.add_argument('--max-chunks', type=int)
+    index_parser.add_argument('--max-chunk-bytes', type=int)
+    index_parser.add_argument('--timeout-seconds', type=int)
+    search_parser = sub.add_parser('search-code', help='Search the active or exact historical code index.')
+    search_parser.add_argument('--repo-root', required=True)
+    search_parser.add_argument('--state-dir', required=True)
+    search_parser.add_argument('--query', required=True)
+    search_parser.add_argument('--generation-sha256')
+    search_parser.add_argument('--profile')
+    search_parser.add_argument('--max-candidates', type=int)
+    search_parser.add_argument('--max-result-chars', type=int)
+    chunk_parser = sub.add_parser('get-code-chunk', help='Read one exact code chunk.')
+    chunk_parser.add_argument('--repo-root', required=True)
+    chunk_parser.add_argument('--state-dir', required=True)
+    chunk_parser.add_argument('--generation-sha256')
+    chunk_parser.add_argument('--chunk-id', required=True)
+    chunk_parser.add_argument('--historical', action='store_true')
     args = parser.parse_args(argv)
     try:
         if args.operation == 'compile':
@@ -94,6 +120,24 @@ def main(argv=None):
         elif args.operation == 'standards-check':
             evidence = _read(args.check_evidence) if args.check_evidence else []
             _emit(check_standards(_read(args.workflow), args.task_id, args.repo_root, evidence, args.candidate_cycle))
+        elif args.operation == 'code-index':
+            from .code_context import code_index
+            limits = {key: value for key, value in {
+                'max_files': args.max_files, 'max_file_bytes': args.max_file_bytes,
+                'max_total_bytes': args.max_total_bytes, 'max_chunks': args.max_chunks,
+                'max_chunk_bytes': args.max_chunk_bytes, 'timeout_seconds': args.timeout_seconds,
+            }.items() if value is not None}
+            _emit(code_index(args.repo_root, args.state_dir, args.profile, args.parser_cache_dir,
+                             paths=args.paths, limits=limits))
+        elif args.operation == 'search-code':
+            from .code_context import search_code
+            _emit(search_code(args.repo_root, args.state_dir, args.query,
+                generation_sha256=args.generation_sha256, profile_path=args.profile,
+                max_candidates=args.max_candidates, max_result_chars=args.max_result_chars))
+        elif args.operation == 'get-code-chunk':
+            from .code_context import get_code_chunk
+            _emit(get_code_chunk(args.repo_root, args.state_dir, args.generation_sha256,
+                                 args.chunk_id, historical=args.historical))
         return 0
     except (WorkflowError, OSError) as exc:
         print(str(exc), file=sys.stderr)
