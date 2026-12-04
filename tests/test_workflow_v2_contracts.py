@@ -157,6 +157,74 @@ class WorkflowContractTests(unittest.TestCase):
                 with self.assertRaises(WorkflowError):
                     compile_workflow(value, self.root)
 
+    def test_schema_primitive_type_matrix_raises_workflow_error(self):
+        mutations = [
+            (('schema',), None), (('version',), 2.0), (('workflow_id',), []),
+            (('repository',), None), (('repository', 'root'), None), (('repository', 'base_revision'), 7),
+            (('spec',), []), (('spec', 'path'), None), (('spec', 'sha256'), 3), (('spec', 'approval_ref'), {}),
+            (('context',), {}), (('context', 0, 'id'), 9), (('context', 0, 'path'), None),
+            (('context', 0, 'sha256'), False), (('context', 0, 'required'), 1),
+            (('requirements',), None), (('requirements', 0, 'statement'), []),
+            (('requirements', 0, 'test_ids'), None), (('requirements', 0, 'task_ids'), {}),
+            (('tests',), {}), (('tests', 0, 'path'), None), (('tests', 0, 'behavior'), 1),
+            (('tests', 0, 'requirement_ids'), None), (('tasks',), None),
+            (('tasks', 0, 'description'), {}), (('tasks', 0, 'requirement_ids'), None),
+            (('tasks', 0, 'test_ids'), {}), (('tasks', 0, 'depends_on'), None),
+            (('tasks', 0, 'scope'), None), (('tasks', 0, 'retry_limit'), True),
+            (('tasks', 0, 'resource_ceiling'), None),
+            (('routing',), None), (('routing', 'context_curator'), []),
+            (('routing', 'luna_review_roles'), None), (('routing', 'terra_after'), {}),
+            (('checks',), None), (('checks', 0, 'id'), None), (('checks', 0, 'kind'), []),
+            (('checks', 0, 'runner'), None), (('checks', 0, 'argv'), {}),
+            (('checks', 0, 'cwd'), None), (('checks', 0, 'environment'), []),
+            (('checks', 0, 'prerequisites'), None), (('checks', 0, 'inputs'), {}),
+            (('checks', 0, 'report'), None), (('checks', 0, 'timeout_seconds'), '30'),
+            (('checks', 0, 'report', 'minimum_tests'), True),
+            (('walkthrough',), None), (('walkthrough', 'required'), 'false'),
+            (('walkthrough', 'reason'), None), (('constraints',), 'stdlib'),
+            (('canonicalization',), None),
+        ]
+        for path, replacement in mutations:
+            with self.subTest(path=path, replacement_type=type(replacement).__name__):
+                value = fixture(self.root)
+                target = value
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = replacement
+                with self.assertRaises(WorkflowError):
+                    compile_workflow(value, self.root)
+
+    def test_bad_repository_root_and_cli_input_return_workflow_error(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from ub_execute.workflow_v2.__main__ import main
+        value = fixture(self.root)
+        value['repository']['root'] = None
+        with self.assertRaises(WorkflowError):
+            compile_workflow(value, self.root)
+        source = self.root / 'malformed.json'
+        source.write_bytes(canonical_bytes(value))
+        error = StringIO()
+        with redirect_stderr(error):
+            result = main(['compile', '--input', str(source), '--repo-root', str(self.root)])
+        self.assertEqual(result, 2)
+        self.assertNotIn('Traceback', error.getvalue())
+
+    def test_non_object_approval_frame_is_a_workflow_error(self):
+        value = fixture(self.root)
+        raw = b'null'
+        approval = self.root / '.state/approval.json'
+        approval.write_bytes(raw)
+        value['spec']['approval_ref'] = 'sha256:' + digest(raw)
+        with self.assertRaises(WorkflowError):
+            compile_workflow(value, self.root)
+        value = fixture(self.root)
+        raw = b'{"decision":"approved","reviewed_artifacts":{"spec":{"path":".specs/spec.md","sha256":"' + digest(b'approved specification\n').encode() + b'"},"schema":"delegation-plan-review","version":true}'
+        approval.write_bytes(raw)
+        value['spec']['approval_ref'] = 'sha256:' + digest(raw)
+        with self.assertRaises(WorkflowError):
+            compile_workflow(value, self.root)
+
     def test_preserves_nonsecret_key_environment_values(self):
         value = fixture(self.root)
         value['checks'][0]['environment']['CACHE_KEY'] = 'worker-cache-key'

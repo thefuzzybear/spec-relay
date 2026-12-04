@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import PurePosixPath
 
 
@@ -78,6 +79,19 @@ def string(value, label, nonempty=True):
     if not isinstance(value, str) or (nonempty and not value.strip()):
         raise WorkflowError(f"{label} must be a string")
     return value
+
+
+def filesystem_path(value, label):
+    """Accept only text paths at public JSON and API boundaries."""
+    if not isinstance(value, (str, os.PathLike)):
+        raise WorkflowError(f"{label} must be a filesystem path")
+    try:
+        path = os.fspath(value)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowError(f"{label} must be a filesystem path") from exc
+    if not isinstance(path, str) or not path or '\x00' in path:
+        raise WorkflowError(f"{label} must be a filesystem path")
+    return path
 
 
 def string_list(value, label, allow_empty=False):

@@ -175,6 +175,50 @@ class StateTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             workflow_status(altered, self.state)
 
+    def test_candidate_identity_type_matrix_rejects_before_creating_state_files(self):
+        for owner in (None, 4, True, [], {}, ''):
+            with self.subTest(owner_type=type(owner).__name__, owner=owner):
+                path = self.root / ('invalid-' + str(len(str(owner))) + '-' + type(owner).__name__ + '.jsonl')
+                event = {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': owner}
+                with self.assertRaises(WorkflowError):
+                    record_transition(self.workflow, path, None, 'candidate', event)
+                self.assertFalse(path.exists())
+                self.assertFalse(path.with_suffix(path.suffix + '.lock').exists())
+
+    def test_candidate_event_and_idempotency_identity_types_are_checked_before_io(self):
+        for field, value in (('candidate_hash', None), ('candidate_hash', []), ('candidate_hash', {}), ('type', [])):
+            with self.subTest(field=field, value_type=type(value).__name__):
+                path = self.root / f'bad-event-{field}-{type(value).__name__}.jsonl'
+                event = {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'}
+                event[field] = value
+                with self.assertRaises(WorkflowError):
+                    record_transition(self.workflow, path, None, 'event', event)
+                self.assertFalse(path.with_suffix(path.suffix + '.lock').exists())
+        with self.assertRaises(WorkflowError):
+            record_transition(self.workflow, self.root / 'bad-key.jsonl', None, {},
+                              {'type': 'candidate', 'candidate_hash': self.candidate, 'owner_agent_id': 'owner'})
+
+    def test_malformed_journal_rows_raise_workflow_error(self):
+        for raw in (b'[]\n', b'null\n', b'{"sequence":true}\n', b'{"sequence":1,"event":[]}\n'):
+            with self.subTest(raw=raw):
+                path = self.root / ('bad-' + str(len(raw)) + '.jsonl')
+                path.write_bytes(raw)
+                with self.assertRaises(WorkflowError):
+                    workflow_status(self.workflow, path)
+
+    def test_malformed_check_evidence_frames_are_blocked(self):
+        evidence = run_check(self.workflow, 'core', self.root, log_dir=self.root / 'evidence-logs')
+        evidence['version'] = True
+        with self.assertRaises(WorkflowError):
+            self.add({'type': 'check', 'evidence': evidence}, 'malformed-evidence')
+        from ub_execute.workflow_v2 import digest_json
+        evidence = run_check(self.workflow, 'core', self.root, log_dir=self.root / 'evidence-logs')
+        evidence['status'] = []
+        evidence.pop('evidence_hash')
+        evidence['evidence_hash'] = digest_json(evidence)
+        with self.assertRaises(WorkflowError):
+            self.add({'type': 'check', 'evidence': evidence}, 'malformed-status')
+
 
 if __name__ == '__main__':
     unittest.main()

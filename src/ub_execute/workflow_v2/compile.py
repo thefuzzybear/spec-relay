@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-from .contracts import WorkflowError, digest_json, exact_keys, normalized_repo_path, sha256, string, string_list, strict_loads, unique_ids
+from .contracts import WorkflowError, canonical_bytes, digest_json, exact_keys, filesystem_path, normalized_repo_path, sha256, string, string_list, strict_loads, unique_ids
 
 TOP = {'schema', 'version', 'workflow_id', 'repository', 'spec', 'context', 'requirements', 'tests', 'tasks', 'routing', 'checks', 'walkthrough', 'constraints', 'canonicalization'}
 ROLES = ['intent_requirements', 'components_workflows', 'data_evidence', 'security_governance', 'implementation_resilience']
@@ -96,13 +96,14 @@ def _validate_check(check):
 
 def compile_workflow(value, repo_root='.'):
     """Validate input and bind every mandatory context item to bytes on disk."""
+    canonical_bytes(value)
     exact_keys(value, TOP, 'workflow input')
-    if value['schema'] != 'spec-relay-workflow-v2-input' or value['version'] != 2:
+    if not isinstance(value['schema'], str) or type(value['version']) is not int or value['schema'] != 'spec-relay-workflow-v2-input' or value['version'] != 2:
         raise WorkflowError("Unsupported workflow schema or version")
     string(value['workflow_id'], 'workflow id')
     exact_keys(value['repository'], {'root', 'base_revision'}, 'repository')
-    root = Path(repo_root).resolve()
-    declared_root = Path(value['repository']['root'])
+    root = Path(filesystem_path(repo_root, 'Supplied repository root')).resolve()
+    declared_root = Path(filesystem_path(value['repository']['root'], 'Declared repository root'))
     if not declared_root.is_absolute() or declared_root.resolve() != root:
         raise WorkflowError("Supplied repository root does not match the declared root")
     string(value['repository']['base_revision'], 'base revision')
@@ -133,8 +134,15 @@ def compile_workflow(value, repo_root='.'):
             record = strict_loads(resolved.read_text(encoding='utf-8'))
         except WorkflowError:
             continue
-        spec_binding = record.get('reviewed_artifacts', {}).get('spec', {}) if isinstance(record, dict) else {}
-        if record.get('decision') == 'approved' and spec_binding.get('path') == spec_path and spec_binding.get('sha256') == value['spec']['sha256']:
+        if not isinstance(record, dict):
+            continue
+        artifacts = record.get('reviewed_artifacts')
+        if not isinstance(artifacts, dict):
+            continue
+        spec_binding = artifacts.get('spec')
+        if not isinstance(spec_binding, dict):
+            continue
+        if record.get('schema') in {'delegation-plan-review', 'delegation-plan-clarification-review'} and type(record.get('version')) is int and record.get('version') == 1 and record.get('decision') == 'approved' and spec_binding.get('path') == spec_path and spec_binding.get('sha256') == value['spec']['sha256']:
             approval_found = True
             break
     if not approval_found:
@@ -166,6 +174,12 @@ def compile_workflow(value, repo_root='.'):
     test_map = {item['id']: item for item in tests}
     task_map = {item['id']: item for item in tasks}
     for req in requirements:
+        for linked in (test_map[test_id].get('requirement_ids') for test_id in req['test_ids']):
+            if not isinstance(linked, list) or any(not isinstance(item, str) for item in linked):
+                raise WorkflowError("Test requirement links must be string arrays")
+        for linked in (task_map[task_id].get('requirement_ids') for task_id in req['task_ids']):
+            if not isinstance(linked, list) or any(not isinstance(item, str) for item in linked):
+                raise WorkflowError("Task requirement links must be string arrays")
         if any(req['id'] not in test_map[test_id].get('requirement_ids', []) for test_id in req['test_ids']):
             raise WorkflowError("Requirement and test links must be reciprocal")
         if any(req['id'] not in task_map[task_id].get('requirement_ids', []) for task_id in req['task_ids']):
@@ -242,15 +256,15 @@ def validate_compiled_workflow(workflow):
     if not isinstance(workflow, dict):
         raise WorkflowError("Compiled workflow envelope is invalid")
     exact_keys(workflow, {'schema', 'version', 'workflow_id', 'revision', 'workflow_hash', 'repository_root', 'input', 'context_contents', 'spec_path'}, 'compiled workflow')
-    if workflow.get('schema') != 'spec-relay-workflow-v2-compiled' or workflow.get('version') != 2:
+    if workflow.get('schema') != 'spec-relay-workflow-v2-compiled' or type(workflow.get('version')) is not int or workflow.get('version') != 2:
         raise WorkflowError("Compiled workflow envelope is invalid")
     value = workflow.get('input')
-    root = Path(workflow.get('repository_root', '')).resolve()
+    root = Path(filesystem_path(workflow.get('repository_root'), 'Compiled repository root')).resolve()
     if not root.is_absolute():
         raise WorkflowError("Compiled workflow repository root is invalid")
     fresh = compile_workflow(value, root)
     derived = {'workflow_id': fresh['workflow_id'], 'revision': fresh['revision'], 'workflow_hash': fresh['workflow_hash'],
                'spec_path': fresh['spec_path'], 'context_contents': fresh['context_contents']}
-    if any(workflow.get(key) != expected for key, expected in derived.items()) or Path(value['repository']['root']).resolve() != root:
+    if any(workflow.get(key) != expected for key, expected in derived.items()) or Path(filesystem_path(value['repository']['root'], 'Declared repository root')).resolve() != root:
         raise WorkflowError("Compiled workflow fields do not match strict input validation")
     return root

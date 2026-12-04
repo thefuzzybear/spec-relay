@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .checks import _fingerprints, _parse_report, candidate_fingerprint
 from .compile import validate_compiled_workflow
-from .contracts import WorkflowError, canonical_bytes, digest_json, normalized_repo_path, sha256, strict_loads
+from .contracts import WorkflowError, canonical_bytes, digest_json, filesystem_path, normalized_repo_path, sha256, strict_loads
 
 
 def _read(path, workflow_hash):
@@ -18,6 +18,17 @@ def _read(path, workflow_hash):
             record = strict_loads(line)
         except ValueError as exc:
             raise WorkflowError("Transition journal contains invalid JSON") from exc
+        if not isinstance(record, dict):
+            raise WorkflowError("Transition journal row must be an object")
+        required = {'sequence', 'previous_hash', 'workflow_hash', 'idempotency_key', 'payload_hash', 'event', 'record_hash'}
+        if set(record) != required or type(record['sequence']) is not int or not isinstance(record['idempotency_key'], str) or not record['idempotency_key'] or not isinstance(record['event'], dict):
+            raise WorkflowError("Transition journal row fields are invalid")
+        for field in ('workflow_hash', 'payload_hash', 'record_hash'):
+            if not isinstance(record[field], str):
+                raise WorkflowError("Transition journal digest fields are invalid")
+        if record['previous_hash'] is not None and not isinstance(record['previous_hash'], str):
+            raise WorkflowError("Transition journal previous hash is invalid")
+        _validate_event_types(record['event'])
         expected = dict(record)
         claimed = expected.pop('record_hash', None)
         if record.get('sequence') != index or record.get('previous_hash') != previous or record.get('workflow_hash') != workflow_hash or claimed != digest_json(expected):
@@ -36,11 +47,20 @@ def _event_hash(event):
 
 
 def _check_evidence(workflow, evidence, root, candidate):
-    if not isinstance(evidence, dict) or evidence.get('schema') != 'workflow-v2-check-evidence' or evidence.get('version') != 1:
+    if not isinstance(evidence, dict) or evidence.get('schema') != 'workflow-v2-check-evidence' or type(evidence.get('version')) is not int or evidence.get('version') != 1:
+        return False
+    required = {'schema', 'version', 'check_id', 'candidate_hash', 'status', 'exit_code', 'timed_out', 'duration_ns', 'fingerprints_before', 'fingerprints_after', 'evidence_valid', 'report', 'raw_log', 'evidence_hash'}
+    if set(evidence) != required or not isinstance(evidence.get('check_id'), str) or type(evidence.get('timed_out')) is not bool or type(evidence.get('evidence_valid')) is not bool:
+        return False
+    if evidence.get('exit_code') is not None and type(evidence.get('exit_code')) is not int:
+        return False
+    if type(evidence.get('duration_ns')) is not int or evidence['duration_ns'] < 0 or not isinstance(evidence.get('report'), dict):
+        return False
+    if not isinstance(evidence.get('fingerprints_before'), dict) or not isinstance(evidence.get('fingerprints_after'), dict):
         return False
     supplied = dict(evidence)
     claimed = supplied.pop('evidence_hash', None)
-    if claimed != digest_json(supplied) or evidence.get('status') not in {'passed', 'blocked'}:
+    if claimed != digest_json(supplied) or not isinstance(evidence.get('status'), str) or evidence.get('status') not in {'passed', 'blocked'}:
         return False
     if evidence.get('candidate_hash') != candidate or evidence.get('fingerprints_before') != evidence.get('fingerprints_after'):
         return False
@@ -63,8 +83,6 @@ def _check_evidence(workflow, evidence, root, candidate):
         if sha256(raw_log) != log['sha256']:
             return False
     except OSError:
-        return False
-    if not isinstance(evidence.get('duration_ns'), int) or evidence['duration_ns'] < 0:
         return False
     output = raw_log.decode('utf-8', errors='replace')
     if evidence.get('timed_out'):
@@ -92,6 +110,8 @@ def _review_artifact(event, root):
     except (OSError, WorkflowError):
         return False
     role = event.get('role', 'terra_adversarial')
+    if not isinstance(artifact, dict) or type(artifact.get('version')) is not int:
+        return False
     expected = {'schema': 'workflow-v2-review-report', 'version': 1, 'candidate_hash': event.get('candidate_hash'),
                 'role': role, 'agent_id': event.get('agent_id'), 'passed': event.get('passed'),
                 'requested_model': event.get('requested_model'), 'reported_model': event.get('reported_model'),
@@ -198,22 +218,60 @@ def _state_view(workflow, path, records, root):
 def workflow_status(workflow, state_path):
     """Read the journal and current inputs. Never create or update state."""
     root = validate_compiled_workflow(workflow)
-    path = Path(state_path)
+    path = Path(filesystem_path(state_path, 'Workflow state path'))
     if path.is_symlink() or (path.resolve() != root and root not in path.resolve().parents):
         raise WorkflowError("Workflow state path must remain inside the repository")
     records = _read(path, workflow['workflow_hash'])
     return _state_view(workflow, path, records, root)
 
 
-def _validate_transition(workflow, event, records, root):
+def _validate_event_types(event):
+    """Check public transition primitives before journal or filesystem access."""
+    canonical_bytes(event)
     if not isinstance(event, dict) or not isinstance(event.get('type'), str):
         raise WorkflowError("Transition event needs a type")
+    kind = event['type']
+    string_fields = {
+        'candidate': {'candidate_hash', 'owner_agent_id'},
+        'luna_review': {'candidate_hash', 'role', 'agent_id', 'requested_model', 'report_source'},
+        'terra_review': {'candidate_hash', 'agent_id', 'requested_model', 'report_source'},
+        'repair': {'owner_agent_id', 'candidate_hash'},
+        'walkthrough': {'candidate_hash', 'artifact_path', 'artifact_sha256'},
+    }
+    if kind == 'check':
+        if set(event) != {'type', 'evidence'} or not isinstance(event['evidence'], dict):
+            raise WorkflowError("Check event fields are invalid")
+        return
+    required = {'candidate': {'type', 'candidate_hash', 'owner_agent_id'},
+                'luna_review': {'type', 'candidate_hash', 'role', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'},
+                'terra_review': {'type', 'candidate_hash', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'},
+                'repair': {'type', 'owner_agent_id', 'finding_ids', 'candidate_hash'},
+                'walkthrough': {'type', 'candidate_hash', 'artifact_path', 'artifact_sha256'}}
+    if kind not in required or set(event) != required[kind]:
+        raise WorkflowError("Transition event fields are invalid")
+    if any(not isinstance(event[field], str) or not event[field].strip() for field in string_fields[kind]):
+        raise WorkflowError("Transition identity and string fields must be non-empty strings")
+    if kind in {'luna_review', 'terra_review'}:
+        if type(event['passed']) is not bool or (event['reported_model'] is not None and not isinstance(event['reported_model'], str)):
+            raise WorkflowError("Review result fields have invalid types")
+        if event['report_source'] not in {'agent', 'host'} or not (event['cost'] == 'unknown' or type(event['cost']) is int and event['cost'] >= 0):
+            raise WorkflowError("Review provenance fields have invalid types")
+        if not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) or not item for item in event['finding_ids']):
+            raise WorkflowError("Review findings must be string identifiers")
+        if not isinstance(event['report_ref'], dict) or set(event['report_ref']) != {'path', 'sha256'} or any(not isinstance(event['report_ref'][key], str) for key in ('path', 'sha256')):
+            raise WorkflowError("Review report reference fields are invalid")
+    if kind == 'repair' and (not isinstance(event['finding_ids'], list) or any(not isinstance(item, str) or not item for item in event['finding_ids'])):
+        raise WorkflowError("Repair findings must be string identifiers")
+
+
+def _validate_transition(workflow, event, records, root):
+    _validate_event_types(event)
     kind = event['type']
     current = candidate_fingerprint(workflow, root)
     view = _state_view(workflow, Path(''), records, root)
     owner = view['owner_agent_id']
     if kind == 'candidate':
-        if set(event) != {'type', 'candidate_hash', 'owner_agent_id'} or event['candidate_hash'] != current or not event['owner_agent_id']:
+        if event['candidate_hash'] != current:
             raise WorkflowError("Candidate event must bind the current file-content hash and an owner")
         if owner and event['owner_agent_id'] != owner:
             raise WorkflowError("Changed candidates must remain with the original implementation owner")
@@ -265,6 +323,8 @@ def _validate_transition(workflow, event, records, root):
         if root not in target.parents or not target.is_file() or sha256(target.read_bytes()) != event['artifact_sha256']:
             raise WorkflowError("Walkthrough artifact is missing or stale")
         artifact = strict_loads(target.read_text(encoding='utf-8'))
+        if not isinstance(artifact, dict) or type(artifact.get('version')) is not int or not isinstance(artifact.get('requirement_ids'), list) or any(not isinstance(item, str) for item in artifact['requirement_ids']):
+            raise WorkflowError("Walkthrough artifact fields are invalid")
         required_ids = {item['id'] for item in workflow['input']['requirements']}
         if set(artifact) != {'schema', 'version', 'candidate_hash', 'passed', 'requirement_ids'} or artifact['schema'] != 'workflow-v2-walkthrough' or artifact['version'] != 1 or artifact['candidate_hash'] != current or artifact['passed'] is not True or not required_ids <= set(artifact['requirement_ids']):
             raise WorkflowError("Walkthrough artifact does not cover the current acceptance requirements")
@@ -274,10 +334,13 @@ def _validate_transition(workflow, event, records, root):
 
 def record_transition(workflow, state_path, expected_head, idempotency_key, event):
     """Append one compare-and-swap transition. Replays are exact-payload only."""
-    if not isinstance(idempotency_key, str) or not idempotency_key:
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise WorkflowError("Idempotency key must be a non-empty string")
+    _validate_event_types(event)
+    if expected_head is not None and (not isinstance(expected_head, str) or len(expected_head) != 64 or any(char not in '0123456789abcdef' for char in expected_head)):
+        raise WorkflowError("Expected journal head must be a SHA-256 digest or null")
     root = validate_compiled_workflow(workflow)
-    path = Path(state_path)
+    path = Path(filesystem_path(state_path, 'Workflow state path'))
     if path.is_symlink() or (path.resolve() != root and root not in path.resolve().parents):
         raise WorkflowError("Workflow state path must remain inside the repository")
     path.parent.mkdir(parents=True, exist_ok=True)

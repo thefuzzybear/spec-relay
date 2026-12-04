@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .checks import candidate_fingerprint
 from .compile import validate_compiled_workflow
-from .contracts import WorkflowError, digest_json
+from .contracts import WorkflowError, digest_json, string
 
 
 def _limits(task):
@@ -29,6 +29,10 @@ def _evidence_blockers(workflow, candidate_revision, evidence):
 
 def build_task_packet(workflow, task_id, candidate_revision, evidence=None):
     root = validate_compiled_workflow(workflow)
+    string(task_id, 'Task id')
+    string(candidate_revision, 'Candidate revision')
+    if evidence is not None and not isinstance(evidence, list):
+        raise WorkflowError("Evidence must be a list")
     task = next((item for item in workflow['input']['tasks'] if item['id'] == task_id), None)
     if task is None:
         raise WorkflowError("Unknown task id")

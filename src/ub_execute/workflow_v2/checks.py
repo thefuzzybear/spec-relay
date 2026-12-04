@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from .contracts import WorkflowError, digest_json, sha256
+from .contracts import WorkflowError, digest_json, filesystem_path, sha256, string
 from .compile import validate_compiled_workflow
 
 MAX_OUTPUT = 65536
@@ -96,7 +96,7 @@ def _resolve_executable(check, root):
 def candidate_fingerprint(workflow, repository_root='.'):
     """Hash current owned files, test files, check inputs, context, spec, and runtime."""
     root = validate_compiled_workflow(workflow)
-    if Path(repository_root).resolve() != root:
+    if Path(filesystem_path(repository_root, 'Candidate repository root')).resolve() != root:
         raise WorkflowError("Candidate root does not match the compiled repository")
     inp = workflow['input']
     paths = set()
@@ -147,7 +147,7 @@ def _parse_report(check, output, exit_code):
             report = json.loads(output)
         except (TypeError, ValueError):
             report = None
-        if not isinstance(report, dict) or report.get('version') != 1 or report.get('tool') != 'quality-suite' or not isinstance(report.get('reports'), dict):
+        if not isinstance(report, dict) or type(report.get('version')) is not int or report.get('version') != 1 or report.get('tool') != 'quality-suite' or not isinstance(report.get('reports'), dict):
             return False, {'format': fmt, 'tests': 0, 'reason': 'malformed_report'}
         from .. import quality
         names, reports = {'dryer', 'crapper', 'mutator'}, report['reports']
@@ -165,10 +165,14 @@ def _parse_report(check, output, exit_code):
 
 def run_check(workflow, check_id, repository_root='.', log_dir=None):
     """Run one exact declared argv and return bounded candidate-bound evidence."""
+    string(check_id, 'Check id')
+    compiled_root = validate_compiled_workflow(workflow)
+    repository_root = filesystem_path(repository_root, 'Check repository root')
+    if log_dir is not None:
+        log_dir = filesystem_path(log_dir, 'Check log directory')
     check = next((item for item in workflow['input']['checks'] if item['id'] == check_id), None)
     if check is None:
         raise WorkflowError("Unknown check id")
-    compiled_root = validate_compiled_workflow(workflow)
     root = Path(repository_root).resolve()
     if root != compiled_root:
         raise WorkflowError("Check root does not match the compiled repository")

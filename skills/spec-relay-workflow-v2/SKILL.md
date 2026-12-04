@@ -32,6 +32,7 @@ The task input gives the absolute repository root. Use that root for every comma
 Use the packet's absolute allowed write targets with `apply_patch`.
 Use absolute paths with `apply_patch` because `exec_command` workdir may not set its patch root.
 Check that every changed path matches the exact task scope.
+Before handoff, run a schema type matrix. Use null, boolean, number, string, list, and object values for path, command, limit, and identity fields. Require a workflow error for each invalid input. Require exit status 2 for each invalid CLI request. Check malformed journal, approval, review, and evidence JSON frames. Check types before filesystem use. Do not hide boundary errors with a catch-all exception handler.
 The workflow does not provide operating system write isolation.
 
 ## Build packets and check state
@@ -62,6 +63,8 @@ Do not replace an exact check with a shell command.
 7. Send consolidated findings to the same implementation owner.
 8. Before repair, record the full Git base SHA and a content snapshot of the failing candidate.
 9. Re-run affected checks and all six reviews after any candidate change.
+
+For an application spec, run the walkthrough against the running app and its acceptance criteria. Set `walkthrough.required` to `true`. Record evidence for every acceptance criterion before closure. Run all required project checks on the combined revision.
 
 Do not let the owner review its work. Do not let a reviewer use another reviewer's identity.
 Do not let Terra use the owner or a Luna reviewer's identity.
