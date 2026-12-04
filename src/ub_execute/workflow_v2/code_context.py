@@ -689,7 +689,7 @@ def _embed_chunks(chunks, state, profile, client, deadline):
         key = _sha(_json_bytes([profile.sha256, _sha(embed_text.encode("utf-8")), record["path"],
                                 record["chunking_policy_sha256"], record["parser_version"], _EMBEDDING_FRAME]))
         cache_keys[_chunk_id(record)] = key
-        records_by_key[key] = record
+        records_by_key.setdefault(key, []).append(record)
     cache = {}
     cache_path = state / "code-context.sqlite3"
     if cache_path.exists():
@@ -708,9 +708,10 @@ def _embed_chunks(chunks, state, profile, client, deadline):
                         vector = json.loads(row[4])
                     except (TypeError, ValueError):
                         continue
-                    record = records_by_key.get(row[0])
-                    if (record is not None and row[1] == profile.sha256
-                            and row[2] == record["chunk_sha256"] and row[3] == record["path"]
+                    members = records_by_key.get(row[0])
+                    if (members and row[1] == profile.sha256
+                            and all(row[2] == item["chunk_sha256"] and row[3] == item["path"]
+                                    for item in members)
                             and _valid_vector(vector, profile.dimension)):
                         cache[row[0]] = tuple(vector)
         except sqlite3.Error as exc:
@@ -718,12 +719,13 @@ def _embed_chunks(chunks, state, profile, client, deadline):
         finally:
             connection.close()
     pending = []
-    for key, record in records_by_key.items():
+    for key, members in records_by_key.items():
         cached = cache.get(key)
         if cached is not None:
-            vectors[_chunk_id(record)] = cached
+            for record in members:
+                vectors[_chunk_id(record)] = cached
         else:
-            pending.append(record)
+            pending.append((key, members))
     requests = 0
     try:
         for start in range(0, len(pending), profile.max_batch):
@@ -731,7 +733,8 @@ def _embed_chunks(chunks, state, profile, client, deadline):
             if remaining_ms <= 0:
                 raise TimeoutError("The complete indexing deadline expired.")
             batch = pending[start:start + profile.max_batch]
-            embed_texts = [f"File: {item['path']}\nSymbol: {item['qualified_symbol']}\nOwner context: {item['embedding_context']}\n{item['text']}" for item in batch]
+            representatives = [members[0] for _, members in batch]
+            embed_texts = [f"File: {item['path']}\nSymbol: {item['qualified_symbol']}\nOwner context: {item['embedding_context']}\n{item['text']}" for item in representatives]
             if any(len(text) > profile.max_document_chars for text in embed_texts):
                 return {}, {}, requests, "unavailable"
             result = client.embed_batch(embed_texts, prefix=profile.document_prefix,
@@ -740,10 +743,12 @@ def _embed_chunks(chunks, state, profile, client, deadline):
             requests += 1
             if not isinstance(result, (tuple, list)) or len(result) != len(batch):
                 return {}, {}, requests, "unavailable"
-            for record, vector in zip(batch, result):
+            for (_, members), vector in zip(batch, result):
                 if not _valid_vector(vector, profile.dimension):
                     return {}, {}, requests, "unavailable"
-                vectors[_chunk_id(record)] = tuple(float(value) for value in vector)
+                normalized_vector = tuple(float(value) for value in vector)
+                for record in members:
+                    vectors[_chunk_id(record)] = normalized_vector
         return vectors, cache_keys, requests, "unqualified"
     except Exception:
         return {}, {}, requests, "unavailable"

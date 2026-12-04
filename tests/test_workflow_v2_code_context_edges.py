@@ -57,6 +57,39 @@ class DeadlineEmbedder(FakeEmbedder):
 
 
 class CodeContextEdgeTests(CodeContextCase):
+    def test_duplicate_embedding_input_links_every_chunk_on_cold_and_warm_build(self):
+        source = "def repeated():\n    return 'same body'\n\ndef repeated():\n    return 'same body'\n"
+        self.write_source("src/repeated.py", source)
+        self.commit_sources()
+        client = FakeEmbedder()
+        from ub_execute.workflow_v2 import code_context
+        with patch.object(code_context, "_profile", return_value=(client.profile, None, "profile_configured")), \
+                patch.object(code_context, "_with_injected_client", return_value=(client.profile, client)):
+            cold = code_index(str(self.root), str(self.state), paths=["src/repeated.py"], embedding_client=client)
+            connection = sqlite3.connect(self.state / "code-context.sqlite3")
+            cold_rows = connection.execute(
+                "SELECT chunk_id,cache_key FROM chunk_embedding WHERE generation_sha256=? ORDER BY chunk_id",
+                (cold["generation_sha256"],)).fetchall()
+            cache_count = connection.execute("SELECT COUNT(*) FROM embedding_cache").fetchone()[0]
+            connection.close()
+
+            warm = code_index(str(self.root), str(self.state), paths=["src/repeated.py"], embedding_client=client)
+            connection = sqlite3.connect(self.state / "code-context.sqlite3")
+            warm_rows = connection.execute(
+                "SELECT chunk_id,cache_key FROM chunk_embedding WHERE generation_sha256=? ORDER BY chunk_id",
+                (warm["generation_sha256"],)).fetchall()
+            connection.close()
+
+        self.assertEqual(cold["indexed_chunk_count"], 2)
+        self.assertEqual(len({row[0] for row in cold_rows}), 2)
+        self.assertEqual(len(cold_rows), 2)
+        self.assertEqual(len({row[1] for row in cold_rows}), 1)
+        self.assertEqual(cache_count, 1)
+        self.assertEqual((cold["embedding_requests"], len(client.calls), len(client.calls[0][0])), (1, 1, 1))
+        self.assertEqual(warm["generation_sha256"], cold["generation_sha256"])
+        self.assertEqual(warm["embedding_requests"], 0)
+        self.assertEqual(warm_rows, cold_rows)
+
     def test_generation_binds_complete_canonical_tracked_inventory(self):
         self.write_source("src/selected.py", "def selected():\n    return 1\n")
         self.write_source("docs/first.txt", "tracked one\n")
