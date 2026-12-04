@@ -44,7 +44,14 @@ def _hash_path(path, allowed_root=None):
 
 
 def _runtime_paths(root):
-    return {'workflow_v2': Path(__file__).resolve().parent, 'quality_policy': _quality_policy_path()}
+    paths = {'workflow_v2': Path(__file__).resolve().parent, 'quality_policy': _quality_policy_path()}
+    package = Path(root) / 'src/ub_execute'
+    if (package / 'workflow_v2/contracts.py').is_file():
+        if package.is_symlink() or any(path.is_symlink() for path in package.rglob('*')):
+            raise WorkflowError("Self-hosted package dependencies cannot use symlinks")
+        # Self-tests import catalog and runtime dependencies beyond this module.
+        paths['self_hosted_package'] = package
+    return paths
 
 
 def _quality_policy_path():

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from test_workflow_v2_contracts import fixture
-from ub_execute.workflow_v2 import WorkflowError, compile_workflow
+from ub_execute.workflow_v2 import WorkflowError, candidate_fingerprint, compile_workflow
 from ub_execute.workflow_v2.contracts import digest_json
 from ub_execute.workflow_v2.proofs import PROOF_RULES, run_python_proof, validate_proof_evidence
 
@@ -67,6 +67,35 @@ class PythonProofTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_self_hosted_fault_copy_preserves_hash_bound_package_dependencies(self):
+        package = self.root / 'src/ub_execute'
+        (package / 'workflow_v2').mkdir(parents=True)
+        (package / '__init__.py').write_text('')
+        (package / 'workflow_v2/contracts.py').write_text('SCHEMA = "self-host-test"\n')
+        helper = package / 'helper.py'
+        helper.write_text('OFFSET = 0\n')
+        target = self.root / 'src/one.py'
+        target.write_text('from ub_execute.helper import OFFSET\ndef double(value):\n    return value * 2\n')
+        workflow = compile_workflow(self.value, self.root)
+        before = candidate_fingerprint(workflow, self.root)
+        original = target.read_bytes()
+        evidence = run_python_proof(workflow, 'proof-double', 'known-bad', self.root)
+        self.assertEqual(evidence['status'], 'passed', evidence)
+        self.assertEqual(evidence['classification'], 'semantic_red')
+        self.assertEqual(evidence['test_count'], 1)
+        self.assertEqual(target.read_bytes(), original)
+        helper.write_text('OFFSET = 1\n')
+        self.assertNotEqual(candidate_fingerprint(workflow, self.root), before)
+
+    def test_self_hosted_dependency_directory_symlink_is_rejected(self):
+        package = self.root / 'src/ub_execute'
+        (package / 'workflow_v2').mkdir(parents=True)
+        (package / 'workflow_v2/contracts.py').write_text('SCHEMA = "self-host-test"\n')
+        (package / 'linked').symlink_to(self.root / 'tests', target_is_directory=True)
+        workflow = compile_workflow(self.value, self.root)
+        with self.assertRaisesRegex(WorkflowError, 'cannot use symlinks'):
+            candidate_fingerprint(workflow, self.root)
 
     def test_real_named_case_captures_semantic_red_then_green_and_target_trace(self):
         oracle = json.loads((Path(__file__).parent / 'fixtures/workflow_safeguard_oracles.json').read_text(encoding='utf-8'))

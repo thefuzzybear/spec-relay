@@ -206,6 +206,9 @@ atexit.register(write_report)
 
 def _copy_runner_inputs(workflow, check, root, destination):
     paths = set(check['inputs'])
+    # This dependency closure is also hashed by checks._runtime_paths.
+    if (root / 'src/ub_execute/workflow_v2/contracts.py').is_file():
+        paths.add('src/ub_execute')
     for task in workflow['input']['tasks']:
         paths.update(task['scope'])
     for relative in sorted(paths):
