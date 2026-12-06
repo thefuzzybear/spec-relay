@@ -6,7 +6,7 @@ from unittest.mock import patch
 from test_workflow_v2_contracts import fixture
 from test_workflow_v2_proofs import add_proof_contract, sha
 from ub_execute.workflow_v2 import candidate_fingerprint, compile_workflow, record_transition, run_check, workflow_status
-from ub_execute.workflow_v2.contracts import canonical_bytes, digest_json
+from ub_execute.workflow_v2.contracts import WorkflowError, canonical_bytes, digest_json
 from ub_execute.workflow_v2.defaults import (ARTIFACT_SCHEMA, _index_state_dir, _reference, _task_query,
                                               adopt_workflow, effective_state_workflow, prepare_workflow)
 from ub_execute.workflow_v2.state import _read
@@ -169,6 +169,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
                    'generation_sha256': generation,
                    'query_sha256': sha(_task_query(self.workflow, 'A').encode('utf-8')), 'result_ids': ['chunk-1'],
                    'scoped_paths': ['src/one.py'], 'unindexed_paths': [], 'index_state_dir': str(state_dir)}
+        self.assertFalse(_retrieval_receipt_current(receipt, resolved_root, expected_query=_task_query(self.workflow, 'A')))
         with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
             self.assertTrue(_retrieval_receipt_current(receipt, resolved_root, expected_query=_task_query(self.workflow, 'A')))
             self.assertFalse(_retrieval_receipt_current(receipt, resolved_root, expected_query='Task B: another task'))
@@ -228,7 +229,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
                                   safeguards_profile=self.profile)
         self.assertEqual(report['status'], 'blocked')
         self.assertIn('single_task_defaults', {item['id'] for item in report['blocking_needs']})
-        with self.assertRaises(Exception):
+        with self.assertRaises(WorkflowError):
             adopt_workflow(multi_value, str(self.root), 'A', str(self.root / '.state/multi.json'),
                            proposal_ref={'path': '.state/workflow-v2-defaults/' + '0' * 64 + '.json',
                                          'sha256': '0' * 64}, expected_head=None,
@@ -236,7 +237,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
         event = {'type': 'adopt_defaults', 'version': 1, 'base_workflow_hash': multi['workflow_hash'],
                  'artifact_ref': {'path': '.state/workflow-v2-defaults/' + '0' * 64 + '.json', 'sha256': '0' * 64},
                  'task_id': 'A', 'owner_agent_id': 'owner-1', 'candidate_hash': None, 'expected_head': None}
-        with self.assertRaises(Exception):
+        with self.assertRaises(WorkflowError):
             _overlay_from_event(multi, event, self.root)
         multi_state = self.root / '.state/multi-direct.jsonl'
         candidate = candidate_fingerprint(multi, self.root)
