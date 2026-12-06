@@ -73,9 +73,13 @@ def build_task_packet(workflow, task_id, candidate_revision, evidence=None):
 
 
 def build_repair_packet(workflow, task_id, candidate_revision, state_path, findings, evidence=None):
-    base = build_task_packet(workflow, task_id, candidate_revision, evidence)
-    from .state import workflow_status
+    from .defaults import effective_state_workflow
+    from .state import _read, workflow_status
+    root = Path(workflow['repository_root'])
     status = workflow_status(workflow, state_path)
+    records = _read(Path(state_path), workflow['workflow_hash'])
+    effective = effective_state_workflow(workflow, records, root)
+    base = build_task_packet(effective, task_id, candidate_revision, evidence)
     original_owner_id = status.get('owner_agent_id')
     task = next((item for item in workflow['input']['tasks'] if item['id'] == task_id), None)
     if task is None:

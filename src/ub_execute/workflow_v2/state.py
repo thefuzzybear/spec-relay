@@ -206,14 +206,33 @@ def _validate_recovery_authorization(workflow, event, records, root, owner, atte
         raise WorkflowError("Recovery authorization does not bind the recorded candidate")
 
 
-def _state_view(workflow, path, records, root):
+def _state_view(workflow, path, records, root, *, resolve_adoption=True):
+    if resolve_adoption:
+        from .defaults import _apply_context_refresh, _overlay_from_event, effective_state_workflow
+        effective = effective_state_workflow(workflow, records, root)
+        if effective is not workflow:
+            event = next(row['event'] for row in records if row['event'].get('type') == 'adopt_defaults')
+            overlay = _overlay_from_event(workflow, event, root)
+            for row in records:
+                if row['event'].get('type') == 'refresh_context':
+                    overlay = _apply_context_refresh(workflow, row['event'], root, overlay, records)
+            return _state_view_effective(effective, path, records, root, overlay)
+    return _state_view_effective(workflow, path, records, root)
+
+
+def _state_view_effective(workflow, path, records, root, overlay=None):
     current = candidate_fingerprint(workflow, root)
     owner = None
     candidate_event = None
+    adopted_owner = None
     for item in records:
         event = item['event']
+        if event.get('type') == 'adopt_defaults':
+            adopted_owner = event.get('owner_agent_id')
         if event.get('type') == 'candidate':
             candidate_event, owner = event, event['owner_agent_id']
+    if owner is None:
+        owner = adopted_owner
     candidate_is_current = bool(candidate_event and candidate_event.get('candidate_hash') == current)
     checks = {}
     reviews = {}
@@ -329,6 +348,13 @@ def _state_view(workflow, path, records, root):
         'walkthrough_pass': not workflow['input']['walkthrough']['required'] or bool(walkthrough and walkthrough.get('passed')),
     }
     gates.update(safeguards_gates)
+    if overlay is not None:
+        from .defaults import _retrieval_receipt_current
+        receipt = overlay.get('retrieval_receipt', {})
+        retrieval_pass = _retrieval_receipt_current(receipt, root)
+        gates['retrieval_pass'] = retrieval_pass
+        if not retrieval_pass:
+            blockers.append('Current semantic retrieval evidence is missing or invalid.')
     complete = all(gates.values()) and not blockers
     next_action = ('record_candidate' if not candidate_event else
                    'refresh_candidate' if not candidate_is_current else
@@ -366,6 +392,36 @@ def _validate_event_types(event):
     if not isinstance(event, dict) or not isinstance(event.get('type'), str):
         raise WorkflowError("Transition event needs a type")
     kind = event['type']
+    if kind == 'adopt_defaults':
+        required = {'type', 'version', 'base_workflow_hash', 'artifact_ref', 'task_id',
+                    'owner_agent_id', 'candidate_hash', 'expected_head'}
+        if set(event) != required or type(event.get('version')) is not int or event['version'] != 1:
+            raise WorkflowError('Defaults adoption event fields are invalid')
+        for field in ('base_workflow_hash',):
+            value = event.get(field)
+            if not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+                raise WorkflowError('Defaults adoption digest fields are invalid')
+        candidate = event.get('candidate_hash')
+        if candidate is not None and (not isinstance(candidate, str) or len(candidate) != 64 or any(c not in '0123456789abcdef' for c in candidate)):
+            raise WorkflowError('Defaults adoption candidate digest is invalid')
+        if event.get('expected_head') is not None and (not isinstance(event['expected_head'], str) or len(event['expected_head']) != 64):
+            raise WorkflowError('Defaults adoption expected head is invalid')
+        if not all(isinstance(event.get(key), str) and event[key].strip() for key in ('task_id', 'owner_agent_id')):
+            raise WorkflowError('Defaults adoption identity fields are invalid')
+        if not isinstance(event.get('artifact_ref'), dict) or set(event['artifact_ref']) != {'path', 'sha256'}:
+            raise WorkflowError('Defaults adoption artifact reference is invalid')
+        return
+    if kind == 'refresh_context':
+        required = {'type', 'version', 'base_workflow_hash', 'artifact_ref', 'owner_agent_id', 'expected_head'}
+        if set(event) != required or type(event.get('version')) is not int or event['version'] != 1:
+            raise WorkflowError('Context refresh event fields are invalid')
+        if not all(isinstance(event.get(key), str) and event[key].strip() for key in ('base_workflow_hash', 'owner_agent_id')):
+            raise WorkflowError('Context refresh identity fields are invalid')
+        if event.get('expected_head') is not None and (not isinstance(event['expected_head'], str) or len(event['expected_head']) != 64):
+            raise WorkflowError('Context refresh expected head is invalid')
+        if not isinstance(event.get('artifact_ref'), dict) or set(event['artifact_ref']) != {'path', 'sha256'}:
+            raise WorkflowError('Context refresh artifact reference is invalid')
+        return
     if kind == 'proof_evidence':
         if set(event) != {'type', 'evidence'} or not isinstance(event['evidence'], dict):
             raise WorkflowError("Proof evidence event fields are invalid")
@@ -440,6 +496,46 @@ def _validate_transition(workflow, event, records, root):
     current = candidate_fingerprint(workflow, root)
     view = _state_view(workflow, Path(''), records, root)
     owner = view['owner_agent_id']
+    if kind == 'adopt_defaults':
+        from .defaults import _overlay_from_event
+        if any(record['event'].get('type') == 'adopt_defaults' for record in records):
+            raise WorkflowError('Defaults were already adopted for this workflow')
+        if event['expected_head'] != _head(records):
+            raise WorkflowError('Defaults adoption must bind the current journal head')
+        candidate = next((record['event'].get('candidate_hash') for record in reversed(records)
+                          if record['event'].get('type') == 'candidate'), None)
+        if ((owner and event['owner_agent_id'] != owner) or event['candidate_hash'] != candidate or
+                event['base_workflow_hash'] != workflow['workflow_hash']):
+            raise WorkflowError('Defaults adoption must bind the current candidate, owner, and base workflow')
+        artifact = _overlay_from_event(workflow, event, root)
+        value = dict(workflow['input'])
+        value['safeguards_profile'] = artifact['safeguards_profile']
+        from .compile import compile_workflow
+        compile_workflow(value, root)
+        receipt = artifact['retrieval_receipt']
+        if (receipt.get('semantic_state') != 'unqualified' or receipt.get('dense_used') is not True or
+                not isinstance(receipt.get('generation_sha256'), str) or not isinstance(receipt.get('profile_sha256'), str)):
+            raise WorkflowError('Defaults adoption needs qualified semantic retrieval evidence')
+        return
+    if kind == 'refresh_context':
+        from .defaults import _apply_context_refresh, _overlay_from_event
+        adoption = next((record['event'] for record in records if record['event'].get('type') == 'adopt_defaults'), None)
+        if adoption is None or event['expected_head'] != _head(records) or event['base_workflow_hash'] != workflow['workflow_hash']:
+            raise WorkflowError('Context refresh needs an adopted workflow and current journal head')
+        overlay = _overlay_from_event(workflow, adoption, root)
+        refreshed = _apply_context_refresh(workflow, event, root, overlay, records + [{'event': event, 'sequence': len(records) + 1}])
+        if event['owner_agent_id'] != view['owner_agent_id']:
+            raise WorkflowError('Context refresh must keep the original implementation owner')
+        if refreshed['safeguards_profile'] != overlay['safeguards_profile']:
+            raise WorkflowError('Context refresh cannot change the adopted safeguards profile')
+        return
+    from .defaults import effective_state_workflow
+    effective_workflow = effective_state_workflow(workflow, records, root)
+    if effective_workflow is not workflow:
+        workflow = effective_workflow
+        current = candidate_fingerprint(workflow, root)
+        view = _state_view_effective(workflow, Path(''), records, root)
+        owner = view['owner_agent_id']
     if kind == 'candidate':
         if workflow['input'].get('safeguards_profile') is not None:
             from .progress import evaluate_progress
@@ -452,7 +548,7 @@ def _validate_transition(workflow, event, records, root):
             raise WorkflowError("Candidate event must bind the current file-content hash and an owner")
         if owner and event['owner_agent_id'] != owner:
             raise WorkflowError("Changed candidates must remain with the original implementation owner")
-        if owner and event['candidate_hash'] != view['recorded_candidate']:
+        if owner and view['recorded_candidate'] is not None and event['candidate_hash'] != view['recorded_candidate']:
             prior_candidate_index = max(index for index, record in enumerate(records) if record['event'].get('type') == 'candidate')
             repaired = any(index > prior_candidate_index and record['event'].get('type') == 'repair' and record['event'].get('owner_agent_id') == owner and record['event'].get('candidate_hash') == view['recorded_candidate'] for index, record in enumerate(records))
             if not repaired:
@@ -465,8 +561,12 @@ def _validate_transition(workflow, event, records, root):
         claimed_hash = evidence.get('evidence_hash')
         unhashed = dict(evidence)
         unhashed.pop('evidence_hash', None)
-        if (workflow['input'].get('safeguards_profile') is None or claimed_hash != digest_json(unhashed) or
-                evidence.get('schema') != 'workflow-v2-proof-evidence' or type(evidence.get('version')) is not int or evidence.get('version') != 1 or
+        profile = workflow['input'].get('safeguards_profile') or {}
+        contract = next((item for item in profile.get('proof_contracts', []) if item.get('id') == evidence.get('contract_id')), None)
+        native = bool(profile.get('version') == 2 and isinstance(contract, dict) and contract.get('native_runner') is not None)
+        expected_schema = 'workflow-v2-native-proof-evidence' if native else 'workflow-v2-proof-evidence'
+        if (contract is None or claimed_hash != digest_json(unhashed) or
+                evidence.get('schema') != expected_schema or type(evidence.get('version')) is not int or evidence.get('version') != 1 or
                 evidence.get('workflow_hash') != workflow['workflow_hash'] or evidence.get('candidate_hash') != current or
                 evidence.get('phase') not in {'red', 'green', 'known-good', 'known-bad'} or evidence.get('status') not in {'passed', 'blocked'}):
             raise WorkflowError("Proof evidence must be hash-bound to a current declared run")
@@ -510,7 +610,7 @@ def _validate_transition(workflow, event, records, root):
         if set(event) != fields or event['candidate_hash'] != current or not isinstance(event['agent_id'], str) or not event['agent_id'] or type(event['passed']) is not bool:
             raise WorkflowError("Terra report fields or candidate binding are invalid")
         status = _state_view(workflow, Path(''), records, root)
-        missing_safeguards = any(not status['required_gates'].get(gate, True) for gate in ('proofs_pass', 'standards_pass', 'progress_clear'))
+        missing_safeguards = any(not status['required_gates'].get(gate, True) for gate in ('proofs_pass', 'standards_pass', 'progress_clear', 'retrieval_pass'))
         if not status['required_gates']['required_checks_pass'] or not status['required_gates']['five_luna_reviews_pass'] or missing_safeguards:
             message = ("Terra review cannot start before all required checks, safeguards, and five Luna reviews pass"
                        if workflow['input'].get('safeguards_profile') is not None
