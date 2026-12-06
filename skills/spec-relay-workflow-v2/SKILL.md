@@ -33,6 +33,9 @@ Never install a runner or start the model service to hide a prerequisite failure
 
 Adopt the returned proposal with `workflow_v2_adopt` or CLI `adopt`.
 Use the current journal head and the actual owner identity.
+An exact retry returns the original append acknowledgment.
+Read current status before dispatch.
+That acknowledgment cannot certify current readiness or waive a gate.
 Use the returned effective compiled workflow for checks, proofs, standards, and worker packets.
 Use the original compiled workflow and original journal for status and transitions.
 The runtime resolves the adopted profile when it checks those transitions.

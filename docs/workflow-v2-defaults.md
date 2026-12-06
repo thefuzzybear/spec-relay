@@ -54,6 +54,11 @@ workflow_v2 adopt --input "$INPUT" --repo-root "$TARGET_ROOT" \
   --owner-agent-id "$OWNER_AGENT_ID"
 ```
 
+An exact idempotent retry acknowledges the original journal append.
+It does not certify present readiness or revalidate current files.
+Read current status before dispatch.
+Current status still enforces every adopted gate, even when a historical retry returns its original acknowledgment.
+
 For an empty journal, omit `--expected-head`.
 The first candidate must use the adopted owner identity.
 The operation does not record a candidate or pass evidence on the owner's behalf.
