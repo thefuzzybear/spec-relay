@@ -122,6 +122,13 @@ def _overlay_from_event(base, event, root):
         raise WorkflowError('Defaults adoption names an unknown task')
     if not isinstance(artifact['retrieval_receipt'], dict):
         raise WorkflowError('Defaults overlay needs a semantic retrieval receipt')
+    effective_input = deepcopy(base['input'])
+    effective_input['safeguards_profile'] = artifact['safeguards_profile']
+    compile_workflow(effective_input, root)
+    task = next(item for item in base['input']['tasks'] if item['id'] == event['task_id'])
+    missing_languages = _missing_standards_coverage(artifact['safeguards_profile'], task)
+    if missing_languages:
+        raise WorkflowError(f"Defaults adoption lacks task standards profiles for: {', '.join(missing_languages)}")
     return artifact
 
 
@@ -137,6 +144,16 @@ def _retrieval_candidates(task, paths):
     if paths:
         candidates.update(paths)
     return candidates
+
+
+def _missing_standards_coverage(safeguards_profile, task):
+    """Return scoped languages that lack an applicable validated profile."""
+    from .standards import EXTENSIONS
+    scoped_extensions = {Path(path).suffix.lower() for path in task['scope']}
+    required = {language for language, extensions in EXTENSIONS.items() if scoped_extensions & extensions}
+    configured = {profile['language'] for profile in safeguards_profile['standards_profiles']
+                  if task['id'] in profile['task_ids']}
+    return sorted(required - configured)
 
 
 def _apply_context_refresh(base, event, root, overlay, records):
@@ -416,6 +433,11 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
             effective = compile_workflow(value, root)
         except WorkflowError as exc:
             blockers.append({'id': 'safeguards_profile', 'reason': str(exc)})
+    if effective is not None:
+        missing_languages = _missing_standards_coverage(effective['input']['safeguards_profile'], task)
+        if missing_languages:
+            blockers.append({'id': 'standards_profiles',
+                             'reason': f"Task-scoped standards profiles are missing for: {', '.join(missing_languages)}"})
     proposal_ref = None
     if effective is not None and retrieval is not None and not blockers:
         artifact = {'schema': ARTIFACT_SCHEMA, 'version': 1, 'base_workflow_hash': base['workflow_hash'],
@@ -492,6 +514,10 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
     value = deepcopy(base['input'])
     value['safeguards_profile'] = artifact['safeguards_profile']
     compile_workflow(value, root)
+    task = next(item for item in base['input']['tasks'] if item['id'] == task_id)
+    missing_languages = _missing_standards_coverage(artifact['safeguards_profile'], task)
+    if missing_languages:
+        raise WorkflowError(f"Defaults adoption lacks task standards profiles for: {', '.join(missing_languages)}")
     records = existing_records
     if _head(records) != expected_head:
         raise WorkflowError('Transition head is stale')

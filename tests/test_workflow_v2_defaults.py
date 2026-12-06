@@ -37,6 +37,11 @@ class WorkflowDefaultsTests(unittest.TestCase):
         contract = profile['proof_contracts'][0]
         contract['fixture'] = {'path': 'tests/test_one.py', 'sha256': source_hash, 'independent_source': 'approved test fixture'}
         contract['oracle'] = {'path': 'tests/test_one.py', 'sha256': source_hash, 'independent_source': 'approved independent oracle'}
+        profile['standards_profiles'] = [{
+            'language': 'python', 'task_ids': ['A'], 'paths': ['src/one.py', 'tests/test_one.py'],
+            'rule_ids': ['PY.CAST', 'PY.ANY', 'PY.SUPPRESSION'],
+            'checks': [{'id': 'core', 'role': 'unit'}], 'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
+        }]
         profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
         profile_path = self.root / 'retrieval-profile.json'
         profile_path.write_text('{}', encoding='utf-8')
@@ -289,6 +294,48 @@ class WorkflowDefaultsTests(unittest.TestCase):
         event['expected_head'] = candidate_ack['head']
         with self.assertRaisesRegex(Exception, 'exactly one task'):
             record_transition(multi, multi_state, candidate_ack['head'], 'multi-adopt-direct', event)
+
+    def test_missing_scoped_language_profile_blocks_preparation_and_direct_adoption(self):
+        import copy
+        value = copy.deepcopy(self.value)
+        (self.root / 'src/two.ts').write_text('export const value = 1;\n', encoding='utf-8')
+        value['tasks'][0]['scope'].append('src/two.ts')
+        base = compile_workflow(value, self.root)
+        profile = copy.deepcopy(self.profile)
+        profile['standards_profiles'] = [{
+            'language': 'python', 'task_ids': ['A'], 'paths': ['src/one.py', 'tests/test_one.py'],
+            'rule_ids': ['PY.CAST', 'PY.ANY', 'PY.SUPPRESSION'],
+            'checks': [{'id': 'core', 'role': 'unit'}], 'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
+        }]
+        profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
+        prepared = prepare_workflow(value, str(self.root), 'A', str(self.root / '.state/missing-language.json'),
+                                   safeguards_profile=profile)
+        self.assertEqual(prepared['status'], 'blocked')
+        blocker = next(item for item in prepared['blocking_needs'] if item['id'] == 'standards_profiles')
+        self.assertIn('typescript', blocker['reason'])
+        self.assertIsNone(prepared['task_packet'])
+        self.assertIsNone(prepared['proposal_ref'])
+
+        receipt = {'semantic_state': 'unqualified', 'dense_used': True}
+        artifact = {'schema': ARTIFACT_SCHEMA, 'version': 1, 'base_workflow_hash': base['workflow_hash'],
+                    'task_id': 'A', 'safeguards_profile': profile, 'retrieval_receipt': receipt}
+        raw = canonical_bytes(artifact)
+        digest = sha(raw)
+        artifact_path = self.root / '.state/workflow-v2-defaults' / f'{digest}.json'
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        artifact_path.write_bytes(raw)
+        artifact_path.chmod(0o600)
+        reference = {'path': artifact_path.relative_to(self.root).as_posix(), 'sha256': digest}
+        journal = self.root / '.state/missing-language.jsonl'
+        candidate = candidate_fingerprint(base, self.root)
+        candidate_ack = record_transition(base, journal, None, 'missing-language-candidate',
+                                          {'type': 'candidate', 'candidate_hash': candidate,
+                                           'owner_agent_id': 'owner-1'})
+        event = {'type': 'adopt_defaults', 'version': 1, 'base_workflow_hash': base['workflow_hash'],
+                 'artifact_ref': reference, 'task_id': 'A', 'owner_agent_id': 'owner-1',
+                 'candidate_hash': candidate, 'expected_head': candidate_ack['head']}
+        with self.assertRaisesRegex(Exception, 'task standards profiles.*typescript'):
+            record_transition(base, journal, candidate_ack['head'], 'missing-language-adopt', event)
 
     def test_repeated_failed_checks_block_candidate_transition_without_manual_outcome(self):
         from ub_execute.workflow_v2.defaults import effective_state_workflow

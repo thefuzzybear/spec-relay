@@ -92,6 +92,13 @@ class DefaultsTransportTests(unittest.TestCase):
             root = Path(caller).resolve()
             value = add_proof_contract(fixture(root), root)
             profile = value.pop('safeguards_profile')
+            profile['standards_profiles'] = [{
+                'language': 'python', 'task_ids': ['A'], 'paths': ['src/one.py', 'tests/test_one.py'],
+                'rule_ids': ['PY.CAST', 'PY.ANY', 'PY.SUPPRESSION'],
+                'checks': [{'id': 'core', 'role': 'unit'}], 'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
+            }]
+            from ub_execute.workflow_v2.contracts import digest_json
+            profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
             (root / '.state/workflow-v2-defaults').symlink_to(external, target_is_directory=True)
             config = root / '.state/model-profile.json'
             config.write_text('{}')
