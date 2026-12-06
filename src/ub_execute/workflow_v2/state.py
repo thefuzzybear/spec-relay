@@ -635,7 +635,8 @@ def _validate_transition(workflow, event, records, root):
         from .progress import evaluate_progress
         if workflow['input'].get('safeguards_profile') is None or event['candidate_hash'] != current:
             raise WorkflowError("Progress recovery must bind the current candidate and safeguards profile")
-        history = [record['event'] for record in records if record['event'].get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}]
+        adopted = any(record['event'].get('type') == 'adopt_defaults' for record in records)
+        history = _progress_history(workflow, records, include_check_failures=adopted)
         progress = evaluate_progress(workflow, history + [event], sum(1 for record in records if record['event'].get('type') == 'candidate'), root)
         if not progress['recovery_ready']:
             raise WorkflowError("Progress recovery needs a fresh diagnosis and changed strategy or test")

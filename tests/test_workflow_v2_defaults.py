@@ -543,8 +543,10 @@ class WorkflowDefaultsTests(unittest.TestCase):
         self.assertTrue(status['required_gates']['retrieval_pass'])
         self.assertTrue(status['complete'])
 
-    def test_repeated_failed_checks_block_candidate_transition_without_manual_outcome(self):
+    def test_adopted_failed_checks_use_synthesized_progress_recovery_before_next_candidate(self):
         from ub_execute.workflow_v2.defaults import effective_state_workflow
+        from ub_execute.workflow_v2.progress import outcome_fingerprint
+        from ub_execute.workflow_v2.state import _progress_history
         state = self.root / '.state' / 'repeat-run.jsonl'
         ref = self._proposal()
         self._adopt_with_valid_readiness(self.value, str(self.root), 'A', str(state), proposal_ref=ref,
@@ -573,6 +575,57 @@ class WorkflowDefaultsTests(unittest.TestCase):
         with self.assertRaises(Exception):
             record_transition(self.workflow, state, result['head'], 'candidate-3',
                               {'type': 'candidate', 'candidate_hash': next_candidate, 'owner_agent_id': 'owner-1'})
+        records = _read(state, self.workflow['workflow_hash'])
+        self.assertFalse(any(row['event'].get('type') == 'progress_outcome' for row in records))
+        history = _progress_history(effective, records, include_check_failures=True)
+        synthesized = [event for event in history if event.get('type') == 'progress_outcome']
+        self.assertEqual(len(synthesized), 2)
+        legacy_history = _progress_history(effective, records, include_check_failures=False)
+        self.assertFalse(any(event.get('type') == 'progress_outcome' for event in legacy_history))
+        repeated_fingerprint = outcome_fingerprint(synthesized[-1]['outcome'])
+        baseline_strategy = synthesized[-1]['outcome']['strategy_fingerprint']
+
+        def recovery(agent_id, strategy_fingerprint, key):
+            diagnosis = {'schema': 'workflow-v2-progress-diagnosis', 'version': 1,
+                         'outcome_fingerprint': repeated_fingerprint, 'candidate_hash': next_candidate,
+                         'agent_id': agent_id, 'role': 'intent_requirements', 'classification': 'tool',
+                         'finding_ids': synthesized[-1]['outcome']['finding_ids'], 'decision': 'change_strategy'}
+            path = self.root / '.state' / f'{key}-diagnosis.json'
+            raw = canonical_bytes(diagnosis)
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            event = {'type': 'progress_recovery', 'candidate_hash': next_candidate,
+                     'outcome_fingerprint': repeated_fingerprint,
+                     'diagnosis_ref': {'path': path.relative_to(self.root).as_posix(), 'sha256': sha(raw)},
+                     'strategy_fingerprint': strategy_fingerprint, 'discriminating_test_id': 'T1'}
+            with self.assertRaises(Exception):
+                record_transition(self.workflow, state, result['head'], key, event)
+
+        changed_strategy = digest_json({'strategy': 'use focused invariant check'})
+        recovery('owner-1', changed_strategy, 'same-owner-recovery')
+        recovery('independent-reviewer', baseline_strategy, 'unchanged-strategy-recovery')
+
+        diagnosis = {'schema': 'workflow-v2-progress-diagnosis', 'version': 1,
+                     'outcome_fingerprint': repeated_fingerprint, 'candidate_hash': next_candidate,
+                     'agent_id': 'independent-reviewer', 'role': 'intent_requirements', 'classification': 'tool',
+                     'finding_ids': synthesized[-1]['outcome']['finding_ids'], 'decision': 'change_strategy'}
+        diagnosis_path = self.root / '.state' / 'valid-recovery-diagnosis.json'
+        diagnosis_raw = canonical_bytes(diagnosis)
+        diagnosis_path.write_bytes(diagnosis_raw)
+        diagnosis_path.chmod(0o600)
+        recovery_event = {'type': 'progress_recovery', 'candidate_hash': next_candidate,
+                          'outcome_fingerprint': repeated_fingerprint,
+                          'diagnosis_ref': {'path': diagnosis_path.relative_to(self.root).as_posix(),
+                                            'sha256': sha(diagnosis_raw)},
+                          'strategy_fingerprint': changed_strategy, 'discriminating_test_id': 'T1'}
+        result = record_transition(self.workflow, state, result['head'], 'valid-progress-recovery', recovery_event)
+        with patch('ub_execute.workflow_v2.defaults._retrieval_receipt_current', return_value=True):
+            status = workflow_status(self.workflow, state)
+        self.assertTrue(status['required_gates']['progress_clear'])
+        refreshed = candidate_fingerprint(effective, self.root)
+        result = record_transition(self.workflow, state, result['head'], 'candidate-after-recovery',
+                                   {'type': 'candidate', 'candidate_hash': refreshed, 'owner_agent_id': 'owner-1'})
+        self.assertEqual(_read(state, self.workflow['workflow_hash'])[-1]['event']['type'], 'candidate')
 
     def test_context_refresh_keeps_profile_and_does_not_create_a_candidate_or_repair(self):
         ref = self._proposal()
