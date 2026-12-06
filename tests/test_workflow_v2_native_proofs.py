@@ -158,9 +158,37 @@ class NativeProofTests(unittest.TestCase):
 
     def test_native_failure_without_assertion_is_rejected(self):
         from ub_execute.workflow_v2.native_proofs import _parse_json_report
-        report = {'numTotalTests':1,'numPassedTests':0,'numFailedTests':1,'numPendingTests':0,'testResults':[{'assertionResults':[{'fullName':'case','status':'failed','failureMessages':['Cannot find module']}]}]}
+        report = {'numTotalTests':1,'numPassedTests':0,'numFailedTests':1,'numPendingTests':0,'testResults':[{'assertionResults':[{'fullName':'case','status':'failed','failureMessages':['Error: expected service is unavailable'],'failureDetails':[{'name':'Error','message':'expected service is unavailable'}]}]}]}
         with self.assertRaisesRegex(WorkflowError, 'assertion failure'):
-            _parse_json_report(json.dumps(report).encode(), 'case', ['src/target.ts'], {})
+            _parse_json_report(json.dumps(report).encode(), 'case', ['src/target.ts'], {str(self.root/'src/target.ts'):{'s':{'0':1},'f':{},'b':{}}}, self.root)
+
+    def test_runtime_error_with_expected_wording_cannot_create_native_red(self):
+        from ub_execute.workflow_v2 import checks, compile
+        self.source.write_text('export const twice = () => { throw new Error("expected service is unavailable"); };\n')
+        fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
+        with patch.object(compile, 'validate_compiled_workflow', side_effect=lambda workflow: self.root), patch.object(checks, 'candidate_fingerprint', side_effect=fingerprint):
+            evidence = run_native_proof(self.workflow, 'proof-twice', 'red', self.root)
+        self.assertEqual(evidence['status'], 'blocked')
+        self.assertEqual(evidence['classification'], 'invalid_proof')
+
+    def test_malformed_native_profile_and_report_shapes_raise_workflow_error(self):
+        from copy import deepcopy
+        from ub_execute.workflow_v2.native_proofs import _parse_json_report
+        profile = self.workflow['input']['safeguards_profile']
+        for field, value in (('requirement_id', []), ('test_id', {}), ('target_paths', 'src/target.ts')):
+            changed = deepcopy(profile)
+            changed['proof_contracts'][0][field] = value
+            changed['profile_revision'] = digest_json({k:v for k,v in changed.items() if k != 'profile_revision'})
+            with self.subTest(field=field), self.assertRaises(WorkflowError):
+                validate_native_profile(changed, self.workflow['input'], self.root)
+        changed = deepcopy(profile)
+        changed['proof_contracts'][0]['native_runner']['inputs'] = [{'path':'tests/target.test.ts'}]
+        changed['profile_revision'] = digest_json({k:v for k,v in changed.items() if k != 'profile_revision'})
+        with self.assertRaises(WorkflowError):
+            validate_native_profile(changed, self.workflow['input'], self.root)
+        for report in ({'testResults':{}}, {'testResults':[{'assertionResults':{}}]}, {'testResults':[{'assertionResults':[None]}]}):
+            with self.subTest(report=report), self.assertRaises(WorkflowError):
+                _parse_json_report(json.dumps(report).encode(), 'case', ['src/target.ts'], {})
 
     def test_missing_or_stale_native_input_blocks_profile(self):
         profile = self.workflow['input']['safeguards_profile']

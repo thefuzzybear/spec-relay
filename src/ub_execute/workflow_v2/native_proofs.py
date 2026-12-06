@@ -53,6 +53,18 @@ def _test_pattern(case_id):
     return '^' + ''.join(('\\' + char) if char in special else char for char in case_id) + '$'
 
 
+def _is_assertion_failure(case):
+    messages = case.get('failureMessages')
+    if isinstance(messages, list) and any(re.match(r'^\s*AssertionError(?::|\s|$)', message) for message in messages if isinstance(message, str)):
+        return True
+    details = case.get('failureDetails')
+    if isinstance(details, list):
+        for detail in details:
+            if isinstance(detail, dict) and (detail.get('name') == 'AssertionError' or detail.get('constructor') == 'AssertionError'):
+                return True
+    return False
+
+
 def _file(root, value, label):
     relative = normalized_repo_path(value, label)
     path = root / relative
@@ -94,6 +106,9 @@ def validate_native_profile(profile, workflow_input, root):
             raise WorkflowError('Native proof contract ids must be unique')
         contracts.add(item['id'])
         req, test_id = item['requirement_id'], item['test_id']
+        string(req, 'Native proof requirement id')
+        string(test_id, 'Native proof test id')
+        string(item['runner_check_id'], 'Native proof runner check id')
         if req not in requirements or test_id not in tests or test_id not in requirements[req]['test_ids'] or req not in tests[test_id]['requirement_ids']:
             raise WorkflowError('Native proof requirement and test links are invalid')
         covered.add(req)
@@ -121,14 +136,16 @@ def validate_native_profile(profile, workflow_input, root):
             raise WorkflowError('Native runner environment is invalid')
         if any(word in key.lower() for key in env for word in ('secret', 'token', 'password', 'credential', 'api_key')):
             raise WorkflowError('Native runner cannot embed credentials')
-        if not isinstance(inputs, list) or not inputs or test_id not in tests or tests[test_id]['path'] not in inputs or not set(inputs) <= set(check['inputs']):
+        if not isinstance(item['target_paths'], list) or not item['target_paths'] or any(not isinstance(path, str) or not path for path in item['target_paths']):
+            raise WorkflowError('Native proof target paths are invalid')
+        if not isinstance(inputs, list) or not inputs or any(not isinstance(path, str) or not path for path in inputs):
+            raise WorkflowError('Native runner input paths are invalid')
+        if test_id not in tests or tests[test_id]['path'] not in inputs or not set(inputs) <= set(check['inputs']):
             raise WorkflowError('Native runner inputs must bind the declared test and check inputs')
         if tests[test_id]['path'] not in argv or 'vitest' not in Path(argv[1]).as_posix().lower() or not set(item['target_paths']) <= set(inputs):
             raise WorkflowError('Native command must run Vitest on the bound test and target sources')
         for path in inputs:
             _file(root, path, 'Native runner input')
-        if not isinstance(item['target_paths'], list) or not item['target_paths']:
-            raise WorkflowError('Native proof needs target paths')
         owners = [set(t['scope']) for t in tasks.values() if req in t['requirement_ids']]
         owned = set.union(*owners) if owners else set()
         if any(path not in owned or path not in inputs or Path(path).suffix.lower() not in {'.ts', '.tsx'} for path in item['target_paths']):
@@ -147,7 +164,7 @@ def validate_native_profile(profile, workflow_input, root):
         if not isinstance(item['calibration'], dict) or set(item['calibration']) != {'known_good', 'known_bad', 'stale'} or any(not isinstance(v, str) or not v.strip() for v in item['calibration'].values()):
             raise WorkflowError('Native proof calibration is invalid')
         challenge = item['challenge']
-        if not isinstance(challenge, dict) or set(challenge) != {'id', 'path', 'before_sha256', 'before_text', 'after_text', 'assertion'} or challenge['path'] not in item['target_paths']:
+        if not isinstance(challenge, dict) or set(challenge) != {'id', 'path', 'before_sha256', 'before_text', 'after_text', 'assertion'} or not isinstance(challenge.get('path'), str) or challenge['path'] not in item['target_paths']:
             raise WorkflowError('Native challenge fields are invalid')
         for key in ('id', 'before_text', 'after_text', 'assertion'):
             string(challenge[key], f'Native challenge {key}')
@@ -194,10 +211,16 @@ def _parse_json_report(data, case_id, target_paths, coverage_data, run_root=None
         raise WorkflowError('Vitest JSON report is malformed') from exc
     if not isinstance(report, dict) or not isinstance(coverage_data, dict):
         raise WorkflowError('Vitest report or coverage data has an invalid shape')
-    results = report.get('testResults') if isinstance(report, dict) else None
+    results = report.get('testResults')
+    if not isinstance(results, list):
+        raise WorkflowError('Vitest JSON test results have an invalid shape')
     matches = []
-    for suite in results if isinstance(results, list) else []:
-        for test in suite.get('assertionResults', []) if isinstance(suite, dict) else []:
+    for suite in results:
+        if not isinstance(suite, dict) or not isinstance(suite.get('assertionResults'), list):
+            raise WorkflowError('Vitest JSON suite results have an invalid shape')
+        for test in suite['assertionResults']:
+            if not isinstance(test, dict):
+                raise WorkflowError('Vitest JSON test case has an invalid shape')
             if test.get('fullName') == case_id:
                 matches.append(test)
     all_cases = [test for suite in results if isinstance(suite, dict) for test in suite.get('assertionResults', []) if isinstance(test, dict)] if isinstance(results, list) else []
@@ -219,11 +242,8 @@ def _parse_json_report(data, case_id, target_paths, coverage_data, run_root=None
     status = case.get('status')
     if status not in {'passed', 'failed'}:
         raise WorkflowError('Native case was skipped, pending, or invalid')
-    messages = '\n'.join(str(x) for x in case.get('failureMessages', []))
-    if status == 'failed' and 'AssertionError' not in messages and 'AssertionError' not in json.dumps(case):
-        # Jest JSON often carries matcher failures without a named class. A populated assertion failure is still required.
-        if not any(marker in messages for marker in ('AssertionError', 'AssertionError:', 'expected ', 'to be ', 'to equal', 'to strictly equal')):
-            raise WorkflowError('Native failure is not a classified assertion failure')
+    if status == 'failed' and not _is_assertion_failure(case):
+        raise WorkflowError('Native failure is not a classified assertion failure')
     target_hits = []
     for target in target_paths:
         if run_root is None:
@@ -401,7 +421,7 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
                 item.get('requirement_id') == contract['requirement_id'] and item.get('test_id') == contract['test_id'] and item.get('case_id') == contract['case_id'] and
                 item.get('runner_check_id') == contract['runner_check_id'] and item.get('runtime_pins') == runtime_pins and item.get('runner_sha256') == expected_runner and item.get('environment_sha256') == digest_json(environment) and item.get('fixture_sha256') == contract['fixture']['sha256'] and item.get('oracle_sha256') == contract['oracle']['sha256'] and
                 item.get('selection_pattern') == _test_pattern(contract['case_id']) and
-                isinstance(item.get('target_hits'), list) and bool(item['target_hits']) and len(item['target_hits']) == len(set(item['target_hits'])) and set(item['target_hits']) <= set(contract['target_paths']) and
+                isinstance(item.get('target_hits'), list) and bool(item['target_hits']) and all(isinstance(path, str) for path in item['target_hits']) and len(item['target_hits']) == len(set(item['target_hits'])) and set(item['target_hits']) <= set(contract['target_paths']) and
                 type(item.get('test_count')) is int and item.get('test_count') == 1 and type(item.get('exit_code')) is int and item.get('exit_code') == (1 if phase in {'red','known-bad'} else 0) and item.get('timed_out') is False and item.get('output_truncated') is False and type(item.get('duration_ns')) is int and item['duration_ns'] > 0)
             coverage_root = item.get('coverage_source_root')
             temp_root = Path(tempfile.gettempdir()).resolve()
