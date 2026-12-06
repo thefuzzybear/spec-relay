@@ -2,6 +2,8 @@
 from copy import deepcopy
 from pathlib import Path
 import os
+import secrets
+import sqlite3
 
 from .compile import compile_workflow, validate_compiled_workflow
 from .contracts import WorkflowError, canonical_bytes, digest_json, filesystem_path, normalized_repo_path, sha256, strict_loads
@@ -38,6 +40,55 @@ def _reference(root, reference, label='Defaults overlay'):
     if not isinstance(value, dict):
         raise WorkflowError(f'{label} file must contain an object')
     return value
+
+
+def _publish_private_artifact(root, raw, digest):
+    """Publish complete private bytes atomically without replacing a winner."""
+    root = Path(root).resolve()
+    state_dir = root / '.state'
+    if state_dir.is_symlink():
+        raise WorkflowError('Defaults state directory must not be a symlink')
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not state_dir.is_dir() or root not in state_dir.resolve().parents:
+        raise WorkflowError('Defaults state directory must remain inside the repository')
+    directory = state_dir / 'workflow-v2-defaults'
+    if directory.is_symlink():
+        raise WorkflowError('Defaults artifact directory must not be a symlink')
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not directory.is_dir() or directory.resolve().parent != state_dir.resolve():
+        raise WorkflowError('Defaults artifact directory must remain inside the repository')
+    target = directory / f'{digest}.json'
+    reference = {'path': target.relative_to(root).as_posix(), 'sha256': digest}
+    temporary = directory / f'.{digest}.{os.getpid()}.{secrets.token_hex(12)}.tmp'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    temporary_owned = False
+    try:
+        descriptor = os.open(temporary, flags, 0o600)
+        temporary_owned = True
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            _reference(root, reference)
+        else:
+            directory_descriptor = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(directory_descriptor)
+            finally:
+                os.close(directory_descriptor)
+        _reference(root, reference)
+        return reference
+    except OSError as exc:
+        raise WorkflowError('Defaults artifact could not be published atomically') from exc
+    finally:
+        if temporary_owned:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _safe_state_path(root, state_path):
@@ -190,7 +241,7 @@ def _retrieval_receipt_current(receipt, root, *, expected_query=None):
         finally:
             _close_readonly_database(connection)
         return len(rows) == len(result_ids) and {row[0] for row in rows} == set(result_ids) and all(row[1] == receipt['profile_sha256'] for row in rows)
-    except (OSError, WorkflowError, ValueError, TypeError):
+    except (OSError, sqlite3.Error, WorkflowError, ValueError, TypeError):
         return False
 
 
@@ -374,17 +425,7 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
         digest = sha256(raw)
         if len(raw) > MAX_PRIVATE_ARTIFACT_BYTES:
             raise WorkflowError('Defaults overlay exceeds its size limit')
-        directory = _safe_state_path(root, root / '.state' / 'workflow-v2-defaults')
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = directory / f'{digest}.json'
-        proposal_ref = {'path': target.relative_to(root).as_posix(), 'sha256': digest}
-        try:
-            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-        except FileExistsError:
-            _reference(root, proposal_ref)
-        else:
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(raw)
+        proposal_ref = _publish_private_artifact(root, raw, digest)
     status = None
     task_packet = None
     if effective is not None:

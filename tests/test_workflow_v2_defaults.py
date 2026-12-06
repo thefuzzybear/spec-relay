@@ -1,13 +1,15 @@
 import tempfile
 import unittest
+import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from test_workflow_v2_contracts import fixture
 from test_workflow_v2_proofs import add_proof_contract, sha
 from ub_execute.workflow_v2 import candidate_fingerprint, compile_workflow, record_transition, run_check, workflow_status
 from ub_execute.workflow_v2.contracts import WorkflowError, canonical_bytes, digest_json
-from ub_execute.workflow_v2.defaults import (ARTIFACT_SCHEMA, _index_state_dir, _reference, _task_query,
+from ub_execute.workflow_v2.defaults import (ARTIFACT_SCHEMA, _index_state_dir, _publish_private_artifact, _reference, _task_query,
                                               adopt_workflow, effective_state_workflow, prepare_workflow)
 from ub_execute.workflow_v2.state import _read
 
@@ -95,6 +97,39 @@ class WorkflowDefaultsTests(unittest.TestCase):
         target.write_bytes(target.read_bytes() + b' ')
         with self.assertRaises(Exception):
             _reference(self.root, ref)
+
+    def test_atomic_artifact_publication_recovers_from_interrupted_write(self):
+        raw = canonical_bytes({'schema': 'test', 'value': 'complete'})
+        digest = sha(raw)
+        with patch('ub_execute.workflow_v2.defaults.os.fsync', side_effect=OSError('simulated interruption')):
+            with self.assertRaises(Exception):
+                _publish_private_artifact(self.root, raw, digest)
+        artifact_dir = self.root / '.state/workflow-v2-defaults'
+        self.assertFalse((artifact_dir / f'{digest}.json').exists())
+        self.assertEqual(list(artifact_dir.glob('*.tmp')), [])
+        reference = _publish_private_artifact(self.root, raw, digest)
+        self.assertEqual(_reference(self.root, reference)['value'], 'complete')
+
+    def test_artifact_publication_never_removes_a_temp_file_it_did_not_create(self):
+        raw = canonical_bytes({'schema': 'test', 'value': 'complete'})
+        digest = sha(raw)
+        artifact_dir = self.root / '.state/workflow-v2-defaults'
+        artifact_dir.mkdir(parents=True)
+        foreign_temp = artifact_dir / f'.{digest}.{os.getpid()}.fixed.tmp'
+        foreign_temp.write_text('foreign', encoding='utf-8')
+        with patch('ub_execute.workflow_v2.defaults.secrets.token_hex', return_value='fixed'):
+            with self.assertRaises(Exception):
+                _publish_private_artifact(self.root, raw, digest)
+        self.assertEqual(foreign_temp.read_text(encoding='utf-8'), 'foreign')
+
+    def test_concurrent_artifact_publication_is_no_clobber_and_complete(self):
+        raw = canonical_bytes({'schema': 'test', 'value': 'complete'})
+        digest = sha(raw)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            refs = list(pool.map(lambda _: _publish_private_artifact(self.root, raw, digest), range(8)))
+        self.assertTrue(all(reference == refs[0] for reference in refs))
+        self.assertEqual(_reference(self.root, refs[0])['value'], 'complete')
+        self.assertEqual(list((self.root / '.state/workflow-v2-defaults').glob('*.tmp')), [])
 
     def test_unadopted_workflow_keeps_legacy_status_shape_and_gates(self):
         status = workflow_status(self.workflow, self.state)
@@ -191,6 +226,12 @@ class WorkflowDefaultsTests(unittest.TestCase):
                             0, 6, 1, 1, source_sha, '4' * 64, 'fixture-parser-v1', '6' * 64))
         connection.commit()
         connection.close()
+        connection = _database(state_dir / 'code-context.sqlite3')
+        connection.execute('DROP TABLE chunks')
+        connection.commit()
+        connection.close()
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
+            self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
         receipt['result_ids'] = ['chunk-1']
         profile_path.write_text('{"changed":true}', encoding='utf-8')
         with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
