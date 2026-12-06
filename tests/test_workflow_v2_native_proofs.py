@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -83,7 +84,7 @@ class NativeProofTests(unittest.TestCase):
         self.assertEqual(installed_package.read_bytes(), before)
 
     def test_dependency_copy_rewrites_internal_links_and_copies_writes(self):
-        from ub_execute.workflow_v2.native_proofs import _copy_dependency_tree
+        from ub_execute.workflow_v2.native_proofs import _copy_dependency_tree, _copy_dependency_portably, _rewrite_dependency_links, _validate_dependency_links
         source = self.root / 'sample-dependencies'
         package = source / 'package'; package.mkdir(parents=True)
         original = package / 'data.json'; original.write_text('{"before":true}')
@@ -96,6 +97,15 @@ class NativeProofTests(unittest.TestCase):
         self.assertIn(copied.resolve(), copied_link.resolve().parents)
         copied_link.write_text('{"changed":true}')
         self.assertEqual(original.read_text(), '{"before":true}')
+
+        expired = time.monotonic() - 1
+        with self.assertRaises(WorkflowError):
+            _validate_dependency_links(source, expired)
+        with self.assertRaises(WorkflowError):
+            _rewrite_dependency_links(copied, [(Path('.bin/package-data'), Path('package/data.json'))], expired)
+        empty_tree = self.root / 'empty-tree'; empty_tree.mkdir()
+        with self.assertRaises(WorkflowError):
+            _copy_dependency_portably(empty_tree, self.root / 'empty-copy', expired)
 
     def test_multiple_case_file_runs_only_selected_named_case(self):
         from ub_execute.workflow_v2.native_proofs import _parse_json_report

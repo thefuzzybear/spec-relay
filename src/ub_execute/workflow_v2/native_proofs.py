@@ -230,18 +230,26 @@ def _identity(native, check, root):
 def _copy_inputs(root, inputs, destination, timeout_seconds):
     deadline = time.monotonic() + timeout_seconds
     def copy_file(source, target):
-        if time.monotonic() >= deadline:
-            raise WorkflowError('Native proof snapshot exceeded the runner timeout')
-        return shutil.copy2(source, target)
+        _check_dependency_deadline(deadline)
+        result = shutil.copy2(source, target)
+        _check_dependency_deadline(deadline)
+        return result
     for relative in sorted(set(inputs)):
+        _check_dependency_deadline(deadline)
         source = root / relative
         if source.is_dir():
+            def ignore_with_deadline(_directory, names):
+                _check_dependency_deadline(deadline)
+                return [name for name in names if name in {'.git', '.state', '__pycache__', 'node_modules'}
+                        or name.endswith('.pyc') or name.startswith('.env')]
             shutil.copytree(source, destination / relative, dirs_exist_ok=True, copy_function=copy_file,
-                            ignore=shutil.ignore_patterns('.git', '.state', '__pycache__', '*.pyc', 'node_modules', '.env*'))
+                            ignore=ignore_with_deadline)
+            _check_dependency_deadline(deadline)
         elif source.is_file():
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             copy_file(source, target)
+            _check_dependency_deadline(deadline)
     dependencies = root / 'node_modules'
     if dependencies.is_dir():
         if (destination / 'node_modules').exists() or (destination / 'node_modules').is_symlink():
@@ -252,29 +260,94 @@ def _copy_inputs(root, inputs, destination, timeout_seconds):
         _copy_dependency_tree(dependencies, destination / 'node_modules', remaining)
 
 
-def _validate_dependency_links(source):
+def _check_dependency_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise WorkflowError('Dependency snapshot exceeded the native proof timeout')
+
+
+def _validate_dependency_links(source, deadline):
+    _check_dependency_deadline(deadline)
     root = Path(source).resolve()
     if not root.is_dir():
         raise WorkflowError('Installed dependency tree is missing')
     links = []
-    for current, directories, files in os.walk(root, followlinks=False):
-        for name in directories + files:
-            path = Path(current) / name
-            if path.is_symlink():
-                try:
-                    target = path.resolve(strict=True)
-                except (OSError, RuntimeError) as exc:
-                    raise WorkflowError('Installed dependency tree contains an invalid symlink') from exc
-                if target != root and root not in target.parents:
-                    raise WorkflowError('Installed dependency tree contains an external symlink')
-                links.append((path.relative_to(root), target.relative_to(root)))
+    pending = [root]
+    while pending:
+        _check_dependency_deadline(deadline)
+        current = pending.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError as exc:
+            raise WorkflowError('Cannot scan installed dependency tree') from exc
+        with entries:
+            for entry in entries:
+                _check_dependency_deadline(deadline)
+                path = Path(entry.path)
+                if entry.is_symlink():
+                    try:
+                        target = path.resolve(strict=True)
+                    except (OSError, RuntimeError) as exc:
+                        raise WorkflowError('Installed dependency tree contains an invalid symlink') from exc
+                    _check_dependency_deadline(deadline)
+                    if target != root and root not in target.parents:
+                        raise WorkflowError('Installed dependency tree contains an external symlink')
+                    links.append((path.relative_to(root), target.relative_to(root)))
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+    _check_dependency_deadline(deadline)
     return root, links
+
+
+def _copy_dependency_portably(source, destination, deadline):
+    _check_dependency_deadline(deadline)
+    destination.mkdir()
+    try:
+        entries = os.scandir(source)
+    except OSError as exc:
+        raise WorkflowError('Cannot scan installed dependency tree') from exc
+    with entries:
+        for entry in entries:
+            _check_dependency_deadline(deadline)
+            source_path, target_path = Path(entry.path), destination / entry.name
+            if entry.is_symlink():
+                try:
+                    target_path.symlink_to(os.readlink(source_path), target_is_directory=source_path.is_dir())
+                except OSError as exc:
+                    raise WorkflowError('Cannot copy installed dependency symlink') from exc
+            elif entry.is_dir(follow_symlinks=False):
+                _copy_dependency_portably(source_path, target_path, deadline)
+                _check_dependency_deadline(deadline)
+                shutil.copystat(source_path, target_path, follow_symlinks=False)
+            elif entry.is_file(follow_symlinks=False):
+                _check_dependency_deadline(deadline)
+                shutil.copy2(source_path, target_path)
+                _check_dependency_deadline(deadline)
+            _check_dependency_deadline(deadline)
+    _check_dependency_deadline(deadline)
+
+
+def _rewrite_dependency_links(destination, links, deadline):
+    for relative_link, relative_target in links:
+        _check_dependency_deadline(deadline)
+        link = destination / relative_link
+        target = destination / relative_target
+        if link.is_symlink():
+            link.unlink()
+        _check_dependency_deadline(deadline)
+        try:
+            present = target.exists()
+        except (OSError, RuntimeError) as exc:
+            raise WorkflowError('Dependency snapshot symlink target is invalid') from exc
+        if not present:
+            raise WorkflowError('Dependency snapshot symlink target is missing')
+        link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=target.is_dir())
+        _check_dependency_deadline(deadline)
 
 
 def _copy_dependency_tree(source, destination, timeout_seconds):
     """Copy dependencies into the proof snapshot, with no live writable links."""
     deadline = time.monotonic() + timeout_seconds
-    source_root, links = _validate_dependency_links(source)
+    source_root, links = _validate_dependency_links(source, deadline)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise WorkflowError('Dependency snapshot exceeded the native proof timeout')
@@ -292,40 +365,23 @@ def _copy_dependency_tree(source, destination, timeout_seconds):
             shutil.rmtree(destination)
         if result.returncode != 0:
             try:
-                shutil.copytree(source_root, destination, symlinks=True,
-                                copy_function=_bounded_copy_function(deadline))
+                _copy_dependency_portably(source_root, destination, deadline)
             except (OSError, shutil.Error, WorkflowError) as exc:
                 if destination.exists():
                     shutil.rmtree(destination, ignore_errors=True)
                 raise WorkflowError('Cannot create a private dependency snapshot') from exc
     else:
         try:
-            shutil.copytree(source_root, destination, symlinks=True,
-                            copy_function=_bounded_copy_function(deadline))
+            _copy_dependency_portably(source_root, destination, deadline)
         except (OSError, shutil.Error, WorkflowError) as exc:
             if destination.exists():
                 shutil.rmtree(destination, ignore_errors=True)
             raise WorkflowError('Cannot create a private dependency snapshot') from exc
     # Rewrite every package link to its matching path inside the private copy.
-    for relative_link, relative_target in links:
-        link = destination / relative_link
-        target = destination / relative_target
-        if link.is_symlink():
-            link.unlink()
-        if not target.exists():
-            raise WorkflowError('Dependency snapshot symlink target is missing')
-        link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=target.is_dir())
-    copied_root, _copied_links = _validate_dependency_links(destination)
+    _rewrite_dependency_links(destination, links, deadline)
+    copied_root, _copied_links = _validate_dependency_links(destination, deadline)
     if copied_root != destination.resolve():
         raise WorkflowError('Dependency snapshot root is invalid')
-
-
-def _bounded_copy_function(deadline):
-    def copy_file(source, target):
-        if time.monotonic() >= deadline:
-            raise WorkflowError('Dependency snapshot exceeded the native proof timeout')
-        return shutil.copy2(source, target)
-    return copy_file
 
 
 def _parse_json_report(data, case_id, target_paths, coverage_data, run_root=None):
@@ -401,6 +457,7 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
         return run_python_proof(workflow, contract_id, phase, root)
     check = next(c for c in workflow['input']['checks'] if c['id'] == contract['runner_check_id'])
     native = contract['native_runner']
+    started = time.monotonic_ns()
     invocation, executable, environment = _identity(native, check, root)
     pins_before = _native_runtime_pins(native, root, invocation, executable)
     before = candidate_fingerprint(workflow, root)
@@ -414,7 +471,6 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
     if artifact_dir.is_symlink() or root not in artifact_dir.resolve().parents:
         raise WorkflowError('Native proof artifact directory is unsafe')
     artifact_dir.chmod(0o700)
-    started = time.monotonic_ns()
     with tempfile.TemporaryDirectory(prefix='workflow-v2-native-') as temp:
         runroot = Path(temp)
         remaining = check['timeout_seconds'] - (time.monotonic_ns() - started) / 1_000_000_000
