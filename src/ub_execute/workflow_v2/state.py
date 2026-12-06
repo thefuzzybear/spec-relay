@@ -46,6 +46,44 @@ def _event_hash(event):
     return digest_json(event)
 
 
+def _progress_history(workflow, records, *, include_check_failures=False):
+    """Add deterministic failure outcomes for blocked checks in adopted runs."""
+    events = []
+    linked_evidence = set()
+    for record in records:
+        event = record['event']
+        if event.get('type') == 'progress_outcome':
+            linked_evidence.add(event['outcome'].get('evidence_sha256'))
+    if not include_check_failures:
+        return [record['event'] for record in records if record['event'].get('type') in
+                {'candidate', 'progress_outcome', 'progress_recovery'}]
+    stable_inputs = digest_json({'spec': workflow['input']['spec']['sha256'],
+                                 'context': [[item['id'], item['sha256']] for item in workflow['input']['context']],
+                                 'requirements': [[item['id'], item['statement']] for item in workflow['input']['requirements']]})
+    check_map = {item['id']: item for item in workflow['input']['checks']}
+    test_id = workflow['input']['tests'][0]['id']
+    for record in records:
+        event = record['event']
+        if event.get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}:
+            events.append(event)
+        elif event.get('type') == 'check':
+            evidence = event.get('evidence', {})
+            if evidence.get('status') != 'blocked' or evidence.get('evidence_hash') in linked_evidence:
+                continue
+            check = check_map.get(evidence.get('check_id'))
+            if check is None:
+                continue
+            reason = evidence.get('report', {}).get('reason', 'failed')
+            finding = f"CHECK-{check['id']}:{reason}"
+            outcome = {'input_fingerprint': stable_inputs, 'candidate_hash': evidence.get('candidate_hash', 'historical'),
+                       'runner_id': check['id'], 'environment_fingerprint': evidence.get('fingerprints_after', {}).get('environment', 'unknown'),
+                       'classification': 'tool', 'test_id': test_id, 'finding_ids': [finding],
+                       'strategy_fingerprint': digest_json({'argv': check['argv'], 'environment': check['environment']}),
+                       'evidence_sha256': evidence.get('evidence_hash', digest_json(evidence))}
+            events.append({'type': 'progress_outcome', 'candidate_hash': outcome['candidate_hash'], 'outcome': outcome})
+    return events
+
+
 def _check_evidence(workflow, evidence, root, candidate):
     if not isinstance(evidence, dict) or evidence.get('schema') != 'workflow-v2-check-evidence' or type(evidence.get('version')) is not int or evidence.get('version') != 1:
         return False
@@ -300,6 +338,8 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         blockers.append("Terra identity must differ from the owner and all Luna reviewers.")
     if workflow['input']['walkthrough']['required'] and (walkthrough is None or walkthrough.get('passed') is not True):
         blockers.append("Required app walkthrough lacks passing current evidence.")
+    if overlay is not None:
+        progress_events = _progress_history(workflow, records, include_check_failures=True)
     safeguards_gates = {}
     safeguards_freshness = {}
     if workflow['input'].get('safeguards_profile') is not None:
@@ -348,6 +388,7 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         'walkthrough_pass': not workflow['input']['walkthrough']['required'] or bool(walkthrough and walkthrough.get('passed')),
     }
     gates.update(safeguards_gates)
+    retrieval_pass = True
     if overlay is not None:
         from .defaults import _retrieval_receipt_current
         receipt = overlay.get('retrieval_receipt', {})
@@ -356,7 +397,8 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         if not retrieval_pass:
             blockers.append('Current semantic retrieval evidence is missing or invalid.')
     complete = all(gates.values()) and not blockers
-    next_action = ('record_candidate' if not candidate_event else
+    next_action = ('refresh_context' if overlay is not None and not retrieval_pass else
+                   'record_candidate' if not candidate_event else
                    'refresh_candidate' if not candidate_is_current else
                    'repair' if failed_checks or failed_luna or failed_terra else
                    'record_proof' if safeguards_gates and not safeguards_gates.get('proofs_pass') else
@@ -513,9 +555,9 @@ def _validate_transition(workflow, event, records, root):
         from .compile import compile_workflow
         compile_workflow(value, root)
         receipt = artifact['retrieval_receipt']
-        if (receipt.get('semantic_state') != 'unqualified' or receipt.get('dense_used') is not True or
-                not isinstance(receipt.get('generation_sha256'), str) or not isinstance(receipt.get('profile_sha256'), str)):
-            raise WorkflowError('Defaults adoption needs qualified semantic retrieval evidence')
+        from .defaults import _retrieval_receipt_current
+        if not _retrieval_receipt_current(receipt, root):
+            raise WorkflowError('Defaults adoption needs valid local retrieval evidence for the current sources and profile')
         return
     if kind == 'refresh_context':
         from .defaults import _apply_context_refresh, _overlay_from_event
@@ -528,6 +570,9 @@ def _validate_transition(workflow, event, records, root):
             raise WorkflowError('Context refresh must keep the original implementation owner')
         if refreshed['safeguards_profile'] != overlay['safeguards_profile']:
             raise WorkflowError('Context refresh cannot change the adopted safeguards profile')
+        from .defaults import _retrieval_receipt_current
+        if not _retrieval_receipt_current(refreshed['retrieval_receipt'], root):
+            raise WorkflowError('Context refresh needs valid local retrieval evidence for the current sources and profile')
         return
     from .defaults import effective_state_workflow
     effective_workflow = effective_state_workflow(workflow, records, root)
@@ -540,7 +585,8 @@ def _validate_transition(workflow, event, records, root):
         if workflow['input'].get('safeguards_profile') is not None:
             from .progress import evaluate_progress
             cycles = sum(1 for record in records if record['event'].get('type') == 'candidate') + 1
-            history = [record['event'] for record in records if record['event'].get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}]
+            adopted = any(record['event'].get('type') == 'adopt_defaults' for record in records)
+            history = _progress_history(workflow, records, include_check_failures=adopted)
             progress = evaluate_progress(workflow, history, cycles, root)
             if not progress['clear']:
                 raise WorkflowError("A repeated failure needs recorded independent recovery before another candidate")

@@ -8,6 +8,13 @@ from .contracts import WorkflowError, canonical_bytes, digest_json, filesystem_p
 
 ARTIFACT_SCHEMA = 'workflow-v2-defaults-overlay'
 ADOPTION_SCHEMA_VERSION = 1
+MAX_PRIVATE_ARTIFACT_BYTES = 1_048_576
+
+
+def _index_state_dir(root, base_workflow_hash, task_id):
+    """Give each workflow task an independent active index generation."""
+    scope = sha256(f'{base_workflow_hash}:{task_id}'.encode('utf-8'))
+    return Path(root) / '.state' / 'workflow-v2-defaults-index' / scope
 
 
 def _reference(root, reference, label='Defaults overlay'):
@@ -21,7 +28,8 @@ def _reference(root, reference, label='Defaults overlay'):
     if Path(relative).name != f'{digest}.json':
         raise WorkflowError(f'{label} must use a content-addressed path')
     target = root / relative
-    if target.is_symlink() or root not in target.resolve().parents or not target.is_file():
+    if (target.is_symlink() or root not in target.resolve().parents or not target.is_file() or
+            target.stat().st_mode & 0o077 or target.stat().st_size > MAX_PRIVATE_ARTIFACT_BYTES):
         raise WorkflowError(f'{label} file is missing or unsafe')
     raw = target.read_bytes()
     if sha256(raw) != digest:
@@ -30,6 +38,15 @@ def _reference(root, reference, label='Defaults overlay'):
     if not isinstance(value, dict):
         raise WorkflowError(f'{label} file must contain an object')
     return value
+
+
+def _safe_state_path(root, state_path):
+    path = Path(filesystem_path(state_path, 'Workflow state path'))
+    resolved = path.resolve()
+    root = Path(root).resolve()
+    if path.is_symlink() or (resolved != root and root not in resolved.parents):
+        raise WorkflowError('Workflow state path must remain inside the repository')
+    return path
 
 
 def _overlay_from_event(base, event, root):
@@ -65,6 +82,8 @@ def _apply_context_refresh(base, event, root, overlay, records):
     if event.get('expected_head') != head or event.get('base_workflow_hash') != base['workflow_hash']:
         raise WorkflowError('Context refresh head or base binding is invalid')
     owner = next((r['event'].get('owner_agent_id') for r in reversed(prior) if r['event'].get('type') == 'candidate'), None)
+    if owner is None:
+        owner = next((r['event'].get('owner_agent_id') for r in prior if r['event'].get('type') == 'adopt_defaults'), None)
     if not owner or event.get('owner_agent_id') != owner:
         raise WorkflowError('Context refresh must keep the original implementation owner')
     artifact = _reference(root, event['artifact_ref'], 'Context refresh')
@@ -82,19 +101,46 @@ def _apply_context_refresh(base, event, root, overlay, records):
 
 def _retrieval_receipt_current(receipt, root):
     """Check the adopted index generation and its source bytes without network access."""
-    if (not isinstance(receipt, dict) or receipt.get('semantic_state') != 'unqualified' or
-            receipt.get('dense_used') is not True or not isinstance(receipt.get('generation_sha256'), str) or
-            not isinstance(receipt.get('profile_sha256'), str)):
+    required = {'semantic_state', 'dense_used', 'profile_path', 'profile_file_sha256', 'profile_sha256',
+                'parser_cache_dir', 'parser_identities', 'generation_sha256', 'query_sha256',
+                'result_ids', 'scoped_paths', 'unindexed_paths', 'index_state_dir'}
+    if (not isinstance(receipt, dict) or set(receipt) != required or receipt.get('semantic_state') != 'unqualified' or
+            receipt.get('dense_used') is not True or not all(isinstance(receipt.get(key), str) for key in
+            ('profile_path', 'profile_file_sha256', 'profile_sha256', 'parser_cache_dir', 'generation_sha256')) or
+            not isinstance(receipt.get('parser_identities'), list) or not isinstance(receipt.get('result_ids'), list) or
+            not receipt['result_ids'] or len(receipt['result_ids']) > 5 or
+            any(not isinstance(item, str) or not item for item in receipt['result_ids']) or
+            len(set(receipt['result_ids'])) != len(receipt['result_ids'])):
         return False
     try:
-        from .code_context import _freshness, _read_generation
-        state = root / '.state' / 'workflow-v2-code-index'
+        from .code_context import _close_readonly_database, _freshness, _read_generation, _readonly_database
+        profile_path = Path(receipt['profile_path'])
+        parser_path = Path(receipt['parser_cache_dir'])
+        state = Path(receipt['index_state_dir'])
+        if (not state.is_absolute() or state.is_symlink() or not state.is_dir() or
+                Path(root).resolve() not in state.resolve().parents or
+                state.resolve().parent.name != 'workflow-v2-defaults-index'):
+            return False
+        if (not profile_path.is_absolute() or profile_path.is_symlink() or not profile_path.is_file() or
+                profile_path.stat().st_size > MAX_PRIVATE_ARTIFACT_BYTES or
+                sha256(profile_path.read_bytes()) != receipt['profile_file_sha256'] or
+                not parser_path.is_absolute() or parser_path.is_symlink() or not parser_path.is_dir()):
+            return False
         generation, metadata = _read_generation(root, state, receipt['generation_sha256'])
         active, _ = _read_generation(root, state, None)
-        if generation != active or metadata.get('profile_sha256') != receipt['profile_sha256']:
+        if (generation != active or metadata.get('profile_sha256') != receipt['profile_sha256'] or
+                metadata.get('parser_identities') != receipt['parser_identities'] or
+                not isinstance(metadata.get('embedding_snapshot_sha256'), str) or not metadata.get('embedding_snapshot_sha256')):
             return False
         files = metadata.get('files')
         if not isinstance(files, list):
+            return False
+        from .code_context import _parser_identity
+        languages = {item.get('language') for item in files if isinstance(item, dict)}
+        if any(not isinstance(language, str) for language in languages):
+            return False
+        parser_identities = sorted({_parser_identity(language, str(parser_path)) for language in languages})
+        if parser_identities != receipt['parser_identities']:
             return False
         current_paths = set()
         for item in files:
@@ -104,9 +150,50 @@ def _retrieval_receipt_current(receipt, root):
             if _freshness(root, item['path'], item['source_sha256']) != 'current':
                 return False
         declared = receipt.get('scoped_paths')
-        return isinstance(declared, list) and set(declared) <= current_paths
+        if not isinstance(declared, list) or set(declared) - current_paths:
+            return False
+        result_ids = receipt['result_ids']
+        connection = _readonly_database(state / 'code-context.sqlite3')
+        try:
+            marks = ','.join('?' for _ in result_ids)
+            rows = connection.execute(
+                f"SELECT ce.chunk_id,ec.profile_sha256 FROM chunk_embedding ce "
+                f"JOIN embedding_cache ec ON ec.cache_key=ce.cache_key "
+                f"WHERE ce.generation_sha256=? AND ce.chunk_id IN ({marks})",
+                (generation, *result_ids)).fetchall()
+        finally:
+            _close_readonly_database(connection)
+        return len(rows) == len(result_ids) and {row[0] for row in rows} == set(result_ids) and all(row[1] == receipt['profile_sha256'] for row in rows)
     except (OSError, WorkflowError, ValueError, TypeError):
         return False
+
+
+def _safeguards_requirements(workflow, task):
+    tasks = {item['id']: item for item in workflow['input']['tasks']}
+    tests = {item['id']: item for item in workflow['input']['tests']}
+    checks = workflow['input']['checks']
+    requirements = []
+    for requirement in workflow['input']['requirements']:
+        if task['id'] not in requirement['task_ids']:
+            continue
+        linked_tests = [tests[test_id] for test_id in requirement['test_ids'] if test_id in task['test_ids']]
+        target_paths = sorted({path for task_id in requirement['task_ids'] for path in tasks[task_id]['scope']})
+        test_paths = {test['path'] for test in linked_tests}
+        eligible_checks = [check['id'] for check in checks if check['kind'] == 'unittest' and
+                           test_paths <= set(check['inputs']) and set(target_paths) <= set(check['inputs'])]
+        extensions = {Path(path).suffix.lower() for path in target_paths}
+        adapters = []
+        if any(Path(test['path']).suffix.lower() == '.py' for test in linked_tests):
+            adapters.append('python-unittest')
+        if extensions & {'.ts', '.tsx'}:
+            adapters.append('native-vitest')
+        requirements.append({'requirement_id': requirement['id'], 'statement': requirement['statement'],
+                             'linked_tests': [{'test_id': test['id'], 'path': test['path'], 'behavior': test['behavior']} for test in linked_tests],
+                             'owned_target_paths': target_paths, 'eligible_check_ids': eligible_checks,
+                             'supported_adapters': adapters,
+                             'missing_fields': ['case_id', 'independent fixture', 'independent oracle',
+                                                'expected behavior', 'calibration', 'safe fault challenge']})
+    return requirements
 
 
 def effective_state_workflow(base, records, root=None):
@@ -143,12 +230,21 @@ def effective_state_workflow(base, records, root=None):
 def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, safeguards_profile=None,
                      profile_path=None, parser_cache_dir=None, paths=None):
     """Return a setup report with explicit blockers for unavailable defaults."""
+    if not isinstance(workflow_input, dict) or not isinstance(task_id, str) or not task_id.strip():
+        raise WorkflowError('Workflow input and task id are invalid')
     base = compile_workflow(workflow_input, repository_root)
     root = Path(base['repository_root'])
+    state_path = _safe_state_path(root, state_path)
+    if profile_path is not None and not isinstance(profile_path, str):
+        raise WorkflowError('Retrieval profile path must be text or null')
+    if parser_cache_dir is not None and not isinstance(parser_cache_dir, str):
+        raise WorkflowError('Parser cache path must be text or null')
+    if paths is not None and (not isinstance(paths, list) or any(not isinstance(item, str) or not item for item in paths)):
+        raise WorkflowError('Selected retrieval paths must be a list of non-empty strings')
     task = next((item for item in base['input']['tasks'] if item['id'] == task_id), None)
     if task is None:
         raise WorkflowError('Unknown task id')
-    state_file = Path(filesystem_path(state_path, 'Workflow state path'))
+    state_file = state_path
     if state_file.exists():
         from .state import _read
         records = _read(state_file, base['workflow_hash'])
@@ -174,8 +270,15 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
     else:
         # Indexing and embedding are explicit setup actions. Status and transition
         # reads never perform network requests or write index state.
-        from .code_context import code_index, search_code
-        from .code_context import _tracked_paths
+        from .code_context import _profile, _tracked_paths, code_index, search_code
+        try:
+            profile_file = Path(profile_path)
+            if profile_file.is_symlink() or not profile_file.is_file() or profile_file.stat().st_size > MAX_PRIVATE_ARTIFACT_BYTES:
+                raise WorkflowError('Retrieval profile must be a regular file no larger than 1 MiB')
+            retrieval_profile_bytes = profile_file.read_bytes()
+        except (OSError, WorkflowError) as exc:
+            retrieval_profile_bytes = None
+            blockers.append({'id': 'embedding_profile', 'reason': f'Local retrieval profile is unavailable: {exc}'})
         tracked, _ = _tracked_paths(str(root), None)
         candidates = set(paths or task['scope'])
         candidates.update(path for check in base['input']['checks'] for path in check['inputs'])
@@ -185,23 +288,46 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
         unindexed = sorted(candidates - set(scoped))
         if not scoped:
             blockers.append({'id': 'semantic_index', 'reason': 'No tracked task or required-context source files are available for indexing.'})
-        indexed = code_index(str(root), str(root / '.state' / 'workflow-v2-code-index'), str(profile_path),
-                             str(parser_cache_dir), paths=scoped) if scoped else {}
+        index_state_dir = _index_state_dir(root, base['workflow_hash'], task_id)
+        index_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        indexed = code_index(str(root), str(index_state_dir), str(profile_path),
+                             str(parser_cache_dir), paths=scoped) if scoped and retrieval_profile_bytes is not None else {}
         if indexed.get('semantic_state') != 'unqualified':
-            blockers.append({'id': 'semantic_index', 'reason': indexed.get('semantic_reason', 'A qualified semantic index is unavailable.')})
+            blockers.append({'id': 'semantic_index', 'reason': indexed.get('semantic_reason', 'A valid local semantic index is unavailable.')})
         else:
             query = f"Task {task_id}: {task['description']}"
-            result = search_code(str(root), str(root / '.state' / 'workflow-v2-code-index'), query,
+            result = search_code(str(root), str(index_state_dir), query,
                                  profile_path=str(profile_path), parser_cache_dir=str(parser_cache_dir))
-            if result.get('semantic_state') != 'unqualified' or not result.get('dense_used') or not result.get('hits'):
-                blockers.append({'id': 'semantic_retrieval', 'reason': result.get('semantic_reason', 'Semantic retrieval returned no qualified results.')})
+            current_profile_bytes = Path(profile_path).read_bytes()
+            retrieval_profile, _, _ = _profile(str(profile_path))
+            if (retrieval_profile is None or retrieval_profile.sha256 != indexed.get('profile_sha256') or
+                    sha256(current_profile_bytes) != sha256(retrieval_profile_bytes)):
+                blockers.append({'id': 'embedding_profile', 'reason': 'The configured local retrieval profile cannot load.'})
+            elif result.get('semantic_state') != 'unqualified' or not result.get('dense_used') or not result.get('hits'):
+                blockers.append({'id': 'semantic_retrieval', 'reason': result.get('semantic_reason', 'Valid local retrieval returned no dense results.')})
             else:
+                bounded_hits = result['hits'][:min(5, retrieval_profile.max_result_count)]
+                remaining_chars = min(6000, retrieval_profile.max_result_chars)
+                discovery_hits = []
+                for hit in bounded_hits:
+                    if remaining_chars <= 0:
+                        break
+                    clipped = dict(hit)
+                    clipped['text'] = hit['text'][:remaining_chars]
+                    remaining_chars -= len(clipped['text'])
+                    discovery_hits.append(clipped)
                 retrieval = {'semantic_state': result.get('semantic_state'), 'dense_used': result.get('dense_used'),
                              'profile_path': str(profile_path), 'profile_sha256': indexed.get('profile_sha256'),
+                             'profile_file_sha256': sha256(current_profile_bytes), 'parser_cache_dir': str(parser_cache_dir),
+                             'parser_identities': indexed.get('parser_identities', []),
                              'generation_sha256': indexed.get('generation_sha256'),
                              'query_sha256': sha256(query.encode('utf-8')),
-                             'result_ids': [item.get('chunk_id') for item in result['hits']],
+                             'result_ids': [item.get('chunk_id') for item in discovery_hits],
+                             'index_state_dir': str(index_state_dir.resolve()),
                              'scoped_paths': scoped, 'unindexed_paths': unindexed}
+                discovery_context = {'status': 'unqualified_local_retrieval', 'generation_sha256': indexed.get('generation_sha256'),
+                                     'semantic_authority': False, 'hits': discovery_hits,
+                                     'unindexed_paths': unindexed}
     effective = None
     if safeguards_profile is not None:
         value = deepcopy(base['input'])
@@ -225,14 +351,23 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
             target.chmod(0o600)
         proposal_ref = {'path': target.relative_to(root).as_posix(), 'sha256': digest}
     status = None
+    task_packet = None
     if effective is not None:
         from .state import workflow_status
         status = workflow_status(base, state_path)
+    if effective is not None and retrieval is not None and not blockers:
+        from .checks import candidate_fingerprint
+        from .packets import build_task_packet
+        task_packet = build_task_packet(effective, task_id, candidate_fingerprint(effective, root),
+                                        discovery_context=discovery_context)
+    safeguards_requirements = _safeguards_requirements(base, task)
     return {'schema': 'workflow-v2-defaults-preparation', 'version': 1,
             'status': 'ready' if effective is not None and retrieval is not None and not blockers else 'blocked',
             'base_compiled': base, 'effective_compiled': effective, 'task_id': task_id,
             'required_defaults': required_defaults, 'blocking_needs': blockers,
-            'retrieval_receipt': retrieval, 'proposal_ref': proposal_ref, 'status_before_adoption': status}
+            'safeguards_requirements': safeguards_requirements, 'retrieval_receipt': retrieval,
+            'discovery_context': discovery_context if retrieval is not None else None,
+            'task_packet': task_packet, 'proposal_ref': proposal_ref, 'status_before_adoption': status}
 
 
 def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, proposal_ref,
@@ -240,6 +375,33 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
     """Append a validated defaults overlay to the existing workflow journal."""
     base = compile_workflow(workflow_input, repository_root)
     root = Path(validate_compiled_workflow(base))
+    state_path = _safe_state_path(root, state_path)
+    from .state import _head, _read, record_transition
+    existing_records = _read(state_path, base['workflow_hash'])
+    replay = next((row for row in existing_records if row['idempotency_key'] == idempotency_key), None)
+    if replay is not None:
+        prior_event = replay['event']
+        if prior_event.get('type') not in {'adopt_defaults', 'refresh_context'}:
+            raise WorkflowError('Idempotency key was reused with a changed payload')
+        replay_artifact = _reference(root, proposal_ref)
+        if replay_artifact.get('task_id') != task_id or replay_artifact.get('base_workflow_hash') != base['workflow_hash']:
+            raise WorkflowError('Idempotency key was reused with a changed payload')
+        if prior_event['type'] == 'adopt_defaults':
+            before = existing_records[:replay['sequence'] - 1]
+            candidate = next((row['event'].get('candidate_hash') for row in reversed(before)
+                              if row['event'].get('type') == 'candidate'), None)
+            expected_event = {'type': 'adopt_defaults', 'version': ADOPTION_SCHEMA_VERSION,
+                              'base_workflow_hash': base['workflow_hash'], 'artifact_ref': proposal_ref,
+                              'task_id': task_id, 'owner_agent_id': owner_agent_id, 'candidate_hash': candidate,
+                              'expected_head': expected_head}
+        else:
+            expected_event = {'type': 'refresh_context', 'version': 1, 'base_workflow_hash': base['workflow_hash'],
+                              'artifact_ref': proposal_ref, 'owner_agent_id': owner_agent_id,
+                              'expected_head': expected_head}
+        if prior_event != expected_event:
+            raise WorkflowError('Idempotency key was reused with a changed payload')
+        result = record_transition(base, state_path, expected_head, idempotency_key, prior_event)
+        return {'event': prior_event, 'artifact_ref': proposal_ref, **result}
     artifact = _reference(root, proposal_ref)
     if artifact.get('task_id') != task_id or artifact.get('base_workflow_hash') != base['workflow_hash']:
         raise WorkflowError('Defaults proposal does not bind the requested workflow and task')
@@ -247,15 +409,12 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
             artifact.get('safeguards_profile') != base['input']['safeguards_profile']):
         raise WorkflowError('Adoption cannot weaken or replace safeguards already frozen in the workflow input')
     receipt = artifact.get('retrieval_receipt')
-    if (not isinstance(receipt, dict) or receipt.get('semantic_state') != 'unqualified' or receipt.get('dense_used') is not True
-            or not receipt.get('generation_sha256') or not receipt.get('profile_sha256')):
-        raise WorkflowError('Adoption needs a qualified semantic retrieval receipt')
+    if not _retrieval_receipt_current(receipt, root):
+        raise WorkflowError('Adoption needs valid local retrieval evidence for the current sources and profile')
     value = deepcopy(base['input'])
     value['safeguards_profile'] = artifact['safeguards_profile']
     compile_workflow(value, root)
-    from .state import _head, _read, record_transition
-    path = Path(filesystem_path(state_path, 'Workflow state path'))
-    records = _read(path, base['workflow_hash'])
+    records = existing_records
     if _head(records) != expected_head:
         raise WorkflowError('Transition head is stale')
     owner = next((r['event'].get('owner_agent_id') for r in reversed(records) if r['event'].get('type') == 'candidate'), None)

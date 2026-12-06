@@ -27,7 +27,7 @@ def _evidence_blockers(workflow, candidate_revision, evidence):
     return blockers
 
 
-def build_task_packet(workflow, task_id, candidate_revision, evidence=None):
+def build_task_packet(workflow, task_id, candidate_revision, evidence=None, *, discovery_context=None):
     root = validate_compiled_workflow(workflow)
     string(task_id, 'Task id')
     string(candidate_revision, 'Candidate revision')
@@ -68,6 +68,8 @@ def build_task_packet(workflow, task_id, candidate_revision, evidence=None):
             'standards_profiles': [item for item in safeguards['standards_profiles'] if task_id in item['task_ids']],
             'required_action': 'Run and record proof, progress, and standards checks before review.',
         }
+    if discovery_context is not None:
+        packet['discovery_context'] = discovery_context
     packet['packet_hash'] = digest_json(packet)
     return packet
 
