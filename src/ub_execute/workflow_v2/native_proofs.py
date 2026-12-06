@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -16,6 +17,40 @@ NATIVE_PROOF_SCHEMA = 'workflow-v2-native-proof-evidence'
 NATIVE_RULES = {'proof.native-case.v1', 'proof.native-coverage.v1', 'proof.red-green.v1', 'proof.independent-oracle.v1'}
 MAX_ARTIFACT = 8 * 1024 * 1024
 MAX_OUTPUT = 65536
+NATIVE_EVIDENCE_FIELDS = {'schema', 'version', 'contract_id', 'requirement_id', 'test_id', 'case_id', 'phase', 'profile_revision', 'workflow_hash',
+    'candidate_hash', 'candidate_hash_after', 'runtime_sha256', 'runtime_sha256_after', 'selection_pattern', 'test_source_sha256', 'test_source_sha256_after',
+    'target_source_sha256', 'target_source_sha256_after', 'runner_check_id', 'runtime_pins', 'runtime_pins_after', 'runner_sha256', 'coverage_source_root',
+    'environment_sha256', 'fixture_sha256', 'oracle_sha256', 'artifacts', 'case_status', 'test_count', 'target_hits', 'exit_code', 'timed_out',
+    'output_truncated', 'duration_ns', 'isolated_challenge', 'challenged_target_source_sha256', 'status', 'classification', 'evidence_hash'}
+
+
+def _native_runtime_pins(native, root, invocation, executable):
+    entry = Path(native['argv'][1])
+    if not entry.is_absolute():
+        entry = root / entry
+    entry = entry.resolve()
+    if not entry.is_file():
+        raise WorkflowError('Vitest entry script is missing')
+    provider = root / 'node_modules/@vitest/coverage-v8/package.json'
+    if provider.is_symlink() or not provider.is_file():
+        raise WorkflowError('Installed V8 coverage provider is missing or unsafe')
+    package_dir = provider.parent
+    digest = hashlib.sha256()
+    files = sorted(package_dir.rglob('*'))
+    for path in files:
+        if path.is_symlink():
+            raise WorkflowError('Installed V8 coverage provider cannot contain symlinks')
+        if path.is_file():
+            digest.update(path.relative_to(package_dir).as_posix().encode('utf-8') + b'\0')
+            digest.update(path.read_bytes() + b'\0')
+    return {'node_path': str(invocation), 'node_sha256': sha256(Path(executable).read_bytes()),
+            'vitest_path': str(entry), 'vitest_sha256': sha256(entry.read_bytes()),
+            'coverage_provider_path': str(package_dir.resolve()), 'coverage_provider_sha256': digest.hexdigest()}
+
+
+def _test_pattern(case_id):
+    special = set(r'\^$.*+?()[]{}|')
+    return '^' + ''.join(('\\' + char) if char in special else char for char in case_id) + '$'
 
 
 def _file(root, value, label):
@@ -47,9 +82,11 @@ def validate_native_profile(profile, workflow_input, root):
     tests = {item['id']: item for item in workflow_input['tests']}
     tasks = {item['id']: item for item in workflow_input['tasks']}
     checks = {item['id']: item for item in workflow_input['checks']}
-    contracts, covered = set(), set()
+    contracts, covered, python_contracts = set(), set(), []
     for item in profile['proof_contracts'] if isinstance(profile['proof_contracts'], list) else []:
-        fields = {'id', 'requirement_id', 'test_id', 'case_id', 'runner_check_id', 'target_paths', 'fixture', 'oracle', 'expected_behavior', 'calibration', 'challenge', 'native_runner'}
+        common_fields = {'id', 'requirement_id', 'test_id', 'case_id', 'runner_check_id', 'target_paths', 'fixture', 'oracle', 'expected_behavior', 'calibration', 'challenge'}
+        native_contract = isinstance(item, dict) and 'native_runner' in item
+        fields = common_fields | ({'native_runner'} if native_contract else set())
         if not isinstance(item, dict) or set(item) != fields:
             raise WorkflowError('Native proof contract fields are invalid')
         string(item['id'], 'Native proof contract id')
@@ -62,6 +99,11 @@ def validate_native_profile(profile, workflow_input, root):
         covered.add(req)
         string(item['case_id'], 'Vitest full test name')
         check = checks.get(item['runner_check_id'])
+        if not native_contract:
+            if check is None or check['kind'] != 'unittest' or check['runner'] != 'unittest':
+                raise WorkflowError('Python proof must bind an existing unittest check')
+            python_contracts.append(item)
+            continue
         if check is None or check['kind'] != 'unittest' or check['runner'] != 'unittest':
             raise WorkflowError('Native proof must bind an existing required unittest check')
         native = item['native_runner']
@@ -70,8 +112,11 @@ def validate_native_profile(profile, workflow_input, root):
         argv, env, inputs = native['argv'], native['environment'], native['inputs']
         if not isinstance(argv, list) or len(argv) < 4 or any(not isinstance(arg, str) or not arg or '\x00' in arg for arg in argv) or Path(argv[0]).name not in {'node', 'node.exe'}:
             raise WorkflowError('Native runner must use a direct Node.js command')
-        if 'run' not in argv[1:] or any(arg.startswith(('--reporter', '--outputFile', '--coverage.')) for arg in argv):
+        reserved = ('--reporter', '--outputFile', '--coverage', '--testNamePattern', '--testName')
+        if len(argv) < 4 or argv[2] != 'run' or any(arg in {'-t', '-r'} or arg.startswith(reserved) or arg.startswith('-t=') for arg in argv):
             raise WorkflowError('Native runner must declare Vitest run without generated report flags')
+        invocation, executable, _effective_env = _identity(native, check, root)
+        _native_runtime_pins(native, root, invocation, executable)
         if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) or '\x00' in k + v for k, v in env.items()):
             raise WorkflowError('Native runner environment is invalid')
         if any(word in key.lower() for key in env for word in ('secret', 'token', 'password', 'credential', 'api_key')):
@@ -108,8 +153,11 @@ def validate_native_profile(profile, workflow_input, root):
             string(challenge[key], f'Native challenge {key}')
         if challenge['before_text'] == challenge['after_text'] or challenge['before_sha256'] != sha256(challenge['before_text'].encode()):
             raise WorkflowError('Native challenge source digest is invalid')
-    if not contracts or covered != set(requirements):
+    if not profile['proof_contracts'] or covered != set(requirements):
         raise WorkflowError('Every requirement needs a native proof contract')
+    if python_contracts:
+        from .proofs import _validate_python_contracts
+        _validate_python_contracts(workflow_input, root, python_contracts)
     if profile['progress'] != {'repeat_limit': 2, 'maximum_candidate_cycles': 5} or not isinstance(profile['standards_profiles'], list):
         raise WorkflowError('Native safeguards progress or standards fields are invalid')
     return profile
@@ -139,19 +187,34 @@ def _copy_inputs(root, inputs, destination):
         (destination / 'node_modules').symlink_to(dependencies, target_is_directory=True)
 
 
-def _parse_json_report(data, case_id, target_paths, coverage_data):
+def _parse_json_report(data, case_id, target_paths, coverage_data, run_root=None):
     try:
         report = json.loads(data.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkflowError('Vitest JSON report is malformed') from exc
+    if not isinstance(report, dict) or not isinstance(coverage_data, dict):
+        raise WorkflowError('Vitest report or coverage data has an invalid shape')
     results = report.get('testResults') if isinstance(report, dict) else None
     matches = []
     for suite in results if isinstance(results, list) else []:
         for test in suite.get('assertionResults', []) if isinstance(suite, dict) else []:
             if test.get('fullName') == case_id:
                 matches.append(test)
-    if len(matches) != 1 or report.get('numTotalTests') != 1 or report.get('numPendingTests', 0) != 0:
+    all_cases = [test for suite in results if isinstance(suite, dict) for test in suite.get('assertionResults', []) if isinstance(test, dict)] if isinstance(results, list) else []
+    if len(matches) != 1 or not all_cases or any(test is not matches[0] and test.get('status') not in {'skipped', 'pending', 'todo'} for test in all_cases):
         raise WorkflowError('Vitest did not run exactly one named native case')
+    if type(report.get('numTotalTests')) is not int or report['numTotalTests'] != len(all_cases):
+        raise WorkflowError('Vitest JSON test count does not match its cases')
+    counts = {'passed': 0, 'failed': 0, 'pending': 0}
+    for test in all_cases:
+        state = test.get('status')
+        if state == 'passed': counts['passed'] += 1
+        elif state == 'failed': counts['failed'] += 1
+        elif state in {'skipped', 'pending', 'todo'}: counts['pending'] += 1
+        else: raise WorkflowError('Vitest reported an unknown case status')
+    if any(type(report.get(field)) is not int or report[field] != count for field, count in (
+            ('numPassedTests', counts['passed']), ('numFailedTests', counts['failed']), ('numPendingTests', counts['pending']))):
+        raise WorkflowError('Vitest JSON counts do not match native case results')
     case = matches[0]
     status = case.get('status')
     if status not in {'passed', 'failed'}:
@@ -163,10 +226,15 @@ def _parse_json_report(data, case_id, target_paths, coverage_data):
             raise WorkflowError('Native failure is not a classified assertion failure')
     target_hits = []
     for target in target_paths:
-        entry = next((v for k, v in coverage_data.items() if Path(k).as_posix().endswith(target)), None)
+        if run_root is None:
+            expected_path = Path(target).as_posix()
+        else:
+            expected_path = (Path(run_root) / target).resolve().as_posix()
+        entry = coverage_data.get(expected_path) if isinstance(coverage_data, dict) else None
         if not isinstance(entry, dict):
             continue
-        counts = [value for group in entry.values() if isinstance(group, dict) for value in group.values() if isinstance(value, int)]
+        counts = [value for group in ('s', 'f', 'b') if isinstance(entry.get(group), dict)
+                  for value in entry[group].values() if type(value) is int]
         if any(value > 0 for value in counts):
             target_hits.append(target)
     return status, matches[0], target_hits
@@ -184,9 +252,13 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
     contract = next((c for c in profile['proof_contracts'] if c['id'] == contract_id), None)
     if contract is None or phase not in {'red', 'green', 'known-good', 'known-bad'}:
         raise WorkflowError('Unknown native proof contract or phase')
+    if 'native_runner' not in contract:
+        from .proofs import run_python_proof
+        return run_python_proof(workflow, contract_id, phase, root)
     check = next(c for c in workflow['input']['checks'] if c['id'] == contract['runner_check_id'])
     native = contract['native_runner']
     invocation, executable, environment = _identity(native, check, root)
+    pins_before = _native_runtime_pins(native, root, invocation, executable)
     before = candidate_fingerprint(workflow, root)
     runtime_before = digest_json(_runtime_digest(root))
     test_path = next(t['path'] for t in workflow['input']['tests'] if t['id'] == contract['test_id'])
@@ -212,7 +284,8 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
             target.write_text(content.replace(challenge['before_text'], challenge['after_text'], 1), encoding='utf-8')
             challenge_sha = _hash_path(target)
         report_path, coverage_dir = runroot / 'native-report.json', runroot / 'native-coverage'
-        command = [str(invocation), *native['argv'][1:], '--reporter=json', f'--outputFile={report_path}', '--coverage', '--coverage.provider=v8', '--coverage.reporter=json', '--coverage.reportOnFailure=true', f'--coverage.reportsDirectory={coverage_dir}', *[f'--coverage.include={p}' for p in contract['target_paths']]]
+        pattern = _test_pattern(contract['case_id'])
+        command = [str(invocation), *native['argv'][1:], f'--testNamePattern={pattern}', '--reporter=json', f'--outputFile={report_path}', '--coverage', '--coverage.provider=v8', '--coverage.reporter=json', '--coverage.reportOnFailure=true', f'--coverage.reportsDirectory={coverage_dir}', *[f'--coverage.include={p}' for p in contract['target_paths']]]
         run_env = dict(environment)
         process = subprocess.Popen(command, cwd=runroot, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         captured = bytearray()
@@ -254,16 +327,17 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
         try: coverage = json.loads(coverage_raw.decode()) if coverage_raw else {}
         except (UnicodeDecodeError, json.JSONDecodeError): coverage = {}
         try:
-            status, native_case, hits = _parse_json_report(raw, contract['case_id'], contract['target_paths'], coverage)
+            status, native_case, hits = _parse_json_report(raw, contract['case_id'], contract['target_paths'], coverage, runroot)
         except WorkflowError:
             status, native_case, hits = 'invalid', {}, []
         after = candidate_fingerprint(workflow, root)
         runtime_after = digest_json(_runtime_digest(root))
+        pins_after = _native_runtime_pins(native, root, invocation, executable)
         test_after = _hash_path(root / test_path, root)
         target_after = {p: _hash_path(root / p, root) for p in contract['target_paths']}
         stable = before == after and test_sha == test_after and target_hashes == target_after
         expect_red = phase in {'red', 'known-bad'}
-        valid = (not timed_out and not overflow and stable and bool(hits) and status == ('failed' if expect_red else 'passed') and
+        valid = (not timed_out and not overflow and stable and pins_before == pins_after and bool(hits) and status == ('failed' if expect_red else 'passed') and
                  process.returncode == (1 if expect_red else 0) and bool(raw) and bool(coverage_raw) and (not isolated or challenge_sha is not None))
         refs = {}
         for name, data in (('report', raw), ('coverage', coverage_raw)):
@@ -273,8 +347,10 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
         evidence = {'schema': NATIVE_PROOF_SCHEMA, 'version': 1, 'contract_id': contract_id, 'requirement_id': contract['requirement_id'], 'test_id': contract['test_id'], 'case_id': contract['case_id'], 'phase': phase,
             'profile_revision': profile['profile_revision'], 'workflow_hash': workflow['workflow_hash'], 'candidate_hash': before, 'candidate_hash_after': after,
             'runtime_sha256': runtime_before, 'runtime_sha256_after': runtime_after,
+            'selection_pattern': pattern,
             'test_source_sha256': test_sha, 'test_source_sha256_after': test_after, 'target_source_sha256': digest_json(target_hashes), 'target_source_sha256_after': digest_json(target_after),
-            'runner_check_id': check['id'], 'runner_sha256': digest_json({'check_id': check['id'], 'argv': native['argv'], 'node_path': str(invocation), 'node_sha256': _hash_path(executable), 'environment_sha256': digest_json(environment)}),
+            'runner_check_id': check['id'], 'runtime_pins': pins_before, 'runtime_pins_after': pins_after, 'runner_sha256': digest_json({'check_id': check['id'], 'argv': native['argv'], 'node_path': str(invocation), 'node_sha256': _hash_path(executable), 'environment_sha256': digest_json(environment), 'runtime_pins': pins_before}),
+            'coverage_source_root': str(runroot),
             'environment_sha256': digest_json(environment), 'fixture_sha256': contract['fixture']['sha256'], 'oracle_sha256': contract['oracle']['sha256'],
             'artifacts': refs, 'case_status': status, 'test_count': 1, 'target_hits': hits, 'exit_code': process.returncode, 'timed_out': timed_out, 'output_truncated': overflow,
             'duration_ns': duration, 'isolated_challenge': isolated, 'challenged_target_source_sha256': challenge_sha, 'status': 'passed' if valid else 'blocked',
@@ -295,7 +371,14 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
     if not isinstance(evidence, list): raise WorkflowError('Native proof evidence must be a list')
     blockers, classes = [], {}
     current = candidate_fingerprint(workflow, root)
-    for contract in profile['proof_contracts']:
+    python_contracts = [c for c in profile['proof_contracts'] if 'native_runner' not in c]
+    if python_contracts:
+        from .proofs import _validate_python_proof_evidence
+        python_ids = {c['id'] for c in python_contracts}
+        checked_python = _validate_python_proof_evidence(workflow, [item for item in evidence if isinstance(item, dict) and item.get('contract_id') in python_ids], root, python_contracts)
+        blockers.extend(checked_python.get('blockers', []))
+        classes.update(checked_python.get('classifications', {}))
+    for contract in (c for c in profile['proof_contracts'] if 'native_runner' in c):
         rows = [e for e in evidence if isinstance(e, dict) and e.get('contract_id') == contract['id']]
         by_phase = {p:[e for e in rows if e.get('phase') == p] for p in ('red','green','known-good','known-bad')}
         if any(len(by_phase[p]) != 1 for p in by_phase):
@@ -305,23 +388,38 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
         check = next(c for c in workflow['input']['checks'] if c['id'] == contract['runner_check_id'])
         native = contract['native_runner']
         invocation, executable, environment = _identity(native, check, root)
-        expected_runner = digest_json({'check_id': check['id'], 'argv': native['argv'], 'node_path': str(invocation), 'node_sha256': _hash_path(executable), 'environment_sha256': digest_json(environment)})
+        runtime_pins = _native_runtime_pins(native, root, invocation, executable)
+        expected_runner = digest_json({'check_id': check['id'], 'argv': native['argv'], 'node_path': str(invocation), 'node_sha256': _hash_path(executable), 'environment_sha256': digest_json(environment), 'runtime_pins': runtime_pins})
         for phase, vals in by_phase.items():
             item = vals[0]
             expected_status = 'failed' if phase in {'red','known-bad'} else 'passed'
             claimed = dict(item); digest = claimed.pop('evidence_hash', None)
-            good = (item.get('schema') == NATIVE_PROOF_SCHEMA and item.get('version') == 1 and digest == digest_json(claimed) and item.get('status') == 'passed' and
+            good = (set(item) == NATIVE_EVIDENCE_FIELDS and item.get('schema') == NATIVE_PROOF_SCHEMA and type(item.get('version')) is int and item.get('version') == 1 and digest == digest_json(claimed) and item.get('status') == 'passed' and item.get('phase') == phase and
                 item.get('workflow_hash') == workflow['workflow_hash'] and item.get('profile_revision') == profile['profile_revision'] and item.get('candidate_hash') == item.get('candidate_hash_after') and
-                item.get('runtime_sha256') == item.get('runtime_sha256_after') == digest_json(_runtime_digest(root)) and
+                item.get('runtime_sha256') == item.get('runtime_sha256_after') == digest_json(_runtime_digest(root)) and item.get('runtime_pins') == item.get('runtime_pins_after') == runtime_pins and
                 item.get('test_source_sha256') == item.get('test_source_sha256_after') and item.get('test_source_sha256') == _hash_path(root/test_path, root) and
-                item.get('runner_check_id') == contract['runner_check_id'] and item.get('runner_sha256') == expected_runner and item.get('environment_sha256') == digest_json(environment) and item.get('fixture_sha256') == contract['fixture']['sha256'] and item.get('oracle_sha256') == contract['oracle']['sha256'] and
-                item.get('target_hits') and item.get('test_count') == 1 and item.get('timed_out') is False and item.get('output_truncated') is False)
+                item.get('requirement_id') == contract['requirement_id'] and item.get('test_id') == contract['test_id'] and item.get('case_id') == contract['case_id'] and
+                item.get('runner_check_id') == contract['runner_check_id'] and item.get('runtime_pins') == runtime_pins and item.get('runner_sha256') == expected_runner and item.get('environment_sha256') == digest_json(environment) and item.get('fixture_sha256') == contract['fixture']['sha256'] and item.get('oracle_sha256') == contract['oracle']['sha256'] and
+                item.get('selection_pattern') == _test_pattern(contract['case_id']) and
+                isinstance(item.get('target_hits'), list) and bool(item['target_hits']) and len(item['target_hits']) == len(set(item['target_hits'])) and set(item['target_hits']) <= set(contract['target_paths']) and
+                type(item.get('test_count')) is int and item.get('test_count') == 1 and type(item.get('exit_code')) is int and item.get('exit_code') == (1 if phase in {'red','known-bad'} else 0) and item.get('timed_out') is False and item.get('output_truncated') is False and type(item.get('duration_ns')) is int and item['duration_ns'] > 0)
+            coverage_root = item.get('coverage_source_root')
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            if (not isinstance(coverage_root, str) or not Path(coverage_root).is_absolute() or
+                    Path(coverage_root).name.startswith('workflow-v2-native-') is False or
+                    temp_root not in Path(coverage_root).resolve().parents):
+                good = False
             artifact_data = {}
-            for name, artifact in item.get('artifacts', {}).items():
+            artifacts = item.get('artifacts')
+            if not isinstance(artifacts, dict) or set(artifacts) != {'report', 'coverage'}:
+                good = False
+                artifacts = {}
+            for name, artifact in artifacts.items():
                 if name not in {'report','coverage'} or not isinstance(artifact, dict) or set(artifact) != {'path','sha256'}:
                     good = False; continue
                 path = root / normalized_repo_path(artifact['path'], 'Native artifact')
-                if path.is_symlink() or not path.is_file() or root not in path.resolve().parents or sha256(path.read_bytes()) != artifact['sha256']:
+                if (path.is_symlink() or not path.is_file() or root not in path.resolve().parents or
+                        path.stat().st_size > MAX_ARTIFACT or not isinstance(artifact['sha256'], str) or len(artifact['sha256']) != 64 or sha256(path.read_bytes()) != artifact['sha256']):
                     good = False
                 else:
                     artifact_data[name] = path.read_bytes()
@@ -330,12 +428,14 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
             else:
                 try:
                     coverage = json.loads(artifact_data['coverage'].decode('utf-8'))
-                    parsed_status, _case, parsed_hits = _parse_json_report(artifact_data['report'], contract['case_id'], contract['target_paths'], coverage)
+                    parsed_status, _case, parsed_hits = _parse_json_report(artifact_data['report'], contract['case_id'], contract['target_paths'], coverage, coverage_root)
                     good = good and parsed_status == expected_status and parsed_hits == item.get('target_hits')
                 except (WorkflowError, UnicodeDecodeError, json.JSONDecodeError):
                     good = False
             good = good and item.get('case_status') == expected_status and item.get('classification') == ('semantic_red' if expected_status == 'failed' else 'green')
+            good = good and item.get('exit_code') == (1 if expected_status == 'failed' else 0)
             if phase == 'known-bad': good = good and item.get('isolated_challenge') is True and bool(item.get('challenged_target_source_sha256'))
+            else: good = good and item.get('isolated_challenge') is False and item.get('challenged_target_source_sha256') is None
             if phase in {'green','known-good','known-bad'}: good = good and item.get('candidate_hash') == current
             if phase in {'green','known-good','known-bad'}:
                 good = good and item.get('target_source_sha256') == digest_json(current_targets) and item.get('target_source_sha256_after') == digest_json(current_targets)
