@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_workflow_v2_contracts import fixture
 from test_workflow_v2_proofs import add_proof_contract
@@ -112,6 +113,65 @@ class StandardsProfileTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertTrue({'TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'} <=
                         {item['rule_id'] for item in result[0]})
+
+    def _native_typescript_profile(self):
+        from ub_execute.workflow_v2.standards import _native_source_fingerprint
+        source = self.root / 'src/example.ts'
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('const answer: number = 42;\n', encoding='utf-8')
+        parser = self.root / 'node_modules/typescript/lib/typescript.js'
+        parser.parent.mkdir(parents=True)
+        parser.write_text('// installed parser fixture\n', encoding='utf-8')
+        adapter = self.root / 'test_adapter.py'
+        adapter.write_text('# approved adapter fixture\n', encoding='utf-8')
+        check = self.value['checks'][0]
+        check['inputs'] = list(dict.fromkeys([*check['inputs'], 'src/example.ts', 'test_adapter.py']))
+        self.value['tasks'][0]['scope'].append('src/example.ts')
+        self.value['safeguards_profile']['version'] = 2
+        profile = {
+            'language': 'typescript', 'task_ids': ['A'], 'paths': ['src/example.ts'],
+            'rule_ids': ['TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'],
+            'checks': [{'id': 'core', 'role': 'parser'}, {'id': 'core', 'role': 'lint'}, {'id': 'core', 'role': 'typecheck'}],
+            'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [], 'parser_module': str(parser),
+            'check_adapters': [{'check_id': 'core', 'adapter_files': [{'path': 'test_adapter.py', 'sha256': hashlib.sha256(adapter.read_bytes()).hexdigest()}],
+                                'fingerprint_paths': ['src/example.ts'], 'receipt_schema': 'command-receipt-v1'}],
+        }
+        return profile, _native_source_fingerprint
+
+    def test_v2_typescript_accepts_only_digest_bound_adapter(self):
+        profile, _ = self._native_typescript_profile()
+        validate_profiles([profile], self.value, self.root.resolve())
+        profile['check_adapters'][0]['adapter_files'][0]['sha256'] = '0' * 64
+        with self.assertRaisesRegex(WorkflowError, 'digest is stale'):
+            validate_profiles([profile], self.value, self.root.resolve())
+
+    def test_native_receipt_requires_current_fingerprint_and_private_report(self):
+        from ub_execute.workflow_v2.standards import _native_check_receipt
+        profile, fingerprint = self._native_typescript_profile()
+        binding = profile['check_adapters'][0]
+        report_path = self.root / 'native-report.txt'
+        report_path.write_text('vitest output\n', encoding='utf-8')
+        report_path.chmod(0o600)
+        log_path = self.root / 'native-log.txt'
+        source_hash = fingerprint(self.root.resolve(), binding['fingerprint_paths'])
+        receipt = {'native_exit_code': 0, 'report_path': 'native-report.txt',
+                   'report_sha256': hashlib.sha256(report_path.read_bytes()).hexdigest(),
+                   'source_fingerprint_before': source_hash, 'source_fingerprint_after': source_hash}
+        log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
+        evidence = {'raw_log': {'path': str(log_path)}, 'status': 'passed'}
+        with mock.patch('ub_execute.workflow_v2.state._check_evidence', return_value=True):
+            self.assertTrue(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            receipt['native_exit_code'] = 1
+            log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
+            self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            receipt['native_exit_code'] = 0
+            receipt['source_fingerprint_after'] = 'f' * 64
+            log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
+            self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            receipt['source_fingerprint_after'] = source_hash
+            receipt['report_path'] = 'missing-report.txt'
+            log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
+            self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
 
     def test_configured_typescript_parser_linter_and_typecheck_use_current_evidence(self):
         source_root = Path(__file__).resolve().parents[4]

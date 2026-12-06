@@ -255,7 +255,12 @@ def compile_workflow(value, repo_root='.'):
     if 'safeguards_profile' in value:
         from .proofs import validate_profile
         from .standards import validate_profiles
-        validate_profile(value['safeguards_profile'], value, root)
+        profile = value['safeguards_profile']
+        if isinstance(profile, dict) and profile.get('version') == 2:
+            from .native_proofs import validate_native_profile
+            validate_native_profile(profile, value, root)
+        else:
+            validate_profile(profile, value, root)
         validate_profiles(value['safeguards_profile']['standards_profiles'], value, root)
     return {'schema': 'spec-relay-workflow-v2-compiled', 'version': 2, 'workflow_id': value['workflow_id'], 'revision': value['repository']['base_revision'],
             'workflow_hash': digest_json(value), 'repository_root': str(root), 'input': value, 'context_contents': context_contents, 'spec_path': spec_path}

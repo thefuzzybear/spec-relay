@@ -1,5 +1,6 @@
 """Task-scoped Python, TypeScript, and SQLite standards profiles."""
 import ast
+import hashlib
 import io
 import json
 import os
@@ -34,6 +35,7 @@ def validate_profiles(profiles, workflow_input, root):
         raise WorkflowError("Standards profiles must be a list")
     tasks = {item['id']: item for item in workflow_input['tasks']}
     checks = {item['id']: item for item in workflow_input['checks']}
+    profile_version = (workflow_input.get('safeguards_profile') or {}).get('version', 1)
     proof_ids = {item['id'] for item in (workflow_input.get('safeguards_profile') or {}).get('proof_contracts', [])}
     seen = set()
     for profile in profiles:
@@ -42,6 +44,8 @@ def validate_profiles(profiles, workflow_input, root):
             raise WorkflowError("Language profile fields are invalid")
         language = profile['language']
         fields = base_fields | ({'parser_module'} if language == 'typescript' else set())
+        if language == 'typescript' and profile_version == 2:
+            fields.add('check_adapters')
         if set(profile) != fields:
             raise WorkflowError("Language profile fields are invalid")
         task_ids, paths, rule_ids = profile['task_ids'], profile['paths'], profile['rule_ids']
@@ -75,7 +79,7 @@ def validate_profiles(profiles, workflow_input, root):
             check = checks[reference['id']]
             if not set(paths) <= set(check['inputs']):
                 raise WorkflowError("Standards check must fingerprint every applicable path")
-            if language == 'typescript' and (check['kind'] != 'command' or check['report']['format'] != 'exit-zero'):
+            if language == 'typescript' and profile_version == 1 and (check['kind'] != 'command' or check['report']['format'] != 'exit-zero'):
                 raise WorkflowError("TypeScript parser, lint, and type checks need an exact exit-zero command")
         if language == 'python' and 'unit' not in roles:
             raise WorkflowError("Python profile needs an existing unit-test check")
@@ -86,6 +90,11 @@ def validate_profiles(profiles, workflow_input, root):
             parser_path = Path(parser_module)
             if parser_path.is_symlink() or not parser_path.is_file():
                 raise WorkflowError("Configured TypeScript parser module is missing or unsafe")
+            if profile_version == 2:
+                installed_parser = root / 'node_modules/typescript/lib/typescript.js'
+                if not installed_parser.is_file() or parser_path.resolve() != installed_parser.resolve():
+                    raise WorkflowError("Version 2 TypeScript parser must be the installed TypeScript module")
+                _validate_native_ts_adapters(profile, checks, root)
         if language == 'sql':
             if not isinstance(profile['proof_contract_ids'], list) or any(item not in proof_ids for item in profile['proof_contract_ids']):
                 raise WorkflowError("SQL profiles must link supported proof contracts")
@@ -111,6 +120,127 @@ def validate_profiles(profiles, workflow_input, root):
             if type(exception['expires_after_candidate_cycle']) is not int or not 1 <= exception['expires_after_candidate_cycle'] <= 5:
                 raise WorkflowError("Standards exception expiry must be within five candidate cycles")
     return profiles
+
+
+def _validate_native_ts_adapters(profile, checks, root):
+    adapters = profile.get('check_adapters')
+    refs = profile['checks']
+    roles = {item['role'] for item in refs}
+    check_ids = {item['id'] for item in refs}
+    if roles != {'parser', 'lint', 'typecheck'} or len(refs) != 3 or len(check_ids) != 1:
+        raise WorkflowError("Version 2 TypeScript checks must share one native repository check")
+    check_id = next(iter(check_ids))
+    check = checks[check_id]
+    if check['kind'] != 'unittest' or check['report']['format'] != 'unittest-text':
+        raise WorkflowError("Version 2 TypeScript adapter must bind an existing unittest repository check")
+    if not isinstance(adapters, list) or len(adapters) != 1:
+        raise WorkflowError("Version 2 TypeScript profile needs one exact native adapter binding")
+    binding = adapters[0]
+    if not isinstance(binding, dict) or set(binding) != {'check_id', 'adapter_files', 'fingerprint_paths', 'receipt_schema'}:
+        raise WorkflowError("Native adapter binding fields are invalid")
+    if binding['check_id'] != check_id or binding['receipt_schema'] != 'command-receipt-v1':
+        raise WorkflowError("Native adapter binding does not match its repository check")
+    files = binding['adapter_files']
+    if not isinstance(files, list) or not files:
+        raise WorkflowError("Native adapter binding needs immutable adapter files")
+    paths = []
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {'path', 'sha256'}:
+            raise WorkflowError("Native adapter file fields are invalid")
+        path = normalized_repo_path(item['path'], 'Native adapter path')
+        target = root / path
+        if target.is_symlink() or root not in target.resolve().parents or not target.is_file():
+            raise WorkflowError("Native adapter file is missing or unsafe")
+        if not isinstance(item['sha256'], str) or sha256(target.read_bytes()) != item['sha256']:
+            raise WorkflowError("Native adapter file digest is stale")
+        paths.append(path)
+    if len(paths) != len(set(paths)) or not set(paths) <= set(check['inputs']):
+        raise WorkflowError("Native adapter files must be unique declared check inputs")
+    fingerprint_paths = binding['fingerprint_paths']
+    if not isinstance(fingerprint_paths, list) or not fingerprint_paths:
+        raise WorkflowError("Native adapter needs ordered source fingerprint paths")
+    for path in fingerprint_paths:
+        normalized_repo_path(path, 'Native fingerprint path')
+    if len(set(fingerprint_paths)) != len(fingerprint_paths) or not set(fingerprint_paths) <= set(check['inputs']):
+        raise WorkflowError("Native fingerprint paths must be unique declared check inputs")
+    if not all(_covered_path(path, fingerprint_paths) for path in profile['paths']):
+        raise WorkflowError("Native adapter must fingerprint every scoped TypeScript path")
+
+
+def _covered_path(path, roots):
+    candidate = Path(path)
+    for name in roots:
+        root = Path(name)
+        if name == path or (root.suffix == '' and root in candidate.parents):
+            return True
+    return False
+
+
+def _native_source_fingerprint(root, paths):
+    digest = hashlib.sha256()
+    for name in paths:
+        target = root / name
+        if target.is_symlink() or not target.exists() or root not in target.resolve().parents:
+            raise WorkflowError("Native fingerprint input is missing or unsafe")
+        if target.is_file():
+            files = [target]
+        elif target.is_dir():
+            files = sorted((item for item in target.rglob('*') if item.is_file() and not item.is_symlink()),
+                           key=lambda item: item.relative_to(root).as_posix())
+        else:
+            raise WorkflowError("Native fingerprint input is not a file or directory")
+        if not files:
+            raise WorkflowError("Native fingerprint input is empty")
+        for item in files:
+            if item.is_symlink() or root not in item.resolve().parents:
+                raise WorkflowError("Native fingerprint file is unsafe")
+            digest.update(item.relative_to(root).as_posix().encode('utf-8'))
+            digest.update(b'\0')
+            digest.update(item.read_bytes())
+            digest.update(b'\0')
+    return digest.hexdigest()
+
+
+def _native_check_receipt(workflow, check_evidence, binding, root, current):
+    from .state import _check_evidence
+    if not _check_evidence(workflow, check_evidence, root, current) or check_evidence.get('status') != 'passed':
+        return False
+    log = check_evidence.get('raw_log')
+    try:
+        output = (root / log['path']).read_text(encoding='utf-8')
+    except (OSError, TypeError, KeyError):
+        return False
+    keys = {'native_exit_code', 'report_path', 'report_sha256', 'source_fingerprint_before', 'source_fingerprint_after'}
+    receipts = []
+    for line in output.splitlines():
+        try:
+            value = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(value, dict) and set(value) == keys:
+            receipts.append(value)
+    if len(receipts) != 1:
+        return False
+    receipt = receipts[0]
+    if type(receipt['native_exit_code']) is not int or receipt['native_exit_code'] != 0:
+        return False
+    if not isinstance(receipt['report_path'], str) or not isinstance(receipt['report_sha256'], str):
+        return False
+    try:
+        report_name = normalized_repo_path(receipt['report_path'], 'Native report path')
+        report_path = root / report_name
+        if report_path.is_symlink() or root not in report_path.resolve().parents or not report_path.is_file():
+            return False
+        if report_path.stat().st_mode & 0o077:
+            return False
+        report = report_path.read_bytes()
+        if not report.strip() or sha256(report) != receipt['report_sha256']:
+            return False
+        fingerprint = _native_source_fingerprint(root, binding['fingerprint_paths'])
+    except (OSError, WorkflowError):
+        return False
+    return (receipt['source_fingerprint_before'] == fingerprint and
+            receipt['source_fingerprint_after'] == fingerprint)
 
 
 def _validate_sql_cases(profile, root):
@@ -308,6 +438,7 @@ def check_standards(workflow, task_id, repository_root='.', check_evidence=None,
     from .state import _check_evidence
     current = candidate_fingerprint(workflow, root)
     by_id = {item.get('check_id'): item for item in evidence if isinstance(item, dict)}
+    check_validation = {}
     findings = []
     results = []
     applicable = [item for item in profile['standards_profiles'] if task_id in item['task_ids']]
@@ -318,10 +449,18 @@ def check_standards(workflow, task_id, repository_root='.', check_evidence=None,
         findings.append({'language': missing, 'status': 'unsupported', 'reason': 'No task-specific language profile is configured.'})
     for item in applicable:
         missing_checks = []
+        native_bindings = {binding['check_id']: binding for binding in item.get('check_adapters', [])}
         for check_ref in item['checks']:
             check = next((check for check in workflow['input']['checks'] if check['id'] == check_ref['id']), None)
             result = by_id.get(check_ref['id'])
-            if check is None or result is None or not _check_evidence(workflow, result, root, current) or result.get('status') != 'passed':
+            if check_ref['id'] not in check_validation:
+                valid_check = bool(check is not None and result is not None and
+                                   _check_evidence(workflow, result, root, current) and result.get('status') == 'passed')
+                if valid_check and check_ref['id'] in native_bindings:
+                    valid_check = _native_check_receipt(workflow, result, native_bindings[check_ref['id']], root, current)
+                check_validation[check_ref['id']] = valid_check
+            valid_check = check_validation[check_ref['id']]
+            if not valid_check:
                 missing_checks.append(check_ref['id'])
         if missing_checks:
             findings.append({'language': item['language'], 'status': 'blocked', 'reason': 'Required current checks are missing or stale.', 'check_ids': missing_checks})

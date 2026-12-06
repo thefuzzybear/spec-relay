@@ -229,6 +229,8 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
     profile = compile_workflow(workflow['input'], root)['input'].get('safeguards_profile')
     if profile is None:
         raise WorkflowError("Workflow has no safeguards profile")
+    if profile.get('version') == 2:
+        raise WorkflowError("Version 2 proof profiles require the native proof runner")
     contract = next((item for item in profile['proof_contracts'] if item['id'] == contract_id), None)
     if contract is None:
         raise WorkflowError("Unknown proof contract")
@@ -381,6 +383,9 @@ def validate_proof_evidence(workflow, evidence, repository_root):
     profile = workflow['input'].get('safeguards_profile')
     if profile is None:
         raise WorkflowError("Workflow has no safeguards profile")
+    if profile.get('version') == 2:
+        from .native_proofs import validate_native_proof_evidence
+        return validate_native_proof_evidence(workflow, evidence, repository_root)
     if not isinstance(evidence, list):
         raise WorkflowError("Proof evidence must be a list")
     blockers = []
