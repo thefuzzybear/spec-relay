@@ -390,9 +390,9 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
     gates.update(safeguards_gates)
     retrieval_pass = True
     if overlay is not None:
-        from .defaults import _retrieval_receipt_current
+        from .defaults import _retrieval_receipt_current, _task_query
         receipt = overlay.get('retrieval_receipt', {})
-        retrieval_pass = _retrieval_receipt_current(receipt, root)
+        retrieval_pass = _retrieval_receipt_current(receipt, root, expected_query=_task_query(workflow, overlay['task_id']))
         gates['retrieval_pass'] = retrieval_pass
         if not retrieval_pass:
             blockers.append('Current semantic retrieval evidence is missing or invalid.')
@@ -555,8 +555,8 @@ def _validate_transition(workflow, event, records, root):
         from .compile import compile_workflow
         compile_workflow(value, root)
         receipt = artifact['retrieval_receipt']
-        from .defaults import _retrieval_receipt_current
-        if not _retrieval_receipt_current(receipt, root):
+        from .defaults import _retrieval_receipt_current, _task_query
+        if not _retrieval_receipt_current(receipt, root, expected_query=_task_query(workflow, artifact['task_id'])):
             raise WorkflowError('Defaults adoption needs valid local retrieval evidence for the current sources and profile')
         return
     if kind == 'refresh_context':
@@ -570,8 +570,9 @@ def _validate_transition(workflow, event, records, root):
             raise WorkflowError('Context refresh must keep the original implementation owner')
         if refreshed['safeguards_profile'] != overlay['safeguards_profile']:
             raise WorkflowError('Context refresh cannot change the adopted safeguards profile')
-        from .defaults import _retrieval_receipt_current
-        if not _retrieval_receipt_current(refreshed['retrieval_receipt'], root):
+        from .defaults import _retrieval_receipt_current, _task_query
+        if not _retrieval_receipt_current(refreshed['retrieval_receipt'], root,
+                                          expected_query=_task_query(workflow, refreshed['task_id'])):
             raise WorkflowError('Context refresh needs valid local retrieval evidence for the current sources and profile')
         return
     from .defaults import effective_state_workflow

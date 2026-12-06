@@ -7,7 +7,8 @@ from test_workflow_v2_contracts import fixture
 from test_workflow_v2_proofs import add_proof_contract, sha
 from ub_execute.workflow_v2 import candidate_fingerprint, compile_workflow, record_transition, run_check, workflow_status
 from ub_execute.workflow_v2.contracts import canonical_bytes, digest_json
-from ub_execute.workflow_v2.defaults import ARTIFACT_SCHEMA, _reference, adopt_workflow, effective_state_workflow, prepare_workflow
+from ub_execute.workflow_v2.defaults import (ARTIFACT_SCHEMA, _index_state_dir, _reference, _task_query,
+                                              adopt_workflow, effective_state_workflow, prepare_workflow)
 from ub_execute.workflow_v2.state import _read
 
 
@@ -42,8 +43,9 @@ class WorkflowDefaultsTests(unittest.TestCase):
         receipt = {'semantic_state': 'unqualified', 'dense_used': True, 'profile_path': str(profile_path),
                    'profile_file_sha256': sha(profile_path.read_bytes()), 'profile_sha256': 'a' * 64,
                    'parser_cache_dir': str(parser_path), 'parser_identities': ['fixture-parser-v1'],
-                   'generation_sha256': 'b' * 64, 'query_sha256': 'c' * 64, 'result_ids': ['chunk-1'],
-                   'scoped_paths': ['src/one.py'], 'unindexed_paths': []}
+                   'generation_sha256': 'b' * 64, 'query_sha256': sha(_task_query(self.workflow, 'A').encode('utf-8')),
+                   'result_ids': ['chunk-1'], 'scoped_paths': ['src/one.py'], 'unindexed_paths': [],
+                   'index_state_dir': str(_index_state_dir(self.root, self.workflow['workflow_hash'], 'A'))}
         artifact = {'schema': ARTIFACT_SCHEMA, 'version': 1, 'base_workflow_hash': self.workflow['workflow_hash'],
                     'task_id': 'A', 'safeguards_profile': profile, 'retrieval_receipt': receipt}
         raw = canonical_bytes(artifact)
@@ -155,26 +157,50 @@ class WorkflowDefaultsTests(unittest.TestCase):
         connection.execute('INSERT INTO active_generation VALUES(1,?)', (generation,))
         connection.execute('INSERT INTO embedding_cache VALUES(?,?,?,?,?)',
                             ('cache-1', profile_sha, '4' * 64, 'src/one.py', '[0.1]'))
+        connection.execute('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (generation, 'chunk-1', 'src/one.py', 'one', 'one', 'python', 'source',
+                             0, 6, 1, 1, source_sha, '4' * 64, 'fixture-parser-v1', '6' * 64))
         connection.execute('INSERT INTO chunk_embedding VALUES(?,?,?)', (generation, 'chunk-1', 'cache-1'))
         connection.commit()
         connection.close()
         receipt = {'semantic_state': 'unqualified', 'dense_used': True, 'profile_path': str(profile_path),
                    'profile_file_sha256': sha(profile_path.read_bytes()), 'profile_sha256': profile_sha,
                    'parser_cache_dir': str(parser_path), 'parser_identities': [parser_identity],
-                   'generation_sha256': generation, 'query_sha256': '5' * 64, 'result_ids': ['chunk-1'],
+                   'generation_sha256': generation,
+                   'query_sha256': sha(_task_query(self.workflow, 'A').encode('utf-8')), 'result_ids': ['chunk-1'],
                    'scoped_paths': ['src/one.py'], 'unindexed_paths': [], 'index_state_dir': str(state_dir)}
-        self.assertTrue(_retrieval_receipt_current(receipt, resolved_root))
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
+            self.assertTrue(_retrieval_receipt_current(receipt, resolved_root, expected_query=_task_query(self.workflow, 'A')))
+            self.assertFalse(_retrieval_receipt_current(receipt, resolved_root, expected_query='Task B: another task'))
+            with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': 'f' * 64})(), None, 'configured')):
+                self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
         receipt['result_ids'] = ['absent-chunk']
-        self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
+            self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
+        receipt['result_ids'] = ['chunk-1']
+        connection = _database(state_dir / 'code-context.sqlite3')
+        connection.execute('DELETE FROM chunks WHERE chunk_id=?', ('chunk-1',))
+        connection.commit()
+        connection.close()
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
+            self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
+        connection = _database(state_dir / 'code-context.sqlite3')
+        connection.execute('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (generation, 'chunk-1', 'src/one.py', 'one', 'one', 'python', 'source',
+                            0, 6, 1, 1, source_sha, '4' * 64, 'fixture-parser-v1', '6' * 64))
+        connection.commit()
+        connection.close()
         receipt['result_ids'] = ['chunk-1']
         profile_path.write_text('{"changed":true}', encoding='utf-8')
-        self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
+            self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
         profile_path.write_text('{}', encoding='utf-8')
         source.write_text('def changed(value):\n    return value\n', encoding='utf-8')
-        self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(type('Profile', (), {'sha256': profile_sha})(), None, 'configured')):
+            self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
 
     def test_index_state_namespace_isolated_by_workflow_and_task(self):
-        from ub_execute.workflow_v2.defaults import _index_state_dir
+        from ub_execute.workflow_v2.defaults import _index_state_dir, _retrieval_candidates
         first = _index_state_dir(self.root, 'a' * 64, 'A')
         same = _index_state_dir(self.root, 'a' * 64, 'A')
         other_task = _index_state_dir(self.root, 'a' * 64, 'B')
@@ -182,6 +208,45 @@ class WorkflowDefaultsTests(unittest.TestCase):
         self.assertEqual(first, same)
         self.assertNotEqual(first, other_task)
         self.assertNotEqual(first, other_workflow)
+        task = {'scope': ['src/owned.py', 'docs/owned.md']}
+        self.assertEqual(_retrieval_candidates(task, ['src/extra.py']),
+                         {'src/owned.py', 'docs/owned.md', 'src/extra.py'})
+
+    def test_multitask_legacy_workflow_compiles_but_defaults_cannot_adopt(self):
+        import copy
+        from ub_execute.workflow_v2.defaults import _overlay_from_event
+        multi_value = copy.deepcopy(self.value)
+        (self.root / 'src/two.py').write_text('def other():\n    return None\n', encoding='utf-8')
+        second_task = copy.deepcopy(multi_value['tasks'][0])
+        second_task['id'] = 'B'
+        second_task['description'] = 'Other.'
+        second_task['scope'] = ['src/two.py']
+        multi_value['tasks'].append(second_task)
+        multi = compile_workflow(multi_value, self.root)
+        self.assertEqual(len(multi['input']['tasks']), 2)
+        report = prepare_workflow(multi_value, str(self.root), 'A', str(self.root / '.state/multi.json'),
+                                  safeguards_profile=self.profile)
+        self.assertEqual(report['status'], 'blocked')
+        self.assertIn('single_task_defaults', {item['id'] for item in report['blocking_needs']})
+        with self.assertRaises(Exception):
+            adopt_workflow(multi_value, str(self.root), 'A', str(self.root / '.state/multi.json'),
+                           proposal_ref={'path': '.state/workflow-v2-defaults/' + '0' * 64 + '.json',
+                                         'sha256': '0' * 64}, expected_head=None,
+                           idempotency_key='multi-adopt', owner_agent_id='owner-1')
+        event = {'type': 'adopt_defaults', 'version': 1, 'base_workflow_hash': multi['workflow_hash'],
+                 'artifact_ref': {'path': '.state/workflow-v2-defaults/' + '0' * 64 + '.json', 'sha256': '0' * 64},
+                 'task_id': 'A', 'owner_agent_id': 'owner-1', 'candidate_hash': None, 'expected_head': None}
+        with self.assertRaises(Exception):
+            _overlay_from_event(multi, event, self.root)
+        multi_state = self.root / '.state/multi-direct.jsonl'
+        candidate = candidate_fingerprint(multi, self.root)
+        candidate_ack = record_transition(multi, multi_state, None, 'multi-candidate',
+                                          {'type': 'candidate', 'candidate_hash': candidate,
+                                           'owner_agent_id': 'owner-1'})
+        event['candidate_hash'] = candidate
+        event['expected_head'] = candidate_ack['head']
+        with self.assertRaisesRegex(Exception, 'exactly one task'):
+            record_transition(multi, multi_state, candidate_ack['head'], 'multi-adopt-direct', event)
 
     def test_repeated_failed_checks_block_candidate_transition_without_manual_outcome(self):
         from ub_execute.workflow_v2.defaults import effective_state_workflow

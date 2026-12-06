@@ -58,6 +58,8 @@ def _overlay_from_event(base, event, root):
         raise WorkflowError('Defaults adoption event fields are invalid')
     if event['base_workflow_hash'] != base['workflow_hash']:
         raise WorkflowError('Defaults adoption does not bind the base workflow')
+    if len(base['input']['tasks']) != 1:
+        raise WorkflowError('Defaults adoption currently supports exactly one task per workflow')
     artifact = _reference(root, event['artifact_ref'])
     fields = {'schema', 'version', 'base_workflow_hash', 'task_id', 'safeguards_profile', 'retrieval_receipt'}
     if set(artifact) != fields or artifact.get('schema') != ARTIFACT_SCHEMA or type(artifact.get('version')) is not int or artifact['version'] != 1:
@@ -70,6 +72,20 @@ def _overlay_from_event(base, event, root):
     if not isinstance(artifact['retrieval_receipt'], dict):
         raise WorkflowError('Defaults overlay needs a semantic retrieval receipt')
     return artifact
+
+
+def _task_query(workflow, task_id):
+    task = next((item for item in workflow['input']['tasks'] if item['id'] == task_id), None)
+    if task is None:
+        raise WorkflowError('Defaults retrieval receipt names an unknown task')
+    return f"Task {task_id}: {task['description']}"
+
+
+def _retrieval_candidates(task, paths):
+    candidates = set(task['scope'])
+    if paths:
+        candidates.update(paths)
+    return candidates
 
 
 def _apply_context_refresh(base, event, root, overlay, records):
@@ -89,6 +105,7 @@ def _apply_context_refresh(base, event, root, overlay, records):
     artifact = _reference(root, event['artifact_ref'], 'Context refresh')
     fields = {'schema', 'version', 'base_workflow_hash', 'task_id', 'safeguards_profile', 'retrieval_receipt'}
     if (set(artifact) != fields or artifact.get('schema') != ARTIFACT_SCHEMA or
+            type(artifact.get('version')) is not int or artifact.get('version') != 1 or
             artifact.get('base_workflow_hash') != base['workflow_hash'] or
             artifact.get('safeguards_profile') != overlay['safeguards_profile'] or artifact.get('task_id') != overlay['task_id']):
         raise WorkflowError('Context refresh cannot change the adopted safeguards profile')
@@ -96,10 +113,12 @@ def _apply_context_refresh(base, event, root, overlay, records):
     if (not isinstance(receipt, dict) or receipt.get('semantic_state') != 'unqualified' or receipt.get('dense_used') is not True or
             not isinstance(receipt.get('generation_sha256'), str) or not isinstance(receipt.get('profile_sha256'), str)):
         raise WorkflowError('Context refresh needs current dense retrieval evidence')
+    if receipt.get('query_sha256') != sha256(_task_query(base, overlay['task_id']).encode('utf-8')):
+        raise WorkflowError('Context refresh retrieval receipt does not bind the adopted task')
     return artifact
 
 
-def _retrieval_receipt_current(receipt, root):
+def _retrieval_receipt_current(receipt, root, *, expected_query=None):
     """Check the adopted index generation and its source bytes without network access."""
     required = {'semantic_state', 'dense_used', 'profile_path', 'profile_file_sha256', 'profile_sha256',
                 'parser_cache_dir', 'parser_identities', 'generation_sha256', 'query_sha256',
@@ -112,8 +131,11 @@ def _retrieval_receipt_current(receipt, root):
             any(not isinstance(item, str) or not item for item in receipt['result_ids']) or
             len(set(receipt['result_ids'])) != len(receipt['result_ids'])):
         return False
+    if expected_query is not None and (not isinstance(expected_query, str) or
+            receipt.get('query_sha256') != sha256(expected_query.encode('utf-8'))):
+        return False
     try:
-        from .code_context import _close_readonly_database, _freshness, _read_generation, _readonly_database
+        from .code_context import _close_readonly_database, _freshness, _profile, _read_generation, _readonly_database
         profile_path = Path(receipt['profile_path'])
         parser_path = Path(receipt['parser_cache_dir'])
         state = Path(receipt['index_state_dir'])
@@ -125,6 +147,9 @@ def _retrieval_receipt_current(receipt, root):
                 profile_path.stat().st_size > MAX_PRIVATE_ARTIFACT_BYTES or
                 sha256(profile_path.read_bytes()) != receipt['profile_file_sha256'] or
                 not parser_path.is_absolute() or parser_path.is_symlink() or not parser_path.is_dir()):
+            return False
+        parsed_profile, _, _ = _profile(str(profile_path))
+        if parsed_profile is None or parsed_profile.sha256 != receipt['profile_sha256']:
             return False
         generation, metadata = _read_generation(root, state, receipt['generation_sha256'])
         active, _ = _read_generation(root, state, None)
@@ -157,9 +182,10 @@ def _retrieval_receipt_current(receipt, root):
         try:
             marks = ','.join('?' for _ in result_ids)
             rows = connection.execute(
-                f"SELECT ce.chunk_id,ec.profile_sha256 FROM chunk_embedding ce "
-                f"JOIN embedding_cache ec ON ec.cache_key=ce.cache_key "
-                f"WHERE ce.generation_sha256=? AND ce.chunk_id IN ({marks})",
+                f"SELECT c.chunk_id,ec.profile_sha256 FROM chunks c "
+                f"JOIN chunk_embedding ce ON ce.generation_sha256=c.generation_sha256 AND ce.chunk_id=c.chunk_id "
+                f"JOIN embedding_cache ec ON ec.cache_key=ce.cache_key AND ec.chunk_sha256=c.chunk_sha256 "
+                f"WHERE c.generation_sha256=? AND c.chunk_id IN ({marks})",
                 (generation, *result_ids)).fetchall()
         finally:
             _close_readonly_database(connection)
@@ -255,6 +281,9 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
     parser_cache_dir = parser_cache_dir or os.environ.get('SPEC_RELAY_V2_PARSER_CACHE')
     blockers = []
     required_defaults = ['requirement-linked safeguards profile', 'semantic code retrieval profile and current index']
+    if len(base['input']['tasks']) != 1:
+        blockers.append({'id': 'single_task_defaults',
+                         'reason': 'Defaults preparation currently supports exactly one task per workflow.'})
     if safeguards_profile is None:
         if base['input'].get('safeguards_profile') is not None:
             safeguards_profile = base['input']['safeguards_profile']
@@ -280,7 +309,7 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
             retrieval_profile_bytes = None
             blockers.append({'id': 'embedding_profile', 'reason': f'Local retrieval profile is unavailable: {exc}'})
         tracked, _ = _tracked_paths(str(root), None)
-        candidates = set(paths or task['scope'])
+        candidates = _retrieval_candidates(task, paths)
         candidates.update(path for check in base['input']['checks'] for path in check['inputs'])
         candidates.update(item['path'] for item in base['input']['context'] if item['required'])
         source_exts = {'.py', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'}
@@ -381,6 +410,8 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
     """Append a validated defaults overlay to the existing workflow journal."""
     base = compile_workflow(workflow_input, repository_root)
     root = Path(validate_compiled_workflow(base))
+    if len(base['input']['tasks']) != 1:
+        raise WorkflowError('Defaults adoption currently supports exactly one task per workflow')
     state_path = _safe_state_path(root, state_path)
     from .state import _head, _read, record_transition
     existing_records = _read(state_path, base['workflow_hash'])
@@ -415,7 +446,7 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
             artifact.get('safeguards_profile') != base['input']['safeguards_profile']):
         raise WorkflowError('Adoption cannot weaken or replace safeguards already frozen in the workflow input')
     receipt = artifact.get('retrieval_receipt')
-    if not _retrieval_receipt_current(receipt, root):
+    if not _retrieval_receipt_current(receipt, root, expected_query=_task_query(base, task_id)):
         raise WorkflowError('Adoption needs valid local retrieval evidence for the current sources and profile')
     value = deepcopy(base['input'])
     value['safeguards_profile'] = artifact['safeguards_profile']
