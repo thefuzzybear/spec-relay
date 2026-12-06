@@ -196,14 +196,30 @@ class NativeProofTests(unittest.TestCase):
         self.assertFalse(changed['valid'])
 
     def test_profile_preflight_fails_before_dispatch_when_v8_provider_is_missing(self):
+        from copy import deepcopy
         dependency_link = self.root / 'node_modules'
         dependency_link.unlink()
-        try:
-            with self.assertRaisesRegex(WorkflowError, 'coverage provider'):
-                validate_native_profile(self.workflow['input']['safeguards_profile'], self.workflow['input'], self.root)
-        finally:
-            geo_deps = Path('/Users/fuzzybear/backkr-coding/backkr-worktrees/geo-storage-v2/node_modules')
-            dependency_link.symlink_to(geo_deps, target_is_directory=True)
+        fake_entry = dependency_link / 'vitest/vitest.mjs'
+        fake_entry.parent.mkdir(parents=True)
+        fake_entry.write_text('// Vitest preflight fixture\n')
+        profile = deepcopy(self.workflow['input']['safeguards_profile'])
+        profile['proof_contracts'][0]['native_runner']['argv'][1] = str(fake_entry)
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        with self.assertRaisesRegex(WorkflowError, 'coverage provider'):
+            validate_native_profile(profile, self.workflow['input'], self.root)
+
+    def test_provider_digest_rejects_expired_scan_and_hash_budget(self):
+        from ub_execute.workflow_v2.native_proofs import _directory_digest
+        provider = self.root / 'provider'; provider.mkdir()
+        (provider / 'package.json').write_text('{}')
+        with self.assertRaises(WorkflowError):
+            _directory_digest(provider, time.monotonic() - 1)
+        with patch('ub_execute.workflow_v2.native_proofs.time.monotonic', side_effect=[0, 0, 2]):
+            with self.assertRaises(WorkflowError):
+                _directory_digest(provider, 1)
+        with patch('ub_execute.workflow_v2.native_proofs.time.monotonic', side_effect=[0, 0, 0, 0, 0, 2]):
+            with self.assertRaises(WorkflowError):
+                _directory_digest(provider, 1)
 
     def test_profile_validation_does_not_hash_native_source_directories(self):
         from unittest.mock import patch

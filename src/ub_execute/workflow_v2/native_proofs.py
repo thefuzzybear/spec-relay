@@ -25,8 +25,10 @@ NATIVE_EVIDENCE_FIELDS = {'schema', 'version', 'contract_id', 'requirement_id', 
     'output_truncated', 'duration_ns', 'isolated_challenge', 'challenged_target_source_sha256', 'status', 'classification', 'evidence_hash'}
 
 
-def _native_runtime_pins(native, root, invocation, executable):
+def _native_runtime_pins(native, root, invocation, executable, deadline=None):
+    _check_dependency_deadline(deadline)
     _native_runtime_preflight(native, root, invocation, executable)
+    _check_dependency_deadline(deadline)
     entry = Path(native['argv'][1])
     if not entry.is_absolute():
         entry = root / entry
@@ -37,20 +39,49 @@ def _native_runtime_pins(native, root, invocation, executable):
     if provider.is_symlink() or not provider.is_file():
         raise WorkflowError('Installed V8 coverage provider is missing or unsafe')
     package_dir = provider.parent
-    return {'node_path': str(invocation), 'node_sha256': sha256(Path(executable).read_bytes()),
-            'vitest_path': str(entry), 'vitest_sha256': sha256(entry.read_bytes()),
-            'coverage_provider_path': str(package_dir.resolve()), 'coverage_provider_sha256': _directory_digest(package_dir)}
+    _check_dependency_deadline(deadline)
+    node_bytes = Path(executable).read_bytes()
+    _check_dependency_deadline(deadline)
+    vitest_bytes = entry.read_bytes()
+    _check_dependency_deadline(deadline)
+    provider_digest = _directory_digest(package_dir, deadline)
+    _check_dependency_deadline(deadline)
+    return {'node_path': str(invocation), 'node_sha256': sha256(node_bytes),
+            'vitest_path': str(entry), 'vitest_sha256': sha256(vitest_bytes),
+            'coverage_provider_path': str(package_dir.resolve()), 'coverage_provider_sha256': provider_digest}
 
 
-def _directory_digest(package_dir):
+def _directory_digest(package_dir, deadline=None):
     digest = hashlib.sha256()
-    files = sorted(package_dir.rglob('*'))
+    files, pending = [], [package_dir]
+    _check_dependency_deadline(deadline)
+    while pending:
+        _check_dependency_deadline(deadline)
+        current = pending.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError as exc:
+            raise WorkflowError('Installed V8 coverage provider cannot be scanned') from exc
+        with entries:
+            for entry in entries:
+                _check_dependency_deadline(deadline)
+                path = Path(entry.path)
+                if entry.is_symlink():
+                    raise WorkflowError('Installed V8 coverage provider cannot contain symlinks')
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(path)
+    _check_dependency_deadline(deadline)
+    files.sort()
     for path in files:
+        _check_dependency_deadline(deadline)
         if path.is_symlink():
             raise WorkflowError('Installed V8 coverage provider cannot contain symlinks')
         if path.is_file():
             digest.update(path.relative_to(package_dir).as_posix().encode('utf-8') + b'\0')
             digest.update(path.read_bytes() + b'\0')
+            _check_dependency_deadline(deadline)
     return digest.hexdigest()
 
 
@@ -261,7 +292,7 @@ def _copy_inputs(root, inputs, destination, timeout_seconds):
 
 
 def _check_dependency_deadline(deadline):
-    if time.monotonic() >= deadline:
+    if deadline is not None and time.monotonic() >= deadline:
         raise WorkflowError('Dependency snapshot exceeded the native proof timeout')
 
 
@@ -458,8 +489,9 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
     check = next(c for c in workflow['input']['checks'] if c['id'] == contract['runner_check_id'])
     native = contract['native_runner']
     started = time.monotonic_ns()
+    deadline = started / 1_000_000_000 + check['timeout_seconds']
     invocation, executable, environment = _identity(native, check, root)
-    pins_before = _native_runtime_pins(native, root, invocation, executable)
+    pins_before = _native_runtime_pins(native, root, invocation, executable, deadline)
     before = candidate_fingerprint(workflow, root)
     runtime_before = digest_json(_runtime_digest(root))
     test_path = next(t['path'] for t in workflow['input']['tests'] if t['id'] == contract['test_id'])
@@ -487,8 +519,12 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
         except ValueError as exc:
             raise WorkflowError('Vitest entry script is outside the copied dependency tree') from exc
         copied_provider = runroot / 'node_modules/@vitest/coverage-v8'
-        if (not copied_entry.is_file() or sha256(copied_entry.read_bytes()) != pins_before['vitest_sha256'] or
-                not copied_provider.is_dir() or _directory_digest(copied_provider) != pins_before['coverage_provider_sha256']):
+        _check_dependency_deadline(deadline)
+        copied_entry_digest = sha256(copied_entry.read_bytes()) if copied_entry.is_file() else None
+        _check_dependency_deadline(deadline)
+        copied_provider_digest = _directory_digest(copied_provider, deadline) if copied_provider.is_dir() else None
+        if (copied_entry_digest != pins_before['vitest_sha256'] or
+                copied_provider_digest != pins_before['coverage_provider_sha256']):
             raise WorkflowError('Private dependency snapshot does not match the pinned Vitest runtime')
         challenge_sha = None
         isolated = phase == 'known-bad'
@@ -551,10 +587,16 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
             status, native_case, hits = 'invalid', {}, []
         after = candidate_fingerprint(workflow, root)
         runtime_after = digest_json(_runtime_digest(root))
-        pins_after = _native_runtime_pins(native, root, invocation, executable)
+        try:
+            pins_after = _native_runtime_pins(native, root, invocation, executable, deadline)
+        except WorkflowError:
+            pins_after = {}
+            timed_out = True
         test_after = _hash_path(root / test_path, root)
         target_after = {p: _hash_path(root / p, root) for p in contract['target_paths']}
         stable = before == after and test_sha == test_after and target_hashes == target_after
+        duration = time.monotonic_ns() - started
+        timed_out = timed_out or duration > check['timeout_seconds'] * 1_000_000_000
         expect_red = phase in {'red', 'known-bad'}
         valid = (not timed_out and not overflow and stable and pins_before == pins_after and bool(hits) and status == ('failed' if expect_red else 'passed') and
                  process.returncode == (1 if expect_red else 0) and bool(raw) and bool(coverage_raw) and (not isolated or challenge_sha is not None))
