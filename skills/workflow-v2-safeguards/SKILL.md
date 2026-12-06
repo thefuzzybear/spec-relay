@@ -79,7 +79,9 @@ The runtime checks the current receipt, native exit code, report digest, and sou
 The TypeScript parser still checks the actual scoped source.
 Reuse a valid combined lint and typecheck receipt instead of running its compiler twice.
 
-For SQL, use bound values. Use positive and negative authorization cases. Check query count, row and work bounds, and measured plans when the profile requires them. Use in-memory fixtures or current repository evidence. Do not use a real database. Do not claim that a text pattern proves SQL safety.
+For SQL, use bound values. Use positive and negative authorization cases. Check query count, row and work bounds, and measured plans when the profile requires them. The SQL profile evaluator uses in-memory fixtures or current repository evidence.
+Keep every separately declared database integration check.
+The profile evaluator does not replace those checks. Do not claim that a text pattern proves SQL safety.
 
 Use only an approved exception with an exact rule, path, reason, approval reference, and current expiry. An exception cannot waive a core type-safety or SQL value rule.
 
