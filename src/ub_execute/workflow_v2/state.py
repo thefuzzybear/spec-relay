@@ -48,27 +48,37 @@ def _event_hash(event):
 
 def _progress_history(workflow, records, *, include_check_failures=False):
     """Add deterministic failure outcomes for blocked checks in adopted runs."""
-    events = []
-    linked_evidence = set()
-    for record in records:
-        event = record['event']
-        if event.get('type') == 'progress_outcome':
-            linked_evidence.add(event['outcome'].get('evidence_sha256'))
     if not include_check_failures:
         return [record['event'] for record in records if record['event'].get('type') in
                 {'candidate', 'progress_outcome', 'progress_recovery'}]
+    derived_by_index = _derived_check_outcomes(workflow, records)
+    check_evidence = {item['outcome']['evidence_sha256'] for item in derived_by_index.values()}
+    events = []
+    for index, record in enumerate(records):
+        event = record['event']
+        if event.get('type') in {'candidate', 'progress_recovery'}:
+            events.append(event)
+        elif event.get('type') == 'progress_outcome':
+            if event['outcome'].get('evidence_sha256') not in check_evidence:
+                events.append(event)
+        elif index in derived_by_index:
+            events.append(derived_by_index[index])
+    return events
+
+
+def _derived_check_outcomes(workflow, records):
+    """Return canonical progress outcomes keyed by their blocked check row."""
     stable_inputs = digest_json({'spec': workflow['input']['spec']['sha256'],
                                  'context': [[item['id'], item['sha256']] for item in workflow['input']['context']],
                                  'requirements': [[item['id'], item['statement']] for item in workflow['input']['requirements']]})
     check_map = {item['id']: item for item in workflow['input']['checks']}
     test_id = workflow['input']['tests'][0]['id']
-    for record in records:
+    outcomes = {}
+    for index, record in enumerate(records):
         event = record['event']
-        if event.get('type') in {'candidate', 'progress_outcome', 'progress_recovery'}:
-            events.append(event)
-        elif event.get('type') == 'check':
+        if event.get('type') == 'check':
             evidence = event.get('evidence', {})
-            if evidence.get('status') != 'blocked' or evidence.get('evidence_hash') in linked_evidence:
+            if evidence.get('status') != 'blocked':
                 continue
             check = check_map.get(evidence.get('check_id'))
             if check is None:
@@ -80,8 +90,49 @@ def _progress_history(workflow, records, *, include_check_failures=False):
                        'classification': 'tool', 'test_id': test_id, 'finding_ids': [finding],
                        'strategy_fingerprint': digest_json({'argv': check['argv'], 'environment': check['environment']}),
                        'evidence_sha256': evidence.get('evidence_hash', digest_json(evidence))}
-            events.append({'type': 'progress_outcome', 'candidate_hash': outcome['candidate_hash'], 'outcome': outcome})
+            outcomes[index] = {'type': 'progress_outcome', 'candidate_hash': outcome['candidate_hash'],
+                               'outcome': outcome}
+    return outcomes
+
+
+def _check_progress_history(workflow, records):
+    """Project check failures without manual outcomes that can reset the streak."""
+    derived_by_index = _derived_check_outcomes(workflow, records)
+    events = []
+    for index, record in enumerate(records):
+        event = record['event']
+        if event.get('type') in {'candidate', 'progress_recovery'}:
+            events.append(event)
+        elif index in derived_by_index:
+            events.append(derived_by_index[index])
     return events
+
+
+def _adopted_progress_results(workflow, records, candidate_cycles, root, event=None):
+    """Evaluate the combined guard and the authoritative check-failure guard."""
+    from .progress import evaluate_progress
+    suffix = [event] if event is not None else []
+    combined = evaluate_progress(workflow, _progress_history(workflow, records, include_check_failures=True) + suffix,
+                                 candidate_cycles, root)
+    check_only = evaluate_progress(workflow, _check_progress_history(workflow, records) + suffix,
+                                   candidate_cycles, root)
+    return {'combined': combined, 'check': check_only}
+
+
+def _adopted_progress_summary(results):
+    """Keep the existing progress result shape and prioritize blocked checks."""
+    combined, check_only = results['combined'], results['check']
+    primary = check_only if not check_only['clear'] else combined
+    blockers = []
+    for result in (check_only, combined):
+        if not result['clear']:
+            for blocker in result['blockers']:
+                if blocker not in blockers:
+                    blockers.append(blocker)
+    return {**primary, 'clear': combined['clear'] and check_only['clear'], 'blockers': blockers,
+            'repeated_outcome_fingerprint': (check_only.get('repeated_outcome_fingerprint')
+                                             if not check_only['clear'] else
+                                             combined.get('repeated_outcome_fingerprint'))}
 
 
 def _check_evidence(workflow, evidence, root, candidate):
@@ -338,7 +389,8 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         blockers.append("Terra identity must differ from the owner and all Luna reviewers.")
     if workflow['input']['walkthrough']['required'] and (walkthrough is None or walkthrough.get('passed') is not True):
         blockers.append("Required app walkthrough lacks passing current evidence.")
-    if overlay is not None:
+    adopted = overlay is not None
+    if adopted:
         progress_events = _progress_history(workflow, records, include_check_failures=True)
     safeguards_gates = {}
     safeguards_freshness = {}
@@ -363,7 +415,11 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
             if not current_report:
                 blockers.append(f"Current task-specific standards evidence is missing or blocked for {task['id']}.")
         safeguards_gates['standards_pass'] = standards_pass
-        progress_result = evaluate_progress(workflow, progress_events, cycle_count, root)
+        if adopted:
+            progress_result = _adopted_progress_summary(
+                _adopted_progress_results(workflow, records, cycle_count, root))
+        else:
+            progress_result = evaluate_progress(workflow, progress_events, cycle_count, root)
         safeguards_gates['progress_clear'] = progress_result['clear']
         if not progress_result['clear']:
             blockers.extend(progress_result['blockers'])
@@ -586,8 +642,12 @@ def _validate_transition(workflow, event, records, root):
             from .progress import evaluate_progress
             cycles = sum(1 for record in records if record['event'].get('type') == 'candidate') + 1
             adopted = any(record['event'].get('type') == 'adopt_defaults' for record in records)
-            history = _progress_history(workflow, records, include_check_failures=adopted)
-            progress = evaluate_progress(workflow, history, cycles, root)
+            if adopted:
+                progress = _adopted_progress_summary(
+                    _adopted_progress_results(workflow, records, cycles, root))
+            else:
+                history = _progress_history(workflow, records, include_check_failures=False)
+                progress = evaluate_progress(workflow, history, cycles, root)
             if not progress['clear']:
                 raise WorkflowError("A repeated failure needs recorded independent recovery before another candidate")
         if event['candidate_hash'] != current:
@@ -636,10 +696,21 @@ def _validate_transition(workflow, event, records, root):
         if workflow['input'].get('safeguards_profile') is None or event['candidate_hash'] != current:
             raise WorkflowError("Progress recovery must bind the current candidate and safeguards profile")
         adopted = any(record['event'].get('type') == 'adopt_defaults' for record in records)
-        history = _progress_history(workflow, records, include_check_failures=adopted)
-        progress = evaluate_progress(workflow, history + [event], sum(1 for record in records if record['event'].get('type') == 'candidate'), root)
-        if not progress['recovery_ready']:
-            raise WorkflowError("Progress recovery needs a fresh diagnosis and changed strategy or test")
+        candidate_cycles = sum(1 for record in records if record['event'].get('type') == 'candidate')
+        if adopted:
+            before = _adopted_progress_results(workflow, records, candidate_cycles, root)
+            after = _adopted_progress_results(workflow, records, candidate_cycles, root, event)
+            cleared_lane = any(
+                not before[name]['clear'] and before[name].get('repeated_outcome_fingerprint') == event['outcome_fingerprint'] and
+                after[name]['clear'] and after[name].get('recovery_ready')
+                for name in ('combined', 'check'))
+            if not cleared_lane:
+                raise WorkflowError("Progress recovery must clear a current repeated failure with fresh diagnosis and changed strategy or test")
+        else:
+            history = _progress_history(workflow, records, include_check_failures=False)
+            progress = evaluate_progress(workflow, history + [event], candidate_cycles, root)
+            if not progress['recovery_ready']:
+                raise WorkflowError("Progress recovery needs a fresh diagnosis and changed strategy or test")
     elif kind == 'luna_review':
         fields = {'type', 'candidate_hash', 'role', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'}
         if set(event) != fields or event['candidate_hash'] != current or event['role'] not in workflow['input']['routing']['luna_review_roles'] or not isinstance(event['agent_id'], str) or not event['agent_id'] or type(event['passed']) is not bool:

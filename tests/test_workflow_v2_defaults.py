@@ -546,7 +546,8 @@ class WorkflowDefaultsTests(unittest.TestCase):
     def test_adopted_failed_checks_use_synthesized_progress_recovery_before_next_candidate(self):
         from ub_execute.workflow_v2.defaults import effective_state_workflow
         from ub_execute.workflow_v2.progress import outcome_fingerprint
-        from ub_execute.workflow_v2.state import _progress_history
+        from ub_execute.workflow_v2.state import (_adopted_progress_results, _check_progress_history,
+                                                  _progress_history)
         state = self.root / '.state' / 'repeat-run.jsonl'
         ref = self._proposal()
         self._adopt_with_valid_readiness(self.value, str(self.root), 'A', str(state), proposal_ref=ref,
@@ -572,53 +573,90 @@ class WorkflowDefaultsTests(unittest.TestCase):
                 current = next_candidate
         (self.root / 'src/one.py').write_text('def double(value):\n    return value + 5\n', encoding='utf-8')
         next_candidate = candidate_fingerprint(effective, self.root)
-        with self.assertRaises(Exception):
-            record_transition(self.workflow, state, result['head'], 'candidate-3',
-                              {'type': 'candidate', 'candidate_hash': next_candidate, 'owner_agent_id': 'owner-1'})
         records = _read(state, self.workflow['workflow_hash'])
         self.assertFalse(any(row['event'].get('type') == 'progress_outcome' for row in records))
-        history = _progress_history(effective, records, include_check_failures=True)
-        synthesized = [event for event in history if event.get('type') == 'progress_outcome']
+        check_history = _check_progress_history(effective, records)
+        synthesized = [event for event in check_history if event.get('type') == 'progress_outcome']
         self.assertEqual(len(synthesized), 2)
         legacy_history = _progress_history(effective, records, include_check_failures=False)
         self.assertFalse(any(event.get('type') == 'progress_outcome' for event in legacy_history))
-        repeated_fingerprint = outcome_fingerprint(synthesized[-1]['outcome'])
-        baseline_strategy = synthesized[-1]['outcome']['strategy_fingerprint']
 
-        def recovery(agent_id, strategy_fingerprint, key):
+        def manual_outcome(evidence_sha, *, runner='manual-runner', findings=None, strategy='manual-strategy',
+                           environment='manual-env', inputs='manual-input'):
+            outcome = {'input_fingerprint': inputs, 'candidate_hash': next_candidate, 'runner_id': runner,
+                       'environment_fingerprint': environment, 'classification': 'tool', 'test_id': 'T1',
+                       'finding_ids': findings or ['MANUAL-FINDING'],
+                       'strategy_fingerprint': strategy, 'evidence_sha256': evidence_sha}
+            return {'type': 'progress_outcome', 'candidate_hash': next_candidate, 'outcome': outcome}
+
+        blocked_evidence = [row['event']['evidence'] for row in records if row['event'].get('type') == 'check']
+        linked_hash = blocked_evidence[0]['evidence_hash']
+        linked_copy = dict(synthesized[0]['outcome'], candidate_hash=next_candidate)
+        duplicate_event = {'type': 'progress_outcome', 'candidate_hash': next_candidate, 'outcome': linked_copy}
+        result = record_transition(self.workflow, state, result['head'], 'correct-linked-duplicate', duplicate_event)
+        forged = manual_outcome(linked_hash, runner='forged-runner', findings=['INVENTED-FINDING'],
+                                environment='invented-env', inputs='invented-contract')
+        result = record_transition(self.workflow, state, result['head'], 'forged-linked-outcome', forged)
+        for suffix in ('1', '2'):
+            noise = manual_outcome(f'manual-evidence-{suffix}')
+            result = record_transition(self.workflow, state, result['head'], f'manual-noise-{suffix}', noise)
+
+        records = _read(state, self.workflow['workflow_hash'])
+        combined_history = _progress_history(effective, records, include_check_failures=True)
+        projected_outcomes = [event for event in combined_history if event.get('type') == 'progress_outcome']
+        self.assertEqual(sum(event['outcome']['evidence_sha256'] == linked_hash for event in projected_outcomes), 1)
+        self.assertFalse(any(event['outcome']['runner_id'] == 'forged-runner' for event in projected_outcomes))
+        self.assertEqual(len([event for event in _check_progress_history(effective, records)
+                              if event.get('type') == 'progress_outcome']), 2)
+        results = _adopted_progress_results(effective, records, 2, self.root)
+        self.assertFalse(results['combined']['clear'])
+        self.assertFalse(results['check']['clear'])
+        check_fingerprint = outcome_fingerprint(synthesized[-1]['outcome'])
+        manual_fingerprint = outcome_fingerprint(projected_outcomes[-1]['outcome'])
+        self.assertNotEqual(check_fingerprint, manual_fingerprint)
+        with self.assertRaises(Exception):
+            record_transition(self.workflow, state, result['head'], 'candidate-3',
+                              {'type': 'candidate', 'candidate_hash': next_candidate, 'owner_agent_id': 'owner-1'})
+
+        def make_recovery(fingerprint, source_outcome, agent_id, strategy_fingerprint, key):
             diagnosis = {'schema': 'workflow-v2-progress-diagnosis', 'version': 1,
-                         'outcome_fingerprint': repeated_fingerprint, 'candidate_hash': next_candidate,
+                         'outcome_fingerprint': fingerprint, 'candidate_hash': next_candidate,
                          'agent_id': agent_id, 'role': 'intent_requirements', 'classification': 'tool',
-                         'finding_ids': synthesized[-1]['outcome']['finding_ids'], 'decision': 'change_strategy'}
+                         'finding_ids': source_outcome['finding_ids'], 'decision': 'change_strategy'}
             path = self.root / '.state' / f'{key}-diagnosis.json'
             raw = canonical_bytes(diagnosis)
             path.write_bytes(raw)
             path.chmod(0o600)
-            event = {'type': 'progress_recovery', 'candidate_hash': next_candidate,
-                     'outcome_fingerprint': repeated_fingerprint,
-                     'diagnosis_ref': {'path': path.relative_to(self.root).as_posix(), 'sha256': sha(raw)},
-                     'strategy_fingerprint': strategy_fingerprint, 'discriminating_test_id': 'T1'}
-            with self.assertRaises(Exception):
-                record_transition(self.workflow, state, result['head'], key, event)
+            return {'type': 'progress_recovery', 'candidate_hash': next_candidate,
+                    'outcome_fingerprint': fingerprint,
+                    'diagnosis_ref': {'path': path.relative_to(self.root).as_posix(), 'sha256': sha(raw)},
+                    'strategy_fingerprint': strategy_fingerprint, 'discriminating_test_id': 'T1'}
 
-        changed_strategy = digest_json({'strategy': 'use focused invariant check'})
-        recovery('owner-1', changed_strategy, 'same-owner-recovery')
-        recovery('independent-reviewer', baseline_strategy, 'unchanged-strategy-recovery')
+        check_strategy = digest_json({'strategy': 'use focused invariant check'})
+        invalid_owner = make_recovery(check_fingerprint, synthesized[-1]['outcome'], 'owner-1',
+                                      check_strategy, 'same-owner-recovery')
+        with self.assertRaises(Exception):
+            record_transition(self.workflow, state, result['head'], 'same-owner-recovery', invalid_owner)
+        invalid_strategy = make_recovery(check_fingerprint, synthesized[-1]['outcome'], 'independent-reviewer',
+                                         synthesized[-1]['outcome']['strategy_fingerprint'],
+                                         'unchanged-strategy-recovery')
+        with self.assertRaises(Exception):
+            record_transition(self.workflow, state, result['head'], 'unchanged-strategy-recovery', invalid_strategy)
 
-        diagnosis = {'schema': 'workflow-v2-progress-diagnosis', 'version': 1,
-                     'outcome_fingerprint': repeated_fingerprint, 'candidate_hash': next_candidate,
-                     'agent_id': 'independent-reviewer', 'role': 'intent_requirements', 'classification': 'tool',
-                     'finding_ids': synthesized[-1]['outcome']['finding_ids'], 'decision': 'change_strategy'}
-        diagnosis_path = self.root / '.state' / 'valid-recovery-diagnosis.json'
-        diagnosis_raw = canonical_bytes(diagnosis)
-        diagnosis_path.write_bytes(diagnosis_raw)
-        diagnosis_path.chmod(0o600)
-        recovery_event = {'type': 'progress_recovery', 'candidate_hash': next_candidate,
-                          'outcome_fingerprint': repeated_fingerprint,
-                          'diagnosis_ref': {'path': diagnosis_path.relative_to(self.root).as_posix(),
-                                            'sha256': sha(diagnosis_raw)},
-                          'strategy_fingerprint': changed_strategy, 'discriminating_test_id': 'T1'}
-        result = record_transition(self.workflow, state, result['head'], 'valid-progress-recovery', recovery_event)
+        check_recovery = make_recovery(check_fingerprint, synthesized[-1]['outcome'], 'independent-reviewer',
+                                       check_strategy, 'check-recovery')
+        result = record_transition(self.workflow, state, result['head'], 'check-recovery', check_recovery)
+        with patch('ub_execute.workflow_v2.defaults._retrieval_receipt_current', return_value=True):
+            status = workflow_status(self.workflow, state)
+        self.assertFalse(status['required_gates']['progress_clear'])
+        with self.assertRaises(Exception):
+            record_transition(self.workflow, state, result['head'], 'candidate-before-manual-recovery',
+                              {'type': 'candidate', 'candidate_hash': next_candidate, 'owner_agent_id': 'owner-1'})
+
+        manual_strategy = digest_json({'strategy': 'replace manual search with targeted repro'})
+        manual_recovery = make_recovery(manual_fingerprint, projected_outcomes[-1]['outcome'],
+                                        'independent-reviewer', manual_strategy, 'manual-recovery')
+        result = record_transition(self.workflow, state, result['head'], 'manual-recovery', manual_recovery)
         with patch('ub_execute.workflow_v2.defaults._retrieval_receipt_current', return_value=True):
             status = workflow_status(self.workflow, state)
         self.assertTrue(status['required_gates']['progress_clear'])
