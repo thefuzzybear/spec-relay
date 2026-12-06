@@ -181,6 +181,31 @@ class StandardsProfileTests(unittest.TestCase):
             log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
             self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
 
+    def test_python_profile_cannot_cache_away_native_receipt_for_shared_check(self):
+        from ub_execute.workflow_v2 import standards as standards_module
+        ts_profile, _ = self._native_typescript_profile()
+        ts_profile['check_adapters'][0]['fingerprint_paths'] = ['src', 'test_adapter.py']
+        ts_profile['checks'] = [{'id': 'core', 'role': 'parser'}, {'id': 'core', 'role': 'lint'},
+                                {'id': 'core', 'role': 'typecheck'}]
+        python_profile = self.value['safeguards_profile']['standards_profiles'][0]
+        python_profile['checks'] = [{'id': 'core', 'role': 'unit'}]
+        workflow_input = self.value
+        workflow_input['safeguards_profile']['standards_profiles'] = [python_profile, ts_profile]
+        workflow = {'workflow_hash': 'workflow-hash', 'repository_root': str(self.root.resolve()), 'input': workflow_input}
+        evidence = [{'check_id': 'core', 'status': 'passed'}]
+        for profiles in ([python_profile, ts_profile], [ts_profile, python_profile]):
+            workflow_input['safeguards_profile']['standards_profiles'] = profiles
+            with mock.patch.object(standards_module, 'validate_compiled_workflow', return_value=self.root.resolve()), \
+                    mock.patch.object(standards_module, 'candidate_fingerprint', return_value='candidate'), \
+                    mock.patch('ub_execute.workflow_v2.state._check_evidence', return_value=True), \
+                    mock.patch.object(standards_module, '_native_check_receipt', return_value=False) as receipt:
+                report = standards_module.check_standards(workflow, 'A', self.root, evidence)
+            self.assertEqual(report['status'], 'blocked')
+            self.assertEqual(receipt.call_count, 1)
+            blocked = next(item for item in report['findings'] if item.get('language') == 'typescript')
+            self.assertEqual(blocked['status'], 'blocked')
+            self.assertEqual(blocked['check_ids'], ['core'])
+
     def test_configured_typescript_parser_linter_and_typecheck_use_current_evidence(self):
         source_root = Path(__file__).resolve().parents[4]
         node_root = source_root / 'backkr-staging/node_modules'

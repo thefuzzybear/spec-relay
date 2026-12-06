@@ -438,7 +438,8 @@ def check_standards(workflow, task_id, repository_root='.', check_evidence=None,
     from .state import _check_evidence
     current = candidate_fingerprint(workflow, root)
     by_id = {item.get('check_id'): item for item in evidence if isinstance(item, dict)}
-    check_validation = {}
+    base_check_validation = {}
+    native_receipt_validation = {}
     findings = []
     results = []
     applicable = [item for item in profile['standards_profiles'] if task_id in item['task_ids']]
@@ -453,14 +454,19 @@ def check_standards(workflow, task_id, repository_root='.', check_evidence=None,
         for check_ref in item['checks']:
             check = next((check for check in workflow['input']['checks'] if check['id'] == check_ref['id']), None)
             result = by_id.get(check_ref['id'])
-            if check_ref['id'] not in check_validation:
-                valid_check = bool(check is not None and result is not None and
-                                   _check_evidence(workflow, result, root, current) and result.get('status') == 'passed')
-                if valid_check and check_ref['id'] in native_bindings:
-                    valid_check = _native_check_receipt(workflow, result, native_bindings[check_ref['id']], root, current)
-                check_validation[check_ref['id']] = valid_check
-            valid_check = check_validation[check_ref['id']]
-            if not valid_check:
+            if check_ref['id'] not in base_check_validation:
+                base_check_validation[check_ref['id']] = bool(
+                    check is not None and result is not None and
+                    _check_evidence(workflow, result, root, current) and result.get('status') == 'passed')
+            valid_check = base_check_validation[check_ref['id']]
+            binding = native_bindings.get(check_ref['id'])
+            if binding is not None:
+                receipt_key = (check_ref['id'], digest_json(binding))
+                if receipt_key not in native_receipt_validation:
+                    native_receipt_validation[receipt_key] = bool(
+                        valid_check and _native_check_receipt(workflow, result, binding, root, current))
+                valid_check = native_receipt_validation[receipt_key]
+            if not valid_check and check_ref['id'] not in missing_checks:
                 missing_checks.append(check_ref['id'])
         if missing_checks:
             findings.append({'language': item['language'], 'status': 'blocked', 'reason': 'Required current checks are missing or stale.', 'check_ids': missing_checks})
