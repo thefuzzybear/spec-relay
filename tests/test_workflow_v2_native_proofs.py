@@ -105,7 +105,9 @@ class NativeProofTests(unittest.TestCase):
         value = add_proof_contract(fixture(self.root), self.root)
         test_path = 'tests/target.test.ts'
         adapter_path = '.specs/native-adapter.ts'
-        self.source.write_text('export const twice = (n: number) => n + 1;\n')
+        helper_dir = self.root / 'helpers'; helper_dir.mkdir()
+        helper = helper_dir / 'offset.ts'; helper.write_text('export const OFFSET = 0;\n')
+        self.source.write_text("import { OFFSET } from '../helpers/offset';\nexport const twice = (n: number) => n + 1 + OFFSET;\n")
         self.test.write_text("import { expect, test } from 'vitest';\nimport { twice } from '../src/target';\ntest('twice computes the result', () => { expect(twice(2)).toBe(4); });\ntest('unselected case remains skipped', () => { expect(true).toBe(true); });\n")
         adapter = self.root / adapter_path; adapter.parent.mkdir(parents=True, exist_ok=True); adapter.write_text('export const nativeReceiptAdapter = true;\n')
         value['tests'].append({'id':'T2','path':test_path,'behavior':'Vitest named case','requirement_ids':['R1']})
@@ -114,17 +116,19 @@ class NativeProofTests(unittest.TestCase):
         value['tasks'][0]['scope'].extend(['src/target.ts',test_path])
         check = value['checks'][0]
         check['inputs'].extend(['src/target.ts',test_path,adapter_path])
+        helper_check = dict(check, id='repo-helper', inputs=['helpers'])
+        value['checks'].append(helper_check)
         geo_deps = Path('/Users/fuzzybear/backkr-coding/backkr-worktrees/geo-storage-v2/node_modules')
         parser = geo_deps / 'typescript/lib/typescript.js'
         vitest = geo_deps / 'vitest/vitest.mjs'
         python_contract = value['safeguards_profile']['proof_contracts'][0]
         fixture_ref, oracle_ref = python_contract['fixture'], python_contract['oracle']
         runner = {'kind':'vitest-json-v1','argv':[shutil.which('node'),str(vitest),'run',test_path,'--configLoader','runner','--cache=false'],
-                  'environment':{'PATH':str(Path(shutil.which('node')).parent)},'inputs':['src/target.ts',test_path]}
+                  'environment':{'PATH':str(Path(shutil.which('node')).parent)},'inputs':['src/target.ts',test_path,'helpers']}
         native_contract = {'id':'proof-ts-twice','requirement_id':'R1','test_id':'T2','case_id':'twice computes the result','runner_check_id':'core',
             'target_paths':['src/target.ts'],'fixture':fixture_ref,'oracle':oracle_ref,'expected_behavior':'twice(2) returns 4',
             'calibration':{'known_good':'ts-good','known_bad':'ts-bad','stale':'ts-stale'},
-            'challenge':{'id':'fault-ts-twice','path':'src/target.ts','before_sha256':_sha(b'n * 2'),'before_text':'n * 2','after_text':'n + 0','assertion':'Vitest named case fails'},
+            'challenge':{'id':'fault-ts-twice','path':'src/target.ts','before_sha256':_sha(b'n * 2 + OFFSET'),'before_text':'n * 2 + OFFSET','after_text':'n + 0 + OFFSET','assertion':'Vitest named case fails'},
             'native_runner':runner}
         profile = {'schema':'workflow-v2-safeguards-profile','version':2,'profile_id':'mixed-fixture','profile_revision':'',
             'ruleset_sha256':_sha(json.dumps(sorted(NATIVE_RULES),separators=(',',':')).encode()),'proof_contracts':[python_contract,native_contract],
@@ -140,14 +144,51 @@ class NativeProofTests(unittest.TestCase):
         workflow = compile_workflow(value,self.root)
         py_red = run_native_proof(workflow,'proof-double','red',self.root)
         ts_red = run_native_proof(workflow,'proof-ts-twice','red',self.root)
+        self.assertEqual(ts_red['status'], 'passed', {k:ts_red[k] for k in ('classification','case_status','target_hits','exit_code','artifacts')})
         (self.root/'src/one.py').write_text('def double(value):\n    return value * 2\n')
-        self.source.write_text('export const twice = (n: number) => n * 2;\n')
+        self.source.write_text("import { OFFSET } from '../helpers/offset';\nexport const twice = (n: number) => n * 2 + OFFSET;\n")
         evidence = [py_red,ts_red]
         for contract_id in ('proof-double','proof-ts-twice'):
             for phase in ('green','known-good','known-bad'):
                 evidence.append(run_native_proof(workflow,contract_id,phase,self.root))
         checked = validate_native_proof_evidence(workflow,evidence,self.root)
         self.assertTrue(checked['valid'],checked['blockers'])
+        helper.write_text('export const OFFSET = 1;\n')
+        changed = validate_native_proof_evidence(workflow,evidence,self.root)
+        self.assertFalse(changed['valid'])
+
+    def test_profile_preflight_fails_before_dispatch_when_v8_provider_is_missing(self):
+        dependency_link = self.root / 'node_modules'
+        dependency_link.unlink()
+        try:
+            with self.assertRaisesRegex(WorkflowError, 'coverage provider'):
+                validate_native_profile(self.workflow['input']['safeguards_profile'], self.workflow['input'], self.root)
+        finally:
+            geo_deps = Path('/Users/fuzzybear/backkr-coding/backkr-worktrees/geo-storage-v2/node_modules')
+            dependency_link.symlink_to(geo_deps, target_is_directory=True)
+
+    def test_profile_validation_does_not_hash_native_source_directories(self):
+        from unittest.mock import patch
+        original = Path.read_bytes
+        observed = []
+        def tracked(path):
+            observed.append(path.resolve())
+            return original(path)
+        with patch.object(Path, 'read_bytes', tracked):
+            validate_native_profile(self.workflow['input']['safeguards_profile'], self.workflow['input'], self.root)
+        self.assertNotIn(self.source.resolve(), observed)
+
+    def test_profile_preflight_runs_once_for_reused_native_runner(self):
+        from copy import deepcopy
+        from ub_execute.workflow_v2 import native_proofs
+        profile = deepcopy(self.workflow['input']['safeguards_profile'])
+        duplicate = deepcopy(profile['proof_contracts'][0])
+        duplicate['id'] = 'proof-twice-secondary'
+        profile['proof_contracts'].append(duplicate)
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        with patch.object(native_proofs, '_native_runtime_preflight', wraps=native_proofs._native_runtime_preflight) as preflight:
+            validate_native_profile(profile, self.workflow['input'], self.root)
+        preflight.assert_called_once()
 
     def test_native_profile_rejects_wrapper_and_generated_report_flags(self):
         profile = self.workflow['input']['safeguards_profile']

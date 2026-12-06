@@ -25,6 +25,7 @@ NATIVE_EVIDENCE_FIELDS = {'schema', 'version', 'contract_id', 'requirement_id', 
 
 
 def _native_runtime_pins(native, root, invocation, executable):
+    _native_runtime_preflight(native, root, invocation, executable)
     entry = Path(native['argv'][1])
     if not entry.is_absolute():
         entry = root / entry
@@ -48,6 +49,20 @@ def _native_runtime_pins(native, root, invocation, executable):
             'coverage_provider_path': str(package_dir.resolve()), 'coverage_provider_sha256': digest.hexdigest()}
 
 
+def _native_runtime_preflight(native, root, invocation, executable):
+    entry = Path(native['argv'][1])
+    if not entry.is_absolute():
+        entry = root / entry
+    entry = entry.resolve()
+    if not entry.is_file():
+        raise WorkflowError('Vitest entry script is missing')
+    if not Path(executable).is_file() or not os.access(invocation, os.X_OK):
+        raise WorkflowError('Node.js runtime is missing or not executable')
+    provider = root / 'node_modules/@vitest/coverage-v8/package.json'
+    if provider.is_symlink() or not provider.is_file() or provider.parent.is_symlink() or not provider.parent.is_dir():
+        raise WorkflowError('Installed V8 coverage provider is missing or unsafe')
+
+
 def _test_pattern(case_id):
     special = set(r'\^$.*+?()[]{}|')
     return '^' + ''.join(('\\' + char) if char in special else char for char in case_id) + '$'
@@ -65,15 +80,18 @@ def _is_assertion_failure(case):
     return False
 
 
-def _file(root, value, label):
+def _safe_input_path(root, value, label):
     relative = normalized_repo_path(value, label)
     path = root / relative
     if path.is_symlink() or not (path.is_file() or path.is_dir()) or root not in path.resolve().parents:
         raise WorkflowError(f'{label} is missing or unsafe')
     if path.is_dir():
-        from .checks import _hash_path
-        return relative, _hash_path(path, root)
-    return relative, sha256(path.read_bytes())
+        for current, directories, files in os.walk(path, followlinks=False):
+            for name in directories + files:
+                child = Path(current) / name
+                if child.is_symlink() or root not in child.resolve().parents:
+                    raise WorkflowError(f'{label} contains an unsafe symlink')
+    return relative
 
 
 def validate_native_profile(profile, workflow_input, root):
@@ -95,6 +113,8 @@ def validate_native_profile(profile, workflow_input, root):
     tasks = {item['id']: item for item in workflow_input['tasks']}
     checks = {item['id']: item for item in workflow_input['checks']}
     contracts, covered, python_contracts = set(), set(), []
+    validated_inputs, preflighted_runners = set(), set()
+    all_declared_inputs = {path for check in checks.values() for path in check['inputs']}
     for item in profile['proof_contracts'] if isinstance(profile['proof_contracts'], list) else []:
         common_fields = {'id', 'requirement_id', 'test_id', 'case_id', 'runner_check_id', 'target_paths', 'fixture', 'oracle', 'expected_behavior', 'calibration', 'challenge'}
         native_contract = isinstance(item, dict) and 'native_runner' in item
@@ -130,8 +150,6 @@ def validate_native_profile(profile, workflow_input, root):
         reserved = ('--reporter', '--outputFile', '--coverage', '--testNamePattern', '--testName')
         if len(argv) < 4 or argv[2] != 'run' or any(arg in {'-t', '-r'} or arg.startswith(reserved) or arg.startswith('-t=') for arg in argv):
             raise WorkflowError('Native runner must declare Vitest run without generated report flags')
-        invocation, executable, _effective_env = _identity(native, check, root)
-        _native_runtime_pins(native, root, invocation, executable)
         if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) or '\x00' in k + v for k, v in env.items()):
             raise WorkflowError('Native runner environment is invalid')
         if any(word in key.lower() for key in env for word in ('secret', 'token', 'password', 'credential', 'api_key')):
@@ -140,23 +158,36 @@ def validate_native_profile(profile, workflow_input, root):
             raise WorkflowError('Native proof target paths are invalid')
         if not isinstance(inputs, list) or not inputs or any(not isinstance(path, str) or not path for path in inputs):
             raise WorkflowError('Native runner input paths are invalid')
-        if test_id not in tests or tests[test_id]['path'] not in inputs or not set(inputs) <= set(check['inputs']):
-            raise WorkflowError('Native runner inputs must bind the declared test and check inputs')
-        if tests[test_id]['path'] not in argv or 'vitest' not in Path(argv[1]).as_posix().lower() or not set(item['target_paths']) <= set(inputs):
+        if test_id not in tests or tests[test_id]['path'] not in inputs or not set(inputs) <= all_declared_inputs:
+            raise WorkflowError('Native runner inputs must bind declared workflow check inputs')
+        input_covers = lambda target: any(source == target or Path(source).suffix == '' and source in Path(target).parents for source in inputs)
+        if tests[test_id]['path'] not in argv or 'vitest' not in Path(argv[1]).as_posix().lower() or not all(input_covers(path) for path in item['target_paths']):
             raise WorkflowError('Native command must run Vitest on the bound test and target sources')
         for path in inputs:
-            _file(root, path, 'Native runner input')
+            if path not in validated_inputs:
+                _safe_input_path(root, path, 'Native runner input')
+                validated_inputs.add(path)
+        for path in item['target_paths']:
+            if path not in validated_inputs:
+                _safe_input_path(root, path, 'Native proof target')
+                validated_inputs.add(path)
+        runner_key = (item['runner_check_id'], tuple(argv), json.dumps(env, sort_keys=True, separators=(',', ':')))
+        if runner_key not in preflighted_runners:
+            invocation, executable, _effective_env = _identity(native, check, root)
+            _native_runtime_preflight(native, root, invocation, executable)
+            preflighted_runners.add(runner_key)
         owners = [set(t['scope']) for t in tasks.values() if req in t['requirement_ids']]
         owned = set.union(*owners) if owners else set()
-        if any(path not in owned or path not in inputs or Path(path).suffix.lower() not in {'.ts', '.tsx'} for path in item['target_paths']):
+        if any(path not in owned or not input_covers(path) or Path(path).suffix.lower() not in {'.ts', '.tsx'} for path in item['target_paths']):
             raise WorkflowError('Native proof targets must be owned TypeScript inputs')
-        for path in item['target_paths']:
-            _file(root, path, 'Native proof target')
         for key in ('fixture', 'oracle'):
             ref = item[key]
             if not isinstance(ref, dict) or set(ref) != {'path', 'sha256', 'independent_source'}:
                 raise WorkflowError(f'Native proof {key} reference is invalid')
-            _, actual = _file(root, ref['path'], f'Native proof {key}')
+            fixture_path = root / normalized_repo_path(ref['path'], f'Native proof {key}')
+            if fixture_path.is_symlink() or not fixture_path.is_file() or root not in fixture_path.resolve().parents:
+                raise WorkflowError(f'Native proof {key} must be a regular safe file')
+            actual = sha256(fixture_path.read_bytes())
             if actual != ref['sha256']:
                 raise WorkflowError(f'Native proof {key} digest is stale')
             string(ref['independent_source'], f'Native proof {key} independent source')
@@ -391,6 +422,7 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
     if not isinstance(evidence, list): raise WorkflowError('Native proof evidence must be a list')
     blockers, classes = [], {}
     current = candidate_fingerprint(workflow, root)
+    runner_pin_cache = {}
     python_contracts = [c for c in profile['proof_contracts'] if 'native_runner' not in c]
     if python_contracts:
         from .proofs import _validate_python_proof_evidence
@@ -408,7 +440,10 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
         check = next(c for c in workflow['input']['checks'] if c['id'] == contract['runner_check_id'])
         native = contract['native_runner']
         invocation, executable, environment = _identity(native, check, root)
-        runtime_pins = _native_runtime_pins(native, root, invocation, executable)
+        runner_key = (contract['runner_check_id'], tuple(native['argv']), json.dumps(native['environment'], sort_keys=True, separators=(',', ':')))
+        if runner_key not in runner_pin_cache:
+            runner_pin_cache[runner_key] = _native_runtime_pins(native, root, invocation, executable)
+        runtime_pins = runner_pin_cache[runner_key]
         expected_runner = digest_json({'check_id': check['id'], 'argv': native['argv'], 'node_path': str(invocation), 'node_sha256': _hash_path(executable), 'environment_sha256': digest_json(environment), 'runtime_pins': runtime_pins})
         for phase, vals in by_phase.items():
             item = vals[0]
