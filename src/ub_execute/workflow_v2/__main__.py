@@ -95,6 +95,29 @@ def main(argv=None):
     chunk_parser.add_argument('--generation-sha256')
     chunk_parser.add_argument('--chunk-id', required=True)
     chunk_parser.add_argument('--historical', action='store_true')
+    prepare_parser = sub.add_parser('prepare', help='Prepare embedding context and required safeguards by default.')
+    prepare_parser.add_argument('--input', required=True)
+    prepare_parser.add_argument('--repo-root', required=True)
+    prepare_parser.add_argument('--task-id', required=True)
+    prepare_parser.add_argument('--state', required=True)
+    prepare_parser.add_argument('--safeguards-profile')
+    prepare_parser.add_argument('--profile')
+    prepare_parser.add_argument('--parser-cache-dir')
+    prepare_parser.add_argument('--paths', nargs='*')
+    adopt_parser = sub.add_parser('adopt', help='Adopt prepared defaults without replacing the existing run.')
+    adopt_parser.add_argument('--input', required=True)
+    adopt_parser.add_argument('--repo-root', required=True)
+    adopt_parser.add_argument('--task-id', required=True)
+    adopt_parser.add_argument('--state', required=True)
+    adopt_parser.add_argument('--proposal', required=True)
+    adopt_parser.add_argument('--expected-head')
+    adopt_parser.add_argument('--idempotency-key', required=True)
+    adopt_parser.add_argument('--owner-agent-id', required=True)
+    native_parser = sub.add_parser('native-proof-run', help='Run one declared native proof phase.')
+    native_parser.add_argument('--workflow', required=True)
+    native_parser.add_argument('--contract-id', required=True)
+    native_parser.add_argument('--phase', required=True, choices=['red', 'green', 'known-good', 'known-bad'])
+    native_parser.add_argument('--repo-root', required=True)
     args = parser.parse_args(argv)
     try:
         if args.operation == 'compile':
@@ -138,6 +161,19 @@ def main(argv=None):
             from .code_context import get_code_chunk
             _emit(get_code_chunk(args.repo_root, args.state_dir, args.generation_sha256,
                                  args.chunk_id, historical=args.historical))
+        elif args.operation == 'prepare':
+            from .defaults import prepare_workflow
+            _emit(prepare_workflow(_read(args.input), args.repo_root, args.task_id, args.state,
+                                  safeguards_profile=_read(args.safeguards_profile) if args.safeguards_profile else None,
+                                  profile_path=args.profile, parser_cache_dir=args.parser_cache_dir, paths=args.paths))
+        elif args.operation == 'adopt':
+            from .defaults import adopt_workflow
+            _emit(adopt_workflow(_read(args.input), args.repo_root, args.task_id, args.state,
+                                proposal_ref=_read(args.proposal), expected_head=args.expected_head,
+                                idempotency_key=args.idempotency_key, owner_agent_id=args.owner_agent_id))
+        elif args.operation == 'native-proof-run':
+            from .native_proofs import run_native_proof
+            _emit(run_native_proof(_read(args.workflow), args.contract_id, args.phase, args.repo_root))
         return 0
     except (WorkflowError, OSError) as exc:
         print(str(exc), file=sys.stderr)

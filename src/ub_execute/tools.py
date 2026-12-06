@@ -107,6 +107,9 @@ DESCRIPTIONS = {
     "workflow_v2_code_index": "Build a bounded local code index from tracked source paths.",
     "workflow_v2_search_code": "Search exact symbols, lexical chunks, and optional unqualified local Gemma results.",
     "workflow_v2_get_code_chunk": "Read one exact code chunk from an active or named historical generation.",
+    "workflow_v2_prepare": "Prepare default embedding context and required safeguards for a new or existing workflow.",
+    "workflow_v2_adopt": "Adopt prepared defaults in the existing journal without resetting workflow history or budgets.",
+    "workflow_v2_native_proof_run": "Run one declared native test proof with source coverage and isolated fault calibration.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
@@ -152,7 +155,7 @@ def _build_definition(name):
                 "inputSchema": {"type": "object", "properties": WORKFLOW_V2_SCHEMAS[name],
                                 "required": [key for key in WORKFLOW_V2_SCHEMAS[name] if key not in optional], "additionalProperties": False},
                 "annotations": {"readOnlyHint": name in READ_ONLY,
-                                "destructiveHint": name == "workflow_v2_proof_run",
+                                "destructiveHint": name in {"workflow_v2_proof_run", "workflow_v2_native_proof_run"},
                                 "openWorldHint": False}}
     parameters = {key: value for key, value in inspect.signature(getattr(Runtime, name)).parameters.items() if key != "self"}
     properties = {key: _parameter_schema(key, value) for key, value in parameters.items()}
@@ -331,18 +334,42 @@ WORKFLOW_V2_SCHEMAS = {
     "workflow_v2_get_code_chunk": {"repository_root": {"type": "string"}, "state_dir": {"type": "string"},
                                    "generation_sha256": {"type": ["string", "null"]}, "chunk_id": {"type": "string"},
                                    "historical": {"type": "boolean"}},
+    "workflow_v2_prepare": {"workflow_input": {"type": "object"}, "repository_root": {"type": "string"},
+                             "task_id": {"type": "string"}, "state_path": {"type": "string"},
+                             "safeguards_profile": {"type": ["object", "null"]},
+                             "profile_path": {"type": ["string", "null"]},
+                             "parser_cache_dir": {"type": ["string", "null"]},
+                             "paths": {"type": ["array", "null"], "items": {"type": "string"}}},
+    "workflow_v2_adopt": {"workflow_input": {"type": "object"}, "repository_root": {"type": "string"},
+                           "task_id": {"type": "string"}, "state_path": {"type": "string"},
+                           "proposal_ref": {"type": "object", "properties": {"path": {"type": "string"}, "sha256": {"type": "string"}},
+                                            "required": ["path", "sha256"], "additionalProperties": False},
+                           "expected_head": {"type": ["string", "null"]},
+                           "idempotency_key": {"type": "string"}, "owner_agent_id": {"type": "string"}},
+    "workflow_v2_native_proof_run": {"workflow": {"type": "object"}, "contract_id": {"type": "string"},
+                                      "phase": {"type": "string"}, "repository_root": {"type": "string"}},
 }
 WORKFLOW_V2_OPTIONAL = {
     "workflow_v2_standards_check": {"candidate_cycle"},
     "workflow_v2_code_index": {"parser_cache_dir", "profile_path", "paths", "limits"},
     "workflow_v2_search_code": {"generation_sha256", "profile_path", "max_candidates", "max_result_chars"},
     "workflow_v2_get_code_chunk": {"generation_sha256", "historical"},
+    "workflow_v2_prepare": {"safeguards_profile", "profile_path", "parser_cache_dir", "paths"},
 }
 
 
 def _dispatch_workflow_v2(name, arguments):
     from .workflow_v2 import (build_task_packet, candidate_fingerprint, check_standards, compile_workflow,
                               evaluate_progress, run_python_proof, validate_proof_evidence, workflow_status)
+    if name == "workflow_v2_prepare":
+        from .workflow_v2.defaults import prepare_workflow
+        return prepare_workflow(**arguments)
+    if name == "workflow_v2_adopt":
+        from .workflow_v2.defaults import adopt_workflow
+        return adopt_workflow(**arguments)
+    if name == "workflow_v2_native_proof_run":
+        from .workflow_v2.native_proofs import run_native_proof
+        return run_native_proof(arguments["workflow"], arguments["contract_id"], arguments["phase"], arguments["repository_root"])
     if name == "workflow_v2_proof_run":
         return run_python_proof(arguments["workflow"], arguments["contract_id"], arguments["phase"], arguments["repository_root"])
     if name == "workflow_v2_proof_check":
@@ -367,10 +394,19 @@ def _dispatch_workflow_v2(name, arguments):
         return get_code_chunk(arguments["repository_root"], arguments["state_dir"],
             arguments.get("generation_sha256"), arguments["chunk_id"], historical=arguments.get("historical", False))
     compiled = compile_workflow(arguments["workflow_input"], arguments["repository_root"])
-    candidate = candidate_fingerprint(compiled, arguments["repository_root"])
-    packet = build_task_packet(compiled, arguments["task_id"], candidate)
     status = workflow_status(compiled, arguments["state_path"])
-    return {"compiled_workflow": compiled, "task_packet": packet, "status": status}
+    effective = compiled
+    if "retrieval_pass" in status["required_gates"]:
+        from pathlib import Path
+        from .workflow_v2.defaults import effective_state_workflow
+        from .workflow_v2.state import _read
+        effective = effective_state_workflow(compiled, _read(Path(arguments["state_path"]), compiled["workflow_hash"]))
+    candidate = candidate_fingerprint(effective, arguments["repository_root"])
+    packet = build_task_packet(effective, arguments["task_id"], candidate)
+    result = {"compiled_workflow": compiled, "task_packet": packet, "status": status}
+    if effective is not compiled:
+        result["effective_compiled_workflow"] = effective
+    return result
 
 
 def _validate_tool_arguments(name, arguments):

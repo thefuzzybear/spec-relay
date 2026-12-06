@@ -1,18 +1,49 @@
 ---
 name: spec-relay-workflow-v2
-description: Build and review one bounded task with strict input, fresh checks, and append-only local state.
+description: Execute bounded Luna tasks with default local embeddings, required safeguards, fresh checks, and independent reviews.
 ---
 
 # Delegation workflow v2
 
 Use this skill only for the opt-in local workflow v2. Do not start a legacy UB run.
 
-For an input with `safeguards_profile`, use the [workflow v2 safeguards skill](../workflow-v2-safeguards/SKILL.md). Send its proof and standards contracts to the owner before work. Require the owner to run affected checks before review. Run all required checks before Terra.
+Use the default preparation and adoption steps for every new task.
+Read the [safeguards skill](../workflow-v2-safeguards/SKILL.md).
+Send the prepared proof contracts, standards rules, and code context to the owner before implementation.
+Require affected checks before review. Require every declared check before Terra.
+
+## Prepare defaults before implementation
+
+Use `workflow_v2_prepare` or CLI `prepare` before dispatch.
+Preparation requires local embedding context and a valid safeguards profile.
+The runtime can supply the existing model profile and parser cache through its configured defaults.
+An explicit profile argument overrides that configuration.
+The curator supplies requirement-linked tests, independent expected observations, and exact runner bindings.
+The tool does not invent those contracts or treat a missing profile as permission to continue.
+
+Read `blocking_needs` and the returned status.
+Resolve missing contracts, parser dependencies, or the local model service before dispatch.
+Never mark lexical fallback as successful embedding preparation.
+Never install a runner or start the model service to hide a prerequisite failure.
+
+Adopt the returned proposal with `workflow_v2_adopt` or CLI `adopt`.
+Use the current journal head and the actual owner identity.
+Use the returned effective compiled workflow for checks, proofs, standards, and worker packets.
+Use the original compiled workflow and original journal for status and transitions.
+The runtime resolves the adopted profile when it checks those transitions.
+Do not replace the saved input or journal with the effective compiled workflow.
+
+Read [default preparation and same-run adoption](../../docs/workflow-v2-defaults.md) for command examples and recovery rules.
+If the connected MCP lacks the new tools, use the updated V2 CLI.
+Do not substitute the legacy workflow.
 
 ## Find code before broad search
 
 First complete the `Set the source paths` section below.
-Use the local code index to find source paths and symbols before broad code search. Build it only when the task needs code discovery. The index uses tracked Python, TypeScript, TSX, and JavaScript files.
+Preparation builds a bounded index of relevant tracked source.
+Use its code context before broad code discovery.
+The index supports tracked Python, TypeScript, TSX, and JavaScript files.
+Untracked files and partial parser coverage require explicit bounded source reads.
 
 ```sh
 CODE_STATE="$TARGET_ROOT/.state/code-context"
@@ -25,11 +56,18 @@ workflow_v2 get-code-chunk --repo-root "$TARGET_ROOT" --state-dir "$CODE_STATE" 
   --chunk-id CHUNK_ID
 ```
 
-Use an existing retrieval profile only when the task repository already has one. Pass its exact file with `--profile`. Do not add model or artifact digests. Do not start the model service.
+Use the configured existing retrieval profile or pass its exact file with `--profile`.
+Do not invent model or artifact digests. Do not start the model service.
 
-The index can return exact symbol and lexical results without a model. It can return local Gemma results when the configured service responds. The tools mark these results as unqualified discovery aids. They are not test results or acceptance evidence.
+The low-level tools retain exact and lexical search without a model for compatibility.
+Default preparation requires a successful semantic probe against the configured local service.
+The tools mark local vectors as unqualified discovery aids.
+They are not test results or acceptance evidence.
 
-The active generation is the default. Name an exact generation SHA to read historical source. A current read fails after the source changes. Rebuild the index to discover current source.
+The active generation is the default. Name an exact generation SHA to read historical source.
+A current read fails after the source changes.
+Run preparation again when indexed source changes.
+Adopt its context refresh without replacing the guard profile or resetting counters.
 
 Check the returned path and source span before you rely on a result. Run the declared task checks against the candidate. Keep code context out of review or acceptance evidence.
 
@@ -138,7 +176,8 @@ Do not place credentials in workflow inputs.
 Keep credentials and raw command output out of packets and reports.
 Keep exact nonsecret check arguments and environment values in private worker packets.
 Keep raw command arguments out of telemetry.
-Do not change retry limits, resource ceilings, scope, defaults, or saved runs.
-Do not add host services, legacy run execution, or retrieval rebuilding.
+Do not change retry limits, resource ceilings, task scope, or historical records.
+Adopt or refresh context only through the audited V2 operations.
+Do not add host services or invoke legacy execution.
 
 These product gates do not require a workflow task to change this tool. Follow direct user authorization when the user asks for native edits to the workflow tool.

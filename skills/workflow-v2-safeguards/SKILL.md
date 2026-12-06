@@ -1,11 +1,15 @@
 ---
 name: workflow-v2-safeguards
-description: Use the opt-in workflow v2 proof, progress, and code standards checks for a caller repository.
+description: Prepare and enforce workflow v2 proof, progress, and code standards contracts, including safe adoption in existing runs.
 ---
 
 # Workflow v2 safeguards
 
-Use this skill when a task input has `safeguards_profile`.
+Use safeguards by default for new V2 work.
+An existing saved input can adopt them through a separate audited profile.
+Keep that input and its journal history unchanged.
+Use the effective compiled workflow returned by preparation for safeguard operations.
+Keep original workflow and journal identities for state transitions.
 
 ## Start the workflow
 
@@ -29,9 +33,16 @@ Build the task packet for the current candidate. Send its proof contracts, stand
 
 Keep every requirement linked to a test and a proof contract. Keep each proof contract linked to the exact runner, test source, target paths, fixture, and independent oracle.
 
-## Check Python proof
+## Check behavioral proof
 
 Run the named unittest case against the declared target.
+
+Version 1 profiles retain the Python proof runner.
+Version 2 profiles use a declared native Vitest runner with exact test identities and source coverage.
+Use `workflow_v2_native_proof_run` or CLI `native-proof-run` for native contracts.
+Use the caller's installed runner and coverage provider.
+An unavailable runner or coverage provider blocks proof.
+Do not replace native proof with a passing Python transport wrapper.
 
 Record a valid semantic failure before repair. An import, setup, environment, zero-test, skipped, malformed, or unsupported result is not a semantic failure.
 
@@ -57,6 +68,12 @@ For Python, use the AST profile for casts, `Any`, suppressions, and public annot
 
 For TypeScript, use the configured TypeScript parser module and current lint and typecheck commands. Block `as any`, double casts, unchecked assertions, non-null assertions, and suppressions. Allow `as const` and `satisfies`. If a required tool is missing, mark the profile unsupported and block completion.
 
+A version 2 profile can bind a reviewed native transport adapter to an existing required check.
+The binding must pin the adapter files and native fingerprint inputs.
+The runtime checks the current receipt, native exit code, report digest, and source fingerprints.
+The TypeScript parser still checks the actual scoped source.
+Reuse a valid combined lint and typecheck receipt instead of running its compiler twice.
+
 For SQL, use bound values. Use positive and negative authorization cases. Check query count, row and work bounds, and measured plans when the profile requires them. Use in-memory fixtures or current repository evidence. Do not use a real database. Do not claim that a text pattern proves SQL safety.
 
 Use only an approved exception with an exact rule, path, reason, approval reference, and current expiry. An exception cannot waive a core type-safety or SQL value rule.
@@ -73,7 +90,11 @@ For an application task, finish the running-app walkthrough after the final buil
 
 Resolve the source root from this skill path. Set `PYTHONDONTWRITEBYTECODE=1` and add the source root `src` directory to `PYTHONPATH` for each command.
 
-Use the existing workflow input as a starting example: [`task-input.json`](../../.specs/delegation-workflow-v2/task-input.json). Add an approved safeguards profile before you use safeguards commands.
+Use the existing workflow input as a starting example: [`task-input.json`](../../.specs/delegation-workflow-v2/task-input.json).
+Prepare the required profile before dispatch.
+For an existing run, use [same-run adoption](../../docs/workflow-v2-defaults.md).
+Preserve a prior failed check as historical unless its native evidence meets the proof contract.
+Do not claim that a reconstructed failure occurred before the original implementation.
 
 ```sh
 WORKFLOW_SKILL_FILE="/absolute/source/root/skills/workflow-v2-safeguards/SKILL.md"

@@ -15,12 +15,22 @@ class RPCError(ValueError):
         super().__init__(message)
 
 
-def _initialize(params):
+def _initialize(params, workflow_v2_defaults=False):
     version = params.get("protocolVersion")
-    return {"protocolVersion": version if version in PROTOCOLS else "2025-11-25",
+    result = {"protocolVersion": version if version in PROTOCOLS else "2025-11-25",
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "ub-execute", "version": __version__},
             "instructions": "Execute reviewed specs through durable task and evidence tools. Codex owns native sub-agents. Read task_context before edits. Use check_start and job_status for checks. Acceptance requires current evidence and independent review. MCP does not create a Goal or grant permissions."}
+    if workflow_v2_defaults:
+        result["serverInfo"]["name"] = "spec-relay-v2"
+        result["instructions"] = (
+            "Use workflow_v2_prepare before dispatch. Local embedding context and safeguards are required by default. "
+            "Resolve blocking_needs before implementation. Use workflow_v2_adopt to upgrade an existing journal without resetting its history or budgets. "
+            "Use the effective workflow for checks and proof. Keep the base workflow for journal transitions. "
+            "Use Luna for context, implementation, and five independent reviews. Use Terra after checks and those reviews pass. "
+            "Use the Spec Relay v2 CLI when this connection needs a refresh. Do not start the legacy UB lifecycle. "
+            "Local embeddings remain unqualified discovery aids. This server does not grant permissions or create a Goal.")
+    return result
 
 
 def _tool_call(runtime, params):
@@ -45,7 +55,7 @@ def _dispatch(runtime, request, state):
     method, params = request["method"], request.get("params", {})
     if method == "initialize":
         state["initialized"] = True
-        return _initialize(params)
+        return _initialize(params, state.get("workflow_v2_defaults", False))
     if method == "ping":
         return {}
     if not state["initialized"]:
@@ -73,9 +83,9 @@ def _response(runtime, line, state):
     return {"jsonrpc": "2.0", "id": request_id, "error": error}
 
 
-def serve(runtime, source=None, sink=None):
+def serve(runtime, source=None, sink=None, *, workflow_v2_defaults=False):
     source, sink = source or sys.stdin, sink or sys.stdout
-    state = {"initialized": False}
+    state = {"initialized": False, "workflow_v2_defaults": workflow_v2_defaults}
     for line in source:
         response = _response(runtime, line, state)
         if response is not None:

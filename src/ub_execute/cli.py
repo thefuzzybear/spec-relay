@@ -19,6 +19,7 @@ def build_parser():
     parser.add_argument("--context-host-config-sha256", help="SHA-256 of the exact host configuration file.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
+    sub.add_parser("serve-v2", help="Serve the default Spec Relay v2 workflow instructions.")
     sub.add_parser("tools")
     for name in ("authority-prepare", "authority-serve", "workspace-writer-serve", "host-event-serve"):
         authority = sub.add_parser(name)
@@ -196,11 +197,14 @@ def read_private_json(filename):
 def main():
     args = build_parser().parse_args()
     try:
-        if args.command == "serve":
+        if args.command in {"serve", "serve-v2"}:
             from .mcp import serve
             runtime = _runtime(args)
             try:
-                serve(runtime)
+                if args.command == "serve-v2":
+                    serve(runtime, workflow_v2_defaults=True)
+                else:
+                    serve(runtime)
             finally:
                 _close_runtime(runtime)
             return

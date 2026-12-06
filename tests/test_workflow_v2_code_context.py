@@ -134,7 +134,7 @@ class WorkflowV2CodeContextTests(CodeContextCase):
         current = catalog()
         self.assertEqual(current[:len(original)], original)
         additions = current[len(original):]
-        self.assertEqual([item["name"] for item in additions], [
+        self.assertEqual([item["name"] for item in additions[:3]], [
             "workflow_v2_code_index", "workflow_v2_search_code", "workflow_v2_get_code_chunk",
         ])
         for item in additions:
