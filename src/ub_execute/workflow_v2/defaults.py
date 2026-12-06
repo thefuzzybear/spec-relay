@@ -156,6 +156,36 @@ def _missing_standards_coverage(safeguards_profile, task):
     return sorted(required - configured)
 
 
+def _parser_coverage(metadata, scoped_paths):
+    """Check per-file parser state and retain explicit partial-span reports."""
+    files = metadata.get('files') if isinstance(metadata, dict) else None
+    unsupported_chunks = metadata.get('unsupported_chunks', []) if isinstance(metadata, dict) else []
+    if not isinstance(files, list) or not isinstance(unsupported_chunks, list):
+        return [], ['index metadata has no per-file parser records']
+    by_path = {item.get('path'): item for item in files if isinstance(item, dict) and isinstance(item.get('path'), str)}
+    coverage, issues = [], []
+    for path in scoped_paths:
+        item = by_path.get(path)
+        if (item is None or not isinstance(item.get('source_sha256'), str) or
+                not isinstance(item.get('language'), str)):
+            issues.append(path)
+            continue
+        parser_state = item.get('parser_state')
+        spans = [span for span in unsupported_chunks if isinstance(span, dict) and span.get('path') == path]
+        valid_spans = [span for span in spans if type(span.get('start_line')) is int and span['start_line'] > 0 and
+                       type(span.get('end_line')) is int and span['end_line'] >= span['start_line'] and
+                       isinstance(span.get('status'), str) and span['status']]
+        usable = parser_state == 'parsed' or (isinstance(parser_state, str) and parser_state.startswith('cached-'))
+        partial = parser_state == 'partial-unsupported-chunks' and spans and len(valid_spans) == len(spans)
+        if not usable and not partial:
+            issues.append(path)
+            continue
+        coverage.append({'path': path, 'parser_state': parser_state, 'unsupported_spans': [
+            {'start_line': span['start_line'], 'end_line': span['end_line'], 'status': span['status']}
+            for span in valid_spans]})
+    return coverage, issues
+
+
 def _apply_context_refresh(base, event, root, overlay, records):
     required = {'type', 'version', 'base_workflow_hash', 'artifact_ref', 'owner_agent_id', 'expected_head'}
     if set(event) != required or type(event.get('version')) is not int or event['version'] != 1:
@@ -244,6 +274,9 @@ def _retrieval_receipt_current(receipt, root, *, expected_query=None):
                 return False
         declared = receipt.get('scoped_paths')
         if not isinstance(declared, list) or set(declared) - current_paths:
+            return False
+        _, parser_issues = _parser_coverage(metadata, declared)
+        if parser_issues:
             return False
         result_ids = receipt['result_ids']
         connection = _readonly_database(state / 'code-context.sqlite3')
@@ -389,42 +422,48 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
         index_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         indexed = code_index(str(root), str(index_state_dir), str(profile_path),
                              str(parser_cache_dir), paths=scoped) if scoped and retrieval_profile_bytes is not None else {}
+        parser_coverage = []
         if indexed.get('semantic_state') != 'unqualified':
             blockers.append({'id': 'semantic_index', 'reason': indexed.get('semantic_reason', 'A valid local semantic index is unavailable.')})
         else:
-            query = f"Task {task_id}: {task['description']}"
-            result = search_code(str(root), str(index_state_dir), query,
-                                 profile_path=str(profile_path), parser_cache_dir=str(parser_cache_dir))
-            current_profile_bytes = Path(profile_path).read_bytes()
-            retrieval_profile, _, _ = _profile(str(profile_path))
-            if (retrieval_profile is None or retrieval_profile.sha256 != indexed.get('profile_sha256') or
-                    sha256(current_profile_bytes) != sha256(retrieval_profile_bytes)):
-                blockers.append({'id': 'embedding_profile', 'reason': 'The configured local retrieval profile cannot load.'})
-            elif result.get('semantic_state') != 'unqualified' or not result.get('dense_used') or not result.get('hits'):
-                blockers.append({'id': 'semantic_retrieval', 'reason': result.get('semantic_reason', 'Valid local retrieval returned no dense results.')})
+            parser_coverage, parser_issues = _parser_coverage(indexed, scoped)
+            if parser_issues:
+                blockers.append({'id': 'source_parser',
+                                 'reason': 'Local retrieval could not parse every selected source file: ' + ', '.join(parser_issues)})
             else:
-                bounded_hits = result['hits'][:min(5, retrieval_profile.max_result_count)]
-                remaining_chars = min(6000, retrieval_profile.max_result_chars)
-                discovery_hits = []
-                for hit in bounded_hits:
-                    if remaining_chars <= 0:
-                        break
-                    clipped = dict(hit)
-                    clipped['text'] = hit['text'][:remaining_chars]
-                    remaining_chars -= len(clipped['text'])
-                    discovery_hits.append(clipped)
-                retrieval = {'semantic_state': result.get('semantic_state'), 'dense_used': result.get('dense_used'),
-                             'profile_path': str(profile_path), 'profile_sha256': indexed.get('profile_sha256'),
-                             'profile_file_sha256': sha256(current_profile_bytes), 'parser_cache_dir': str(parser_cache_dir),
-                             'parser_identities': indexed.get('parser_identities', []),
-                             'generation_sha256': indexed.get('generation_sha256'),
-                             'query_sha256': sha256(query.encode('utf-8')),
-                             'result_ids': [item.get('chunk_id') for item in discovery_hits],
-                             'index_state_dir': str(index_state_dir.resolve()),
-                             'scoped_paths': scoped, 'unindexed_paths': unindexed}
-                discovery_context = {'status': 'unqualified_local_retrieval', 'generation_sha256': indexed.get('generation_sha256'),
-                                     'semantic_authority': False, 'hits': discovery_hits,
-                                     'unindexed_paths': unindexed}
+                query = f"Task {task_id}: {task['description']}"
+                result = search_code(str(root), str(index_state_dir), query,
+                                     profile_path=str(profile_path), parser_cache_dir=str(parser_cache_dir))
+                current_profile_bytes = Path(profile_path).read_bytes()
+                retrieval_profile, _, _ = _profile(str(profile_path))
+                if (retrieval_profile is None or retrieval_profile.sha256 != indexed.get('profile_sha256') or
+                        sha256(current_profile_bytes) != sha256(retrieval_profile_bytes)):
+                    blockers.append({'id': 'embedding_profile', 'reason': 'The configured local retrieval profile cannot load.'})
+                elif result.get('semantic_state') != 'unqualified' or not result.get('dense_used') or not result.get('hits'):
+                    blockers.append({'id': 'semantic_retrieval', 'reason': result.get('semantic_reason', 'Valid local retrieval returned no dense results.')})
+                else:
+                    bounded_hits = result['hits'][:min(5, retrieval_profile.max_result_count)]
+                    remaining_chars = min(6000, retrieval_profile.max_result_chars)
+                    discovery_hits = []
+                    for hit in bounded_hits:
+                        if remaining_chars <= 0:
+                            break
+                        clipped = dict(hit)
+                        clipped['text'] = hit['text'][:remaining_chars]
+                        remaining_chars -= len(clipped['text'])
+                        discovery_hits.append(clipped)
+                    retrieval = {'semantic_state': result.get('semantic_state'), 'dense_used': result.get('dense_used'),
+                                 'profile_path': str(profile_path), 'profile_sha256': indexed.get('profile_sha256'),
+                                 'profile_file_sha256': sha256(current_profile_bytes), 'parser_cache_dir': str(parser_cache_dir),
+                                 'parser_identities': indexed.get('parser_identities', []),
+                                 'generation_sha256': indexed.get('generation_sha256'),
+                                 'query_sha256': sha256(query.encode('utf-8')),
+                                 'result_ids': [item.get('chunk_id') for item in discovery_hits],
+                                 'index_state_dir': str(index_state_dir.resolve()),
+                                 'scoped_paths': scoped, 'unindexed_paths': unindexed}
+                    discovery_context = {'status': 'unqualified_local_retrieval', 'generation_sha256': indexed.get('generation_sha256'),
+                                         'semantic_authority': False, 'hits': discovery_hits,
+                                         'parser_coverage': parser_coverage, 'unindexed_paths': unindexed}
     effective = None
     if safeguards_profile is not None:
         value = deepcopy(base['input'])

@@ -105,7 +105,9 @@ class DefaultsTransportTests(unittest.TestCase):
             parser_cache = root / '.state/parsers'
             parser_cache.mkdir()
             index = {'semantic_state': 'unqualified', 'profile_sha256': 'profile',
-                     'generation_sha256': 'b' * 64, 'parser_identities': []}
+                     'generation_sha256': 'b' * 64, 'parser_identities': [],
+                     'files': [{'path': 'src/one.py', 'source_sha256': 'a' * 64, 'language': 'python',
+                                'parser_state': 'parsed'}], 'unsupported_chunks': []}
             search = {'semantic_state': 'unqualified', 'dense_used': True,
                       'hits': [{'chunk_id': 'chunk', 'text': 'def double(value): return value + 1'}]}
             with patch('ub_execute.workflow_v2.code_context._tracked_paths', return_value=({'src/one.py'}, [])), \

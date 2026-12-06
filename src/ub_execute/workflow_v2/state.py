@@ -580,7 +580,6 @@ def _validate_transition(workflow, event, records, root):
     if effective_workflow is not workflow:
         workflow = effective_workflow
         current = candidate_fingerprint(workflow, root)
-        view = _state_view_effective(workflow, Path(''), records, root)
         owner = view['owner_agent_id']
     if kind == 'candidate':
         if workflow['input'].get('safeguards_profile') is not None:
@@ -656,7 +655,10 @@ def _validate_transition(workflow, event, records, root):
         fields = {'type', 'candidate_hash', 'agent_id', 'passed', 'requested_model', 'reported_model', 'report_source', 'cost', 'report_ref', 'finding_ids'}
         if set(event) != fields or event['candidate_hash'] != current or not isinstance(event['agent_id'], str) or not event['agent_id'] or type(event['passed']) is not bool:
             raise WorkflowError("Terra report fields or candidate binding are invalid")
-        status = _state_view(workflow, Path(''), records, root)
+        # `view` was resolved from the original base workflow above. Reusing it
+        # preserves its effective overlay gates without replaying adoption against
+        # an already effective workflow hash.
+        status = view
         missing_safeguards = any(not status['required_gates'].get(gate, True) for gate in ('proofs_pass', 'standards_pass', 'progress_clear', 'retrieval_pass'))
         if not status['required_gates']['required_checks_pass'] or not status['required_gates']['five_luna_reviews_pass'] or missing_safeguards:
             message = ("Terra review cannot start before all required checks, safeguards, and five Luna reviews pass"

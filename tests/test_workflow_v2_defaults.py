@@ -191,7 +191,8 @@ class WorkflowDefaultsTests(unittest.TestCase):
         parser_identity = _parser_identity('python', str(parser_path))
         metadata = {'profile_sha256': profile_sha, 'parser_identities': [parser_identity],
                     'embedding_snapshot_sha256': '3' * 64,
-                    'files': [{'path': 'src/one.py', 'source_sha256': source_sha, 'language': 'python'}]}
+                    'files': [{'path': 'src/one.py', 'source_sha256': source_sha, 'language': 'python',
+                               'parser_state': 'parsed'}], 'unsupported_chunks': []}
         connection = _database(state_dir / 'code-context.sqlite3')
         connection.execute('INSERT INTO generations VALUES(?,?)', (generation, json.dumps(metadata)))
         connection.execute('INSERT INTO active_generation VALUES(1,?)', (generation,))
@@ -247,7 +248,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
             self.assertFalse(_retrieval_receipt_current(receipt, resolved_root))
 
     def test_index_state_namespace_isolated_by_workflow_and_task(self):
-        from ub_execute.workflow_v2.defaults import _index_state_dir, _retrieval_candidates
+        from ub_execute.workflow_v2.defaults import _index_state_dir, _parser_coverage, _retrieval_candidates
         first = _index_state_dir(self.root, 'a' * 64, 'A')
         same = _index_state_dir(self.root, 'a' * 64, 'A')
         other_task = _index_state_dir(self.root, 'a' * 64, 'B')
@@ -258,6 +259,15 @@ class WorkflowDefaultsTests(unittest.TestCase):
         task = {'scope': ['src/owned.py', 'docs/owned.md']}
         self.assertEqual(_retrieval_candidates(task, ['src/extra.py']),
                          {'src/owned.py', 'docs/owned.md', 'src/extra.py'})
+        coverage, issues = _parser_coverage({
+            'files': [{'path': 'src/one.py', 'source_sha256': 'a' * 64,
+                       'language': 'python', 'parser_state': 'partial-unsupported-chunks'}],
+            'unsupported_chunks': [{'path': 'src/one.py', 'start_line': 8, 'end_line': 12,
+                                    'status': 'unsupported-oversize-syntax-node'}]},
+            ['src/one.py'])
+        self.assertFalse(issues)
+        self.assertEqual(coverage[0]['unsupported_spans'], [
+            {'start_line': 8, 'end_line': 12, 'status': 'unsupported-oversize-syntax-node'}])
 
     def test_multitask_legacy_workflow_compiles_but_defaults_cannot_adopt(self):
         import copy
@@ -336,6 +346,202 @@ class WorkflowDefaultsTests(unittest.TestCase):
                  'candidate_hash': candidate, 'expected_head': candidate_ack['head']}
         with self.assertRaisesRegex(Exception, 'task standards profiles.*typescript'):
             record_transition(base, journal, candidate_ack['head'], 'missing-language-adopt', event)
+
+    def test_mixed_index_parser_failure_blocks_prepare_and_adoption(self):
+        from ub_execute.workflow_v2.code_context import _database
+        value = self.value
+        (self.root / 'src/two.ts').write_text('export const value = 1;\n', encoding='utf-8')
+        profile = self._proposal()
+        artifact = _reference(self.root, profile)
+        guard_profile = artifact['safeguards_profile']
+        profile_path = self.root / 'retrieval-profile.json'
+        parser_path = self.root / 'parser-cache'
+        profile_path.write_text('{}', encoding='utf-8')
+        parser_path.mkdir(exist_ok=True)
+        tracked = {'src/one.py', 'tests/test_one.py', 'src/two.ts'}
+        files = [
+            {'path': 'src/one.py', 'source_sha256': sha((self.root / 'src/one.py').read_bytes()),
+             'language': 'python', 'parser_state': 'parsed'},
+            {'path': 'tests/test_one.py', 'source_sha256': sha((self.root / 'tests/test_one.py').read_bytes()),
+             'language': 'python', 'parser_state': 'parsed'},
+            {'path': 'src/two.ts', 'source_sha256': sha((self.root / 'src/two.ts').read_bytes()),
+             'language': 'typescript', 'parser_state': 'parser-unavailable'},
+        ]
+        indexed = {'semantic_state': 'unqualified', 'profile_sha256': 'a' * 64,
+                   'generation_sha256': 'b' * 64, 'parser_identities': ['fixture-parser', 'parser-unavailable'],
+                   'files': files, 'unsupported_chunks': []}
+        search = {'semantic_state': 'unqualified', 'dense_used': True,
+                  'hits': [{'chunk_id': 'python-hit', 'text': 'Python function result'}]}
+        with patch('ub_execute.workflow_v2.code_context._tracked_paths', return_value=(tracked, [])), \
+                patch('ub_execute.workflow_v2.code_context.code_index', return_value=indexed), \
+                patch('ub_execute.workflow_v2.code_context.search_code', return_value=search) as search_code, \
+                patch('ub_execute.workflow_v2.code_context._profile', return_value=(
+                    type('Profile', (), {'sha256': 'a' * 64, 'max_result_count': 5, 'max_result_chars': 6000})(), None, 'configured')):
+            prepared = prepare_workflow(value, str(self.root), 'A', str(self.state), safeguards_profile=guard_profile,
+                                        profile_path=str(profile_path), parser_cache_dir=str(parser_path), paths=['src/two.ts'])
+        self.assertEqual(prepared['status'], 'blocked')
+        self.assertIsNone(prepared['proposal_ref'])
+        self.assertIsNone(prepared['task_packet'])
+        parser_blocker = next(item for item in prepared['blocking_needs'] if item['id'] == 'source_parser')
+        self.assertIn('src/two.ts', parser_blocker['reason'])
+        search_code.assert_not_called()
+
+        partial_index = dict(indexed, parser_identities=['fixture-parser', 'fixture-ts-parser'],
+                             files=[dict(item, parser_state='partial-unsupported-chunks')
+                                    if item['path'] == 'src/two.ts' else item for item in files],
+                             unsupported_chunks=[{'path': 'src/two.ts', 'start_line': 4, 'end_line': 9,
+                                                  'status': 'unsupported-oversize-syntax-node'}])
+        with patch('ub_execute.workflow_v2.code_context._tracked_paths', return_value=(tracked, [])), \
+                patch('ub_execute.workflow_v2.code_context.code_index', return_value=partial_index), \
+                patch('ub_execute.workflow_v2.code_context.search_code', return_value=search), \
+                patch('ub_execute.workflow_v2.code_context._profile', return_value=(
+                    type('Profile', (), {'sha256': 'a' * 64, 'max_result_count': 5, 'max_result_chars': 6000})(), None, 'configured')):
+            partial_prepared = prepare_workflow(value, str(self.root), 'A', str(self.state),
+                                                safeguards_profile=guard_profile, profile_path=str(profile_path),
+                                                parser_cache_dir=str(parser_path), paths=['src/two.ts'])
+        self.assertEqual(partial_prepared['status'], 'ready')
+        partial = next(item for item in partial_prepared['discovery_context']['parser_coverage']
+                       if item['path'] == 'src/two.ts')
+        self.assertEqual(partial['unsupported_spans'], [
+            {'start_line': 4, 'end_line': 9, 'status': 'unsupported-oversize-syntax-node'}])
+
+        base = self.workflow
+        state_dir = _index_state_dir(self.root.resolve(), base['workflow_hash'], 'A')
+        state_dir.mkdir(parents=True, exist_ok=True)
+        generation = 'c' * 64
+        parser_identities = ['fixture-python-parser', 'parser-unavailable']
+        metadata = {'profile_sha256': 'a' * 64, 'parser_identities': parser_identities,
+                    'embedding_snapshot_sha256': 'd' * 64, 'files': files, 'unsupported_chunks': []}
+        connection = _database(state_dir / 'code-context.sqlite3')
+        import json
+        connection.execute('INSERT INTO generations VALUES(?,?)', (generation, json.dumps(metadata)))
+        connection.execute('INSERT INTO active_generation VALUES(1,?)', (generation,))
+        connection.commit()
+        connection.close()
+        receipt = {'semantic_state': 'unqualified', 'dense_used': True, 'profile_path': str(profile_path),
+                   'profile_file_sha256': sha(profile_path.read_bytes()), 'profile_sha256': 'a' * 64,
+                   'parser_cache_dir': str(parser_path), 'parser_identities': parser_identities,
+                   'generation_sha256': generation, 'query_sha256': sha(_task_query(base, 'A').encode()),
+                   'result_ids': ['python-hit'], 'scoped_paths': sorted(tracked), 'unindexed_paths': [],
+                   'index_state_dir': str(state_dir)}
+        forged = {'schema': ARTIFACT_SCHEMA, 'version': 1, 'base_workflow_hash': base['workflow_hash'],
+                  'task_id': 'A', 'safeguards_profile': guard_profile, 'retrieval_receipt': receipt}
+        raw = canonical_bytes(forged)
+        digest = sha(raw)
+        artifact_path = self.root / '.state/workflow-v2-defaults' / f'{digest}.json'
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        artifact_path.write_bytes(raw)
+        artifact_path.chmod(0o600)
+        ref = {'path': artifact_path.relative_to(self.root).as_posix(), 'sha256': digest}
+        records = _read(self.state, base['workflow_hash'])
+        head = records[-1]['record_hash']
+        adoption_event = {'type': 'adopt_defaults', 'version': 1, 'base_workflow_hash': base['workflow_hash'],
+                          'artifact_ref': ref, 'task_id': 'A', 'owner_agent_id': 'owner-1',
+                          'candidate_hash': self.candidate, 'expected_head': head}
+        with patch('ub_execute.workflow_v2.code_context._profile', return_value=(
+                type('Profile', (), {'sha256': 'a' * 64})(), None, 'configured')), \
+                patch('ub_execute.workflow_v2.code_context._parser_identity',
+                      side_effect=lambda language, _: 'fixture-python-parser' if language == 'python' else 'parser-unavailable'):
+            with self.assertRaisesRegex(Exception, 'valid local retrieval evidence'):
+                record_transition(base, self.state, head, 'reject-unparsed-ts', adoption_event)
+
+    def test_adopted_candidate_can_pass_all_gates_and_record_terra_through_base_api(self):
+        from test_workflow_v2_proofs import add_proof_contract
+        from ub_execute.workflow_v2.proofs import run_python_proof
+        from ub_execute.workflow_v2.standards import check_standards
+        value = add_proof_contract(fixture(self.root), self.root)
+        profile = value['safeguards_profile']
+        profile['standards_profiles'] = [{
+            'language': 'python', 'task_ids': ['A'], 'paths': ['src/one.py', 'tests/test_one.py'],
+            'rule_ids': ['PY.CAST', 'PY.ANY', 'PY.SUPPRESSION'],
+            'checks': [{'id': 'core', 'role': 'unit'}], 'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
+        }]
+        profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
+        base = compile_workflow(value, self.root)
+        state = self.root / '.state/adopted-terra.jsonl'
+        candidate = candidate_fingerprint(base, self.root)
+        ack = record_transition(base, state, None, 'initial-candidate',
+                                {'type': 'candidate', 'candidate_hash': candidate, 'owner_agent_id': 'owner-1'})
+
+        receipt = {'semantic_state': 'unqualified', 'dense_used': True,
+                   'query_sha256': sha(_task_query(base, 'A').encode())}
+        artifact = {'schema': ARTIFACT_SCHEMA, 'version': 1, 'base_workflow_hash': base['workflow_hash'],
+                    'task_id': 'A', 'safeguards_profile': profile, 'retrieval_receipt': receipt}
+        raw = canonical_bytes(artifact)
+        artifact_hash = sha(raw)
+        artifact_path = self.root / '.state/workflow-v2-defaults' / f'{artifact_hash}.json'
+        artifact_path.parent.mkdir(parents=True, exist_ok=True)
+        artifact_path.write_bytes(raw)
+        artifact_path.chmod(0o600)
+        proposal_ref = {'path': artifact_path.relative_to(self.root).as_posix(), 'sha256': artifact_hash}
+
+        def bind_review(kind, role, agent):
+            event = {'type': kind, 'candidate_hash': candidate, 'agent_id': agent, 'passed': True,
+                     'requested_model': 'gpt-6-luna' if kind == 'luna_review' else 'gpt-6.1-terra',
+                     'reported_model': None, 'report_source': 'agent', 'cost': 'unknown',
+                     'finding_ids': []}
+            if kind == 'luna_review':
+                event['role'] = role
+            report_role = role or 'terra_adversarial'
+            report = {'schema': 'workflow-v2-review-report', 'version': 1, 'candidate_hash': candidate,
+                      'role': report_role, 'agent_id': agent, 'passed': True,
+                      'requested_model': event['requested_model'], 'reported_model': None,
+                      'report_source': 'agent', 'cost': 'unknown', 'finding_ids': []}
+            reports = self.root / '.state/reports'
+            reports.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path = reports / f'{kind}-{role or "terra"}.json'
+            report_bytes = canonical_bytes(report)
+            path.write_bytes(report_bytes)
+            path.chmod(0o600)
+            event['report_ref'] = {'path': path.relative_to(self.root).as_posix(), 'sha256': sha(report_bytes)}
+            return event
+
+        with patch('ub_execute.workflow_v2.defaults._retrieval_receipt_current', return_value=True):
+            adopted = adopt_workflow(value, str(self.root), 'A', str(state), proposal_ref=proposal_ref,
+                                     expected_head=ack['head'], idempotency_key='adopt', owner_agent_id='owner-1')
+            effective = effective_state_workflow(base, _read(state, base['workflow_hash']), self.root)
+            repair = {'type': 'repair', 'owner_agent_id': 'owner-1', 'finding_ids': ['PROFILE-ADOPTED'],
+                      'candidate_hash': candidate}
+            ack = record_transition(base, state, adopted['head'], 'adoption-refresh-repair', repair)
+            red = run_python_proof(effective, 'proof-double', 'red', self.root)
+            self.assertEqual(red['status'], 'passed')
+            ack = record_transition(base, state, ack['head'], 'proof-red',
+                                    {'type': 'proof_evidence', 'evidence': red})
+
+            (self.root / 'src/one.py').write_text('def double(value):\n    return value * 2\n', encoding='utf-8')
+            candidate = candidate_fingerprint(effective, self.root)
+            ack = record_transition(base, state, ack['head'], 'refreshed-candidate',
+                                    {'type': 'candidate', 'candidate_hash': candidate, 'owner_agent_id': 'owner-1'})
+            check = run_check(effective, 'core', str(self.root), log_dir=self.root / 'logs')
+            self.assertEqual(check['status'], 'passed')
+            ack = record_transition(base, state, ack['head'], 'check', {'type': 'check', 'evidence': check})
+
+            for phase in ('green', 'known-good', 'known-bad'):
+                evidence = run_python_proof(effective, 'proof-double', phase, self.root)
+                self.assertEqual(evidence['status'], 'passed', phase)
+                ack = record_transition(base, state, ack['head'], f'proof-{phase}',
+                                        {'type': 'proof_evidence', 'evidence': evidence})
+
+            for role in base['input']['routing']['luna_review_roles']:
+                event = bind_review('luna_review', role, 'luna-' + role)
+                ack = record_transition(base, state, ack['head'], 'review-' + role, event)
+            terra = bind_review('terra_review', None, 'terra-agent')
+            with self.assertRaisesRegex(WorkflowError, 'safeguards'):
+                record_transition(base, state, ack['head'], 'terra-before-standards', terra)
+
+            report = check_standards(effective, 'A', str(self.root), [check], candidate_cycle=2)
+            self.assertEqual(report['status'], 'passed', report['findings'])
+            ack = record_transition(base, state, ack['head'], 'standards',
+                                    {'type': 'standards_evidence', 'report': report})
+            ack = record_transition(base, state, ack['head'], 'terra-after-gates', terra)
+            status = workflow_status(base, state)
+        self.assertTrue(status['required_gates']['proofs_pass'])
+        self.assertTrue(status['required_gates']['standards_pass'])
+        self.assertTrue(status['required_gates']['required_checks_pass'])
+        self.assertTrue(status['required_gates']['five_luna_reviews_pass'])
+        self.assertTrue(status['required_gates']['terra_review_pass'])
+        self.assertTrue(status['required_gates']['retrieval_pass'])
+        self.assertTrue(status['complete'])
 
     def test_repeated_failed_checks_block_candidate_transition_without_manual_outcome(self):
         from ub_execute.workflow_v2.defaults import effective_state_workflow
