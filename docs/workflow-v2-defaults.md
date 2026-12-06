@@ -21,6 +21,8 @@ Explicit arguments override these defaults.
 The operation indexes relevant tracked source and performs a semantic probe.
 Missing profiles, missing contracts, unavailable embeddings, and unsupported parsers produce explicit blocking needs.
 The tool never invents expected behavior, an oracle, a semantic red, or model qualification.
+Independent review must trace oracle observations to explicit approved requirement text.
+A passing test cannot supply behavior that the approved spec omits.
 
 The curator maps requirements to exact tests, target source, independent expected observations, and selected faults.
 Preparation requires task-specific standards for each supported scoped language.

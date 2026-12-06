@@ -25,6 +25,8 @@ The curator supplies requirement-linked tests, independent expected observations
 Supply task-specific standards for each supported scoped language.
 Resolve missing language profiles before dispatch.
 The tool does not invent those contracts or treat a missing profile as permission to continue.
+Trace every oracle observation to explicit approved requirement text.
+Do not infer the intended behavior from the candidate or test alone.
 
 Read `blocking_needs` and the returned status.
 Resolve missing contracts, parser dependencies, or the local model service before dispatch.

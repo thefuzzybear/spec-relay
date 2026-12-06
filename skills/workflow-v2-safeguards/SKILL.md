@@ -56,6 +56,9 @@ Keep the test source unchanged from the red run through the green run. Record th
 Run the frozen known-good case. Run the selected fault only in the disposable copy. The test must fail against that fault.
 
 Check the red, green, known-good, and known-bad evidence as one proof set. The proof checker reports provenance. It does not prove arbitrary test meaning. Independent review must assess the expected behavior.
+Identify the approved requirement text that supports each oracle observation.
+A test or oracle cannot create a missing requirement.
+A placeholder requirement blocks semantic acceptance even when its tests pass.
 
 ## Check progress
 
