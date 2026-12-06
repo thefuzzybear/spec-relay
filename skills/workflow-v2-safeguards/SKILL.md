@@ -38,10 +38,15 @@ Keep every requirement linked to a test and a proof contract. Keep each proof co
 Run the named unittest case against the declared target.
 
 Version 1 profiles retain the Python proof runner.
-Version 2 profiles use a declared native Vitest runner with exact test identities and source coverage.
+Version 2 profiles can combine Python contracts and native Vitest contracts.
+Native contracts require exact test identities and source coverage.
 Use `workflow_v2_native_proof_run` or CLI `native-proof-run` for native contracts.
 Use the caller's installed runner and coverage provider.
 An unavailable runner or coverage provider blocks proof.
+Native phases copy dependencies into the private test directory.
+That setup consumes the declared timeout.
+The copy can add substantial setup time for large dependency trees.
+The runner does not provide general operating-system isolation.
 Do not replace native proof with a passing Python transport wrapper.
 
 Record a valid semantic failure before repair. An import, setup, environment, zero-test, skipped, malformed, or unsupported result is not a semantic failure.

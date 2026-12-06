@@ -25,6 +25,11 @@ The tool never invents expected behavior, an oracle, a semantic red, or model qu
 The curator maps requirements to exact tests, target source, independent expected observations, and selected faults.
 Python contracts use profile version 1.
 Native Vitest contracts use profile version 2 with an installed coverage provider.
+Version 2 can also include existing Python contracts.
+Native phases copy dependencies into a private directory and run the copied Vitest entry.
+Dependency setup consumes the declared timeout.
+Large dependency trees can add substantial setup time.
+This copy does not provide general operating-system isolation.
 The native runner checks named assertion results and target coverage.
 Import errors, collection errors, skipped tests, zero tests, malformed reports, and missing target coverage cannot prove a semantic red.
 
