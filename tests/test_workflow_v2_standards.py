@@ -145,6 +145,14 @@ class StandardsProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, 'digest is stale'):
             validate_profiles([profile], self.value, self.root.resolve())
 
+    def test_mixed_profile_python_contracts_keep_v1_validation_rules(self):
+        from ub_execute.workflow_v2.proofs import _validate_python_contracts
+        contracts = self.value['safeguards_profile']['proof_contracts']
+        self.assertIsNotNone(_validate_python_contracts(self.value, self.root.resolve(), contracts))
+        mixed = [dict(contracts[0], native_runner={'kind': 'vitest-json-v1'})]
+        with self.assertRaisesRegex(WorkflowError, 'subset is invalid'):
+            _validate_python_contracts(self.value, self.root.resolve(), mixed)
+
     def test_native_receipt_requires_current_fingerprint_and_private_report(self):
         from ub_execute.workflow_v2.standards import _native_check_receipt
         profile, fingerprint = self._native_typescript_profile()

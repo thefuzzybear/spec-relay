@@ -136,6 +136,30 @@ def validate_profile(profile, workflow_input, root):
     return profile
 
 
+def _validate_python_contracts(workflow_input, root, contracts):
+    """Validate Python contracts from a mixed native profile with v1 rules."""
+    if not contracts:
+        return None
+    if not isinstance(contracts, list) or any(not isinstance(item, dict) or 'native_runner' in item for item in contracts):
+        raise WorkflowError("Python proof contract subset is invalid")
+    requirement_ids = {item.get('requirement_id') for item in contracts}
+    requirements = [item for item in workflow_input['requirements'] if item['id'] in requirement_ids]
+    if len(requirements) != len(requirement_ids):
+        raise WorkflowError("Python proof contract references an unknown requirement")
+    profile = {
+        'schema': 'workflow-v2-safeguards-profile', 'version': 1,
+        'profile_id': 'native-python-contract-subset', 'profile_revision': '',
+        'ruleset_sha256': sha256(json.dumps(sorted(PROOF_RULES), separators=(',', ':')).encode()),
+        'proof_contracts': contracts,
+        'progress': {'repeat_limit': 2, 'maximum_candidate_cycles': 5},
+        'standards_profiles': [],
+    }
+    profile['profile_revision'] = digest_json({key: value for key, value in profile.items() if key != 'profile_revision'})
+    subset_input = dict(workflow_input)
+    subset_input['requirements'] = requirements
+    return validate_profile(profile, subset_input, root)
+
+
 _SITECUSTOMIZE = r'''import atexit, json, os, sys, traceback, unittest
 case_id = os.environ['WORKFLOW_V2_CASE_ID']
 targets = {os.path.realpath(item) for item in json.loads(os.environ['WORKFLOW_V2_TARGETS'])}
@@ -229,11 +253,11 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
     profile = compile_workflow(workflow['input'], root)['input'].get('safeguards_profile')
     if profile is None:
         raise WorkflowError("Workflow has no safeguards profile")
-    if profile.get('version') == 2:
-        raise WorkflowError("Version 2 proof profiles require the native proof runner")
     contract = next((item for item in profile['proof_contracts'] if item['id'] == contract_id), None)
     if contract is None:
         raise WorkflowError("Unknown proof contract")
+    if profile.get('version') == 2 and 'native_runner' in contract:
+        raise WorkflowError("Native proof contracts require the native proof runner")
     if phase not in {'red', 'green', 'known-good', 'known-bad'}:
         raise WorkflowError("Unsupported proof phase")
     test = next(item for item in workflow['input']['tests'] if item['id'] == contract['test_id'])
@@ -386,12 +410,18 @@ def validate_proof_evidence(workflow, evidence, repository_root):
     if profile.get('version') == 2:
         from .native_proofs import validate_native_proof_evidence
         return validate_native_proof_evidence(workflow, evidence, repository_root)
+    return _validate_python_proof_evidence(workflow, evidence, root, profile['proof_contracts'])
+
+
+def _validate_python_proof_evidence(workflow, evidence, root, contracts):
+    """Validate Python proof evidence for the supplied contract subset."""
     if not isinstance(evidence, list):
         raise WorkflowError("Proof evidence must be a list")
+    profile = workflow['input']['safeguards_profile']
     blockers = []
     classifications = {}
     current_candidate = candidate_fingerprint(workflow, root)
-    for contract in profile['proof_contracts']:
+    for contract in contracts:
         items = [item for item in evidence if isinstance(item, dict) and item.get('contract_id') == contract['id']]
         required_phases = ('red', 'green', 'known-good', 'known-bad')
         phases = {phase: [item for item in items if item.get('phase') == phase] for phase in required_phases}
