@@ -7,9 +7,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_workflow_v2_contracts import fixture
+from test_workflow_v2_proofs import add_proof_contract
+from ub_execute.workflow_v2 import WorkflowError
 from ub_execute.runtime import Runtime
 from ub_execute.tools import call, catalog
 from ub_execute.mcp import serve
@@ -82,6 +85,31 @@ class DefaultsTransportTests(unittest.TestCase):
         self.assertIn('workflow_v2_prepare', new['instructions'])
         self.assertIn('workflow_v2_adopt', new['instructions'])
         self.assertNotIn('workflow_v2_prepare', old['instructions'])
+
+    def test_prepare_cannot_publish_a_proposal_through_an_external_directory_symlink(self):
+        from ub_execute.workflow_v2.defaults import prepare_workflow
+        with tempfile.TemporaryDirectory() as caller, tempfile.TemporaryDirectory() as external:
+            root = Path(caller).resolve()
+            value = add_proof_contract(fixture(root), root)
+            profile = value.pop('safeguards_profile')
+            (root / '.state/workflow-v2-defaults').symlink_to(external, target_is_directory=True)
+            config = root / '.state/model-profile.json'
+            config.write_text('{}')
+            parser_cache = root / '.state/parsers'
+            parser_cache.mkdir()
+            index = {'semantic_state': 'unqualified', 'profile_sha256': 'profile',
+                     'generation_sha256': 'b' * 64, 'parser_identities': []}
+            search = {'semantic_state': 'unqualified', 'dense_used': True,
+                      'hits': [{'chunk_id': 'chunk', 'text': 'def double(value): return value + 1'}]}
+            with patch('ub_execute.workflow_v2.code_context._tracked_paths', return_value=({'src/one.py'}, [])), \
+                    patch('ub_execute.workflow_v2.code_context.code_index', return_value=index), \
+                    patch('ub_execute.workflow_v2.code_context.search_code', return_value=search), \
+                    patch('ub_execute.workflow_v2.code_context._profile', return_value=(
+                        SimpleNamespace(sha256='profile', max_result_count=5, max_result_chars=6000), None, 'configured')):
+                with self.assertRaises(WorkflowError):
+                    prepare_workflow(value, str(root), 'A', str(root / '.state/run.jsonl'),
+                                     safeguards_profile=profile, profile_path=str(config), parser_cache_dir=str(parser_cache))
+            self.assertEqual(list(Path(external).iterdir()), [])
 
 
 if __name__ == '__main__':

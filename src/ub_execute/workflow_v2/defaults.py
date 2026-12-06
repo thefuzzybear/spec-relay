@@ -343,13 +343,19 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
                     'retrieval_receipt': retrieval}
         raw = canonical_bytes(artifact)
         digest = sha256(raw)
-        directory = root / '.state' / 'workflow-v2-defaults'
+        if len(raw) > MAX_PRIVATE_ARTIFACT_BYTES:
+            raise WorkflowError('Defaults overlay exceeds its size limit')
+        directory = _safe_state_path(root, root / '.state' / 'workflow-v2-defaults')
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = directory / f'{digest}.json'
-        if not target.exists():
-            target.write_bytes(raw)
-            target.chmod(0o600)
         proposal_ref = {'path': target.relative_to(root).as_posix(), 'sha256': digest}
+        try:
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        except FileExistsError:
+            _reference(root, proposal_ref)
+        else:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(raw)
     status = None
     task_packet = None
     if effective is not None:
