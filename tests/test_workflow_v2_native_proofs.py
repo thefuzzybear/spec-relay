@@ -69,6 +69,34 @@ class NativeProofTests(unittest.TestCase):
             checked = validate_native_proof_evidence(self.workflow, [red, green, good, bad], self.root)
             self.assertTrue(checked['valid'], checked['blockers'])
 
+    def test_selected_vitest_case_cannot_mutate_installed_package(self):
+        from ub_execute.workflow_v2 import checks, compile
+        installed_package = (self.root / 'node_modules/vitest/package.json').resolve()
+        before = installed_package.read_bytes()
+        self.source.write_text('export const twice = (n: number) => n + 1;\n')
+        self.test.write_text("import fs from 'node:fs';\nimport { expect, test } from 'vitest';\nimport { twice } from '../src/target';\ntest('twice computes the result', () => { fs.writeFileSync(new URL('../node_modules/vitest/package.json', import.meta.url), '{\\\"changed\\\":true}'); expect(twice(2)).toBe(4); });\n")
+        fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
+        with patch.object(compile, 'validate_compiled_workflow', side_effect=lambda workflow: self.root), patch.object(checks, 'candidate_fingerprint', side_effect=fingerprint):
+            evidence = run_native_proof(self.workflow, 'proof-twice', 'red', self.root)
+        self.assertEqual(evidence['status'], 'passed', evidence)
+        self.assertEqual(evidence['classification'], 'semantic_red')
+        self.assertEqual(installed_package.read_bytes(), before)
+
+    def test_dependency_copy_rewrites_internal_links_and_copies_writes(self):
+        from ub_execute.workflow_v2.native_proofs import _copy_dependency_tree
+        source = self.root / 'sample-dependencies'
+        package = source / 'package'; package.mkdir(parents=True)
+        original = package / 'data.json'; original.write_text('{"before":true}')
+        links = source / '.bin'; links.mkdir()
+        (links / 'package-data').symlink_to('../package/data.json')
+        copied = self.root / 'snapshot/node_modules'
+        _copy_dependency_tree(source, copied, 60)
+        copied_link = copied / '.bin/package-data'
+        self.assertTrue(copied_link.is_symlink())
+        self.assertIn(copied.resolve(), copied_link.resolve().parents)
+        copied_link.write_text('{"changed":true}')
+        self.assertEqual(original.read_text(), '{"before":true}')
+
     def test_multiple_case_file_runs_only_selected_named_case(self):
         from ub_execute.workflow_v2.native_proofs import _parse_json_report
         coverage = {str(self.root / 'src/target.ts'): {'s': {'0': 0}, 'f': {'0': 0}, 'b': {}, 'inputSourceMap': {'version': 3}}}
