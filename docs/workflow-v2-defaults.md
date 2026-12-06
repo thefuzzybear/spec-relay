@@ -10,6 +10,11 @@ The project V2 connection uses the additive `serve-v2` command.
 Its startup instructions direct agents to prepare and adopt defaults.
 The existing `serve` command retains its previous initialization response.
 
+Default adoption supports one bounded task per workflow.
+Multi-task legacy inputs keep their existing behavior.
+The new preparation reports a blocker for them and does not offer adoption.
+Do not restart or split an existing multi-task run to hide that blocker.
+
 Preparation requires an existing local embedding profile and a valid safeguards profile.
 The startup environment can set `SPEC_RELAY_V2_PROFILE_PATH` and `SPEC_RELAY_V2_PARSER_CACHE`.
 Explicit arguments override these defaults.

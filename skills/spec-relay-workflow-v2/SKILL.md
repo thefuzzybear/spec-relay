@@ -15,6 +15,9 @@ Require affected checks before review. Require every declared check before Terra
 ## Prepare defaults before implementation
 
 Use `workflow_v2_prepare` or CLI `prepare` before dispatch.
+Default adoption requires one bounded task in the workflow input.
+Legacy multi-task inputs remain compatible, but cannot adopt this profile.
+Retain that blocker instead of resetting or splitting an active run.
 Preparation requires local embedding context and a valid safeguards profile.
 The runtime can supply the existing model profile and parser cache through its configured defaults.
 An explicit profile argument overrides that configuration.
@@ -73,6 +76,10 @@ Check the returned path and source span before you rely on a result. Run the dec
 
 ## Set the source paths
 
+Use the installed V2 launcher when available.
+The source-only setup below requires the existing Python dependencies.
+Keep the configured dependency path when you run the source module.
+
 Set `WORKFLOW_SKILL_FILE` to the absolute path of this file.
 The skill source root is two directories above the skill file.
 Set `TARGET_ROOT` to the absolute path of the task repository.
@@ -86,7 +93,7 @@ INPUT="$TARGET_ROOT/.specs/delegation-workflow-v2/task-input.json"
 COMPILED="$TARGET_ROOT/.state/workflow-v2-compiled.json"
 STATE="$TARGET_ROOT/.state/workflow-v2-journal.jsonl"
 workflow_v2() {
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$WORKFLOW_SOURCE_ROOT/src" python3 -m ub_execute.workflow_v2 "$@"
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$WORKFLOW_SOURCE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "${WORKFLOW_PYTHON:-python3}" -m ub_execute.workflow_v2 "$@"
 }
 workflow_v2 compile --input "$INPUT" --repo-root "$TARGET_ROOT" > "$COMPILED"
 workflow_v2 --help
