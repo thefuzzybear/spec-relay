@@ -118,11 +118,66 @@ class PythonProofTests(unittest.TestCase):
         self.assertTrue(green['target_hits'])
         # The red and green runs must retain the exact same declared test source.
         self.assertEqual(red['test_source_sha256'], green['test_source_sha256'])
+
+    def test_subtest_assertions_produce_valid_four_phase_proof(self):
+        test = self.root / 'tests/test_one.py'
+        test.write_text(
+            'import unittest\nfrom one import double\n\n'
+            'class TestDouble(unittest.TestCase):\n'
+            '    def test_double(self):\n'
+            '        expected = {-2: -4, 0: 0, 2: 4}\n'
+            '        for value, result in expected.items():\n'
+            '            with self.subTest(value=value):\n'
+            '                self.assertEqual(double(value), result)\n', encoding='utf-8')
+        workflow = compile_workflow(self.value, self.root)
+        red = run_python_proof(workflow, 'proof-double', 'red', self.root)
+        self.assertEqual(red['status'], 'passed', red)
+        self.assertEqual(red['classification'], 'semantic_red')
+        self.assertEqual(red['case_outcome'], 'failed')
+        self.assertEqual(red['failure_count'], 3)
+        self.assertEqual(red['test_count'], 1)
+
+        (self.root / 'src/one.py').write_text('def double(value):\n    return value * 2\n', encoding='utf-8')
+        green_workflow = compile_workflow(self.value, self.root)
+        green = run_python_proof(green_workflow, 'proof-double', 'green', self.root)
         known_good = run_python_proof(green_workflow, 'proof-double', 'known-good', self.root)
         known_bad = run_python_proof(green_workflow, 'proof-double', 'known-bad', self.root)
+        self.assertEqual(green['status'], 'passed', green)
+        self.assertEqual(known_good['status'], 'passed', known_good)
+        self.assertEqual(known_bad['status'], 'passed', known_bad)
+        self.assertEqual(known_bad['classification'], 'semantic_red')
         checked = validate_proof_evidence(green_workflow, [red, green, known_good, known_bad], self.root)
         self.assertTrue(checked['valid'], checked['blockers'])
         self.assertTrue(checked['semantics_require_independent_review'])
+
+    def test_subtest_proof_rejects_runtime_error_skip_zero_and_foreign_cases(self):
+        cases = {
+            'runtime-error': (
+                '    def test_double(self):\n'
+                '        with self.subTest(value=2):\n'
+                '            raise RuntimeError("test harness failure")\n'),
+            'skip': (
+                '    def test_double(self):\n'
+                '        self.skipTest("selected case skipped")\n'),
+            'zero': (
+                '    def test_double(self):\n'
+                '        pass\n'),
+            'foreign': (
+                '    def test_double(self):\n'
+                '        with self.subTest(value=2):\n'
+                '            self.assertEqual(double(2), 4)\n\n'
+                '    def test_foreign_case(self):\n'
+                '        self.assertTrue(True)\n'),
+        }
+        for case_id, body in cases.items():
+            with self.subTest(case=case_id):
+                test = self.root / 'tests/test_one.py'
+                test.write_text('import unittest\nfrom one import double\n\nclass TestDouble(unittest.TestCase):\n' + body,
+                                encoding='utf-8')
+                workflow = compile_workflow(self.value, self.root)
+                evidence = run_python_proof(workflow, 'proof-double', 'red', self.root)
+                self.assertEqual(evidence['status'], 'blocked', evidence)
+                self.assertNotEqual(evidence['classification'], 'semantic_red')
 
     def test_always_pass_test_cannot_create_target_behavior_evidence(self):
         test = self.root / 'tests/test_one.py'
