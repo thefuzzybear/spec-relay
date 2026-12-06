@@ -23,6 +23,9 @@ Missing profiles, missing contracts, unavailable embeddings, and unsupported par
 The tool never invents expected behavior, an oracle, a semantic red, or model qualification.
 
 The curator maps requirements to exact tests, target source, independent expected observations, and selected faults.
+Preparation requires task-specific standards for each supported scoped language.
+A missing Python, TypeScript, or SQL profile blocks dispatch and adoption.
+The existing compile and low-level compatibility paths retain their previous behavior.
 Python contracts use profile version 1.
 Native Vitest contracts use profile version 2 with an installed coverage provider.
 Version 2 can also include existing Python contracts.

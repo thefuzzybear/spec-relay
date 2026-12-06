@@ -22,6 +22,8 @@ Preparation requires local embedding context and a valid safeguards profile.
 The runtime can supply the existing model profile and parser cache through its configured defaults.
 An explicit profile argument overrides that configuration.
 The curator supplies requirement-linked tests, independent expected observations, and exact runner bindings.
+Supply task-specific standards for each supported scoped language.
+Resolve missing language profiles before dispatch.
 The tool does not invent those contracts or treat a missing profile as permission to continue.
 
 Read `blocking_needs` and the returned status.
