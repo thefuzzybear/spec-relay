@@ -128,7 +128,10 @@ class PythonProofTests(unittest.TestCase):
             '        expected = {-2: -4, 0: 0, 2: 4}\n'
             '        for value, result in expected.items():\n'
             '            with self.subTest(value=value):\n'
-            '                self.assertEqual(double(value), result)\n', encoding='utf-8')
+            '                self.assertEqual(double(value), result)\n\n'
+            'class TestAuxiliary(unittest.TestCase):\n'
+            '    def test_auxiliary_passes(self):\n'
+            '        self.assertTrue(True)\n', encoding='utf-8')
         workflow = compile_workflow(self.value, self.root)
         red = run_python_proof(workflow, 'proof-double', 'red', self.root)
         self.assertEqual(red['status'], 'passed', red)
@@ -162,12 +165,6 @@ class PythonProofTests(unittest.TestCase):
             'zero': (
                 '    def test_double(self):\n'
                 '        pass\n'),
-            'foreign': (
-                '    def test_double(self):\n'
-                '        with self.subTest(value=2):\n'
-                '            self.assertEqual(double(2), 4)\n\n'
-                '    def test_foreign_case(self):\n'
-                '        self.assertTrue(True)\n'),
         }
         for case_id, body in cases.items():
             with self.subTest(case=case_id):
@@ -178,6 +175,22 @@ class PythonProofTests(unittest.TestCase):
                 evidence = run_python_proof(workflow, 'proof-double', 'red', self.root)
                 self.assertEqual(evidence['status'], 'blocked', evidence)
                 self.assertNotEqual(evidence['classification'], 'semantic_red')
+
+    def test_foreign_failure_cannot_supply_selected_semantic_red(self):
+        test = self.root / 'tests/test_one.py'
+        test.write_text(
+            'import unittest\nfrom one import double\n\n'
+            'class TestDouble(unittest.TestCase):\n'
+            '    def test_double(self):\n'
+            '        self.assertGreater(double(2), 0)\n\n'
+            '    def test_foreign_case(self):\n'
+            '        self.fail("foreign failure")\n', encoding='utf-8')
+        workflow = compile_workflow(self.value, self.root)
+        evidence = run_python_proof(workflow, 'proof-double', 'red', self.root)
+        self.assertEqual(evidence['status'], 'blocked', evidence)
+        self.assertEqual(evidence['case_outcome'], 'passed')
+        self.assertEqual(evidence['failure_count'], 0)
+        self.assertNotEqual(evidence['classification'], 'semantic_red')
 
     def test_always_pass_test_cannot_create_target_behavior_evidence(self):
         test = self.root / 'tests/test_one.py'

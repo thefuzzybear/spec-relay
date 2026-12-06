@@ -165,12 +165,10 @@ case_id = os.environ['WORKFLOW_V2_CASE_ID']
 targets = {os.path.realpath(item) for item in json.loads(os.environ['WORKFLOW_V2_TARGETS'])}
 report_path = os.environ['WORKFLOW_V2_REPORT_PATH']
 state = {'case_count': 0, 'outcome': None, 'exception_type': None, 'exception_in_target': False,
-         'foreign_case_count': 0, 'test_body_ran': False, 'target_hits': set(), 'skipped': 0,
-         'failures': 0, 'errors': 0}
+         'test_body_ran': False, 'target_hits': set(), 'skipped': 0, 'failures': 0, 'errors': 0}
 original_run = unittest.TestCase.run
 def traced_run(test, result=None):
     if test.id() != case_id:
-        state['foreign_case_count'] += 1
         return original_run(test, result)
     state['case_count'] += 1
     method = getattr(test, test._testMethodName)
@@ -201,8 +199,8 @@ def traced_run(test, result=None):
     def record_exception(err):
         if isinstance(err, tuple) and len(err) == 3:
             state['exception_type'] = err[0].__name__
-            state['exception_in_target'] = state['exception_in_target'] or any(
-                os.path.realpath(frame.filename) in targets for frame in traceback.extract_tb(err[2]))
+            state['exception_in_target'] = any(os.path.realpath(frame.filename) in targets
+                                               for frame in traceback.extract_tb(err[2]))
     def record_error(current_test, err):
         if belongs_to_selected(current_test):
             record_exception(err)
@@ -233,10 +231,10 @@ def traced_run(test, result=None):
     state['failures'] += len(failures)
     state['errors'] += len(errors)
     state['skipped'] += len(skipped)
-    if errors:
-        state['outcome'] = 'error'
-    elif failures:
+    if failures:
         state['outcome'] = 'failed'
+    elif errors:
+        state['outcome'] = 'error'
     elif skipped:
         state['outcome'] = 'skipped'
     else:
@@ -245,8 +243,7 @@ def traced_run(test, result=None):
 unittest.TestCase.run = traced_run
 def write_report():
     report = {'stage': 'complete' if state['case_count'] == 1 else 'case_not_run',
-              'case_id': case_id, 'tests_run': state['case_count'], 'foreign_case_count': state['foreign_case_count'],
-              'outcome': state['outcome'],
+              'case_id': case_id, 'tests_run': state['case_count'], 'outcome': state['outcome'],
               'exception_type': state['exception_type'], 'exception_in_target': state['exception_in_target'],
               'test_body_ran': state['test_body_ran'], 'target_hits': sorted(state['target_hits']),
               'skipped': state['skipped'], 'failures': state['failures'], 'errors': state['errors']}
@@ -387,9 +384,9 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
     target_hashes_after = {path: _hash_path(root / path, root) for path in contract['target_paths']}
     stable = test_sha_before == test_sha_after and target_hashes_before == target_hashes_after and before_candidate == after_candidate
     outcome = report.get('outcome')
-    semantic_red = (report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('foreign_case_count') == 0 and report.get('test_body_ran') is True and
+    semantic_red = (report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('test_body_ran') is True and
                     bool(report.get('target_hits')) and (outcome == 'failed' or outcome == 'error' and report.get('exception_in_target') is True))
-    green = (report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('foreign_case_count') == 0 and report.get('test_body_ran') is True and
+    green = (report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('test_body_ran') is True and
              bool(report.get('target_hits')) and outcome == 'passed' and report.get('skipped') == 0 and report.get('failures') == 0 and report.get('errors') == 0)
     valid = (stable and not timed_out and not output_state['overflow'] and
              ((phase == 'red' and semantic_red) or (phase in {'green', 'known-good'} and green) or
