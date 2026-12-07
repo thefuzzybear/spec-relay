@@ -68,6 +68,10 @@ def main(argv=None):
     transition_parser.add_argument('--expected-head')
     transition_parser.add_argument('--idempotency-key', required=True)
     transition_parser.add_argument('--event', required=True)
+    recovery_parser = sub.add_parser('recovery-authorize', help='Authorize one bounded second recovery from a JSON request.')
+    recovery_parser.add_argument('--workflow', required=True)
+    recovery_parser.add_argument('--state', required=True)
+    recovery_parser.add_argument('--request', required=True)
     check_parser = sub.add_parser('run-check', help='Run one exact declared check.')
     check_parser.add_argument('--workflow', required=True)
     check_parser.add_argument('--check-id', required=True)
@@ -183,6 +187,12 @@ def main(argv=None):
             _emit(workflow_status(_read(args.workflow), args.state))
         elif args.operation == 'transition':
             _emit(record_transition(_read(args.workflow), args.state, args.expected_head, args.idempotency_key, _read(args.event)))
+        elif args.operation == 'recovery-authorize':
+            from .recovery import authorize_recovery
+            request = _read(args.request)
+            if not isinstance(request, dict) or set(request) != {'expected_head', 'idempotency_key', 'owner_agent_id', 'orchestrator_id', 'policy_ref', 'diagnosis_refs', 'finding_ids'}:
+                raise WorkflowError("Recovery authorization request fields are invalid")
+            _emit(authorize_recovery(_read(args.workflow), args.state, **request))
         elif args.operation == 'run-check':
             _emit(run_check(_read(args.workflow), args.check_id, args.repo_root, args.log_dir))
         elif args.operation == 'proof-run':

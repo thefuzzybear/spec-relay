@@ -116,6 +116,7 @@ DESCRIPTIONS = {
     "workflow_v2_frozen_status": "Verify original child gates against a fixed Git source snapshot and captured evidence.",
     "workflow_v2_read_source_span": "Read one exact source span whose receipt is bound to the current whole-file digest.",
     "workflow_v2_native_proof_bound": "Run one native proof with explicit tracked support files. Bind those files across all proof phases.",
+    "workflow_v2_recovery_authorize": "Record a diagnosed second recovery within the existing hard limits. Preserve the original owner and journal.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
@@ -366,6 +367,11 @@ WORKFLOW_V2_SCHEMAS = {
     "workflow_v2_native_proof_bound": {"workflow":{"type":"object"},"contract_id":{"type":"string"},
                                       "phase":{"type":"string"},"repository_root":{"type":"string"},
                                       "support_inputs":{"type":"array","items":{"type":"string"}}},
+    "workflow_v2_recovery_authorize": {
+        "workflow":{"type":"object"},"state_path":{"type":"string"},"expected_head":{"type":"string"},
+        "idempotency_key":{"type":"string"},"owner_agent_id":{"type":"string"},"orchestrator_id":{"type":"string"},
+        "policy_ref":{"type":"object"},"diagnosis_refs":{"type":"array","items":{"type":"object"}},
+        "finding_ids":{"type":"array","items":{"type":"string"}}},
 }
 WORKFLOW_V2_OPTIONAL = {
     "workflow_v2_package_compile": {"options"},
@@ -408,6 +414,9 @@ def _dispatch_workflow_v2(name, arguments):
     if name == "workflow_v2_native_proof_bound":
         from .workflow_v2.native_proofs import run_native_proof_bound
         return run_native_proof_bound(**arguments)
+    if name == "workflow_v2_recovery_authorize":
+        from .workflow_v2.recovery import authorize_recovery
+        return authorize_recovery(**arguments)
     if name == "workflow_v2_proof_run":
         return run_python_proof(arguments["workflow"], arguments["contract_id"], arguments["phase"], arguments["repository_root"])
     if name == "workflow_v2_proof_check":

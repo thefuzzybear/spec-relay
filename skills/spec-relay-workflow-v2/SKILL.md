@@ -203,6 +203,13 @@ The workflow blocks an extra repair when no bounded authorization exists.
 Use a recorded recovery authorization only after independent diagnosis.
 The authorization must bind the workflow, original owner, and diagnosed candidate.
 It can add one repair and cannot exceed four repairs or five candidate cycles.
+Version 1 authorizations permit one recovery increment.
+Use the separate `recovery-authorize` operation for a second diagnosed increment within the same approved hard limits.
+It must verify the previous authorization and retain the same policy, owner, and journal.
+Do not reuse proof after test bytes change.
+If revalidation restores preserved pre-repair source, label it as reconstructed revalidation.
+Keep the genuine original RED evidence and the restoration hashes.
+Never claim that reconstructed revalidation occurred before the original implementation.
 
 ## Read results and trust limits
 

@@ -101,6 +101,13 @@ Do not reuse a stored PID to terminate an unrelated process after restart.
 Retry a reconciled failure only after a classified diagnosis and changed strategy.
 Preserve the original owner, dispatch count, claim history, and child journals.
 An exhausted ceiling remains a blocker.
+Use `recovery-authorize --workflow ORIGINAL_COMPILED --state ORIGINAL_JOURNAL --request REQUEST_JSON` for a second diagnosed recovery.
+It requires the original workflow, state path, expected head, owner, and orchestrator identities.
+Supply the existing policy reference, fresh diagnosis references, findings, and an idempotency key.
+The operation verifies the prior recovery and preserves the same approved policy.
+It cannot exceed four repairs or five candidate cycles.
+Version 1 authorizations retain their preceding single-increment behavior.
+An exact retry returns the original acknowledgment, including after later journal events.
 
 After every canonical task passes, create the registered `final_snapshot`.
 Run every approved combined check through `final_check`.

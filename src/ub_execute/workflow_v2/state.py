@@ -240,7 +240,9 @@ def _validate_recovery_authorization(workflow, event, records, root, owner, atte
     fields = {'schema', 'version', 'decision', 'authority', 'workflow_hash', 'owner_agent_id', 'orchestrator_id',
               'diagnosed_candidate_hash', 'prior_repair_limit', 'approved_repair_limit', 'maximum_candidate_cycles',
               'observed_at_unix_ns', 'policy_ref', 'diagnosis_refs'}
-    if set(authorization) != fields or authorization.get('schema') != 'workflow-v2-recovery-authorization' or type(authorization.get('version')) is not int or authorization['version'] != 1:
+    version = authorization.get('version')
+    if (authorization.get('schema') != 'workflow-v2-recovery-authorization' or type(version) is not int or
+            version not in (1, 2) or set(authorization) != fields | ({'prior_authorization_ref', 'recorded_candidate_hash'} if version == 2 else set())):
         raise WorkflowError("Recovery authorization fields are invalid")
     orchestrator = authorization.get('orchestrator_id')
     diagnosed_candidate = authorization.get('diagnosed_candidate_hash')
@@ -264,12 +266,39 @@ def _validate_recovery_authorization(workflow, event, records, root, owner, atte
     if type(policy.get('maximum_candidate_cycles')) is not int or policy['maximum_candidate_cycles'] != 5 or type(authorization['maximum_candidate_cycles']) is not int or authorization['maximum_candidate_cycles'] != 5:
         raise WorkflowError("Recovery authorization exceeds the hard candidate-cycle limit")
     base_limit = min(task['retry_limit'] for task in workflow['input']['tasks'])
-    if (type(authorization.get('prior_repair_limit')) is not int or type(authorization.get('approved_repair_limit')) is not int or
-            authorization['prior_repair_limit'] != base_limit or authorization['approved_repair_limit'] != base_limit + 1 or
-            authorization['approved_repair_limit'] > 4 or attempts != authorization['prior_repair_limit']):
-        raise WorkflowError("Recovery authorization must approve one increment at the exhausted baseline")
-    if any(record['event'].get('recovery_authorization_ref') for record in records if record['event'].get('type') == 'repair'):
-        raise WorkflowError("Recovery authorization was already used")
+    prior_refs = [record['event'].get('recovery_authorization_ref') for record in records
+                  if record['event'].get('type') == 'repair' and record['event'].get('recovery_authorization_ref')]
+    if version == 1:
+        if (type(authorization.get('prior_repair_limit')) is not int or type(authorization.get('approved_repair_limit')) is not int or
+                authorization['prior_repair_limit'] != base_limit or authorization['approved_repair_limit'] != base_limit + 1 or
+                authorization['approved_repair_limit'] > 4 or attempts != authorization['prior_repair_limit']):
+            raise WorkflowError("Recovery authorization must approve one increment at the exhausted baseline")
+        if prior_refs:
+            raise WorkflowError("Recovery authorization was already used")
+    else:
+        if len(prior_refs) != 1:
+            raise WorkflowError("Version 2 recovery authorization needs exactly one prior authorization")
+        prior = _load_recovery_ref(root, authorization.get('prior_authorization_ref'), 'Prior recovery authorization')
+        prior_fields = {'schema', 'version', 'decision', 'authority', 'workflow_hash', 'owner_agent_id', 'orchestrator_id',
+                        'diagnosed_candidate_hash', 'prior_repair_limit', 'approved_repair_limit',
+                        'maximum_candidate_cycles', 'observed_at_unix_ns', 'policy_ref', 'diagnosis_refs'}
+        if (set(prior) != prior_fields or prior.get('schema') != 'workflow-v2-recovery-authorization' or
+                prior.get('version') != 1 or prior.get('decision') != 'approved' or
+                prior.get('authority') != 'orchestrator_with_user_preapproved_budget' or
+                prior.get('maximum_candidate_cycles') != 5 or type(prior.get('maximum_candidate_cycles')) is not int or
+                type(prior.get('prior_repair_limit')) is not int or prior.get('prior_repair_limit') != base_limit or
+                type(prior.get('approved_repair_limit')) is not int or
+                authorization.get('prior_authorization_ref') != prior_refs[0] or prior.get('version') != 1 or
+                prior.get('workflow_hash') != workflow['workflow_hash'] or prior.get('owner_agent_id') != owner or
+                prior.get('policy_ref') != authorization.get('policy_ref') or
+                type(authorization.get('prior_repair_limit')) is not int or
+                type(authorization.get('approved_repair_limit')) is not int or
+                authorization['prior_repair_limit'] != attempts or prior.get('approved_repair_limit') != attempts or
+                authorization['approved_repair_limit'] != attempts + 1 or authorization['approved_repair_limit'] > 4 or
+                attempts < base_limit or attempts >= 4):
+            raise WorkflowError("Version 2 recovery authorization must approve one increment after the prior authorization")
+        if sum(1 for record in records if record['event'].get('type') == 'candidate') + 1 > 5:
+            raise WorkflowError("Recovery authorization exceeds the hard candidate-cycle limit")
     diagnosis_refs = authorization.get('diagnosis_refs')
     if not isinstance(diagnosis_refs, list) or not diagnosis_refs:
         raise WorkflowError("Recovery authorization needs independent failed diagnoses")
@@ -295,8 +324,12 @@ def _validate_recovery_authorization(workflow, event, records, root, owner, atte
         agents.add(agent_id)
         roles.add(role)
     recorded_candidate = next((record['event'].get('candidate_hash') for record in reversed(records) if record['event'].get('type') == 'candidate'), None)
-    if diagnosed_candidate != recorded_candidate or event.get('candidate_hash') != recorded_candidate:
-        raise WorkflowError("Recovery authorization does not bind the recorded candidate")
+    if version == 1:
+        if diagnosed_candidate != recorded_candidate or event.get('candidate_hash') != recorded_candidate:
+            raise WorkflowError("Recovery authorization does not bind the recorded candidate")
+    elif (authorization.get('recorded_candidate_hash') != recorded_candidate or
+          event.get('candidate_hash') != recorded_candidate or diagnosed_candidate != candidate_fingerprint(workflow, root)):
+        raise WorkflowError("Version 2 recovery diagnosis is stale or does not bind the recorded candidate")
 
 
 def _current_walkthrough(event, workflow, root, candidate):
