@@ -18,5 +18,8 @@
   "unmerged_work": "pending-work.md",
   "migration_records": "management/consolidation-20261208",
   "legacy_aliases_retained": true,
-  "external_checkouts_moved": false
+  "external_checkouts_moved": false,
+  "development_branch": "spec-relay/consolidated",
+  "application_pilots": "history/application-pilots",
+  "legacy_rollouts": "archive/rollouts"
 }
