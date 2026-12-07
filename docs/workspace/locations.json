@@ -1,0 +1,22 @@
+{
+  "schema": "spec-relay-workspace-locations",
+  "version": 1,
+  "root": "/Users/fuzzybear/backkr-coding/spec-relay",
+  "development_checkout": "source",
+  "shared_git_repository": "repository",
+  "installed_cli": "bin/workflow-v2",
+  "installed_release": "d193712a892477a1c1f7e53d37315bdbc31dc0a2",
+  "tested_recovery_release": "dcb106cb80d44b03fcfd690d2c34b95cf91e2f8b",
+  "feature_implementation": "paused",
+  "workflow_skill": "skills/spec-relay-workflow-v2/SKILL.md",
+  "geo_recovery_evidence": "evidence/geo-recovery",
+  "application_runs": {
+    "geo_t05": "runs/geo-t05",
+    "newton_parent": "runs/newton-parent",
+    "newton_nf_t01": "runs/newton-nf-t01"
+  },
+  "unmerged_work": "pending-work.md",
+  "migration_records": "management/consolidation-20261208",
+  "legacy_aliases_retained": true,
+  "external_checkouts_moved": false
+}

@@ -1,0 +1,55 @@
+# Spec Relay workspace
+
+Start here: `/Users/fuzzybear/backkr-coding/spec-relay`.
+
+This directory contains the tool source, installed runtime, exact releases, environment, evidence, and preserved history.
+Feature implementation remains paused. This consolidation does not accept or resume a run.
+
+| Location | Purpose |
+| --- | --- |
+| `source/` | The current development checkout. Make new Spec Relay code changes here. |
+| `repository/` | Shared Git storage, the legacy main checkout, and its preserved private state. |
+| `bin/workflow-v2` | The existing installed CLI. Its release remains unchanged. |
+| `runtime/` | Installed launchers, model profile, MCP state, and installation records. |
+| `releases/<SHA>/` | Exact release directories. Keep their contents unchanged. |
+| `skills/` | The discoverable workflow skill and the safeguards instructions. |
+| `plans/` | Links to specifications, source designs, and the preserved earlier planning draft. |
+| `evidence/geo-recovery/` | GEO handoff, `result.json`, `before.json`, `prepare.json`, and source-span receipts. |
+| `evidence/tool-validation/` | Existing tool validation records from the current source checkout. |
+| `runs/` | Links to application-owned GEO and Newton journals. Their original locations remain authoritative. |
+| `environment/` | Links to the existing Python environment, parser cache, and local embedding engine. |
+| `history/legacy-state/` | Preserved historical runs, worktrees, model assets, and qualification records. |
+| `archive/` | Older tool checkouts and planning reviews. See `pending-work.md` for unmerged edits. |
+| `management/consolidation-20261208/` | Before/after inventories, file hashes, moves, and verification results. |
+
+Read [the workspace rules](AGENTS.md) before changing tool code.
+Read [the pending work list](pending-work.md) before selecting work from an older branch.
+Read [the location registry](locations.json) for exact component identities.
+
+## Runtime identities
+
+The installed default remains `d193712a892477a1c1f7e53d37315bdbc31dc0a2`.
+The tested recovery candidate remains `dcb106cb80d44b03fcfd690d2c34b95cf91e2f8b`.
+The current source branch includes that candidate and this workspace documentation.
+A directory move does not promote the candidate or change the MCP catalog.
+
+Use `bin/workflow-v2` for a run that uses the installed default.
+Use `releases/<SHA>/workflow-v2` when an existing run has an explicit qualified recovery pin.
+Keep that pin consistent for status, proofs, checks, and transitions.
+The project MCP configuration retains its existing command, environment, and release.
+
+## Preserved paths and application boundaries
+
+Old tool paths are compatibility links to this workspace.
+Saved journals, interpreter entry points, and the existing MLX process can still use those paths.
+Keep these links while saved contracts depend on them.
+No historical bundle, journal, report, or proof snapshot was rewritten during consolidation.
+
+GEO and Newton application code remains in the application repositories.
+The `runs/` links provide navigation without moving their Git roots or changing task ownership.
+One older tool checkout under `.codex/worktrees` remains externally managed. The archive contains a link to it.
+The consolidation did not modify files outside the project directory.
+
+The local embedding service remains user-managed on `127.0.0.1:18080`.
+Its existing environment and model files were moved intact with compatibility paths.
+No model was downloaded and no service restart was required.
