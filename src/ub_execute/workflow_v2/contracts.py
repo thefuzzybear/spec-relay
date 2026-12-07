@@ -107,7 +107,9 @@ def normalized_repo_path(value, label):
     path = PurePosixPath(value)
     if value.startswith("/") or "\\" in value or any(part in ("", ".", "..") for part in value.split("/")) or path.as_posix() != value:
         raise WorkflowError(f"{label} must be a normalized repository-relative path")
-    if any(char in value for char in "*?[]{}"):
+    # Path fields are literal names, including Next.js route segments such as
+    # [id] and [...slug]. Consumers must never interpret them as patterns.
+    if any(char in value for char in "*?{}"):
         raise WorkflowError(f"{label} cannot contain a glob")
     return value
 

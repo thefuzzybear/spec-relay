@@ -25,6 +25,12 @@ NATIVE_EVIDENCE_FIELDS = {'schema', 'version', 'contract_id', 'requirement_id', 
     'output_truncated', 'duration_ns', 'isolated_challenge', 'challenged_target_source_sha256', 'status', 'classification', 'evidence_hash'}
 
 
+def _literal_coverage_glob(path):
+    """Escape literal route brackets for Vitest's coverage glob parser."""
+    normalized_repo_path(path, 'Native coverage path')
+    return path.replace('[', r'\[').replace(']', r'\]')
+
+
 def _native_runtime_pins(native, root, invocation, executable, deadline=None):
     _check_dependency_deadline(deadline)
     _native_runtime_preflight(native, root, invocation, executable)
@@ -538,7 +544,7 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
             challenge_sha = _hash_path(target)
         report_path, coverage_dir = runroot / 'native-report.json', runroot / 'native-coverage'
         pattern = _test_pattern(contract['case_id'])
-        command = [str(invocation), str(copied_entry), *native['argv'][2:], f'--testNamePattern={pattern}', '--reporter=json', f'--outputFile={report_path}', '--coverage', '--coverage.provider=v8', '--coverage.reporter=json', '--coverage.reportOnFailure=true', f'--coverage.reportsDirectory={coverage_dir}', *[f'--coverage.include={p}' for p in contract['target_paths']]]
+        command = [str(invocation), str(copied_entry), *native['argv'][2:], f'--testNamePattern={pattern}', '--reporter=json', f'--outputFile={report_path}', '--coverage', '--coverage.provider=v8', '--coverage.reporter=json', '--coverage.reportOnFailure=true', f'--coverage.reportsDirectory={coverage_dir}', *[f'--coverage.include={_literal_coverage_glob(p)}' for p in contract['target_paths']]]
         run_env = dict(environment)
         process = subprocess.Popen(command, cwd=runroot, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         captured = bytearray()
