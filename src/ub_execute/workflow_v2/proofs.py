@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 
+from .colocated_proofs import archive_source, archived_red_build_id, binding_snapshot, phase_binding, source_file_hash, validate_phase_binding
 from .checks import _hash_path, _resolve_executable, candidate_fingerprint
 from .compile import validate_compiled_workflow
 from .contracts import WorkflowError, digest_json, normalized_repo_path, sha256, string
@@ -46,7 +47,7 @@ def _file_digest(root, value, label):
     return path, sha256(resolved.read_bytes())
 
 
-def validate_profile(profile, workflow_input, root):
+def validate_profile(profile, workflow_input, root, *, pinned_adapter_paths=()):
     """Validate requirement links and immutable proof source bindings."""
     if profile is None:
         return None
@@ -73,7 +74,7 @@ def validate_profile(profile, workflow_input, root):
     for contract in profile['proof_contracts']:
         fields = {'id', 'requirement_id', 'test_id', 'case_id', 'runner_check_id', 'target_paths', 'fixture', 'oracle',
                   'expected_behavior', 'calibration', 'challenge'}
-        if not isinstance(contract, dict) or set(contract) != fields:
+        if not isinstance(contract, dict) or set(contract) not in (fields, fields | {'colocated_binding'}):
             raise WorkflowError("Proof contract fields are invalid")
         string(contract['id'], 'Proof contract id')
         if contract['id'] in ids:
@@ -126,6 +127,10 @@ def validate_profile(profile, workflow_input, root):
         if challenge['before_sha256'] != sha256(challenge['before_text'].encode('utf-8')):
             raise WorkflowError("Proof challenge must bind its exact source pattern")
         check['environment']
+        binding_snapshot(contract, tests[test_id]['path'], check, root)
+        if ('colocated_binding' in contract and tests[test_id]['path'] in pinned_adapter_paths and
+                contract['colocated_binding'].get('red_source_snapshot') is None):
+            raise WorkflowError('A co-located adapter proof needs an archived red source snapshot')
     if covered_requirements != set(requirements):
         raise WorkflowError("Every declared requirement must have a linked proof contract")
     progress = profile['progress']
@@ -136,7 +141,7 @@ def validate_profile(profile, workflow_input, root):
     return profile
 
 
-def _validate_python_contracts(workflow_input, root, contracts):
+def _validate_python_contracts(workflow_input, root, contracts, *, pinned_adapter_paths=()):
     """Validate Python contracts from a mixed native profile with v1 rules."""
     if not contracts:
         return None
@@ -157,18 +162,110 @@ def _validate_python_contracts(workflow_input, root, contracts):
     profile['profile_revision'] = digest_json({key: value for key, value in profile.items() if key != 'profile_revision'})
     subset_input = dict(workflow_input)
     subset_input['requirements'] = requirements
-    return validate_profile(profile, subset_input, root)
+    return validate_profile(profile, subset_input, root, pinned_adapter_paths=pinned_adapter_paths)
 
 
 _SITECUSTOMIZE = r'''import atexit, json, os, sys, traceback, unittest
 case_id = os.environ['WORKFLOW_V2_CASE_ID']
+restricted_root = os.environ.get('WORKFLOW_V2_RESTRICTED_INPUT_ROOT')
+policy_violations = []
+if restricted_root:
+    import os.path
+    from pathlib import Path
+    root = os.path.realpath(restricted_root)
+    allowed_roots = ([root, os.path.realpath(os.path.dirname(__file__)),
+                      os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)] +
+                     [os.path.realpath(path) for path in json.loads(os.environ.get('WORKFLOW_V2_RUNTIME_ROOTS', '[]'))])
+    read_only = {os.path.realpath(item if os.path.isabs(item) else os.path.join(root, item))
+                 for item in json.loads(os.environ.get('WORKFLOW_V2_READ_ONLY_PATHS', '[]'))}
+    def inside(path):
+        try:
+            value = os.path.realpath(os.fsdecode(path))
+            return any(value == base or value.startswith(base + os.sep) for base in allowed_roots)
+        except (TypeError, ValueError):
+            return False
+    def is_read_only(path):
+        value = os.path.realpath(os.fsdecode(path))
+        return value in read_only
+    def inside_run_root(path):
+        try:
+            value = os.path.realpath(os.fsdecode(path))
+            return value == root or value.startswith(root + os.sep)
+        except (TypeError, ValueError):
+            return False
+    def deny(category, message):
+        policy_violations.append(category)
+        raise PermissionError(message)
+    def restricted_audit(event, args):
+        if event == 'open':
+            path = args[0]
+            mode = args[1] if len(args) > 1 else None
+            flags = args[2] if len(args) > 2 else 0
+            writing = isinstance(mode, str) and any(flag in mode for flag in 'wax+')
+            writing = writing or isinstance(flags, int) and bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+            if isinstance(path, int) or not inside(path):
+                deny('filesystem_outside_private_root', 'Co-located proof access is outside its private input root')
+            if writing and not inside_run_root(path):
+                deny('write_outside_private_run_root', 'Co-located proof output must stay in its private run root')
+            if writing and is_read_only(path):
+                deny('write_to_bound_input', 'Co-located proof cannot modify a bound input')
+        elif event == 'os.symlink':
+            deny('symlink_creation', 'Co-located proof cannot create symlinks')
+        elif event == 'os.link':
+            deny('hardlink_creation', 'Co-located proof cannot create hard links')
+        elif event in {'os.mkdir', 'os.remove', 'os.rmdir', 'os.chmod', 'os.chown', 'os.truncate'}:
+            if not args or not inside_run_root(args[0]):
+                deny('write_outside_private_run_root', 'Co-located proof output must stay in its private run root')
+            if event != 'os.mkdir' and is_read_only(args[0]):
+                deny('write_to_bound_input', 'Co-located proof cannot modify a bound input')
+        elif event in {'os.rename', 'os.replace'}:
+            if len(args) < 2 or not inside_run_root(args[0]) or not inside_run_root(args[1]):
+                deny('write_outside_private_run_root', 'Co-located proof output must stay in its private run root')
+            if is_read_only(args[0]) or is_read_only(args[1]):
+                deny('write_to_bound_input', 'Co-located proof cannot modify a bound input')
+        elif event.startswith('socket.') or event in {'subprocess.Popen', 'os.system', 'os.exec', 'os.spawn', 'os.putenv', 'os.unsetenv'}:
+            deny('process_network_or_environment_mutation', 'Co-located proof cannot use process, network, or environment mutation APIs')
+    original_path_stat, original_path_exists = Path.stat, Path.exists
+    def checked_path_stat(path, *args, **kwargs):
+        if not inside(path):
+            deny('metadata_outside_private_root', 'Co-located proof cannot inspect metadata outside its private root')
+        return original_path_stat(path, *args, **kwargs)
+    def checked_path_exists(path, *args, **kwargs):
+        if not inside(path):
+            deny('metadata_outside_private_root', 'Co-located proof cannot inspect metadata outside its private root')
+        return original_path_exists(path, *args, **kwargs)
+    Path.stat, Path.exists = checked_path_stat, checked_path_exists
+    def checked_path_type(method):
+        def checked(path, *args, **kwargs):
+            if not inside(path):
+                deny('metadata_outside_private_root', 'Co-located proof cannot inspect metadata outside its private root')
+            return method(path, *args, **kwargs)
+        return checked
+    for method_name in ('is_file', 'is_dir', 'is_symlink'):
+        setattr(Path, method_name, checked_path_type(getattr(Path, method_name)))
+    for method_name in ('exists', 'lexists', 'isfile', 'isdir'):
+        method = getattr(os.path, method_name, None)
+        if method is not None:
+            setattr(os.path, method_name, checked_path_type(method))
+    sys.addaudithook(restricted_audit)
 targets = {os.path.realpath(item) for item in json.loads(os.environ['WORKFLOW_V2_TARGETS'])}
+selected_spans = json.loads(os.environ.get('WORKFLOW_V2_TARGET_SPANS', 'null'))
+def is_target(filename, line, name=None):
+    if os.path.realpath(filename) not in targets:
+        return False
+    if selected_spans is None:
+        return True
+    return any(item['start_line'] <= line <= item['end_line'] and (name is None or name == item['name'] or name.startswith(item['name'] + '.<locals>.')) for item in selected_spans)
 report_path = os.environ['WORKFLOW_V2_REPORT_PATH']
 state = {'case_count': 0, 'outcome': None, 'exception_type': None, 'exception_in_target': False,
-         'test_body_ran': False, 'target_hits': set(), 'skipped': 0, 'failures': 0, 'errors': 0}
+         'test_body_ran': False, 'target_hits': set(), 'skipped': 0, 'failures': 0, 'errors': 0,
+         'policy_violations': policy_violations}
 original_run = unittest.TestCase.run
 def traced_run(test, result=None):
     if test.id() != case_id:
+        # Restricted proof selects one case. Required checks still run the full suite.
+        if restricted_root:
+            return result if result is not None else test.defaultTestResult()
         return original_run(test, result)
     state['case_count'] += 1
     method = getattr(test, test._testMethodName)
@@ -179,7 +276,7 @@ def traced_run(test, result=None):
             filename = os.path.realpath(frame.f_code.co_filename)
             if frame.f_code is test_code:
                 state['test_body_ran'] = True
-            if filename in targets and frame.f_code.co_name != '<module>':
+            if is_target(filename, frame.f_lineno, frame.f_code.co_qualname) and frame.f_code.co_name != '<module>':
                 state['target_hits'].add(filename)
         return tracer
     sys.settrace(tracer)
@@ -199,7 +296,7 @@ def traced_run(test, result=None):
     def record_exception(err):
         if isinstance(err, tuple) and len(err) == 3:
             state['exception_type'] = err[0].__name__
-            state['exception_in_target'] = any(os.path.realpath(frame.filename) in targets
+            state['exception_in_target'] = any(is_target(frame.filename, frame.lineno)
                                                for frame in traceback.extract_tb(err[2]))
     def record_error(current_test, err):
         if belongs_to_selected(current_test):
@@ -246,20 +343,28 @@ def write_report():
               'case_id': case_id, 'tests_run': state['case_count'], 'outcome': state['outcome'],
               'exception_type': state['exception_type'], 'exception_in_target': state['exception_in_target'],
               'test_body_ran': state['test_body_ran'], 'target_hits': sorted(state['target_hits']),
-              'skipped': state['skipped'], 'failures': state['failures'], 'errors': state['errors']}
+              'skipped': state['skipped'], 'failures': state['failures'], 'errors': state['errors'],
+              'policy_violations': sorted(set(state['policy_violations']))}
     with open(report_path, 'w', encoding='utf-8') as stream:
         json.dump(report, stream, sort_keys=True, separators=(',', ':'))
 atexit.register(write_report)
 '''
 
 
-def _copy_runner_inputs(workflow, check, root, destination):
+def _copy_runner_inputs(workflow, check, root, destination, *, include_task_scope=True):
     paths = set(check['inputs'])
+    for contract in workflow['input'].get('safeguards_profile', {}).get('proof_contracts', []):
+        if 'colocated_binding' in contract:
+            paths.update(contract[key]['path'] for key in ('fixture', 'oracle'))
+            snapshot = contract['colocated_binding'].get('red_source_snapshot')
+            if isinstance(snapshot, dict) and isinstance(snapshot.get('path'), str):
+                paths.add(snapshot['path'])
     # This dependency closure is also hashed by checks._runtime_paths.
     if (root / 'src/ub_execute/workflow_v2/contracts.py').is_file():
         paths.add('src/ub_execute')
-    for task in workflow['input']['tasks']:
-        paths.update(task['scope'])
+    if include_task_scope:
+        for task in workflow['input']['tasks']:
+            paths.update(task['scope'])
     for relative in sorted(paths):
         source = root / relative
         target = destination / relative
@@ -292,40 +397,86 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
     invocation, executable, environment = _resolve_executable(check, root)
     before_candidate = candidate_fingerprint(workflow, root)
     test_path = root / test['path']
-    test_sha_before = _hash_path(test_path, root)
+    root_test_sha_before = _hash_path(test_path, root)
     target_hashes_before = {path: _hash_path(root / path, root) for path in contract['target_paths']}
+    binding_before = binding_snapshot(contract, test['path'], check, root)
     challenge_copy = phase == 'known-bad'
     with tempfile.TemporaryDirectory(prefix='ub-proof-') as temporary:
         run_root = root
         challenged_source_sha = None
+        if binding_before is not None or challenge_copy:
+            run_root = Path(temporary).resolve()
+            _copy_runner_inputs(workflow, check, root, run_root, include_task_scope=binding_before is None)
+        if binding_before is not None and phase == 'red' and 'red_source_snapshot' in contract['colocated_binding']:
+            from .colocated_proofs import read_source_snapshot
+            red_source = read_source_snapshot(root, contract['colocated_binding']['red_source_snapshot'])
+            (run_root / test['path']).write_bytes(red_source)
         if challenge_copy:
-            run_root = Path(temporary)
-            _copy_runner_inputs(workflow, check, root, run_root)
             challenge = contract['challenge']
             target = run_root / challenge['path']
-            text = target.read_text(encoding='utf-8')
-            if text.count(challenge['before_text']) != 1:
-                raise WorkflowError("Selected fault challenge does not match one source location")
-            target.write_text(text.replace(challenge['before_text'], challenge['after_text'], 1), encoding='utf-8')
+            if binding_before is not None:
+                data = target.read_bytes()
+                before, after = challenge['before_text'].encode('utf-8'), challenge['after_text'].encode('utf-8')
+                if data.count(before) != 1:
+                    raise WorkflowError("Selected fault challenge does not match one source location")
+                target.write_bytes(data.replace(before, after, 1))
+            else:
+                text = target.read_text(encoding='utf-8')
+                if text.count(challenge['before_text']) != 1:
+                    raise WorkflowError("Selected fault challenge does not match one source location")
+                target.write_text(text.replace(challenge['before_text'], challenge['after_text'], 1), encoding='utf-8')
             challenged_source_sha = _hash_path(target)
+        if binding_before is not None:
+            (run_root / '.workflow-v2-proof-report').parent.mkdir(parents=True, exist_ok=True)
+        run_binding = binding_snapshot(contract, test['path'], check, run_root)
+        if binding_before is not None and run_binding['sha256'] != binding_before['sha256']:
+            raise WorkflowError('Co-located fault challenge changes immutable proof inputs')
+        phase_test_path = run_root / test['path']
+        run_test_sha_before = _hash_path(phase_test_path, run_root if binding_before is not None or challenge_copy else root)
+        test_sha_before = (source_file_hash(red_source, test['path'])
+                           if binding_before is not None and phase == 'red' and 'red_source_snapshot' in contract['colocated_binding']
+                           else root_test_sha_before)
+        source_snapshot = archive_source(root, phase_test_path.read_bytes()) if binding_before is not None else None
         target_paths = [str(run_root / path) for path in contract['target_paths']]
         adapter_dir = Path(temporary) / 'proof-adapter'
         adapter_dir.mkdir(mode=0o700)
         adapter = adapter_dir / 'sitecustomize.py'
         adapter.write_text(_SITECUSTOMIZE, encoding='utf-8')
-        report_path = Path(temporary) / 'runner-report.json'
+        report_path = run_root / '.workflow-v2-proof-report' if binding_before is not None else Path(temporary) / 'runner-report.json'
         command = [str(invocation), *check['argv'][1:]]
         run_env = dict(environment)
         run_env['PYTHONDONTWRITEBYTECODE'] = '1'
         original_pythonpath = run_env.get('PYTHONPATH', '')
-        run_env['PYTHONPATH'] = str(adapter_dir) + (os.pathsep + original_pythonpath if original_pythonpath else '')
+        runtime_pythonpath = os.pathsep.join(run_binding['runtime_roots']) if binding_before is not None else ''
+        pythonpath_parts = [str(adapter_dir)]
+        if runtime_pythonpath:
+            pythonpath_parts.append(runtime_pythonpath)
+        if original_pythonpath:
+            pythonpath_parts.append(original_pythonpath)
+        run_env['PYTHONPATH'] = os.pathsep.join(pythonpath_parts)
         run_env['WORKFLOW_V2_CASE_ID'] = contract['case_id']
         run_env['WORKFLOW_V2_TARGETS'] = json.dumps(target_paths)
         run_env['WORKFLOW_V2_REPORT_PATH'] = str(report_path)
+        if binding_before is not None:
+            # Span positions can differ for red and a fault copy. Names stay frozen.
+            run_env['WORKFLOW_V2_TARGET_SPANS'] = json.dumps(run_binding['target_spans'])
+            run_env['WORKFLOW_V2_RESTRICTED_INPUT_ROOT'] = str(run_root)
+            run_env['WORKFLOW_V2_READ_ONLY_PATHS'] = json.dumps(run_binding['read_only_paths'])
+            run_env['WORKFLOW_V2_RUNTIME_ROOTS'] = json.dumps(run_binding['runtime_roots'])
         runner_environment = dict(run_env)
-        runner_environment['PYTHONPATH'] = '<proof-adapter>' + (os.pathsep + original_pythonpath if original_pythonpath else '')
+        runner_environment.pop('WORKFLOW_V2_TARGET_SPANS', None)
+        normalized_pythonpath = ['<proof-adapter>']
+        if runtime_pythonpath:
+            normalized_pythonpath.extend(run_binding['runtime_roots'])
+        if original_pythonpath:
+            normalized_pythonpath.append(original_pythonpath)
+        runner_environment['PYTHONPATH'] = os.pathsep.join(normalized_pythonpath)
         runner_environment['WORKFLOW_V2_TARGETS'] = json.dumps([f'<run-root>/{path}' for path in contract['target_paths']])
         runner_environment['WORKFLOW_V2_REPORT_PATH'] = '<private-runner-report>'
+        if binding_before is not None:
+            runner_environment['WORKFLOW_V2_RESTRICTED_INPUT_ROOT'] = '<run-root>'
+            runner_environment['WORKFLOW_V2_READ_ONLY_PATHS'] = json.dumps(run_binding['read_only_paths'])
+            runner_environment['WORKFLOW_V2_RUNTIME_ROOTS'] = json.dumps(run_binding['runtime_roots'])
         environment_sha = digest_json(runner_environment)
         adapter_sha = sha256(adapter.read_bytes())
         process = subprocess.Popen(command, cwd=run_root, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -381,24 +532,36 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
                 report = {}
         except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
             raise WorkflowError("Proof runner returned malformed evidence") from exc
+        run_test_sha_after = _hash_path(run_root / test['path'], run_root if binding_before is not None or challenge_copy else root)
     after_candidate = candidate_fingerprint(workflow, root)
-    test_sha_after = _hash_path(test_path, root)
+    root_test_sha_after = _hash_path(test_path, root)
+    test_sha_after = (run_test_sha_after if binding_before is not None and phase == 'red' and
+                      'red_source_snapshot' in contract['colocated_binding'] else root_test_sha_after)
     target_hashes_after = {path: _hash_path(root / path, root) for path in contract['target_paths']}
-    stable = test_sha_before == test_sha_after and target_hashes_before == target_hashes_after and before_candidate == after_candidate
+    binding_after = binding_snapshot(contract, test['path'], check, root)
+    stable = (binding_before == binding_after and root_test_sha_before == root_test_sha_after and
+              run_test_sha_before == run_test_sha_after and target_hashes_before == target_hashes_after and
+              before_candidate == after_candidate)
     outcome = report.get('outcome')
-    semantic_red = (report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('test_body_ran') is True and
+    policy_violations = report.get('policy_violations', [])
+    policy_clean = isinstance(policy_violations, list) and not policy_violations
+    semantic_red = (policy_clean and report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('test_body_ran') is True and
                     bool(report.get('target_hits')) and (outcome == 'failed' or outcome == 'error' and report.get('exception_in_target') is True))
-    green = (report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('test_body_ran') is True and
+    green = (policy_clean and report.get('stage') == 'complete' and report.get('tests_run') == 1 and report.get('test_body_ran') is True and
              bool(report.get('target_hits')) and outcome == 'passed' and report.get('skipped') == 0 and report.get('failures') == 0 and report.get('errors') == 0)
-    valid = (stable and not timed_out and not output_state['overflow'] and
+    valid = (stable and policy_clean and not timed_out and not output_state['overflow'] and
              ((phase == 'red' and semantic_red) or (phase in {'green', 'known-good'} and green) or
               (phase == 'known-bad' and semantic_red and challenge_copy)))
     invoked_argv = [str(invocation), *check['argv'][1:]]
     runner_sha = digest_json({'check_id': check['id'], 'argv': check['argv'], 'invoked_argv': invoked_argv, 'executable': str(invocation),
                               'executable_sha256': _hash_path(executable), 'adapter_sha256': adapter_sha,
                               'environment_sha256': environment_sha})
-    source_sha = digest_json(target_hashes_before)
-    build_id = before_candidate if not challenge_copy else digest_json({'workflow_hash': workflow['workflow_hash'], 'source_sha256': source_sha, 'challenge': contract['challenge']['id']})
+    source_sha = (digest_json({test['path']: run_test_sha_before}) if binding_before is not None and phase == 'red' and
+                  'red_source_snapshot' in contract['colocated_binding'] else digest_json(target_hashes_before))
+    build_id = (archived_red_build_id(workflow['workflow_hash'], before_candidate, runner_sha,
+                                      source_sha, source_snapshot)
+                if binding_before is not None and phase == 'red' and 'red_source_snapshot' in contract['colocated_binding']
+                else before_candidate if not challenge_copy else digest_json({'workflow_hash': workflow['workflow_hash'], 'source_sha256': source_sha, 'challenge': contract['challenge']['id']}))
     evidence = {'schema': PROOF_SCHEMA, 'version': 1, 'contract_id': contract_id, 'requirement_id': contract['requirement_id'],
             'test_id': contract['test_id'], 'case_id': contract['case_id'], 'phase': phase,
             'known_good_fixture_id': contract['calibration']['known_good'],
@@ -408,7 +571,13 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
             'profile_revision': profile['profile_revision'], 'workflow_hash': workflow['workflow_hash'],
             'candidate_hash': before_candidate, 'candidate_hash_after': after_candidate,
             'test_source_sha256': test_sha_before, 'test_source_sha256_after': test_sha_after,
-            'target_source_sha256': source_sha, 'target_source_sha256_after': digest_json(target_hashes_after),
+            'target_source_sha256': source_sha,
+            'target_source_sha256_after': (digest_json({test['path']: run_test_sha_after})
+                                           if binding_before is not None and phase == 'red' and
+                                           'red_source_snapshot' in contract['colocated_binding']
+                                           else digest_json(target_hashes_after)),
+            'root_test_source_sha256': root_test_sha_before, 'root_test_source_sha256_after': root_test_sha_after,
+            'executed_test_source_sha256': run_test_sha_before, 'executed_test_source_sha256_after': run_test_sha_after,
             'build_id': build_id, 'runner_check_id': check['id'], 'runner_sha256': runner_sha,
             'invoked_argv': invoked_argv,
             'environment_sha256': environment_sha, 'fixture_path': contract['fixture']['path'],
@@ -421,7 +590,12 @@ def run_python_proof(workflow, contract_id, phase, repository_root='.'):
             'skipped_count': report.get('skipped', 0), 'failure_count': report.get('failures', 0), 'error_count': report.get('errors', 0),
             'test_body_ran': report.get('test_body_ran') is True, 'exception_type': report.get('exception_type'),
             'exception_in_target': report.get('exception_in_target') is True, 'isolated_challenge': challenge_copy,
+            'policy_violations': sorted(set(policy_violations)) if isinstance(policy_violations, list) else ['invalid_policy_report'],
             'evidence_hash': None}
+    if binding_before is not None:
+        evidence['immutable_inputs_sha256'] = binding_before['sha256']
+        evidence['immutable_inputs_sha256_after'] = binding_after['sha256']
+        evidence['colocated_execution'] = phase_binding(contract, source_snapshot, run_binding['target_spans'], adapter_sha, runner_environment)
     evidence['evidence_hash'] = digest_json({key: value for key, value in evidence.items() if key != 'evidence_hash'})
     return evidence
 
@@ -449,6 +623,11 @@ def _validate_python_proof_evidence(workflow, evidence, root, contracts):
     classifications = {}
     current_candidate = candidate_fingerprint(workflow, root)
     for contract in contracts:
+        test_path = next(item['path'] for item in workflow['input']['tests'] if item['id'] == contract['test_id'])
+        check = next(item for item in workflow['input']['checks'] if item['id'] == contract['runner_check_id'])
+        current_binding = binding_snapshot(contract, test_path, check, root)
+        source_key = 'immutable_inputs_sha256' if current_binding is not None else 'test_source_sha256'
+        expected_source = current_binding['sha256'] if current_binding is not None else _hash_path(root / test_path, root)
         items = [item for item in evidence if isinstance(item, dict) and item.get('contract_id') == contract['id']]
         required_phases = ('red', 'green', 'known-good', 'known-bad')
         phases = {phase: [item for item in items if item.get('phase') == phase] for phase in required_phases}
@@ -457,7 +636,7 @@ def _validate_python_proof_evidence(workflow, evidence, root, contracts):
             test_path = next(item['path'] for item in workflow['input']['tests'] if item['id'] == contract['test_id'])
             red_items = phases['red']
             green_items = phases['green']
-            if red_items and red_items[0].get('test_source_sha256') != _hash_path(root / test_path, root):
+            if red_items and red_items[0].get(source_key) != expected_source:
                 classifications[contract['id']] = 'stale-proof-pair'
             elif green_items and green_items[0].get('candidate_hash') != current_candidate:
                 classifications[contract['id']] = 'stale-build'
@@ -472,10 +651,20 @@ def _validate_python_proof_evidence(workflow, evidence, root, contracts):
         expected_environment = dict(base_environment)
         expected_environment['PYTHONDONTWRITEBYTECODE'] = '1'
         original_pythonpath = expected_environment.get('PYTHONPATH', '')
-        expected_environment['PYTHONPATH'] = '<proof-adapter>' + (os.pathsep + original_pythonpath if original_pythonpath else '')
+        expected_runtime_path = os.pathsep.join(current_binding['runtime_roots']) if current_binding is not None else ''
+        expected_pythonpath = ['<proof-adapter>']
+        if expected_runtime_path:
+            expected_pythonpath.append(expected_runtime_path)
+        if original_pythonpath:
+            expected_pythonpath.append(original_pythonpath)
+        expected_environment['PYTHONPATH'] = os.pathsep.join(expected_pythonpath)
         expected_environment['WORKFLOW_V2_CASE_ID'] = contract['case_id']
         expected_environment['WORKFLOW_V2_TARGETS'] = json.dumps([f'<run-root>/{path}' for path in contract['target_paths']])
         expected_environment['WORKFLOW_V2_REPORT_PATH'] = '<private-runner-report>'
+        if current_binding is not None:
+            expected_environment['WORKFLOW_V2_RESTRICTED_INPUT_ROOT'] = '<run-root>'
+            expected_environment['WORKFLOW_V2_READ_ONLY_PATHS'] = json.dumps(current_binding['read_only_paths'])
+            expected_environment['WORKFLOW_V2_RUNTIME_ROOTS'] = json.dumps(current_binding['runtime_roots'])
         expected_environment_sha = digest_json(expected_environment)
         for item in (red, green, known_good, known_bad):
             claimed = dict(item)
@@ -491,9 +680,12 @@ def _validate_python_proof_evidence(workflow, evidence, root, contracts):
                                item.get('timed_out') is False and item.get('output_truncated') is False and
                                item.get('test_count') == 1 and item.get('test_body_ran') is True and
                                isinstance(item.get('target_hits'), list) and bool(item['target_hits']) and
+                               item.get('policy_violations') == [] and
                                isinstance(item.get('runner_report_sha256'), str) and len(item['runner_report_sha256']) == 64 and
                                item.get('candidate_hash') == item.get('candidate_hash_after') and
                                item.get('target_source_sha256') == item.get('target_source_sha256_after'))
+            if current_binding is not None:
+                valid_execution = valid_execution and validate_phase_binding(item, contract, test_path, check, root, current_binding, sha256(_SITECUSTOMIZE.encode('utf-8')), expected_environment) and item.get('immutable_inputs_sha256') == expected_source and item.get('immutable_inputs_sha256_after') == expected_source and item.get('test_source_sha256') == item.get('test_source_sha256_after')
             if phase in {'green', 'known-good'}:
                 valid_execution = valid_execution and item.get('skipped_count') == 0 and item.get('failure_count') == 0 and item.get('error_count') == 0
             if phase == 'known-bad':
@@ -531,11 +723,11 @@ def _validate_python_proof_evidence(workflow, evidence, root, contracts):
                 break
         if known_bad.get('candidate_hash') != known_good.get('candidate_hash'):
             blockers.append(f"Proof {contract['id']} known-bad challenge does not bind the known-good candidate.")
-        for key in ('test_source_sha256', 'runner_check_id', 'runner_sha256', 'environment_sha256', 'fixture_sha256', 'oracle_sha256'):
+        for key in (source_key, 'runner_check_id', 'runner_sha256', 'environment_sha256', 'fixture_sha256', 'oracle_sha256'):
             if red.get(key) != green.get(key):
                 blockers.append(f"Proof {contract['id']} changed {key} between red and green.")
         test_path = next(item['path'] for item in workflow['input']['tests'] if item['id'] == contract['test_id'])
-        if red.get('test_source_sha256') != _hash_path(root / test_path, root):
+        if red.get(source_key) != expected_source:
             blockers.append(f"Proof {contract['id']} test source does not match the frozen test input.")
             classifications[contract['id']] = 'stale-proof-pair'
         if (green.get('candidate_hash') != green.get('candidate_hash_after') or green.get('target_source_sha256') != green.get('target_source_sha256_after') or

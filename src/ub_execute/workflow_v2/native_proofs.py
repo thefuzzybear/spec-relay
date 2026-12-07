@@ -198,7 +198,8 @@ def validate_native_profile(profile, workflow_input, root):
     for item in profile['proof_contracts'] if isinstance(profile['proof_contracts'], list) else []:
         common_fields = {'id', 'requirement_id', 'test_id', 'case_id', 'runner_check_id', 'target_paths', 'fixture', 'oracle', 'expected_behavior', 'calibration', 'challenge'}
         native_contract = isinstance(item, dict) and 'native_runner' in item
-        fields = common_fields | ({'native_runner'} if native_contract else set())
+        fields = common_fields | ({'native_runner'} if native_contract else
+                                  ({'colocated_binding'} if isinstance(item, dict) and 'colocated_binding' in item else set()))
         if not isinstance(item, dict) or set(item) != fields:
             raise WorkflowError('Native proof contract fields are invalid')
         string(item['id'], 'Native proof contract id')
@@ -286,7 +287,18 @@ def validate_native_profile(profile, workflow_input, root):
         raise WorkflowError('Every requirement needs a native proof contract')
     if python_contracts:
         from .proofs import _validate_python_contracts
-        _validate_python_contracts(workflow_input, root, python_contracts)
+        pinned_adapter_paths = set()
+        for standard in profile['standards_profiles']:
+            if not isinstance(standard, dict):
+                continue
+            for adapter in standard.get('check_adapters', []):
+                if not isinstance(adapter, dict):
+                    continue
+                for item in adapter.get('adapter_files', []):
+                    if isinstance(item, dict) and isinstance(item.get('path'), str):
+                        pinned_adapter_paths.add(item['path'])
+        _validate_python_contracts(workflow_input, root, python_contracts,
+                                   pinned_adapter_paths=pinned_adapter_paths)
     if profile['progress'] != {'repeat_limit': 2, 'maximum_candidate_cycles': 5} or not isinstance(profile['standards_profiles'], list):
         raise WorkflowError('Native safeguards progress or standards fields are invalid')
     return profile

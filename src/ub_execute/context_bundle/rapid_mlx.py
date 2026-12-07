@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable, Protocol, Sequence
 
-from .errors import AuthorityError, ValidationError
+from .errors import AuthorityError, ValidationError, EmbeddingRequestError
 from .retrieval import MlxAdapterStatusV1, RetrievalProfileV1, _unit_vector
 
 
@@ -284,11 +284,22 @@ class UserManagedRapidMlxClient:
                 connection.request("POST", "/v1/embeddings", body=payload, headers=headers)
                 response = connection.getresponse()
                 raw = response.read(response_limit + 1)
-                if response.status != 200 or len(raw) > response_limit:
-                    raise AuthorityError("The user-managed server rejected the request or exceeded its response limit.")
+                if response.status != 200:
+                    category = ("auth_rejected" if response.status in {401, 403} else
+                        "rate_limited" if response.status == 429 else
+                        "server_unavailable" if 500 <= response.status <= 599 else "http_rejected")
+                    raise EmbeddingRequestError(category)
+                if len(raw) > response_limit:
+                    raise EmbeddingRequestError("response_limit")
                 result["value"] = RapidMlxEmbeddingClient._parse_response(self, raw, len(texts), self.wire_model_id)
-            except Exception:
-                result["error"] = True
+            except Exception as exc:
+                category = (exc.failure_category if isinstance(exc, EmbeddingRequestError) else
+                    "permission_denied" if isinstance(exc, PermissionError) else
+                    "connection_refused" if isinstance(exc, ConnectionRefusedError) else
+                    "timeout" if isinstance(exc, TimeoutError) else
+                    "invalid_response" if isinstance(exc, ValidationError) else
+                    "connection_failed" if isinstance(exc, (OSError, http.client.HTTPException)) else "request_failed")
+                result["error"] = category
             finally:
                 connection.close()
                 with lock:
@@ -305,5 +316,5 @@ class UserManagedRapidMlxClient:
             abort()
             raise TimeoutError("The embedding request was cancelled or exceeded its time limit.")
         if "error" in result or "value" not in result:
-            raise AuthorityError("The user-managed embedding request failed.")
+            raise EmbeddingRequestError(result.get("error", "request_failed")) from None
         return result["value"]

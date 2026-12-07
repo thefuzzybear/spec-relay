@@ -19,3 +19,15 @@ class ConcurrentWriteError(BundleError):
 
 class AuthorityError(BundleError):
     """An admitted authority receipt cannot authorize this operation."""
+
+
+class EmbeddingRequestError(AuthorityError):
+    """Report one safe category without server text or credentials."""
+
+    CATEGORIES = frozenset({"permission_denied", "connection_refused", "connection_failed",
+        "timeout", "cancelled", "auth_rejected", "rate_limited", "server_unavailable",
+        "http_rejected", "response_limit", "invalid_response", "input_limit", "request_failed"})
+
+    def __init__(self, category):
+        self.failure_category = category if category in self.CATEGORIES else "request_failed"
+        super().__init__("The user-managed embedding request failed.")

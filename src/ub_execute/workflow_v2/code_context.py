@@ -16,13 +16,13 @@ import sys
 import sysconfig
 import time
 
-from .contracts import WorkflowError
+from .contracts import WorkflowError, digest_json
 from ..store import WorkflowError as StoreWorkflowError
 
 
 _POLICY = "ast-chunks-v2"
 _RANKING = "exact-fts5-dense-rrf-v1"
-_EMBEDDING_FRAME = "file-symbol-owner-context-v1"
+_EMBEDDING_FRAME = "file-symbol-owner-context-v2-full-input-budget"
 _EXTENSIONS = {".py": "python", ".ts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "tsx", ".mjs": "javascript", ".cjs": "javascript"}
 _GENERATED = {".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "build", "dist", "target", ".state", "coverage", "vendor"}
 _SECRET_NAMES = {".env", ".env.local", ".env.production", "secrets", "secret", "credentials", "credential", "private", "id_rsa", "id_ed25519"}
@@ -323,10 +323,10 @@ def _tree_chunks(path, raw, source_sha, language, parser_cache_dir, max_chunk_by
     try:
         tree = parser.parse(raw)
     except Exception:
-        return [], "malformed-source", []
+        return [], "partial-unsupported-chunks", _unsupported_source_spans(path, raw)
     root_node = tree.root_node
     if root_node.has_error:
-        return [], "malformed-source", []
+        return [], "partial-unsupported-chunks", _unsupported_source_spans(path, raw)
     name_types = {"identifier", "property_identifier", "type_identifier"}
     definition_types = {"function_declaration", "generator_function_declaration", "class_declaration",
                         "method_definition", "method_declaration", "interface_declaration", "enum_declaration"}
@@ -360,6 +360,73 @@ def _tree_chunks(path, raw, source_sha, language, parser_cache_dir, max_chunk_by
 
     walk(root_node, ())
     return found, "cached-" + language + "-grammar" if not unsupported else "partial-unsupported-chunks", unsupported
+
+
+def _unsupported_source_spans(path, raw):
+    """Record bounded discovery receipts when syntax parsing cannot classify a file."""
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return [{"path": path, "symbol": "", "start_line": 1, "end_line": 1,
+                 "status": "unsupported-invalid-encoding"}]
+    lines = text.splitlines(keepends=True)
+    result, start, selected = [], 1, []
+    def emit(first, values):
+        span_text = "".join(values)
+        source_sha = _sha(raw)
+        payload = {"schema": "workflow-v2-source-span-receipt", "version": 1,
+            "path": path, "source_sha256": source_sha, "start_line": first,
+            "end_line": first + len(values) - 1, "text": span_text,
+            "span_sha256": _sha(span_text.encode("utf-8")), "discovery_only": True}
+        receipt = {**payload, "receipt_sha256": digest_json(payload)}
+        return {"path": path, "symbol": "", "start_line": payload["start_line"],
+            "end_line": payload["end_line"], "status": "unsupported-malformed-syntax",
+            "source_span_receipt": receipt}
+    for line_number, line in enumerate(lines, 1):
+        if len(line.encode("utf-8")) > 2400:
+            if selected:
+                result.append(emit(start, selected))
+                selected = []
+            result.append({"path": path, "symbol": "", "start_line": line_number,
+                "end_line": line_number, "status": "unsupported-malformed-oversize-line"})
+            start = line_number + 1
+            continue
+        if selected and len(("".join(selected) + line).encode("utf-8")) > 2400:
+            result.append(emit(start, selected))
+            selected = []
+            start = line_number
+        selected.append(line)
+    if selected:
+        result.append(emit(start, selected))
+    return result
+
+
+def _validate_unsupported_span(item, *, source_sha256=None, raw=None):
+    first, last = item.get("start_line"), item.get("end_line")
+    if type(first) is not int or type(last) is not int or not 1 <= first <= last:
+        raise WorkflowError("Unsupported source span has invalid line bounds.")
+    if item.get("status") != "unsupported-malformed-syntax":
+        return
+    receipt = item.get("source_span_receipt")
+    fields = {"schema", "version", "path", "source_sha256", "start_line", "end_line",
+              "text", "span_sha256", "discovery_only", "receipt_sha256"}
+    if (set(item) != {"path", "symbol", "start_line", "end_line", "status", "source_span_receipt"}
+            or not isinstance(receipt, dict) or set(receipt) != fields
+            or receipt.get("schema") != "workflow-v2-source-span-receipt"
+            or type(receipt.get("version")) is not int or receipt["version"] != 1
+            or receipt.get("path") != item["path"] or receipt.get("start_line") != first
+            or receipt.get("end_line") != last or receipt.get("discovery_only") is not True
+            or not isinstance(receipt.get("text"), str)
+            or _sha(receipt["text"].encode("utf-8")) != receipt.get("span_sha256")
+            or digest_json({key: value for key, value in receipt.items() if key != "receipt_sha256"})
+                != receipt.get("receipt_sha256")
+            or (source_sha256 is not None and receipt.get("source_sha256") != source_sha256)):
+        raise WorkflowError("Unsupported source span receipt is invalid.")
+    if raw is not None:
+        lines = raw.decode("utf-8").splitlines(keepends=True)
+        if (receipt.get("source_sha256") != _sha(raw) or first < 1 or last > len(lines)
+                or "".join(lines[first - 1:last]) != receipt["text"]):
+            raise WorkflowError("Unsupported source span receipt does not match its source.")
 
 
 def _chunk(path, qualified, symbol, language, raw, start, end, start_line, end_line, source_sha, parser_version,
@@ -596,10 +663,13 @@ def _generation_sha(files, chunks, parser_states, profile_sha, chunking_policy_s
     return _sha(_json_bytes(body))
 
 
-def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=None, *, paths=None, limits=None, embedding_client=None):
+def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=None, *, paths=None, limits=None,
+               embedding_client=None, include_failure_category=False):
     """Build one bounded code context generation from tracked source files."""
     root = _repository(repository_root)
     state = _state_path(root, state_dir)
+    if type(include_failure_category) is not bool:
+        raise WorkflowError("Embedding failure category option must be boolean.")
     profile, configured_client, profile_reason = _profile(profile_path)
     profile, client = _with_injected_client(profile, configured_client, embedding_client)
     bounds = _limits(limits, profile)
@@ -652,6 +722,35 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
         else:
             records, parse_state, unsupported = _tree_chunks(relpath, raw, source_sha, language,
                 parser_cache_dir, bounds["max_chunk_bytes"], policy_sha)
+        if profile is not None and records:
+            frame_overhead = max(len(_embedding_text(record)) - len(record["text"])
+                                 + len(profile.document_prefix) for record in records)
+            source_budget = min(bounds["max_chunk_bytes"], profile.max_document_chars - frame_overhead)
+            if source_budget <= 0:
+                raise WorkflowError("The complete embedding frame exceeds the configured input limit.")
+            if any(len(_embedding_text(record)) + len(profile.document_prefix) > profile.max_document_chars
+                   for record in records):
+                for _ in range(8):
+                    if time.monotonic() > deadline:
+                        raise WorkflowError("Code indexing exceeded its time limit.")
+                    if language == "python":
+                        records, parse_state, unsupported = _python_chunks(
+                            relpath, raw, source_sha, source_budget, policy_sha)
+                    else:
+                        records, parse_state, unsupported = _tree_chunks(
+                            relpath, raw, source_sha, language, parser_cache_dir, source_budget, policy_sha)
+                    oversized = [record for record in records if len(_embedding_text(record))
+                                 + len(profile.document_prefix) > profile.max_document_chars]
+                    if not oversized:
+                        break
+                    available = min(profile.max_document_chars - len(profile.document_prefix)
+                                    - (len(_embedding_text(record)) - len(record["text"]))
+                                    for record in oversized)
+                    source_budget = min(source_budget - 1, available)
+                    if source_budget <= 0:
+                        raise WorkflowError("A complete syntax frame exceeds the configured embedding input limit.")
+                else:
+                    raise WorkflowError("A complete syntax frame exceeds the configured embedding input limit.")
         parser_states[language] = parse_state if language not in parser_states else parser_states[language]
         if time.monotonic() > deadline:
             raise WorkflowError("Code indexing exceeded its time limit.")
@@ -659,6 +758,8 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
                       "parser_state": parse_state, "parser_version": parser_identity})
         unsupported_chunks.extend(unsupported)
         chunks.extend(records)
+        for item in unsupported:
+            _validate_unsupported_span(item, source_sha256=source_sha, raw=raw)
         if parse_state != "parsed" and not parse_state.startswith("cached-"):
             skipped.append({"path": relpath, "status": parse_state})
         for record in records:
@@ -671,7 +772,8 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
     if not files:
         raise WorkflowError("No supported tracked source files were selected.")
     profile_sha = profile.sha256 if profile else None
-    vectors, cache_keys, embedding_requests, semantic_state = _embed_chunks(chunks, state, profile, client, deadline)
+    vectors, cache_keys, embedding_requests, semantic_state, embedding_reason = _embed_chunks(
+        chunks, state, profile, client, deadline)
     embedding_snapshot_sha = (_sha(_json_bytes(sorted((chunk_id, _sha(_json_bytes(list(vector))))
         for chunk_id, vector in vectors.items()))) if vectors else None)
     generation = _generation_sha(files, chunks, parser_states, profile_sha, policy_sha,
@@ -695,7 +797,10 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
                 "semantic_state": semantic_state,
                 "semantic_reason": ("unqualified_local_embeddings" if semantic_state == "unqualified"
                                     else "embedding_failed" if client is not None and profile is not None
-                                    else profile_reason)}
+                                    and semantic_state == "unavailable" else profile_reason)}
+    if include_failure_category:
+        metadata["embedding_failure_category"] = (embedding_reason if semantic_state == "unavailable"
+            and client is not None and profile is not None else None)
     database_path = state / "code-context.sqlite3"
     connection = _database(database_path)
     try:
@@ -779,13 +884,33 @@ def _valid_vector(vector, dimension):
     return abs(norm - 1.0) <= 0.01
 
 
+def _embedding_text(record):
+    return (f"File: {record['path']}\nSymbol: {record['qualified_symbol']}\n"
+            f"Owner context: {record['embedding_context']}\n{record['text']}")
+
+
+def _embedding_failure_category(exc):
+    category = getattr(exc, "failure_category", None)
+    if category in {"permission_denied", "connection_refused", "connection_failed", "timeout",
+                    "cancelled", "auth_rejected", "rate_limited", "server_unavailable",
+                    "http_rejected", "response_limit", "invalid_response", "input_limit", "request_failed"}:
+        return category
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    return "request_failed"
+
+
 def _embed_chunks(chunks, state, profile, client, deadline):
     if profile is None or client is None or not chunks:
-        return {}, {}, 0, "unavailable"
+        return {}, {}, 0, "unavailable", "embedding_unconfigured"
     vectors, cache_keys = {}, {}
     records_by_key = {}
     for record in chunks:
-        embed_text = f"File: {record['path']}\nSymbol: {record['qualified_symbol']}\nOwner context: {record['embedding_context']}\n{record['text']}"
+        embed_text = _embedding_text(record)
+        if len(embed_text) + len(profile.document_prefix) > profile.max_document_chars:
+            return {}, {}, 0, "unavailable", "input_limit"
         key = _sha(_json_bytes([profile.sha256, _sha(embed_text.encode("utf-8")), record["path"],
                                 record["chunking_policy_sha256"], record["parser_version"], _EMBEDDING_FRAME]))
         cache_keys[_chunk_id(record)] = key
@@ -834,24 +959,29 @@ def _embed_chunks(chunks, state, profile, client, deadline):
                 raise TimeoutError("The complete indexing deadline expired.")
             batch = pending[start:start + profile.max_batch]
             representatives = [members[0] for _, members in batch]
-            embed_texts = [f"File: {item['path']}\nSymbol: {item['qualified_symbol']}\nOwner context: {item['embedding_context']}\n{item['text']}" for item in representatives]
-            if any(len(text) > profile.max_document_chars for text in embed_texts):
-                return {}, {}, requests, "unavailable"
+            embed_texts = [_embedding_text(item) for item in representatives]
+            if any(len(text) + len(profile.document_prefix) > profile.max_document_chars for text in embed_texts):
+                return {}, {}, requests, "unavailable", "input_limit"
             result = client.embed_batch(embed_texts, prefix=profile.document_prefix,
                 max_tokens=profile.max_query_tokens, timeout_ms=min(profile.timeout_ms, remaining_ms),
                 cancellation=lambda: time.monotonic() >= deadline)
             requests += 1
             if not isinstance(result, (tuple, list)) or len(result) != len(batch):
-                return {}, {}, requests, "unavailable"
+                return {}, {}, requests, "unavailable", "invalid_response"
             for (_, members), vector in zip(batch, result):
                 if not _valid_vector(vector, profile.dimension):
-                    return {}, {}, requests, "unavailable"
+                    return {}, {}, requests, "unavailable", "invalid_response"
                 normalized_vector = tuple(float(value) for value in vector)
                 for record in members:
                     vectors[_chunk_id(record)] = normalized_vector
-        return vectors, cache_keys, requests, "unqualified"
-    except Exception:
-        return {}, {}, requests, "unavailable"
+        return vectors, cache_keys, requests, "unqualified", "unqualified_local_embeddings"
+    except Exception as exc:
+        category = getattr(exc, "failure_category", None)
+        if category not in {"permission_denied", "connection_refused", "connection_failed", "timeout",
+                            "cancelled", "auth_rejected", "rate_limited", "server_unavailable",
+                            "http_rejected", "response_limit", "invalid_response", "input_limit", "request_failed"}:
+            category = "timeout" if isinstance(exc, TimeoutError) else "permission_denied" if isinstance(exc, PermissionError) else "request_failed"
+        return {}, {}, requests, "unavailable", category
 
 
 def _read_generation(root, state, generation_sha256, *, deadline=None):
@@ -875,6 +1005,12 @@ def _read_generation(root, state, generation_sha256, *, deadline=None):
         if metadata_row is None:
             raise WorkflowError("Requested code context generation does not exist.")
         metadata = json.loads(metadata_row[0])
+        source_hashes = {item.get("path"): item.get("source_sha256")
+                         for item in metadata.get("files", []) if isinstance(item, dict)}
+        for item in metadata.get("unsupported_chunks", []):
+            if not isinstance(item, dict) or item.get("path") not in source_hashes:
+                raise WorkflowError("Unsupported source span has no source identity.")
+            _validate_unsupported_span(item, source_sha256=source_hashes[item["path"]])
         return generation_sha256, metadata
     except sqlite3.Error as exc:
         if _deadline_expired(deadline):
@@ -922,11 +1058,14 @@ def get_code_chunk(repository_root, state_dir, generation_sha256, chunk_id, *, h
 
 
 def search_code(repository_root, state_dir, query, *, generation_sha256=None, profile_path=None,
-                parser_cache_dir=None, embedding_client=None, max_candidates=None, max_result_chars=None):
+                parser_cache_dir=None, embedding_client=None, max_candidates=None, max_result_chars=None,
+                include_failure_category=False):
     """Search exact symbols and lexical code chunks in one generation."""
     started = time.monotonic()
     root = _repository(repository_root)
     state = _state_path(root, state_dir)
+    if type(include_failure_category) is not bool:
+        raise WorkflowError("Embedding failure category option must be boolean.")
     if not isinstance(query, str) or not query.strip() or "\0" in query or len(query) > _MAX_QUERY_CHARS:
         raise WorkflowError("Search query must be a non-empty bounded string.")
     profile, configured_client, profile_reason = _profile(profile_path)
@@ -989,6 +1128,7 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
         dense_ids = []
         semantic_state = "unavailable"
         semantic_reason = "exact_symbol_fast_path" if exact else profile_reason
+        semantic_failure_category = None
         dense_budget = max(0, candidate_limit - len(candidates)) if not exact else 0
         if not exact and dense_budget and profile is not None and client is not None:
             try:
@@ -1002,9 +1142,12 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
                 if _deadline_expired(deadline):
                     raise WorkflowError("Code context search timed out.") from exc
                 query_vector = None
+                semantic_failure_category = _embedding_failure_category(exc)
             _check_deadline(deadline)
             if not _valid_vector(query_vector, profile.dimension):
                 semantic_state = "unavailable"
+                if semantic_failure_category is None:
+                    semantic_failure_category = "invalid_response"
             else:
                 dense_count = _execute_query(connection, deadline,
                     "SELECT COUNT(*) FROM chunk_embedding ce JOIN embedding_cache ec "
@@ -1083,9 +1226,13 @@ def search_code(repository_root, state_dir, query, *, generation_sha256=None, pr
                      "historical": is_historical_generation,
                      "relation_edges": []})
     _check_deadline(deadline)
-    return {"generation_sha256": generation, "hits": hits, "semantic_state": semantic_state,
+    result = {"generation_sha256": generation, "hits": hits, "semantic_state": semantic_state,
             "semantic_reason": semantic_reason, "dense_used": bool(dense_ids),
             "status": "incomplete-budget" if truncated else "complete", "truncated": truncated,
             "candidate_count": len(candidates), "candidate_budget_exceeded": candidate_truncated,
             "result_chars": used_chars,
             "historical": is_historical_generation}
+    if include_failure_category:
+        result["embedding_failure_category"] = (semantic_failure_category if semantic_state == "unavailable"
+            and profile is not None and client is not None and semantic_reason != "exact_symbol_fast_path" else None)
+    return result
