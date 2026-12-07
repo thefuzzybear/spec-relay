@@ -70,6 +70,18 @@ class PlannedFilesTests(unittest.TestCase):
         result = self.run_setup()
         self.assertEqual([entry['bytes'] for entry in result['files']],[0,0])
 
+    def test_staged_content_cannot_hide_beneath_an_empty_worktree_file(self):
+        (self.root/'src/new').mkdir()
+        path = self.root/self.paths[0]
+        path.write_text('export const stale = true;')
+        subprocess.run(['git','-C',str(self.root),'add','--',self.paths[0]],check=True)
+        path.unlink()
+        before = subprocess.check_output(['git','-C',str(self.root),'diff','--cached'])
+        with self.assertRaisesRegex(WorkflowError,'unrelated staged content'):
+            self.run_setup()
+        self.assertFalse(path.exists())
+        self.assertEqual(before,subprocess.check_output(['git','-C',str(self.root),'diff','--cached']))
+
 
 if __name__ == '__main__':
     unittest.main()
