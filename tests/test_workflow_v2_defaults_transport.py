@@ -34,7 +34,7 @@ class DefaultsTransportTests(unittest.TestCase):
             'workflow_v2_prepare', 'workflow_v2_adopt', 'workflow_v2_native_proof_run',
             'workflow_v2_package_compile','workflow_v2_parent_status','workflow_v2_parent_action',
             'workflow_v2_frozen_status', 'workflow_v2_read_source_span', 'workflow_v2_native_proof_bound',
-            'workflow_v2_recovery_authorize'])
+            'workflow_v2_recovery_authorize', 'workflow_v2_run_check_streams'])
         current[0]['inputSchema']['properties'].clear()
         self.assertEqual(catalog()[:len(expected)], expected)
 
@@ -83,7 +83,7 @@ class DefaultsTransportTests(unittest.TestCase):
                                 env=dict(os.environ, PYTHONPATH=str(project / 'src'), PYTHONDONTWRITEBYTECODE='1'),
                                 capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        for command in ['compile', 'status', 'transition', 'run-check', 'proof-run', 'code-index',
+        for command in ['compile', 'status', 'transition', 'run-check', 'run-check-streams', 'proof-run', 'code-index',
                         'search-code', 'get-code-chunk', 'prepare', 'adopt', 'native-proof-run', 'source-span']:
             self.assertIn(command, result.stdout.decode())
 

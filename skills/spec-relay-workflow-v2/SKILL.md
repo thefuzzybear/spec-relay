@@ -240,3 +240,19 @@ Adopt or refresh context only through the audited V2 operations.
 Do not add host services or invoke legacy execution.
 
 These product gates do not require a workflow task to change this tool. Follow direct user authorization when the user asks for native edits to the workflow tool.
+
+## Revalidate after a runtime upgrade
+
+Keep implementation cycles separate from runtime upgrades.
+Use the explicit `runtime_rebind` transition only for an unchanged application candidate.
+Require an independent, private, SHA-bound `workflow-v2-runtime-rebind-review` report.
+Record the previous candidate, both runtime digest maps, and the original owner.
+The runtime must reproduce the previous candidate hash from current inputs and the previous runtime digests.
+Reject changed source, tests, commands, executable bindings, context, specifications, or environment.
+Do not use this transition to conceal an implementation repair.
+The transition preserves candidate and repair counters. It does not transfer acceptance evidence.
+Collect fresh proofs, checks, standards, five Luna reviews, Terra, and walkthrough evidence under the new runtime.
+Use `run-check-streams` when structured stdout must remain separate from diagnostic stderr.
+Keep the exact saved command. Preserve both streams in private immutable logs.
+A truncated stream, failed command, or malformed report blocks acceptance.
+The preceding `run-check` command keeps its existing combined-output behavior.

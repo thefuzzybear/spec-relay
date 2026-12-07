@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import (WorkflowError, build_repair_packet, build_task_packet, canonical_bytes, check_standards,
                compile_workflow, evaluate_progress, record_transition, run_check, run_python_proof,
-               strict_loads, validate_proof_evidence, workflow_status)
+               run_check_streams, strict_loads, validate_proof_evidence, workflow_status)
 from .contracts import filesystem_path
 
 
@@ -77,6 +77,11 @@ def main(argv=None):
     check_parser.add_argument('--check-id', required=True)
     check_parser.add_argument('--repo-root', required=True)
     check_parser.add_argument('--log-dir')
+    streams_parser = sub.add_parser('run-check-streams', help='Run one exact declared check with separate output streams.')
+    streams_parser.add_argument('--workflow', required=True)
+    streams_parser.add_argument('--check-id', required=True)
+    streams_parser.add_argument('--repo-root', required=True)
+    streams_parser.add_argument('--log-dir')
     proof_run = sub.add_parser('proof-run', help='Run one named unittest proof phase.')
     proof_run.add_argument('--workflow', required=True)
     proof_run.add_argument('--contract-id', required=True)
@@ -195,6 +200,8 @@ def main(argv=None):
             _emit(authorize_recovery(_read(args.workflow), args.state, **request))
         elif args.operation == 'run-check':
             _emit(run_check(_read(args.workflow), args.check_id, args.repo_root, args.log_dir))
+        elif args.operation == 'run-check-streams':
+            _emit(run_check_streams(_read(args.workflow), args.check_id, args.repo_root, args.log_dir))
         elif args.operation == 'proof-run':
             _emit(run_python_proof(_read(args.workflow), args.contract_id, args.phase, args.repo_root))
         elif args.operation == 'proof-check':

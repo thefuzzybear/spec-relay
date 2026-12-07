@@ -231,7 +231,8 @@ def _native_check_receipt(workflow, check_evidence, binding, root, current):
     from .state import _check_evidence
     if not _check_evidence(workflow, check_evidence, root, current) or check_evidence.get('status') != 'passed':
         return False
-    log = check_evidence.get('raw_log')
+    logs = check_evidence.get('raw_logs')
+    log = logs.get('stdout') if isinstance(logs, dict) else check_evidence.get('raw_log')
     try:
         from .frozen_workflow import physical_read_path
         output = physical_read_path(workflow,log['path'],root).read_text(encoding='utf-8')

@@ -100,8 +100,8 @@ def _resolve_executable(check, root):
     return invocation, target, environment
 
 
-def candidate_fingerprint(workflow, repository_root='.'):
-    """Hash current owned files, test files, check inputs, context, spec, and runtime."""
+def _candidate_payload(workflow, repository_root='.'):
+    """Read the complete candidate preimage without a cache."""
     root = validate_compiled_workflow(workflow)
     if Path(filesystem_path(repository_root, 'Candidate repository root')).resolve() != root:
         raise WorkflowError("Candidate root does not match the compiled repository")
@@ -126,8 +126,13 @@ def candidate_fingerprint(workflow, repository_root='.'):
     for check in inp['checks']:
         invocation, target, _environment = _resolve_executable(check, root)
         executable_bindings[check['id']] = {'invocation_path': str(invocation), 'target_path': str(target), 'target_sha256': _hash_path(target)}
-    return digest_json({'workflow_hash': workflow['workflow_hash'], 'files': parts, 'runtime': _runtime_digest(root),
-                        'executables': executable_bindings, 'python': sys.version, 'platform': platform.platform()})
+    return {'workflow_hash': workflow['workflow_hash'], 'files': parts, 'runtime': _runtime_digest(root),
+            'executables': executable_bindings, 'python': sys.version, 'platform': platform.platform()}
+
+
+def candidate_fingerprint(workflow, repository_root='.'):
+    """Hash current owned files, test files, check inputs, context, spec, and runtime."""
+    return digest_json(_candidate_payload(workflow, repository_root))
 
 
 def _fingerprints(workflow, check, root):
@@ -329,6 +334,132 @@ def run_check(workflow, check_id, repository_root='.', log_dir=None):
         'fingerprints_before': before, 'fingerprints_after': after,
         'report': report, 'duration_ns': duration_ns,
         'raw_log': {'path': log_path, 'sha256': log_hash} if log_path else None,
+    }
+    evidence['evidence_hash'] = digest_json(evidence)
+    return evidence
+
+
+def _write_stream_log(directory, candidate, check_id, name, raw):
+    """Write one bounded stream to a private immutable log."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.is_symlink() or (directory.resolve() != directory.parent.resolve() and directory.parent.resolve() not in directory.resolve().parents):
+        raise WorkflowError("Private log directory must stay inside the repository")
+    directory.chmod(0o700)
+    log_hash = sha256(raw)
+    log = directory / f'{digest_json({"candidate": candidate, "check": check_id, "stream": name, "log": log_hash})}.log'
+    if log.resolve().parent != directory.resolve() or log.is_symlink():
+        raise WorkflowError("Private log path is unsafe")
+    if log.exists():
+        data = log.read_bytes()
+        if data != raw or log.stat().st_mode & 0o277 or sha256(data) != log_hash:
+            raise WorkflowError("Existing private log content does not match its digest")
+    else:
+        descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        log.chmod(0o400)
+    return {'path': str(log), 'sha256': log_hash}
+
+
+def run_check_streams(workflow, check_id, repository_root='.', log_dir=None):
+    """Run a check with separate bounded stdout and stderr evidence."""
+    if isinstance(workflow, dict) and 'frozen_source' in workflow:
+        raise WorkflowError('Frozen checks must use the supervised snapshot runner.')
+    string(check_id, 'Check id')
+    compiled_root = validate_compiled_workflow(workflow)
+    repository_root = filesystem_path(repository_root, 'Check repository root')
+    if log_dir is not None:
+        log_dir = filesystem_path(log_dir, 'Check log directory')
+    check = next((item for item in workflow['input']['checks'] if item['id'] == check_id), None)
+    if check is None:
+        raise WorkflowError("Unknown check id")
+    root = Path(repository_root).resolve()
+    if root != compiled_root:
+        raise WorkflowError("Check root does not match the compiled repository")
+    before = _fingerprints(workflow, check, root)
+    candidate_before = candidate_fingerprint(workflow, root)
+    cwd = root if check['cwd'] == '.' else (root / check['cwd']).resolve()
+    if root not in cwd.parents and cwd != root:
+        raise WorkflowError("Check working directory escapes the repository")
+    invocation_path, _target_path, env = _resolve_executable(check, root)
+    proc = subprocess.Popen(check['argv'], executable=str(invocation_path), cwd=cwd, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    streams = {'stdout': bytearray(), 'stderr': bytearray()}
+    totals = {'stdout': 0, 'stderr': 0}
+    def drain(name, pipe):
+        while True:
+            chunk = pipe.read(8192)
+            if not chunk:
+                break
+            totals[name] += len(chunk)
+            remaining = MAX_OUTPUT - len(streams[name])
+            if remaining > 0:
+                streams[name].extend(chunk[:remaining])
+    readers = [threading.Thread(target=drain, args=('stdout', proc.stdout), daemon=True),
+               threading.Thread(target=drain, args=('stderr', proc.stderr), daemon=True)]
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    started = time.monotonic_ns()
+    try:
+        proc.wait(timeout=check['timeout_seconds'])
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    for reader in readers:
+        reader.join(timeout=2)
+    capture_incomplete = any(reader.is_alive() for reader in readers)
+    if any(reader.is_alive() for reader in readers):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for pipe in (proc.stdout, proc.stderr):
+            pipe.close()
+        for reader in readers:
+            reader.join(timeout=2)
+    for pipe in (proc.stdout, proc.stderr):
+        pipe.close()
+    duration_ns = time.monotonic_ns() - started
+    truncated = {name: totals[name] > MAX_OUTPUT or capture_incomplete for name in streams}
+    after = _fingerprints(workflow, check, root)
+    candidate_after = candidate_fingerprint(workflow, root)
+    stable = before == after and candidate_before == candidate_after
+    exit_code = proc.returncode
+    stdout = bytes(streams['stdout']).decode('utf-8', errors='replace')
+    parsed, report = _parse_report(check, stdout, exit_code) if not timed_out else (False, {'reason': 'timeout'})
+    if any(truncated.values()) and not timed_out:
+        parsed, report = False, {'reason': 'stream_truncated'}
+    passed = not timed_out and stable and parsed
+    if not stable:
+        report = dict(report, reason='fingerprint_changed_during_check')
+    directory = Path(log_dir) if log_dir is not None else root / '.state' / 'delegation-workflow-v2' / 'logs'
+    resolved_directory = directory.resolve()
+    if directory.is_symlink() or (resolved_directory != root and root not in resolved_directory.parents):
+        raise WorkflowError("Private log directory must stay inside the repository")
+    directory = resolved_directory
+    logs = {name: _write_stream_log(directory, candidate_before, check_id, name, bytes(streams[name]))
+            for name in ('stdout', 'stderr')}
+    evidence = {
+        'schema': 'workflow-v2-check-evidence', 'version': 2, 'check_id': check_id,
+        'candidate_hash': candidate_before, 'status': 'passed' if passed else 'blocked',
+        'exit_code': exit_code, 'timed_out': timed_out, 'evidence_valid': stable,
+        'fingerprints_before': before, 'fingerprints_after': after,
+        'report': report, 'duration_ns': duration_ns,
+        'raw_logs': logs, 'stream_truncated': truncated,
     }
     evidence['evidence_hash'] = digest_json(evidence)
     return evidence

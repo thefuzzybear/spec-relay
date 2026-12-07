@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shutil
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -188,6 +189,47 @@ class StandardsProfileTests(unittest.TestCase):
             receipt['report_path'] = 'missing-report.txt'
             log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
             self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+
+    def test_v2_stream_native_receipt_replays_current_and_frozen_logs(self):
+        from copy import deepcopy
+        from ub_execute.workflow_v2 import candidate_fingerprint, compile_workflow, run_check_streams
+        from ub_execute.workflow_v2.standards import _native_check_receipt
+        profile, fingerprint = self._native_typescript_profile()
+        binding = profile['check_adapters'][0]
+        source_hash = fingerprint(self.root.resolve(), binding['fingerprint_paths'])
+        report_path = self.root / 'native-report.txt'
+        report_path.write_text('vitest output\n', encoding='utf-8')
+        report_path.chmod(0o600)
+        receipt = {'native_exit_code': 0, 'report_path': 'native-report.txt',
+                   'report_sha256': hashlib.sha256(report_path.read_bytes()).hexdigest(),
+                   'source_fingerprint_before': source_hash, 'source_fingerprint_after': source_hash}
+        value = fixture(self.root)
+        value['checks'][0].update(kind='command', runner='command',
+                                  report={'format': 'process-exit-and-help-usage', 'minimum_tests': 0},
+                                  argv=['python3', '-c', 'print(' + repr(json.dumps(receipt)) + '); print("usage")'])
+        workflow = compile_workflow(value, self.root)
+        evidence = run_check_streams(workflow, 'core', self.root, self.root / 'stream-logs')
+        candidate = candidate_fingerprint(workflow, self.root)
+        self.assertTrue(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), candidate))
+
+        frozen_root = self.root / 'snapshot'
+        frozen_root.mkdir()
+        for name in ('src', 'tests', '.specs', 'context.md'):
+            source = self.root / name
+            if source.is_dir():
+                shutil.copytree(source, frozen_root / name)
+            elif source.is_file():
+                shutil.copy2(source, frozen_root / name)
+        shutil.copy2(report_path, frozen_root / 'native-report.txt')
+        for item in evidence['raw_logs'].values():
+            source = Path(item['path'])
+            target = frozen_root / source.relative_to(self.root.resolve())
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+            target.chmod(0o400)
+        frozen = deepcopy(workflow)
+        frozen['frozen_source'] = {'schema': 'test'}
+        self.assertTrue(_native_check_receipt(frozen, evidence, binding, frozen_root.resolve(), candidate))
 
     def test_python_profile_cannot_cache_away_native_receipt_for_shared_check(self):
         from ub_execute.workflow_v2 import standards as standards_module

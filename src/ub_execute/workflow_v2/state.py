@@ -136,6 +136,8 @@ def _adopted_progress_summary(results):
 
 
 def _check_evidence(workflow, evidence, root, candidate):
+    if isinstance(evidence, dict) and evidence.get('version') == 2:
+        return _check_evidence_v2(workflow, evidence, root, candidate)
     if not isinstance(evidence, dict) or evidence.get('schema') != 'workflow-v2-check-evidence' or type(evidence.get('version')) is not int or evidence.get('version') != 1:
         return False
     required = {'schema', 'version', 'check_id', 'candidate_hash', 'status', 'exit_code', 'timed_out', 'duration_ns', 'fingerprints_before', 'fingerprints_after', 'evidence_valid', 'report', 'raw_log', 'evidence_hash'}
@@ -181,6 +183,63 @@ def _check_evidence(workflow, evidence, root, candidate):
     if evidence.get('timed_out'):
         return evidence.get('report') == {'reason': 'timeout'} and evidence.get('status') == 'blocked'
     passed, report = _parse_report(check, output, evidence.get('exit_code'))
+    expected_status = 'passed' if passed and evidence.get('evidence_valid') is True else 'blocked'
+    return report == evidence.get('report') and evidence.get('status') == expected_status
+
+
+def _check_evidence_v2(workflow, evidence, root, candidate):
+    """Reparse version 2 evidence from its separate immutable streams."""
+    if (evidence.get('schema') != 'workflow-v2-check-evidence' or type(evidence.get('version')) is not int or
+            evidence.get('version') != 2):
+        return False
+    required = {'schema', 'version', 'check_id', 'candidate_hash', 'status', 'exit_code', 'timed_out',
+                'duration_ns', 'fingerprints_before', 'fingerprints_after', 'evidence_valid', 'report',
+                'raw_logs', 'stream_truncated', 'evidence_hash'}
+    if (set(evidence) != required or not isinstance(evidence.get('check_id'), str) or
+            type(evidence.get('timed_out')) is not bool or type(evidence.get('evidence_valid')) is not bool or
+            evidence.get('exit_code') is not None and type(evidence.get('exit_code')) is not int or
+            type(evidence.get('duration_ns')) is not int or evidence['duration_ns'] < 0 or
+            not isinstance(evidence.get('report'), dict) or not isinstance(evidence.get('fingerprints_before'), dict) or
+            not isinstance(evidence.get('fingerprints_after'), dict)):
+        return False
+    supplied = dict(evidence)
+    claimed = supplied.pop('evidence_hash', None)
+    if claimed != digest_json(supplied) or evidence.get('status') not in {'passed', 'blocked'}:
+        return False
+    if evidence.get('candidate_hash') != candidate or evidence.get('fingerprints_before') != evidence.get('fingerprints_after'):
+        return False
+    check = next((item for item in workflow['input']['checks'] if item['id'] == evidence['check_id']), None)
+    if check is None or evidence['fingerprints_after'] != _fingerprints(workflow, check, root):
+        return False
+    logs, truncated = evidence.get('raw_logs'), evidence.get('stream_truncated')
+    if (not isinstance(logs, dict) or set(logs) != {'stdout', 'stderr'} or
+            not isinstance(truncated, dict) or set(truncated) != {'stdout', 'stderr'} or
+            any(type(value) is not bool for value in truncated.values())):
+        return False
+    from .frozen_workflow import physical_read_path
+    stream_data = {}
+    for name in ('stdout', 'stderr'):
+        item = logs[name]
+        if not isinstance(item, dict) or set(item) != {'path', 'sha256'} or not all(isinstance(item.get(key), str) for key in item):
+            return False
+        try:
+            path = physical_read_path(workflow, item['path'], root)
+            resolved = path.resolve()
+            mode = path.stat().st_mode
+            if Path(root).resolve() not in resolved.parents or path.is_symlink() or mode & 0o277:
+                return False
+            data = path.read_bytes()
+        except (WorkflowError, OSError):
+            return False
+        if len(data) > 65536 or sha256(data) != item['sha256']:
+            return False
+        stream_data[name] = data
+    if evidence['timed_out']:
+        return evidence['report'] == {'reason': 'timeout'} and evidence['status'] == 'blocked'
+    if any(truncated.values()):
+        expected_status = 'blocked'
+        return evidence['report'] == {'reason': 'stream_truncated'} and evidence['status'] == expected_status
+    passed, report = _parse_report(check, stream_data['stdout'].decode('utf-8', errors='replace'), evidence.get('exit_code'))
     expected_status = 'passed' if passed and evidence.get('evidence_valid') is True else 'blocked'
     return report == evidence.get('report') and evidence.get('status') == expected_status
 
@@ -378,11 +437,14 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         event = item['event']
         if event.get('type') == 'adopt_defaults':
             adopted_owner = event.get('owner_agent_id')
-        if event.get('type') == 'candidate':
+        if event.get('type') in {'candidate', 'runtime_rebind'}:
             candidate_event, owner = event, event['owner_agent_id']
     if owner is None:
         owner = adopted_owner
     candidate_is_current = bool(candidate_event and candidate_event.get('candidate_hash') == current)
+    if candidate_is_current and candidate_event.get('type') == 'runtime_rebind':
+        from .runtime_rebind import rebind_review_current
+        candidate_is_current = rebind_review_current(candidate_event, root)
     checks = {}
     reviews = {}
     terra = None
@@ -493,7 +555,9 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         repair_findings.append({'source': 'luna_review', 'id': item['role'], 'finding_ids': item.get('finding_ids', []), 'evidence_ref': item['report_ref']})
     for item in failed_checks:
         repair_findings.append({'source': 'check', 'id': item['check_id'], 'finding_ids': item.get('finding_ids') or [f"CHECK-{item['check_id']}"],
-                                'reason': item.get('report', {}).get('reason'), 'evidence_ref': item['raw_log'], 'evidence_hash': item['evidence_hash']})
+                                'reason': item.get('report', {}).get('reason'),
+                                'evidence_ref': item.get('raw_log', item.get('raw_logs')),
+                                'evidence_hash': item['evidence_hash']})
     if failed_terra:
         repair_findings.append({'source': 'terra_review', 'id': 'terra_adversarial', 'finding_ids': failed_terra.get('finding_ids', []), 'evidence_ref': failed_terra['report_ref']})
     gates = {
@@ -551,6 +615,10 @@ def _validate_event_types(event):
     if not isinstance(event, dict) or not isinstance(event.get('type'), str):
         raise WorkflowError("Transition event needs a type")
     kind = event['type']
+    if kind == 'runtime_rebind':
+        from .runtime_rebind import validate_rebind_shape
+        validate_rebind_shape(event)
+        return
     if kind == 'adopt_defaults':
         required = {'type', 'version', 'base_workflow_hash', 'artifact_ref', 'task_id',
                     'owner_agent_id', 'candidate_hash', 'expected_head'}
@@ -698,7 +766,10 @@ def _validate_transition(workflow, event, records, root):
         workflow = effective_workflow
         current = candidate_fingerprint(workflow, root)
         owner = view['owner_agent_id']
-    if kind == 'candidate':
+    if kind == 'runtime_rebind':
+        from .runtime_rebind import validate_runtime_rebind
+        validate_runtime_rebind(workflow, event, root, view)
+    elif kind == 'candidate':
         if workflow['input'].get('safeguards_profile') is not None:
             from .progress import evaluate_progress
             cycles = sum(1 for record in records if record['event'].get('type') == 'candidate') + 1
@@ -716,7 +787,7 @@ def _validate_transition(workflow, event, records, root):
         if owner and event['owner_agent_id'] != owner:
             raise WorkflowError("Changed candidates must remain with the original implementation owner")
         if owner and view['recorded_candidate'] is not None and event['candidate_hash'] != view['recorded_candidate']:
-            prior_candidate_index = max(index for index, record in enumerate(records) if record['event'].get('type') == 'candidate')
+            prior_candidate_index = max(index for index, record in enumerate(records) if record['event'].get('type') in {'candidate', 'runtime_rebind'})
             repaired = any(index > prior_candidate_index and record['event'].get('type') == 'repair' and record['event'].get('owner_agent_id') == owner and record['event'].get('candidate_hash') == view['recorded_candidate'] for index, record in enumerate(records))
             if not repaired:
                 raise WorkflowError("A changed candidate requires a recorded repair for the original owner")

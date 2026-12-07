@@ -20,6 +20,6 @@ class BoundProofTransportTests(unittest.TestCase):
                 self.assertEqual(call(runtime,'workflow_v2_native_proof_bound',args),{'bound':True})
                 bound.assert_called_once_with(**args)
             names = [item['name'] for item in catalog()]
-            self.assertEqual(names[-2:],[ 'workflow_v2_native_proof_bound','workflow_v2_recovery_authorize'])
+            self.assertEqual(names[-3:-1],[ 'workflow_v2_native_proof_bound','workflow_v2_recovery_authorize'])
             legacy = next(item for item in catalog() if item['name']=='workflow_v2_native_proof_run')
             self.assertEqual(legacy['inputSchema']['required'],['workflow','contract_id','phase','repository_root'])
