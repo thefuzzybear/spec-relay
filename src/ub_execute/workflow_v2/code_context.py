@@ -101,7 +101,7 @@ def _state_path(root, state_dir):
     return resolved
 
 
-def _tracked_paths(root, requested):
+def _tracked_inventory(root):
     try:
         result = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=10, check=False)
@@ -115,6 +115,11 @@ def _tracked_paths(root, requested):
         raise WorkflowError("Tracked paths must use valid UTF-8 names.") from exc
     if len(tracked) > _MAX_FILES * 4:
         raise WorkflowError("Repository has too many tracked paths for this index.")
+    return tracked
+
+
+def _tracked_paths(root, requested):
+    tracked = _tracked_inventory(root)
     if requested is None:
         selected = sorted(path for path in tracked if Path(path).suffix.lower() in _EXTENSIONS and _allowed_path(path))
     else:

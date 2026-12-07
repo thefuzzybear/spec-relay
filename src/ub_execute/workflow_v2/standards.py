@@ -131,8 +131,11 @@ def _validate_native_ts_adapters(profile, checks, root):
         raise WorkflowError("Version 2 TypeScript checks must share one native repository check")
     check_id = next(iter(check_ids))
     check = checks[check_id]
-    if check['kind'] != 'unittest' or check['report']['format'] != 'unittest-text':
-        raise WorkflowError("Version 2 TypeScript adapter must bind an existing unittest repository check")
+    legacy_unittest = check['kind'] == 'unittest' and check['report']['format'] == 'unittest-text'
+    command_runner = (check['kind'] == 'command' and check['runner'] == 'command' and
+                      check['report'] == {'format': 'exit-zero', 'minimum_tests': 0})
+    if not legacy_unittest and not command_runner:
+        raise WorkflowError("Version 2 TypeScript adapter must bind a pinned repository check")
     if not isinstance(adapters, list) or len(adapters) != 1:
         raise WorkflowError("Version 2 TypeScript profile needs one exact native adapter binding")
     binding = adapters[0]
@@ -149,13 +152,36 @@ def _validate_native_ts_adapters(profile, checks, root):
             raise WorkflowError("Native adapter file fields are invalid")
         path = normalized_repo_path(item['path'], 'Native adapter path')
         target = root / path
-        if target.is_symlink() or root not in target.resolve().parents or not target.is_file():
+        current = root
+        linked = False
+        for part in path.split('/'):
+            current = current / part
+            linked = linked or current.is_symlink()
+        if linked or root not in target.resolve().parents or not target.is_file():
             raise WorkflowError("Native adapter file is missing or unsafe")
         if not isinstance(item['sha256'], str) or sha256(target.read_bytes()) != item['sha256']:
             raise WorkflowError("Native adapter file digest is stale")
         paths.append(path)
     if len(paths) != len(set(paths)) or not set(paths) <= set(check['inputs']):
         raise WorkflowError("Native adapter files must be unique declared check inputs")
+    if command_runner:
+        from .repository_check import REPOSITORY_CHECK_SHIM
+        shim_paths = [path for path in paths if path.endswith('.py')]
+        manifest_paths = [path for path in paths if path.endswith('.json')]
+        argv = check['argv']
+        executable = Path(argv[0]).name.removesuffix('.exe') if argv else ''
+        python_executable = (executable in {'python', 'python3'} or
+                             executable.startswith('python3.') and executable[8:].isdigit())
+        if (len(paths) != 2 or len(shim_paths) != 1 or len(manifest_paths) != 1 or
+                any(not path.startswith('.state/') for path in paths) or
+                not python_executable or
+                len(argv) != 3 or argv[1] != shim_paths[0] or argv[2] != manifest_paths[0]):
+            raise WorkflowError("Native TypeScript command must invoke its private manifest shim")
+        shim = (root / shim_paths[0]).read_text(encoding='utf-8')
+        if shim != REPOSITORY_CHECK_SHIM:
+            raise WorkflowError("Native TypeScript command shim does not call the pinned repository runner")
+        if not set(manifest_paths) <= set(check['inputs']):
+            raise WorkflowError("Native TypeScript manifest must be a declared check input")
     fingerprint_paths = binding['fingerprint_paths']
     if not isinstance(fingerprint_paths, list) or not fingerprint_paths:
         raise WorkflowError("Native adapter needs ordered source fingerprint paths")
@@ -207,7 +233,8 @@ def _native_check_receipt(workflow, check_evidence, binding, root, current):
         return False
     log = check_evidence.get('raw_log')
     try:
-        output = (root / log['path']).read_text(encoding='utf-8')
+        from .frozen_workflow import physical_read_path
+        output = physical_read_path(workflow,log['path'],root).read_text(encoding='utf-8')
     except (OSError, TypeError, KeyError):
         return False
     keys = {'native_exit_code', 'report_path', 'report_sha256', 'source_fingerprint_before', 'source_fingerprint_after'}
@@ -227,16 +254,70 @@ def _native_check_receipt(workflow, check_evidence, binding, root, current):
     if not isinstance(receipt['report_path'], str) or not isinstance(receipt['report_sha256'], str):
         return False
     try:
+        manifest_paths = [item['path'] for item in binding['adapter_files'] if item['path'].endswith('.json')]
+        if len(manifest_paths) > 1:
+            return False
         report_name = normalized_repo_path(receipt['report_path'], 'Native report path')
         report_path = root / report_name
-        if report_path.is_symlink() or root not in report_path.resolve().parents or not report_path.is_file():
+        current = root
+        linked = False
+        for part in report_name.split('/'):
+            current = current / part
+            linked = linked or current.is_symlink()
+        if linked or root not in report_path.resolve().parents or not report_path.is_file():
             return False
         if report_path.stat().st_mode & 0o077:
             return False
         report = report_path.read_bytes()
-        if not report.strip() or sha256(report) != receipt['report_sha256']:
+        if not report.strip() or len(report) > 1024 * 1024 or sha256(report) != receipt['report_sha256']:
             return False
         fingerprint = _native_source_fingerprint(root, binding['fingerprint_paths'])
+        if not manifest_paths:
+            return (receipt['source_fingerprint_before'] == fingerprint and
+                    receipt['source_fingerprint_after'] == fingerprint)
+        if report_path.parent.stat().st_mode & 0o077:
+            return False
+        if not report_name.startswith('.state/workflow-v2-repository-check/'):
+            return False
+        from .contracts import strict_loads
+        payload = strict_loads(report)
+        if (not isinstance(payload, dict) or
+                set(payload) != {'schema', 'version', 'manifest_sha256', 'paths',
+                                 'source_fingerprint_before', 'source_fingerprint_after',
+                                 'commands', 'passed', 'duration_ns'} or
+                payload.get('schema') != 'workflow-v2-repository-check-report' or
+                type(payload.get('version')) is not int or payload['version'] != 1 or
+                payload.get('passed') is not True or type(payload.get('duration_ns')) is not int or
+                payload['duration_ns'] <= 0 or
+                payload.get('source_fingerprint_before') != receipt['source_fingerprint_before'] or
+                payload.get('source_fingerprint_after') != receipt['source_fingerprint_after']):
+            return False
+        from .repository_check import _load_manifest
+        manifest, manifest_hash = _load_manifest(root, manifest_paths[0])
+        if (payload.get('manifest_sha256') != manifest_hash or
+                manifest['paths'] != binding['fingerprint_paths'] or
+                payload.get('paths') != binding['fingerprint_paths']):
+            return False
+        rows = payload.get('commands')
+        if not isinstance(rows, list) or len(rows) != len(manifest['commands']):
+            return False
+        row_fields = {'role', 'argv', 'environment_sha256', 'timeout_seconds', 'exit_code',
+                      'timed_out', 'output_truncated', 'output_bytes', 'output_sha256',
+                      'output', 'duration_ns'}
+        for row, command in zip(rows, manifest['commands']):
+            if (not isinstance(row, dict) or set(row) != row_fields or
+                    row.get('role') != command['role'] or row.get('argv') != command['argv'] or
+                    row.get('environment_sha256') != digest_json(command['environment']) or
+                    row.get('timeout_seconds') != command['timeout_seconds'] or
+                    row.get('exit_code') != 0 or row.get('timed_out') is not False or
+                    row.get('output_truncated') is not False or
+                    type(row.get('output_bytes')) is not int or row['output_bytes'] < 0 or
+                    not isinstance(row.get('output_sha256'), str) or len(row['output_sha256']) != 64 or
+                    not isinstance(row.get('output'), str) or
+                    row.get('output_bytes') != len(row['output'].encode('utf-8')) or
+                    row.get('output_sha256') != sha256(row['output'].encode('utf-8')) or
+                    type(row.get('duration_ns')) is not int or row['duration_ns'] <= 0):
+                return False
     except (OSError, WorkflowError):
         return False
     return (receipt['source_fingerprint_before'] == fingerprint and

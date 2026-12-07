@@ -5,6 +5,29 @@ description: Execute bounded Luna tasks with default local embeddings, required 
 
 # Delegation workflow v2
 
+## Execute an approved Bog Forge package
+
+Use the parent commands only when the selected runtime exposes them.
+Read [the parent protocol](../../docs/workflow-v2-parent.md) before admission.
+Compile the original approved package, authority receipt, baseline, and finite policy.
+Preserve the original package files and approval record.
+Create one parent execution for the canonical task graph.
+Keep each bounded task's original input, owner, journal, and counters.
+Register its prepared child before product dispatch.
+Resolve partial parser spans with current source-span receipts.
+Require an independent requirement-to-oracle review before registration.
+Reserve every host assignment before dispatch or reviewer creation.
+Treat reservations as cooperative audit records. They do not attest model use or cost.
+
+Integrate through the parent operation with the exact expected-old ref.
+The operation seals the original evidence against the combined Git candidate.
+The parent accepts only current frozen evidence with every child gate satisfied.
+Keep uncertain actions protected until trusted downstream reconciliation succeeds.
+Do not infer worker death from an expired lease or timeout.
+Require combined checks, five independent Luna reviews, Terra, and criterion-linked browser evidence before final acceptance.
+The installed preceding runtime remains valid for its existing journals.
+Do not install a candidate runtime or migrate an active journal merely to remove a blocker.
+
 Use this skill only for the opt-in local workflow v2. Do not start a legacy UB run.
 
 Use the default preparation and adoption steps for every new task.

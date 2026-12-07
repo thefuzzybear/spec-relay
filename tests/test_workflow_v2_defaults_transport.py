@@ -31,7 +31,9 @@ class DefaultsTransportTests(unittest.TestCase):
         current = catalog()
         self.assertEqual(current[:len(expected)], expected)
         self.assertEqual([item['name'] for item in current[len(expected):]], [
-            'workflow_v2_prepare', 'workflow_v2_adopt', 'workflow_v2_native_proof_run'])
+            'workflow_v2_prepare', 'workflow_v2_adopt', 'workflow_v2_native_proof_run',
+            'workflow_v2_package_compile','workflow_v2_parent_status','workflow_v2_parent_action',
+            'workflow_v2_frozen_status', 'workflow_v2_read_source_span'])
         current[0]['inputSchema']['properties'].clear()
         self.assertEqual(catalog()[:len(expected)], expected)
 
@@ -62,6 +64,18 @@ class DefaultsTransportTests(unittest.TestCase):
             self.assertEqual(call(runtime, 'workflow_v2_adopt', args), {'sentinel': 'adopt'})
             adopt.assert_called_once_with(**args)
 
+    def test_source_span_tool_is_read_only_and_uses_exact_native_arguments(self):
+        descriptor = next(item for item in catalog() if item['name'] == 'workflow_v2_read_source_span')
+        self.assertTrue(descriptor['annotations']['readOnlyHint'])
+        self.assertEqual(descriptor['inputSchema']['required'], [
+            'root', 'path', 'start_line', 'end_line', 'expected_source_sha256'])
+        args = {'root': '/repo', 'path': 'src/example.ts', 'start_line': 2, 'end_line': 3,
+                'expected_source_sha256': 'a' * 64}
+        receipt = {'schema': 'workflow-v2-source-span-receipt', 'discovery_only': True}
+        with patch('ub_execute.workflow_v2.context_coverage.read_source_span', return_value=receipt) as reader:
+            self.assertEqual(call(self.runtime, 'workflow_v2_read_source_span', args), receipt)
+            reader.assert_called_once_with('/repo', 'src/example.ts', 2, 3, 'a' * 64)
+
     def test_cli_help_preserves_commands_and_exposes_default_adoption(self):
         project = Path(__file__).resolve().parents[1]
         result = subprocess.run([sys.executable, '-m', 'ub_execute.workflow_v2', '--help'], cwd=project,
@@ -69,8 +83,29 @@ class DefaultsTransportTests(unittest.TestCase):
                                 capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         for command in ['compile', 'status', 'transition', 'run-check', 'proof-run', 'code-index',
-                        'search-code', 'get-code-chunk', 'prepare', 'adopt', 'native-proof-run']:
+                        'search-code', 'get-code-chunk', 'prepare', 'adopt', 'native-proof-run', 'source-span']:
             self.assertIn(command, result.stdout.decode())
+
+    def test_source_span_cli_returns_digest_bound_receipt(self):
+        project = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = root / 'src' / 'sample.ts'
+            source.parent.mkdir()
+            content = 'const first = 1;\nconst second = 2;\n'
+            source.write_text(content, encoding='utf-8')
+            import hashlib
+            result = subprocess.run([
+                sys.executable, '-m', 'ub_execute.workflow_v2', 'source-span', '--root', str(root),
+                '--path', 'src/sample.ts', '--start-line', '2', '--end-line', '2',
+                '--expected-source-sha256', hashlib.sha256(content.encode()).hexdigest()],
+                cwd=project, env=dict(os.environ, PYTHONPATH=str(project / 'src'), PYTHONDONTWRITEBYTECODE='1'),
+                capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt['path'], 'src/sample.ts')
+            self.assertEqual(receipt['text'], 'const second = 2;\n')
+            self.assertTrue(receipt['discovery_only'])
 
     def test_explicit_v2_server_guides_defaults_without_changing_legacy_initialization(self):
         request = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',

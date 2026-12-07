@@ -29,6 +29,40 @@ class WorkflowDefaultsTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_safeguards_requirements_exposes_exact_vitest_command_candidate(self):
+        from ub_execute.workflow_v2.defaults import _safeguards_requirements
+        value = self.value
+        value['tests'][0]['path'] = 'tests/example.test.ts'
+        value['tasks'][0]['scope'] = ['src/example.ts', 'tests/example.test.ts']
+        check = {'id': 'vitest', 'kind': 'command', 'runner': 'command', 'cwd': '.',
+                 'argv': ['node', 'node_modules/vitest/vitest.mjs', 'run', 'tests/example.test.ts'],
+                 'inputs': ['src/example.ts', 'tests/example.test.ts'],
+                 'report': {'format': 'exit-zero', 'minimum_tests': 0}}
+        value['checks'] = [check]
+        result = _safeguards_requirements({'input': value}, value['tasks'][0])
+        self.assertEqual(result[0]['eligible_check_ids'], ['vitest'])
+        check['argv'] = ['node', '-e', 'process.exit(0)']
+        result = _safeguards_requirements({'input': value}, value['tasks'][0])
+        self.assertEqual(result[0]['eligible_check_ids'], [])
+
+    def test_prepare_selects_scoped_files_from_large_tracked_inventory(self):
+        from types import SimpleNamespace
+        import ub_execute.workflow_v2.code_context as code_context
+        names = [f'src/unrelated_{number}.ts' for number in range(4100)]
+        names += ['src/one.py', 'tests/test_one.py']
+        payload = ('\0'.join(names) + '\0').encode()
+        profile_path = self.root / 'retrieval-profile.json'
+        profile_path.write_text('{}', encoding='utf-8')
+        parser_path = self.root / 'parser-cache'
+        parser_path.mkdir()
+        with patch.object(code_context.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=payload)), \
+                patch.object(code_context, 'code_index', return_value={'semantic_state': 'unavailable'}) as index:
+            prepared = prepare_workflow(self.value, str(self.root), 'A', str(self.state),
+                profile_path=str(profile_path), parser_cache_dir=str(parser_path))
+        self.assertEqual(prepared['status'], 'blocked')
+        self.assertIn('safeguards_profile', {item['id'] for item in prepared['blocking_needs']})
+        self.assertEqual(index.call_args.kwargs['paths'], ['src/one.py', 'tests/test_one.py'])
+
     def _proposal(self):
         # Bind both supporting artifacts to already fingerprinted task inputs.
         test_path = self.root / 'tests/test_one.py'
@@ -372,7 +406,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
                    'files': files, 'unsupported_chunks': []}
         search = {'semantic_state': 'unqualified', 'dense_used': True,
                   'hits': [{'chunk_id': 'python-hit', 'text': 'Python function result'}]}
-        with patch('ub_execute.workflow_v2.code_context._tracked_paths', return_value=(tracked, [])), \
+        with patch('ub_execute.workflow_v2.code_context._tracked_inventory', return_value=tracked), \
                 patch('ub_execute.workflow_v2.code_context.code_index', return_value=indexed), \
                 patch('ub_execute.workflow_v2.code_context.search_code', return_value=search) as search_code, \
                 patch('ub_execute.workflow_v2.code_context._profile', return_value=(
@@ -391,7 +425,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
                                     if item['path'] == 'src/two.ts' else item for item in files],
                              unsupported_chunks=[{'path': 'src/two.ts', 'start_line': 4, 'end_line': 9,
                                                   'status': 'unsupported-oversize-syntax-node'}])
-        with patch('ub_execute.workflow_v2.code_context._tracked_paths', return_value=(tracked, [])), \
+        with patch('ub_execute.workflow_v2.code_context._tracked_inventory', return_value=tracked), \
                 patch('ub_execute.workflow_v2.code_context.code_index', return_value=partial_index), \
                 patch('ub_execute.workflow_v2.code_context.search_code', return_value=search), \
                 patch('ub_execute.workflow_v2.code_context._profile', return_value=(

@@ -143,6 +143,43 @@ def _fingerprints(workflow, check, root):
     }
 
 
+def _vitest_report(output, minimum_tests):
+    from .contracts import _pairs, _constant
+    try:
+        report = json.loads(output, object_pairs_hook=_pairs, parse_constant=_constant)
+        if not isinstance(report, dict) or report.get('success') is not True:
+            return False, 0
+        count = report.get('numTotalTests')
+        if type(count) is not int or count < minimum_tests or count < 1:
+            return False, 0
+        if type(report.get('numPassedTests')) is not int or report['numPassedTests'] != count:
+            return False, count
+        for field in ('numFailedTests', 'numPendingTests', 'numTodoTests', 'numRuntimeErrorTestSuites'):
+            if field in report and (type(report[field]) is not int or report[field] != 0):
+                return False, count
+        suites = report.get('testResults')
+        if not isinstance(suites, list) or not suites:
+            return False, count
+        observed = 0
+        for suite in suites:
+            if not isinstance(suite, dict) or suite.get('status') != 'passed':
+                return False, count
+            cases = suite.get('assertionResults')
+            if not isinstance(cases, list) or not cases:
+                return False, count
+            names = set()
+            for case in cases:
+                if (not isinstance(case, dict) or case.get('status') != 'passed' or
+                        not isinstance(case.get('fullName'), str) or not case['fullName'].strip() or
+                        case['fullName'] in names or case.get('failureMessages') not in ([], None)):
+                    return False, count
+                names.add(case['fullName'])
+                observed += 1
+        return observed == count, count
+    except (ValueError, TypeError, WorkflowError):
+        return False, 0
+
+
 def _parse_report(check, output, exit_code):
     kind, fmt = check['kind'], check['report']['format']
     if exit_code != 0:
@@ -158,6 +195,10 @@ def _parse_report(check, output, exit_code):
         return passed, {'format': fmt, 'tests': 0, 'reason': None if passed else 'missing_help_usage'}
     if kind == 'command' and fmt == 'exit-zero':
         return True, {'format': fmt, 'tests': 0, 'reason': None}
+    if kind == 'command' and fmt == 'vitest-json':
+        passed, count = _vitest_report(output, check['report']['minimum_tests'])
+        return passed, {'format': fmt, 'tests': count,
+                        'reason': None if passed else 'failed_empty_or_malformed_native_report'}
     if kind == 'quality-suite' and fmt == 'quality-suite-json':
         try:
             report = json.loads(output)
@@ -181,6 +222,8 @@ def _parse_report(check, output, exit_code):
 
 def run_check(workflow, check_id, repository_root='.', log_dir=None):
     """Run one exact declared argv and return bounded candidate-bound evidence."""
+    if isinstance(workflow, dict) and 'frozen_source' in workflow:
+        raise WorkflowError('Frozen checks must use the supervised snapshot runner.')
     string(check_id, 'Check id')
     compiled_root = validate_compiled_workflow(workflow)
     repository_root = filesystem_path(repository_root, 'Check repository root')

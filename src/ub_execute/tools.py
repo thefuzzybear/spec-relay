@@ -110,12 +110,19 @@ DESCRIPTIONS = {
     "workflow_v2_prepare": "Prepare default embedding context and required safeguards for a new or existing workflow.",
     "workflow_v2_adopt": "Adopt prepared defaults in the existing journal without resetting workflow history or budgets.",
     "workflow_v2_native_proof_run": "Run one declared native test proof with source coverage and isolated fault calibration.",
+    "workflow_v2_package_compile": "Compile canonical package, approval, task graph, and execution blockers without dispatch.",
+    "workflow_v2_parent_status": "Read durable parent task states, counters, blockers, and the next acceptance gate.",
+    "workflow_v2_parent_action": "Apply one bounded parent operation. Preserve task identities, original journals, and budgets.",
+    "workflow_v2_frozen_status": "Verify original child gates against a fixed Git source snapshot and captured evidence.",
+    "workflow_v2_read_source_span": "Read one exact source span whose receipt is bound to the current whole-file digest.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
 READ_ONLY.add("context_task_state")
 READ_ONLY.update({"workflow_v2_proof_check", "workflow_v2_progress_check", "workflow_v2_standards_check", "workflow_v2_context"})
 READ_ONLY.update({"workflow_v2_search_code", "workflow_v2_get_code_chunk"})
+READ_ONLY.update({"workflow_v2_package_compile", "workflow_v2_parent_status", "workflow_v2_frozen_status"})
+READ_ONLY.add("workflow_v2_read_source_span")
 INTEGER = {"after", "limit", "tail_bytes", "additional_attempts", "expected_limit"}
 OBJECT = {"bundle", "baseline_ref", "details", "config", "proposal", "service", "observation", "request"}
 ARRAY = {"findings", "verified_requirements", "paths", "operations", "expected_scope", "expected_attempts"}
@@ -348,8 +355,16 @@ WORKFLOW_V2_SCHEMAS = {
                            "idempotency_key": {"type": "string"}, "owner_agent_id": {"type": "string"}},
     "workflow_v2_native_proof_run": {"workflow": {"type": "object"}, "contract_id": {"type": "string"},
                                       "phase": {"type": "string"}, "repository_root": {"type": "string"}},
+    "workflow_v2_package_compile": {"package_dir":{"type":"string"},"repository_root":{"type":"string"},"options":{"type":"object"}},
+    "workflow_v2_parent_status": {"state_dir":{"type":"string"}},
+    "workflow_v2_parent_action": {"state_dir":{"type":"string"},"operation":{"type":"string"},"request":{"type":"object"}},
+    "workflow_v2_frozen_status": {"workflow":{"type":"object"}},
+    "workflow_v2_read_source_span": {"root":{"type":"string"},"path":{"type":"string"},
+                                     "start_line":{"type":"integer"},"end_line":{"type":"integer"},
+                                     "expected_source_sha256":{"type":"string"}},
 }
 WORKFLOW_V2_OPTIONAL = {
+    "workflow_v2_package_compile": {"options"},
     "workflow_v2_standards_check": {"candidate_cycle"},
     "workflow_v2_code_index": {"parser_cache_dir", "profile_path", "paths", "limits"},
     "workflow_v2_search_code": {"generation_sha256", "profile_path", "max_candidates", "max_result_chars"},
@@ -361,6 +376,22 @@ WORKFLOW_V2_OPTIONAL = {
 def _dispatch_workflow_v2(name, arguments):
     from .workflow_v2 import (build_task_packet, candidate_fingerprint, check_standards, compile_workflow,
                               evaluate_progress, run_python_proof, validate_proof_evidence, workflow_status)
+    if name == "workflow_v2_package_compile":
+        from .workflow_v2.parent_api import package_compile
+        return package_compile(**arguments)
+    if name == "workflow_v2_parent_status":
+        from .workflow_v2.parent_api import parent_status
+        return parent_status(**arguments)
+    if name == "workflow_v2_parent_action":
+        from .workflow_v2.parent_api import parent_action
+        return parent_action(**arguments)
+    if name == "workflow_v2_frozen_status":
+        from .workflow_v2.frozen_workflow import frozen_status
+        return frozen_status(arguments['workflow'])
+    if name == "workflow_v2_read_source_span":
+        from .workflow_v2.context_coverage import read_source_span
+        return read_source_span(arguments["root"], arguments["path"], arguments["start_line"],
+                                arguments["end_line"], arguments["expected_source_sha256"])
     if name == "workflow_v2_prepare":
         from .workflow_v2.defaults import prepare_workflow
         return prepare_workflow(**arguments)

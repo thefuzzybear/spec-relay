@@ -23,6 +23,27 @@ def main(argv=None):
     package_parser = sub.add_parser('package-readiness', help='Inspect a Bog Forge package without changing state.')
     package_parser.add_argument('--package-dir', required=True)
     package_parser.add_argument('--repo-root')
+    package_compile_parser = sub.add_parser('package-compile', help='Compile an approved package and exact task contracts without dispatch.')
+    package_compile_parser.add_argument('--package-dir', required=True)
+    package_compile_parser.add_argument('--repo-root', required=True)
+    package_compile_parser.add_argument('--options')
+    parent_status_parser = sub.add_parser('parent-status', help='Read one durable parent run without changing its state.')
+    parent_status_parser.add_argument('--state-dir', required=True)
+    parent_action_parser = sub.add_parser('parent-action', help='Apply one validated parent operation with its original task identities.')
+    parent_action_parser.add_argument('--state-dir', required=True)
+    parent_action_parser.add_argument('--operation', dest='parent_operation', required=True)
+    parent_action_parser.add_argument('--request', required=True)
+    frozen_status_parser = sub.add_parser('frozen-status', help='Verify original child gates against frozen source and evidence.')
+    frozen_status_parser.add_argument('--workflow', required=True)
+    repository_check_parser = sub.add_parser('repository-check', help='Execute a declared lint and typecheck manifest with current source fingerprints.')
+    repository_check_parser.add_argument('--repo-root', required=True)
+    repository_check_parser.add_argument('--manifest', required=True)
+    source_span_parser = sub.add_parser('source-span', help='Read one exact bounded source span with its current whole-file digest.')
+    source_span_parser.add_argument('--root', required=True)
+    source_span_parser.add_argument('--path', required=True)
+    source_span_parser.add_argument('--start-line', required=True, type=int)
+    source_span_parser.add_argument('--end-line', required=True, type=int)
+    source_span_parser.add_argument('--expected-source-sha256', required=True)
     compile_parser = sub.add_parser('compile', help='Validate and compile workflow input.')
     compile_parser.add_argument('--input', required=True)
     compile_parser.add_argument('--repo-root', required=True)
@@ -123,7 +144,28 @@ def main(argv=None):
     native_parser.add_argument('--repo-root', required=True)
     args = parser.parse_args(argv)
     try:
-        if args.operation == 'compile':
+        if args.operation == 'package-compile':
+            from .parent_api import package_compile
+            _emit(package_compile(args.package_dir,args.repo_root,_read(args.options) if args.options else None))
+        elif args.operation == 'parent-status':
+            from .parent_api import parent_status
+            _emit(parent_status(args.state_dir))
+        elif args.operation == 'parent-action':
+            from .parent_api import parent_action
+            _emit(parent_action(args.state_dir,args.parent_operation,_read(args.request)))
+        elif args.operation == 'frozen-status':
+            from .frozen_workflow import frozen_status
+            _emit(frozen_status(_read(args.workflow)))
+        elif args.operation == 'repository-check':
+            from .repository_check import run_repository_check
+            result=run_repository_check(args.repo_root,args.manifest)
+            _emit(result['receipt'])
+            return 0 if result['passed'] else 1
+        elif args.operation == 'source-span':
+            from .context_coverage import read_source_span
+            _emit(read_source_span(args.root, args.path, args.start_line, args.end_line,
+                                   args.expected_source_sha256))
+        elif args.operation == 'compile':
             _emit(compile_workflow(_read(args.input), args.repo_root))
         elif args.operation == 'task-packet':
             evidence = _read(args.evidence) if args.evidence else []

@@ -61,6 +61,8 @@ class SafeguardsIntegrationTests(unittest.TestCase):
             'workflow_v2_standards_check', 'workflow_v2_context',
             'workflow_v2_code_index', 'workflow_v2_search_code', 'workflow_v2_get_code_chunk',
             'workflow_v2_prepare', 'workflow_v2_adopt', 'workflow_v2_native_proof_run',
+            'workflow_v2_package_compile', 'workflow_v2_parent_status', 'workflow_v2_parent_action',
+            'workflow_v2_frozen_status', 'workflow_v2_read_source_span',
         ])
 
     def test_mcp_context_endpoint_returns_compiled_packet_and_status(self):

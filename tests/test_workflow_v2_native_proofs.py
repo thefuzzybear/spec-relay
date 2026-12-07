@@ -55,6 +55,131 @@ class NativeProofTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_native_profile_binds_exact_vitest_command_check(self):
+        from copy import deepcopy
+        from ub_execute.workflow_v2.native_proofs import validate_native_profile
+        value = deepcopy(self.workflow['input'])
+        native = value['safeguards_profile']['proof_contracts'][0]['native_runner']
+        check = value['checks'][0]
+        check.update(kind='command', runner='command', argv=list(native['argv']),
+                     environment=dict(native['environment']),
+                     report={'format': 'vitest-json', 'minimum_tests': 1})
+        validate_native_profile(value['safeguards_profile'], value, self.root)
+        for name, patch_value in (
+                ('argv', native['argv'] + ['--passWithNoTests']),
+                ('environment', {'PATH': '/different'}), ('cwd', 'tests'),
+                ('inputs', ['tests/target.test.ts']),
+                ('report', {'format': 'process-exit-and-help-usage', 'minimum_tests': 1}),
+                ('report', {'format': 'vitest-json', 'minimum_tests': 0})):
+            with self.subTest(field=name):
+                altered = deepcopy(value)
+                altered['checks'][0][name] = patch_value
+                with self.assertRaises(WorkflowError):
+                    validate_native_profile(altered['safeguards_profile'], altered, self.root)
+
+    def test_native_profile_rejects_pass_with_no_tests_even_when_check_matches(self):
+        from copy import deepcopy
+        from ub_execute.workflow_v2.native_proofs import validate_native_profile
+        value = deepcopy(self.workflow['input'])
+        profile = value['safeguards_profile']
+        native = profile['proof_contracts'][0]['native_runner']
+        native['argv'].append('--passWithNoTests')
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        value['checks'][0].update(kind='command', runner='command', argv=list(native['argv']),
+                                  environment=dict(native['environment']),
+                                  report={'format': 'vitest-json', 'minimum_tests': 1})
+        with self.assertRaises(WorkflowError):
+            validate_native_profile(profile, value, self.root)
+
+    def test_exact_json_reporter_is_supported_without_report_path_override(self):
+        from copy import deepcopy
+        value = deepcopy(self.workflow['input'])
+        profile = value['safeguards_profile']
+        native = profile['proof_contracts'][0]['native_runner']
+        native['argv'].append('--reporter=json')
+        value['checks'][0].update(kind='command',runner='command',argv=list(native['argv']),
+                                 environment=dict(native['environment']),report={'format':'vitest-json','minimum_tests':1})
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        validate_native_profile(profile,value,self.root)
+        for option in ['--reporter=default','--outputFile=/tmp/untrusted.json','--coverage=false']:
+            bad = deepcopy(value)
+            bad['safeguards_profile']['proof_contracts'][0]['native_runner']['argv'].append(option)
+            bad['checks'][0]['argv'].append(option)
+            prof = bad['safeguards_profile']
+            prof['profile_revision'] = digest_json({k:v for k,v in prof.items() if k != 'profile_revision'})
+            with self.subTest(option=option),self.assertRaises(WorkflowError):
+                validate_native_profile(prof,bad,self.root)
+
+    def test_exact_command_check_runs_the_real_named_vitest_proof(self):
+        from ub_execute.workflow_v2 import checks, compile
+        from copy import deepcopy
+        from ub_execute.workflow_v2.native_proofs import validate_native_profile
+        value = deepcopy(self.workflow['input'])
+        native = value['safeguards_profile']['proof_contracts'][0]['native_runner']
+        value['checks'][0].update(kind='command', runner='command', argv=list(native['argv']),
+                                  environment=dict(native['environment']),
+                                  report={'format': 'vitest-json', 'minimum_tests': 1})
+        validate_native_profile(value['safeguards_profile'], value, self.root)
+        workflow = dict(self.workflow, input=value)
+        fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
+        with patch.object(compile, 'validate_compiled_workflow', return_value=self.root), \
+                patch.object(checks, 'candidate_fingerprint', side_effect=fingerprint):
+            red = run_native_proof(workflow, 'proof-twice', 'red', self.root)
+        self.assertEqual(red['status'], 'passed', red)
+        self.assertEqual(red['classification'], 'semantic_red', red)
+        self.assertTrue(red['target_hits'])
+
+    def test_native_setup_failure_is_not_semantic_red(self):
+        from ub_execute.workflow_v2 import checks, compile
+        from copy import deepcopy
+        value = deepcopy(self.workflow['input'])
+        native = value['safeguards_profile']['proof_contracts'][0]['native_runner']
+        value['checks'][0].update(kind='command', runner='command', argv=list(native['argv']),
+                                  environment=dict(native['environment']),
+                                  report={'format': 'vitest-json', 'minimum_tests': 1})
+        workflow = dict(self.workflow, input=value)
+        self.test.write_text("import { expect, test } from 'vitest';\nimport { twice } from '../src/target';\nthrow new Error('setup failed');\ntest('twice computes the result', () => { expect(twice(2)).toBe(4); });\n")
+        fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
+        with patch.object(compile, 'validate_compiled_workflow', return_value=self.root), \
+                patch.object(checks, 'candidate_fingerprint', side_effect=fingerprint):
+            evidence = run_native_proof(workflow, 'proof-twice', 'red', self.root)
+        self.assertEqual(evidence['status'], 'blocked', evidence)
+        self.assertNotEqual(evidence['classification'], 'semantic_red')
+
+    def test_nonzero_run_without_the_named_assertion_is_not_semantic_red(self):
+        from ub_execute.workflow_v2 import checks, compile
+        from copy import deepcopy
+        value = deepcopy(self.workflow['input'])
+        native = value['safeguards_profile']['proof_contracts'][0]['native_runner']
+        value['checks'][0].update(kind='command', runner='command', argv=list(native['argv']),
+                                  environment=dict(native['environment']),
+                                  report={'format': 'vitest-json', 'minimum_tests': 1})
+        workflow = dict(self.workflow, input=value)
+        self.test.write_text("import { test } from 'vitest';\ntest('twice computes the result', () => { throw new Error('non-assertion failure'); });\n")
+        fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
+        with patch.object(compile, 'validate_compiled_workflow', return_value=self.root), \
+                patch.object(checks, 'candidate_fingerprint', side_effect=fingerprint):
+            evidence = run_native_proof(workflow, 'proof-twice', 'red', self.root)
+        self.assertEqual(evidence['exit_code'], 1, evidence)
+        self.assertEqual(evidence['status'], 'blocked', evidence)
+        self.assertNotEqual(evidence['classification'], 'semantic_red')
+
+    def test_native_runner_dispatch_failure_is_not_semantic_red(self):
+        from ub_execute.workflow_v2 import checks, compile
+        from copy import deepcopy
+        value = deepcopy(self.workflow['input'])
+        native = value['safeguards_profile']['proof_contracts'][0]['native_runner']
+        value['checks'][0].update(kind='command', runner='command', argv=list(native['argv']),
+                                  environment=dict(native['environment']),
+                                  report={'format': 'vitest-json', 'minimum_tests': 1})
+        workflow = dict(self.workflow, input=value)
+        fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
+        with patch.object(compile, 'validate_compiled_workflow', return_value=self.root), \
+                patch.object(checks, 'candidate_fingerprint', side_effect=fingerprint), \
+                patch('ub_execute.workflow_v2.native_proofs.subprocess.Popen', side_effect=OSError('runner unavailable')):
+            with self.assertRaisesRegex(OSError, 'runner unavailable'):
+                run_native_proof(workflow, 'proof-twice', 'red', self.root)
+
     def test_native_vitest_red_green_fault_and_evidence_validation(self):
         from ub_execute.workflow_v2 import checks, compile
         fingerprint = lambda workflow, root: _sha(self.source.read_bytes())
@@ -163,7 +288,10 @@ class NativeProofTests(unittest.TestCase):
         fixture_ref, oracle_ref = python_contract['fixture'], python_contract['oracle']
         runner = {'kind':'vitest-json-v1','argv':[shutil.which('node'),str(vitest),'run',test_path,'--configLoader','runner','--cache=false'],
                   'environment':{'PATH':str(Path(shutil.which('node')).parent)},'inputs':['src/target.ts',test_path,'helpers']}
-        native_contract = {'id':'proof-ts-twice','requirement_id':'R1','test_id':'T2','case_id':'twice computes the result','runner_check_id':'core',
+        value['checks'].append({'id':'native-vitest','kind':'command','runner':'command','argv':list(runner['argv']),
+            'cwd':'.','environment':dict(runner['environment']),'prerequisites':['Node.js','Vitest'],
+            'inputs':list(runner['inputs']),'report':{'format':'exit-zero','minimum_tests':0},'timeout_seconds':60})
+        native_contract = {'id':'proof-ts-twice','requirement_id':'R1','test_id':'T2','case_id':'twice computes the result','runner_check_id':'native-vitest',
             'target_paths':['src/target.ts'],'fixture':fixture_ref,'oracle':oracle_ref,'expected_behavior':'twice(2) returns 4',
             'calibration':{'known_good':'ts-good','known_bad':'ts-bad','stale':'ts-stale'},
             'challenge':{'id':'fault-ts-twice','path':'src/target.ts','before_sha256':_sha(b'n * 2 + OFFSET'),'before_text':'n * 2 + OFFSET','after_text':'n + 0 + OFFSET','assertion':'Vitest named case fails'},
@@ -207,6 +335,75 @@ class NativeProofTests(unittest.TestCase):
         profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
         with self.assertRaisesRegex(WorkflowError, 'coverage provider'):
             validate_native_profile(profile, self.workflow['input'], self.root)
+
+    def test_profile_rejects_fake_vitest_entry_with_plausible_provider(self):
+        from copy import deepcopy
+        dependency_link = self.root / 'node_modules'
+        dependency_link.unlink()
+        fake_entry = dependency_link / 'my-vitest/fake.js'
+        fake_entry.parent.mkdir(parents=True)
+        fake_entry.write_text('// arbitrary executable pretending to be Vitest\n')
+        provider = dependency_link / '@vitest/coverage-v8'
+        provider.mkdir(parents=True)
+        (provider / 'package.json').write_text('{"name":"@vitest/coverage-v8","version":"4.1.7"}')
+        profile = deepcopy(self.workflow['input']['safeguards_profile'])
+        profile['proof_contracts'][0]['native_runner']['argv'][1] = str(fake_entry)
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        with self.assertRaisesRegex(WorkflowError, 'Vitest'):
+            validate_native_profile(profile, self.workflow['input'], self.root)
+
+    def test_profile_rejects_fake_coverage_provider_package(self):
+        from copy import deepcopy
+        dependency_link = self.root / 'node_modules'
+        dependency_link.unlink()
+        source = Path('/Users/fuzzybear/backkr-coding/backkr-worktrees/geo-storage-v2/node_modules')
+        dependency_link.mkdir()
+        shutil.copytree(source / 'vitest', dependency_link / 'vitest')
+        provider = dependency_link / '@vitest/coverage-v8'
+        provider.mkdir(parents=True)
+        (provider / 'package.json').write_text('{"name":"unrelated","version":"4.1.7"}')
+        profile = deepcopy(self.workflow['input']['safeguards_profile'])
+        profile['proof_contracts'][0]['native_runner']['argv'][1] = str(dependency_link / 'vitest/vitest.mjs')
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        with self.assertRaisesRegex(WorkflowError, 'coverage provider'):
+            validate_native_profile(profile, self.workflow['input'], self.root)
+
+    def test_profile_rejects_mismatched_vitest_and_provider_versions(self):
+        from copy import deepcopy
+        dependency_link = self.root / 'node_modules'
+        dependency_link.unlink()
+        source = Path('/Users/fuzzybear/backkr-coding/backkr-worktrees/geo-storage-v2/node_modules')
+        dependency_link.mkdir()
+        shutil.copytree(source / 'vitest', dependency_link / 'vitest')
+        provider = dependency_link / '@vitest/coverage-v8'
+        provider.mkdir(parents=True)
+        (provider / 'package.json').write_text('{"name":"@vitest/coverage-v8","version":"0.0.1"}')
+        profile = deepcopy(self.workflow['input']['safeguards_profile'])
+        profile['proof_contracts'][0]['native_runner']['argv'][1] = str(dependency_link / 'vitest/vitest.mjs')
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        with self.assertRaisesRegex(WorkflowError, 'version does not match'):
+            validate_native_profile(profile, self.workflow['input'], self.root)
+
+    def test_profile_rejects_provider_through_escaping_parent_symlink(self):
+        from copy import deepcopy
+        dependency_link = self.root / 'node_modules'
+        dependency_link.unlink()
+        source = Path('/Users/fuzzybear/backkr-coding/backkr-worktrees/geo-storage-v2/node_modules')
+        dependency_link.mkdir()
+        shutil.copytree(source / 'vitest', dependency_link / 'vitest')
+        (dependency_link / '@vitest').symlink_to((source / '@vitest').resolve(), target_is_directory=True)
+        profile = deepcopy(self.workflow['input']['safeguards_profile'])
+        profile['proof_contracts'][0]['native_runner']['argv'][1] = str(dependency_link / 'vitest/vitest.mjs')
+        profile['profile_revision'] = digest_json({k:v for k,v in profile.items() if k != 'profile_revision'})
+        with self.assertRaisesRegex(WorkflowError, 'coverage provider'):
+            validate_native_profile(profile, self.workflow['input'], self.root)
+
+    def test_runtime_pins_include_complete_vitest_package(self):
+        from ub_execute.workflow_v2.native_proofs import _identity, _native_runtime_pins
+        native = self.workflow['input']['safeguards_profile']['proof_contracts'][0]['native_runner']
+        invocation, executable, _ = _identity(native, self.workflow['input']['checks'][0], self.root)
+        pins = _native_runtime_pins(native, self.root, invocation, executable)
+        self.assertEqual(len(pins['vitest_package_sha256']), 64)
 
     def test_provider_digest_rejects_expired_scan_and_hash_budget(self):
         from ub_execute.workflow_v2.native_proofs import _directory_digest

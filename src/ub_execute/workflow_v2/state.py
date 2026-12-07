@@ -159,7 +159,11 @@ def _check_evidence(workflow, evidence, root, candidate):
     log = evidence.get('raw_log')
     if not isinstance(log, dict) or not isinstance(log.get('path'), str) or not isinstance(log.get('sha256'), str):
         return False
-    log_path = Path(log['path'])
+    from .frozen_workflow import physical_read_path
+    try:
+        log_path = physical_read_path(workflow, log['path'], root)
+    except WorkflowError:
+        return False
     resolved_log = log_path.resolve()
     try:
         mode = log_path.stat().st_mode
@@ -295,6 +299,29 @@ def _validate_recovery_authorization(workflow, event, records, root, owner, atte
         raise WorkflowError("Recovery authorization does not bind the recorded candidate")
 
 
+def _current_walkthrough(event, workflow, root, candidate):
+    """Recheck the recorded artifact instead of expecting an absent event field."""
+    try:
+        target = root / event['artifact_path']
+        if target.is_symlink() or root not in target.resolve().parents or not target.is_file():
+            return None
+        raw = target.read_bytes()
+        if sha256(raw) != event['artifact_sha256']:
+            return None
+        artifact = strict_loads(raw.decode('utf-8'))
+        required = {item['id'] for item in workflow['input']['requirements']}
+        if (not isinstance(artifact, dict) or set(artifact) != {'schema', 'version', 'candidate_hash', 'passed', 'requirement_ids'} or
+                artifact['schema'] != 'workflow-v2-walkthrough' or type(artifact['version']) is not int or artifact['version'] != 1 or
+                artifact['candidate_hash'] != candidate or artifact['passed'] is not True or
+                not isinstance(artifact['requirement_ids'], list) or
+                any(not isinstance(item, str) for item in artifact['requirement_ids']) or
+                not required <= set(artifact['requirement_ids'])):
+            return None
+        return {**event, 'passed': True}
+    except (OSError, ValueError, KeyError, TypeError, WorkflowError):
+        return None
+
+
 def _state_view(workflow, path, records, root, *, resolve_adoption=True):
     if resolve_adoption:
         from .defaults import _apply_context_refresh, _overlay_from_event, effective_state_workflow
@@ -360,7 +387,7 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         elif event.get('type') == 'repair':
             repairs.append(event)
         elif event.get('type') == 'walkthrough':
-            walkthrough = event
+            walkthrough = _current_walkthrough(event, workflow, root, current)
         elif event.get('type') == 'standards_evidence':
             standards_reports[event['report']['task_id']] = event['report']
     if not candidate_event:
@@ -448,7 +475,8 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
     if overlay is not None:
         from .defaults import _retrieval_receipt_current, _task_query
         receipt = overlay.get('retrieval_receipt', {})
-        retrieval_pass = _retrieval_receipt_current(receipt, root, expected_query=_task_query(workflow, overlay['task_id']))
+        retrieval_pass = _retrieval_receipt_current(receipt, root, expected_query=_task_query(workflow, overlay['task_id']),
+                         origin_root=workflow['repository_root'] if 'frozen_source' in workflow else None)
         gates['retrieval_pass'] = retrieval_pass
         if not retrieval_pass:
             blockers.append('Current semantic retrieval evidence is missing or invalid.')
@@ -774,6 +802,8 @@ def _validate_transition(workflow, event, records, root):
 
 def record_transition(workflow, state_path, expected_head, idempotency_key, event):
     """Append one compare-and-swap transition. Replays are exact-payload only."""
+    if isinstance(workflow, dict) and 'frozen_source' in workflow:
+        raise WorkflowError('A frozen workflow permits read-only verification.')
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise WorkflowError("Idempotency key must be a non-empty string")
     _validate_event_types(event)

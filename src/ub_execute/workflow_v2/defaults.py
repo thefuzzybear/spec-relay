@@ -124,7 +124,8 @@ def _overlay_from_event(base, event, root):
         raise WorkflowError('Defaults overlay needs a semantic retrieval receipt')
     effective_input = deepcopy(base['input'])
     effective_input['safeguards_profile'] = artifact['safeguards_profile']
-    compile_workflow(effective_input, root)
+    from .frozen_workflow import compile_in_read_namespace
+    compile_in_read_namespace(effective_input, root, base)
     task = next(item for item in base['input']['tasks'] if item['id'] == event['task_id'])
     missing_languages = _missing_standards_coverage(artifact['safeguards_profile'], task)
     if missing_languages:
@@ -216,7 +217,7 @@ def _apply_context_refresh(base, event, root, overlay, records):
     return artifact
 
 
-def _retrieval_receipt_current(receipt, root, *, expected_query=None):
+def _retrieval_receipt_current(receipt, root, *, expected_query=None, origin_root=None):
     """Check the adopted index generation and its source bytes without network access."""
     required = {'semantic_state', 'dense_used', 'profile_path', 'profile_file_sha256', 'profile_sha256',
                 'parser_cache_dir', 'parser_identities', 'generation_sha256', 'query_sha256',
@@ -237,6 +238,18 @@ def _retrieval_receipt_current(receipt, root, *, expected_query=None):
         profile_path = Path(receipt['profile_path'])
         parser_path = Path(receipt['parser_cache_dir'])
         state = Path(receipt['index_state_dir'])
+        if origin_root is not None:
+            state = Path(root) / state.relative_to(Path(origin_root))
+            for name in ('profile_path','parser_path'):
+                path = profile_path if name == 'profile_path' else parser_path
+                try:
+                    relative = path.relative_to(Path(origin_root))
+                except ValueError:
+                    continue
+                if name == 'profile_path':
+                    profile_path = Path(root)/relative
+                else:
+                    parser_path = Path(root)/relative
         if (not state.is_absolute() or state.is_symlink() or not state.is_dir() or
                 Path(root).resolve() not in state.resolve().parents or
                 state.resolve().parent.name != 'workflow-v2-defaults-index'):
@@ -306,8 +319,20 @@ def _safeguards_requirements(workflow, task):
         linked_tests = [tests[test_id] for test_id in requirement['test_ids'] if test_id in task['test_ids']]
         target_paths = sorted({path for task_id in requirement['task_ids'] for path in tasks[task_id]['scope']})
         test_paths = {test['path'] for test in linked_tests}
-        eligible_checks = [check['id'] for check in checks if check['kind'] == 'unittest' and
-                           test_paths <= set(check['inputs']) and set(target_paths) <= set(check['inputs'])]
+        def eligible(check):
+            if not test_paths <= set(check['inputs']) or not set(target_paths) <= set(check['inputs']):
+                return False
+            if check['kind'] == 'unittest':
+                return True
+            argv = check['argv']
+            return (check['kind'] == 'command' and check['runner'] == 'command' and check['cwd'] == '.'
+                    and (check['report'] == {'format': 'exit-zero', 'minimum_tests': 0}
+                         or check['report']['format'] == 'vitest-json' and check['report']['minimum_tests'] >= 1)
+                    and len(argv) >= 4 and Path(argv[0]).name in {'node', 'node.exe'}
+                    and 'vitest' in Path(argv[1]).as_posix().lower() and argv[2] == 'run'
+                    and test_paths <= set(argv)
+                    and not any(arg.startswith('--passWithNoTests') for arg in argv))
+        eligible_checks = [check['id'] for check in checks if eligible(check)]
         extensions = {Path(path).suffix.lower() for path in target_paths}
         adapters = []
         if any(Path(test['path']).suffix.lower() == '.py' for test in linked_tests):
@@ -350,7 +375,8 @@ def effective_state_workflow(base, records, root=None):
             overlay = _apply_context_refresh(base, refresh_row['event'], root, overlay, records)
     value = deepcopy(base['input'])
     value['safeguards_profile'] = artifact['safeguards_profile']
-    effective = compile_workflow(value, root)
+    from .frozen_workflow import compile_in_read_namespace
+    effective = compile_in_read_namespace(value, root, base)
     return effective
 
 
@@ -400,7 +426,7 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
     else:
         # Indexing and embedding are explicit setup actions. Status and transition
         # reads never perform network requests or write index state.
-        from .code_context import _profile, _tracked_paths, code_index, search_code
+        from .code_context import _profile, _tracked_inventory, code_index, search_code
         try:
             profile_file = Path(profile_path)
             if profile_file.is_symlink() or not profile_file.is_file() or profile_file.stat().st_size > MAX_PRIVATE_ARTIFACT_BYTES:
@@ -409,7 +435,7 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
         except (OSError, WorkflowError) as exc:
             retrieval_profile_bytes = None
             blockers.append({'id': 'embedding_profile', 'reason': f'Local retrieval profile is unavailable: {exc}'})
-        tracked, _ = _tracked_paths(str(root), None)
+        tracked = _tracked_inventory(str(root))
         candidates = _retrieval_candidates(task, paths)
         candidates.update(path for check in base['input']['checks'] for path in check['inputs'])
         candidates.update(item['path'] for item in base['input']['context'] if item['required'])

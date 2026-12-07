@@ -31,6 +31,20 @@ def _literal_coverage_glob(path):
     return path.replace('[', r'\[').replace(']', r'\]')
 
 
+def _native_command_check_matches(check, native):
+    """Bind command checks to the exact Vitest invocation and copied inputs."""
+    report = check.get('report')
+    valid_report = (report == {'format': 'exit-zero', 'minimum_tests': 0}
+                    or isinstance(report, dict) and report.get('format') == 'vitest-json'
+                    and type(report.get('minimum_tests')) is int and report['minimum_tests'] >= 1)
+    return (check.get('kind') == 'command' and check.get('runner') == 'command'
+            and check.get('cwd') == '.' and check.get('argv') == native.get('argv')
+            and check.get('environment') == native.get('environment')
+            and valid_report
+            and isinstance(check.get('inputs'), list) and isinstance(native.get('inputs'), list)
+            and set(native['inputs']) <= set(check['inputs']))
+
+
 def _native_runtime_pins(native, root, invocation, executable, deadline=None):
     _check_dependency_deadline(deadline)
     _native_runtime_preflight(native, root, invocation, executable)
@@ -49,11 +63,13 @@ def _native_runtime_pins(native, root, invocation, executable, deadline=None):
     node_bytes = Path(executable).read_bytes()
     _check_dependency_deadline(deadline)
     vitest_bytes = entry.read_bytes()
+    vitest_package_digest = _directory_digest((root / 'node_modules/vitest').resolve(), deadline)
     _check_dependency_deadline(deadline)
     provider_digest = _directory_digest(package_dir, deadline)
     _check_dependency_deadline(deadline)
     return {'node_path': str(invocation), 'node_sha256': sha256(node_bytes),
             'vitest_path': str(entry), 'vitest_sha256': sha256(vitest_bytes),
+            'vitest_package_sha256': vitest_package_digest,
             'coverage_provider_path': str(package_dir.resolve()), 'coverage_provider_sha256': provider_digest}
 
 
@@ -97,13 +113,34 @@ def _native_runtime_preflight(native, root, invocation, executable):
         entry = root / entry
     entry = entry.resolve()
     dependencies = (root / 'node_modules').resolve()
-    if not entry.is_file() or dependencies not in entry.parents:
-        raise WorkflowError('Vitest entry script must exist inside the installed dependency tree')
+    vitest_dir = (root / 'node_modules/vitest').resolve()
+    if (dependencies not in vitest_dir.parents or entry != vitest_dir / 'vitest.mjs'
+            or not entry.is_file() or entry.is_symlink()):
+        raise WorkflowError('Vitest entry script must be the installed Vitest package entry')
     if not Path(executable).is_file() or not os.access(invocation, os.X_OK):
         raise WorkflowError('Node.js runtime is missing or not executable')
     provider = root / 'node_modules/@vitest/coverage-v8/package.json'
-    if provider.is_symlink() or not provider.is_file() or provider.parent.is_symlink() or not provider.parent.is_dir():
+    if (provider.is_symlink() or not provider.is_file() or provider.parent.is_symlink()
+            or not provider.parent.is_dir() or dependencies not in provider.resolve().parents):
         raise WorkflowError('Installed V8 coverage provider is missing or unsafe')
+    def metadata(path, expected, label):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise WorkflowError(f'Installed {label} package metadata is missing or unsafe')
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise WorkflowError(f'Installed {label} package metadata is invalid') from exc
+        if (not isinstance(value, dict) or value.get('name') != expected
+                or not isinstance(value.get('version'), str) or not value['version'].strip()):
+            raise WorkflowError(f'Installed {label} package metadata is invalid')
+        return value
+    vitest = metadata(vitest_dir / 'package.json', 'vitest', 'Vitest')
+    coverage = metadata(provider, '@vitest/coverage-v8', 'V8 coverage provider')
+    if coverage['version'] != vitest['version']:
+        raise WorkflowError('Installed V8 coverage provider version does not match Vitest')
+    coverage_entry = provider.parent / 'dist/index.js'
+    if coverage_entry.is_symlink() or not coverage_entry.is_file():
+        raise WorkflowError('Installed V8 coverage provider entry is missing or unsafe')
 
 
 def _test_pattern(case_id):
@@ -182,8 +219,6 @@ def validate_native_profile(profile, workflow_input, root):
                 raise WorkflowError('Python proof must bind an existing unittest check')
             python_contracts.append(item)
             continue
-        if check is None or check['kind'] != 'unittest' or check['runner'] != 'unittest':
-            raise WorkflowError('Native proof must bind an existing required unittest check')
         native = item['native_runner']
         if not isinstance(native, dict) or set(native) != {'kind', 'argv', 'environment', 'inputs'} or native['kind'] != 'vitest-json-v1':
             raise WorkflowError('Native runner fields are invalid')
@@ -191,7 +226,7 @@ def validate_native_profile(profile, workflow_input, root):
         if not isinstance(argv, list) or len(argv) < 4 or any(not isinstance(arg, str) or not arg or '\x00' in arg for arg in argv) or Path(argv[0]).name not in {'node', 'node.exe'}:
             raise WorkflowError('Native runner must use a direct Node.js command')
         reserved = ('--reporter', '--outputFile', '--coverage', '--testNamePattern', '--testName')
-        if len(argv) < 4 or argv[2] != 'run' or any(arg in {'-t', '-r'} or arg.startswith(reserved) or arg.startswith('-t=') for arg in argv):
+        if len(argv) < 4 or argv[2] != 'run' or any(arg in {'-t', '-r'} or arg.startswith(reserved) and arg != '--reporter=json' or arg.startswith('-t=') or arg.startswith('--passWithNoTests') for arg in argv):
             raise WorkflowError('Native runner must declare Vitest run without generated report flags')
         if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) or '\x00' in k + v for k, v in env.items()):
             raise WorkflowError('Native runner environment is invalid')
@@ -201,6 +236,9 @@ def validate_native_profile(profile, workflow_input, root):
             raise WorkflowError('Native proof target paths are invalid')
         if not isinstance(inputs, list) or not inputs or any(not isinstance(path, str) or not path for path in inputs):
             raise WorkflowError('Native runner input paths are invalid')
+        if (check is None or not ((check['kind'] == 'unittest' and check['runner'] == 'unittest')
+                                  or _native_command_check_matches(check, native))):
+            raise WorkflowError('Native proof must bind a required unittest or exact Vitest command check')
         if test_id not in tests or tests[test_id]['path'] not in inputs or not set(inputs) <= all_declared_inputs:
             raise WorkflowError('Native runner inputs must bind declared workflow check inputs')
         input_covers = lambda target: any(source == target or Path(source).suffix == '' and source in Path(target).parents for source in inputs)
@@ -479,6 +517,8 @@ def _parse_json_report(data, case_id, target_paths, coverage_data, run_root=None
 
 def run_native_proof(workflow, contract_id, phase, repository_root='.'):
     """Run one Vitest case with JSON output and V8 coverage in a private snapshot."""
+    if 'frozen_source' in workflow:
+        raise WorkflowError('A frozen workflow is a read-only evidence view.')
     from .compile import validate_compiled_workflow
     from .checks import candidate_fingerprint, _hash_path, _runtime_digest
     root = validate_compiled_workflow(workflow)
@@ -544,7 +584,8 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
             challenge_sha = _hash_path(target)
         report_path, coverage_dir = runroot / 'native-report.json', runroot / 'native-coverage'
         pattern = _test_pattern(contract['case_id'])
-        command = [str(invocation), str(copied_entry), *native['argv'][2:], f'--testNamePattern={pattern}', '--reporter=json', f'--outputFile={report_path}', '--coverage', '--coverage.provider=v8', '--coverage.reporter=json', '--coverage.reportOnFailure=true', f'--coverage.reportsDirectory={coverage_dir}', *[f'--coverage.include={_literal_coverage_glob(p)}' for p in contract['target_paths']]]
+        selected_argv = [arg for arg in native['argv'][2:] if arg != '--reporter=json']
+        command = [str(invocation), str(copied_entry), *selected_argv, f'--testNamePattern={pattern}', '--reporter=json', f'--outputFile={report_path}', '--coverage', '--coverage.provider=v8', '--coverage.reporter=json', '--coverage.reportOnFailure=true', f'--coverage.reportsDirectory={coverage_dir}', *[f'--coverage.include={_literal_coverage_glob(p)}' for p in contract['target_paths']]]
         run_env = dict(environment)
         process = subprocess.Popen(command, cwd=runroot, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         captured = bytearray()

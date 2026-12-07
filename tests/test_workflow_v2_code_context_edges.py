@@ -57,6 +57,20 @@ class DeadlineEmbedder(FakeEmbedder):
 
 
 class CodeContextEdgeTests(CodeContextCase):
+    def test_bounded_tracked_inventory_does_not_select_every_source(self):
+        from ub_execute.workflow_v2 import code_context
+        names = [f'src/file_{number}.ts' for number in range(4100)]
+        payload = ('\0'.join(names) + '\0').encode()
+        with patch.object(code_context.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=payload)):
+            inventory = code_context._tracked_inventory(self.root)
+            self.assertEqual(len(inventory), 4100)
+            self.assertIn(names[0], inventory)
+            with self.assertRaisesRegex(WorkflowError, 'Selected source files'):
+                code_context._tracked_paths(self.root, None)
+            tracked, selected = code_context._tracked_paths(self.root, [names[0]])
+            self.assertEqual(tracked, inventory)
+            self.assertEqual(selected, [names[0]])
+
     def test_duplicate_embedding_input_links_every_chunk_on_cold_and_warm_build(self):
         source = "def repeated():\n    return 'same body'\n\ndef repeated():\n    return 'same body'\n"
         self.write_source("src/repeated.py", source)

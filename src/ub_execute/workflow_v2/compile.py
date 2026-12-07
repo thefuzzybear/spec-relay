@@ -84,13 +84,15 @@ def _validate_check(check, *, safeguards_enabled=False):
     if len(set(check['inputs'])) != len(check['inputs']):
         raise WorkflowError("Check input paths must be unique")
     exact_keys(check['report'], {'format', 'minimum_tests'}, 'check report')
-    formats = {'unittest': {'unittest-text'}, 'command': {'process-exit-and-help-usage'}, 'quality-suite': {'quality-suite-json'}}
+    formats = {'unittest': {'unittest-text'}, 'command': {'process-exit-and-help-usage', 'vitest-json'}, 'quality-suite': {'quality-suite-json'}}
     if safeguards_enabled:
         formats['command'].add('exit-zero')
     if not isinstance(check['report']['format'], str) or check['report']['format'] not in formats[check['kind']]:
         raise WorkflowError("Unsupported report format for check kind")
     if type(check['report']['minimum_tests']) is not int or check['report']['minimum_tests'] < 0:
         raise WorkflowError("minimum_tests must be a non-negative integer")
+    if check['report']['format'] == 'vitest-json' and check['report']['minimum_tests'] < 1:
+        raise WorkflowError('Vitest checks require a positive minimum test count')
     timeout = check['timeout_seconds']
     if type(timeout) is not int or timeout < 1 or timeout > 300:
         raise WorkflowError("Check timeout must be from 1 to 300 seconds")
@@ -270,6 +272,9 @@ def validate_compiled_workflow(workflow):
     """Reject edited compiled input and stale frozen context bindings."""
     if not isinstance(workflow, dict):
         raise WorkflowError("Compiled workflow envelope is invalid")
+    if 'frozen_source' in workflow:
+        from .frozen_workflow import validate_frozen_workflow
+        return validate_frozen_workflow(workflow)
     exact_keys(workflow, {'schema', 'version', 'workflow_id', 'revision', 'workflow_hash', 'repository_root', 'input', 'context_contents', 'spec_path'}, 'compiled workflow')
     if workflow.get('schema') != 'spec-relay-workflow-v2-compiled' or type(workflow.get('version')) is not int or workflow.get('version') != 2:
         raise WorkflowError("Compiled workflow envelope is invalid")

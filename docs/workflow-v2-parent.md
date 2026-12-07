@@ -1,0 +1,98 @@
+# Approved package execution
+
+These additive commands connect an approved Bog Forge package to bounded V2 child workflows.
+They do not change preceding commands, tool definitions, or saved child journals.
+The parent stores cooperative local audit records. It does not authenticate the user or attest model identity.
+
+## Admit the original package
+
+Use `package-compile --package-dir ABSOLUTE_PACKAGE --repo-root ABSOLUTE_REPOSITORY --options OPTIONS_JSON`.
+The options contain the original approval, host authority receipt, finite policy, and exact baseline.
+Compilation hashes the package bytes and checks requirements, scope, dependencies, and acceptance links.
+It does not grant product dispatch or certify execution readiness.
+Preserve the compiled output as the parent admission input.
+
+Use `parent-action --state-dir ABSOLUTE_PRIVATE_DIRECTORY --operation create --request REQUEST_JSON`.
+The request contains `package`, which is the complete compiler output.
+Exact retries preserve the original graph, package, owner records, counters, and events.
+An incompatible request fails.
+
+The approved policy contains a dispatch ceiling and host-assignment ceiling for every canonical task.
+An optional integration ref names a dedicated ref that no working tree checks out.
+The final acceptance contract names exact combined checks and permitted output directories.
+Do not use a task branch as the integration ref.
+
+## Prepare and dispatch a child
+
+1. Claim a dependency-ready task through the parent `claim` operation.
+2. Prepare the exact bounded input through the existing `prepare` command.
+3. Resolve all preparation blockers. Retain successful dense retrieval as discovery evidence only.
+4. Read every unsupported parser span through `source-span`.
+5. Adopt the profile with the actual owner and original journal head.
+6. Obtain an independent requirement-to-oracle contract review.
+7. Register the original compiled workflow through `register_prepared`.
+8. Dispatch through the parent `dispatch` operation.
+
+The registration request contains `task_id`, `child_id`, `workflow`, `state_path`, `owner`, `contract_review`, and `source_reads`.
+Use the original compiled workflow. Do not register the derived effective workflow as its replacement.
+The parent checks exact requirement statements and task scope.
+It rechecks current adoption, retrieval, source spans, and ownership before dispatch.
+
+The contract review identifies the task, original owner, independent reviewer, profile revision, requirement hashes, and approved proof contracts.
+The review must approve the mapping from requirement text to oracle observations.
+An implementation test alone cannot establish the intended behavior.
+
+The parent dispatch reserves one implementation assignment.
+Use `reserve_call` before each additional implementation assignment or independent review assignment.
+The request identifies the task, unique call key, role, agent, requested model, and resource reservation.
+Repeat a key only for an identical retry.
+Optional token, cost, and time ceilings require explicit conservative host reservations.
+Unknown measurements remain unknown.
+
+## Seal and integrate
+
+Use the original V2 proof, check, standards, review, and transition commands for child work.
+Keep all nine adopted gates. Keep the required application walkthrough.
+Commit only the task's permitted source paths.
+
+Use the parent `integrate` operation with the exact task claim, child commit, and expected integration commit.
+The operation creates the actual combined Git candidate before acceptance.
+It captures the source and explicit evidence references in a private frozen snapshot.
+It verifies the original journal against that snapshot without replacing its workflow identity or history.
+If combined inputs invalidate evidence, collect fresh evidence through the original child workflow.
+Do not change a gate or substitute an observational status response.
+
+The ref update uses an expected-old comparison.
+A retry reuses the durable integration intent and frozen child identity.
+It cannot replace an accepted candidate or move the ref backwards.
+Later changes to the owner's working copy do not change accepted Git objects.
+
+Source snapshots enforce command writes through the local sandbox.
+Declared build outputs use separate private output directories.
+Source, evidence records, and dependencies remain subject to their content checks.
+The sandbox prevents network access for these verification commands.
+It does not prevent a same-user editor from changing audit records outside the command.
+
+## Recover and finish
+
+Mark an uncertain dispatch through `mark_uncertain`.
+Keep its path locks until trusted reconciliation establishes completion or local quiescence.
+The supported quiescence receipt requires a reaped process group, an enforced sandbox, and no writable paths.
+Do not reuse a stored PID to terminate an unrelated process after restart.
+
+Retry a reconciled failure only after a classified diagnosis and changed strategy.
+Preserve the original owner, dispatch count, claim history, and child journals.
+An exhausted ceiling remains a blocker.
+
+After every canonical task passes, create the registered `final_snapshot`.
+Run every approved combined check through `final_check`.
+Run the application walkthrough on the served candidate build.
+Retain private artifacts for every canonical acceptance criterion.
+Collect five distinct Luna reviews before the distinct Terra challenge.
+Bind reviews to the source commit, source digest, check receipts, and walkthrough evidence digest.
+Each reviewer must inspect the criterion artifacts and record the observation source.
+Record requested model, reported model, report source, and reported cost separately.
+Submit these records through `finalize`.
+The parent checks them again before reporting full acceptance.
+`parent-status` opens the database read-only and checks saved final acceptance.
+Focused tests or accepted child counts do not establish full specification completion.

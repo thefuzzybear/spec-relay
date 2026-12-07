@@ -273,6 +273,8 @@ def _copy_runner_inputs(workflow, check, root, destination):
 
 def run_python_proof(workflow, contract_id, phase, repository_root='.'):
     """Execute one named unittest case with source tracing and bounded output."""
+    if 'frozen_source' in workflow:
+        raise WorkflowError('A frozen workflow is a read-only evidence view.')
     root = validate_compiled_workflow(workflow)
     from .compile import compile_workflow
     profile = compile_workflow(workflow['input'], root)['input'].get('safeguards_profile')
