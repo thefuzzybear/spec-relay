@@ -209,3 +209,11 @@ No skip condition or application validation gate changed. Optional model and hos
 The private qualification manifest and original logs are in `.state/combined-release-20261208/`. EAW retained four candidates, three repairs, the original owner, and the unchanged journal hash.
 The user authorized one combined deployment. Existing release directories and explicit run pins remain intact. Runtime migration uses the existing independently reviewed `runtime_rebind` transition.
 Read `docs/workflow-v2-eaw-recovery.md` for the supported transition fields and recovery procedure. Keychain remained closed.
+
+Combined deployment completed for `c8601f627083789a895c301f37171392622af5df`. The release was pushed to GitHub main.
+The default launcher, shared skill, and project MCP configuration now select that immutable release. The V2 allowlist contains 26 tools.
+Fresh installed-server initialization, ping, 119-entry discovery, bounded invocation, amendment argument rejection, and CLI help passed.
+Real existing-service embedding preparation passed with dense retrieval and no blockers. Its fixture journal stayed unchanged. Model authority remains unqualified discovery.
+EAW's original journal stayed byte-for-byte unchanged, with four candidates and three repairs. No saved run pin or active worker changed.
+The preceding releases and private installation backups remain available. Keychain stayed closed.
+Existing app connections can retain their preceding tool catalog. Use the exact release CLI immediately, or reconnect MCP once.
