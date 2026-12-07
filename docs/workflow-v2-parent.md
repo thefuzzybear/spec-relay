@@ -61,9 +61,13 @@ It captures the source and explicit evidence references in a private frozen snap
 It verifies the original journal against that snapshot without replacing its workflow identity or history.
 If combined inputs invalidate evidence, collect fresh evidence through the original child workflow.
 Do not change a gate or substitute an observational status response.
+An incomplete snapshot remains provisional. It cannot bind the child or authorize acceptance.
+Fresh evidence creates a new snapshot. A changed candidate creates another immutable integration intent.
 
 The ref update uses an expected-old comparison.
-A retry reuses the durable integration intent and frozen child identity.
+A successful verification record is durable before the ref comparison.
+A retry reuses that exact record after a lost response.
+The parent publishes the child binding after the verified commit reaches the approved ref.
 It cannot replace an accepted candidate or move the ref backwards.
 Later changes to the owner's working copy do not change accepted Git objects.
 
@@ -77,7 +81,9 @@ It does not prevent a same-user editor from changing audit records outside the c
 
 Mark an uncertain dispatch through `mark_uncertain`.
 Keep its path locks until trusted reconciliation establishes completion or local quiescence.
-The supported quiescence receipt requires a reaped process group, an enforced sandbox, and no writable paths.
+This runtime cannot prove implementation-worker quiescence from a completed check receipt.
+Failed-quiescent and not-dispatched recovery retain their locks until a trusted host adapter can prove the exact dispatch ended.
+Current verified integration evidence can still establish completed recovery.
 Do not reuse a stored PID to terminate an unrelated process after restart.
 
 Retry a reconciled failure only after a classified diagnosis and changed strategy.

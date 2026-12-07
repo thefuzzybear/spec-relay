@@ -186,6 +186,9 @@ class ParentRun:
         binding = self.children.get(child_id)
         if not binding or binding['task_id'] != task_id:
             return False
+        from .integration_evidence import verify_integration_binding
+        if verify_integration_binding(self,task_id,owner,child_id,evidence) is not True:
+            return False
         snapshot = binding['workflow'].get('frozen_source', {}).get('snapshot', {})
         authority = snapshot.get('source', {}).get('bindings', {})
         if (authority.get('package_sha256') != self.package['package_sha256'] or
@@ -206,20 +209,12 @@ class ParentRun:
         return FrozenV2StatusVerifier({child_id:binding['workflow']})(task_id, owner, child_id, evidence)
 
     def _reconcile_effects(self, task_id, owner, child_id, outcome, evidence):
-        # No caller boolean or elapsed lease proves worker death or remote effects.
-        # A registered launch receipt is the supported local-only recovery case.
-        from .snapshot_execution import validate_receipt
-        binding = self.children.get(child_id)
-        if not binding or binding['task_id'] != task_id or outcome != 'failed_quiescent':
-            return False
-        if not isinstance(evidence, dict) or set(evidence) != {'effect_policy', 'command_receipt'}:
-            return False
-        if evidence['effect_policy'] != 'read_only_snapshot_no_network':
-            return False
-        snapshot = binding['workflow']['frozen_source']['snapshot']
-        receipt = evidence['command_receipt']
-        return (validate_receipt(snapshot, receipt) and receipt.get('reaped') is True and
-                receipt.get('sandbox_enforced') is True and receipt.get('writable_paths') == [])
+        # A completed sandboxed check proves only that check process ended.
+        # There is no trusted host launch identity adapter to prove that the
+        # dispatched implementation worker and its descendants are quiescent,
+        # or that they caused no external effects. Keep every uncertain claim
+        # locked until such an adapter exists. Completed outcomes use _verify.
+        return False
 
     def bind_child(self, task_id, child_id, frozen_workflow):
         from .frozen_workflow import validate_frozen_workflow

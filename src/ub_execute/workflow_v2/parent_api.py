@@ -97,6 +97,8 @@ def seal_child(parent, child_id, commit, dependency_links=None):
         from .snapshot_execution import validate_snapshot
         view = existing['workflow']
         snapshot = view['frozen_source']['snapshot']
+        if snapshot.get('record_bindings',{}).get('dependency_links_request_sha256') != digest_json(dependency_links or {}):
+            raise WorkflowError('The frozen child binds different dependency paths.')
         if snapshot['source']['commit'] != commit or not validate_snapshot(snapshot,parent.directory/'snapshots'):
             raise WorkflowError('The child identity already binds another or invalid frozen candidate.')
         status = frozen_status(view)['status']
@@ -123,7 +125,8 @@ def seal_child(parent, child_id, commit, dependency_links=None):
                    'policy_sha256':package['policy_sha256'],'evidence_sha256':digest_json({p:sha256(raw) for p,raw in files.items()})}
         snapshot = capture_snapshot(str(root),commit,binding,str(parent.directory/'snapshots'),
                    record_bindings={'base_workflow':workflow,'base_compiled_sha256':digest_json(workflow),
-                                    'journal_relative':journal_relative},
+                                    'journal_relative':journal_relative,
+                                    'dependency_links_request_sha256':digest_json(dependency_links or {})},
                    record_files=files,dependency_links=dependency_links)
         if _record_files(root,workflow,state) != files:
             raise WorkflowError('Child evidence changed during snapshot capture.')
@@ -133,7 +136,8 @@ def seal_child(parent, child_id, commit, dependency_links=None):
     evidence = {'workflow_hash':workflow['workflow_hash'],'head':status['head'],
                 'candidate':status['candidate'],'compiled_sha256':digest_json(workflow),
                 'snapshot_sha256':snapshot['manifest_sha256']}
-    parent.bind_child(prepared['task_id'],child_id,view)
+    # Capture is observational. Integration publishes a binding only after its
+    # complete verified candidate reaches the approved ref.
     return {'snapshot':snapshot,'evidence':evidence,'status':status,'frozen_workflow':view}
 
 
@@ -142,8 +146,10 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
     from .candidate_snapshot import _git
     from .snapshot_execution import compare_and_swap_ref
     from .parent_run import _publish
+    from .integration_evidence import request_id,publish_integration_binding,validate_integration_plan
+    from .frozen_workflow import frozen_status
     row = next((item for item in parent.coordinator.status() if item['id']==task_id),None)
-    if row is None or row['owner'] != owner or row['fence'] != fence or row['state'] not in ('dispatching','accepted'):
+    if row is None or row['owner'] != owner or row['fence'] != fence or row['state'] not in ('dispatching','uncertain','accepted'):
         raise WorkflowError('The integration task claim is stale.')
     prepared = parent.prepared.get(child_id)
     if prepared is None or prepared['task_id'] != task_id or prepared['owner'] != owner:
@@ -159,7 +165,11 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
     task = next(item for item in parent.package['tasks'] if item['id']==task_id)
     base = prepared['workflow']['input']['repository']['base_revision']
     changes = _git(root,'diff','--name-only','-z',base,child_commit).split(b'\0')
-    if any(name.decode('utf-8') not in task['scope'] for name in changes if name):
+    try:
+        outside_scope = any(name.decode('utf-8') not in task['scope'] for name in changes if name)
+    except UnicodeDecodeError as exc:
+        raise WorkflowError('The child commit contains a non-UTF-8 path.') from exc
+    if outside_scope:
         raise WorkflowError('The child commit changes a path outside its approved task scope.')
     heads = _git(root,'worktree','list','--porcelain').decode('utf-8').splitlines()
     if 'branch '+reference in heads:
@@ -168,13 +178,16 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
     plans.mkdir(mode=0o700,exist_ok=True)
     if plans.is_symlink():
         raise WorkflowError('Integration records cannot use a symlink.')
-    path = plans/(digest_json({'task_id':task_id,'fence':fence})+'.json')
+    request = {'task_id':task_id,'owner':owner,'fence':fence,'child_id':child_id,
+               'child_commit':child_commit,'expected_old':expected_old,'ref':reference}
+    operation_id = request_id(request)
+    path = plans/(operation_id+'.json')
+    verified_path = plans/(operation_id+'-verified.json')
     if row['state'] == 'accepted' and not path.exists():
         raise WorkflowError('The accepted task has no matching integration intent.')
     if path.exists():
         plan = _read(path)
-        if any(plan.get(key)!=value for key,value in {'task_id':task_id,'owner':owner,'fence':fence,
-                 'child_id':child_id,'child_commit':child_commit,'expected_old':expected_old,'ref':reference}.items()):
+        if set(plan) != set(request)|{'commit'} or any(plan.get(key)!=value for key,value in request.items()):
             raise WorkflowError('The integration intent belongs to another operation.')
         commit = plan['commit']
     else:
@@ -187,13 +200,28 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
         commit = _git(root,'-c','user.name=Spec Relay','-c','user.email=spec-relay@localhost',
                       '-c','commit.gpgsign=false','commit-tree',tree,'-p',expected_old,'-p',child_commit,
                       '-m','Integrate verified '+task_id).decode().strip()
-        plan = {'task_id':task_id,'owner':owner,'fence':fence,'child_id':child_id,
-                'child_commit':child_commit,'expected_old':expected_old,'ref':reference,'commit':commit}
+        plan = {**request,'commit':commit}
         _publish(path,plan)
     # Freeze and verify the actual combined tree before moving the integration ref.
-    result = seal_child(parent,child_id,commit,dependency_links)
+    if verified_path.exists():
+        verified = _read(verified_path)
+        if (not isinstance(verified,dict) or set(verified) != {'plan_sha256','result'} or
+                verified['plan_sha256'] != digest_json(plan)):
+            raise WorkflowError('The verified integration record does not match its intent.')
+        result = verified['result']
+        if (not isinstance(result,dict) or result.get('snapshot',{}).get('source',{}).get('commit') != commit or
+                result['snapshot'].get('record_bindings',{}).get('dependency_links_request_sha256') != digest_json(dependency_links or {}) or
+                result.get('status') != frozen_status(result['frozen_workflow'])['status']):
+            raise WorkflowError('The verified integration evidence changed.')
+    else:
+        if row['state'] == 'accepted':
+            raise WorkflowError('The accepted task has no matching verified integration record.')
+        validate_integration_plan(parent,plan)
+        result = seal_child(parent,child_id,commit,dependency_links)
     if result['status'].get('complete') is not True:
         raise WorkflowError('The combined candidate requires fresh child evidence before integration.')
+    if not verified_path.exists():
+        _publish(verified_path,{'plan_sha256':digest_json(plan),'result':result})
     if row['state'] == 'accepted':
         recorded = parent.coordinator.db.execute('SELECT evidence FROM parent_tasks WHERE id=?',(task_id,)).fetchone()
         if (recorded is None or strict_loads(recorded[0]) != {'child_id':child_id,'child_evidence':result['evidence']} or
@@ -202,10 +230,20 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
         return {'integration':plan,'child_evidence':result['evidence'],'parent_status':parent.status(),'replayed':True}
     current = _git(root,'rev-parse','--verify',reference).decode().strip()
     if current == expected_old:
+        validate_integration_plan(parent,plan)
         compare_and_swap_ref(root,reference,expected_old,commit)
     elif current != commit:
-        raise WorkflowError('The integration ref does not match the durable intent.')
-    parent.coordinator.accept(task_id,owner,fence,child_id,result['evidence'])
+        import subprocess
+        ancestry = subprocess.run(['git','--no-replace-objects','-C',root,'merge-base','--is-ancestor',commit,current],
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+        if ancestry.returncode != 0:
+            raise WorkflowError('The integration ref does not match the durable intent.')
+    publish_integration_binding(parent,plan,result)
+    parent.bind_child(task_id,child_id,result['frozen_workflow'])
+    if row['state'] == 'uncertain':
+        parent.coordinator.reconcile(task_id,owner,fence,'completed',result['evidence'])
+    else:
+        parent.coordinator.accept(task_id,owner,fence,child_id,result['evidence'])
     return {'integration':plan,'child_evidence':result['evidence'],'parent_status':parent.status()}
 
 

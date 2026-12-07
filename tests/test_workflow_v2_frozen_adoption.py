@@ -509,20 +509,61 @@ class FrozenAdoptionIntegrationTests(unittest.TestCase):
             })['head']
             for role in self.workflow['input']['routing']['luna_review_roles']:
                 head = self._record_review(self.workflow, candidate, head, 'luna_review', role, f'unit-{role}')
-            head = self._record_review(self.workflow, candidate, head, 'terra_review', None, 'unit-terra')
-            child_status = workflow_status(self.workflow, self.state)
-            self.assertTrue(child_status['complete'], child_status['blockers'])
-            self.assertTrue(all(child_status['required_gates'].values()), child_status['required_gates'])
-
             self.git('add', 'src/one.py')
             child_tree = self.git('write-tree').strip()
             child_commit = self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                                     '-c', 'commit.gpgsign=false', 'commit-tree', child_tree,
                                     '-p', baseline_sha, '-m', 'Complete dispatched unit child').strip()
-            integrated = integrate_child(
-                parent, 'A', 'test-owner', claim['fence'], 'unit-child-A', child_commit,
-                baseline_sha, {},
-            )
+            # Missing Terra evidence must leave only a provisional snapshot.
+            with self.assertRaisesRegex(WorkflowError,'fresh child evidence'):
+                integrate_child(parent,'A','test-owner',claim['fence'],'unit-child-A',child_commit,baseline_sha,{})
+            self.assertNotIn('unit-child-A',parent.children)
+            self.assertEqual(parent.coordinator.status()[0]['state'],'dispatching')
+            # A new candidate revision needs another immutable intent.
+            child_commit = self.git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+                                    '-c','commit.gpgsign=false','commit-tree',child_tree,
+                                    '-p',baseline_sha,'-m','Revised unit child commit').strip()
+            with self.assertRaisesRegex(WorkflowError,'fresh child evidence'):
+                integrate_child(parent,'A','test-owner',claim['fence'],'unit-child-A',child_commit,baseline_sha,{})
+            self.assertEqual(len(list((parent.directory/'integrations').glob('*.json'))),2)
+            self.assertNotIn('unit-child-A',parent.children)
+            head = self._record_review(self.workflow, candidate, head, 'terra_review', None, 'unit-terra')
+            child_status = workflow_status(self.workflow, self.state)
+            self.assertTrue(child_status['complete'], child_status['blockers'])
+            self.assertTrue(all(child_status['required_gates'].values()), child_status['required_gates'])
+
+            # Inject a throwaway bad ref to exercise the public seal/accept route.
+            from ub_execute.workflow_v2.parent_api import seal_child,parent_action
+            reference=package['admission_inputs']['policy']['integration_ref']
+            blob=subprocess.check_output(['git','-C',str(self.root),'hash-object','-w','--stdin'],input=b'outside task scope\n').decode().strip()
+            self.git('update-index','--add','--cacheinfo','100644',blob,'unrelated.txt')
+            outside_tree=self.git('write-tree').strip()
+            outside_commit=self.git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+                                    '-c','commit.gpgsign=false','commit-tree',outside_tree,
+                                    '-p',baseline_sha,'-m','Unit-only out-of-scope fault').strip()
+            self.git('update-ref',reference,outside_commit,baseline_sha)
+            outside=seal_child(parent,'unit-child-A',outside_commit,{})
+            self.assertTrue(outside['status']['complete'])
+            self.assertNotIn('unit-child-A',parent.children)
+            with self.assertRaisesRegex(WorkflowError,'completion is not verified'):
+                parent_action(str(parent_state),'accept',{'task_id':'A','owner':'test-owner',
+                      'fence':claim['fence'],'child_id':'unit-child-A','child_evidence':outside['evidence']})
+            # Only this disposable fault-injection test restores the unaccepted ref.
+            self.git('update-ref',reference,baseline_sha,outside_commit)
+            self.git('update-index','--force-remove','unrelated.txt')
+            # Simulate process loss after ref CAS but before binding publication.
+            with patch('ub_execute.workflow_v2.integration_evidence.publish_integration_binding',
+                       side_effect=WorkflowError('simulated lost response after CAS')):
+                with self.assertRaisesRegex(WorkflowError,'lost response'):
+                    integrate_child(parent,'A','test-owner',claim['fence'],'unit-child-A',
+                                    child_commit,baseline_sha,{})
+            self.assertNotIn('unit-child-A',parent.children)
+            self.assertNotEqual(self.git('rev-parse',reference).strip(),baseline_sha)
+            parent.coordinator.mark_uncertain('A','test-owner',claim['fence'])
+            # Later private edits cannot replace the pre-CAS verified evidence.
+            (self.root/'src/one.py').write_text('def double(value):\n    return value - 500\n',encoding='utf-8')
+            integrated = integrate_child(parent,'A','test-owner',claim['fence'],'unit-child-A',
+                                         child_commit,baseline_sha,{})
             self.assertEqual(integrated['parent_status']['accepted_tasks'], 1)
             self.assertEqual(integrated['parent_status']['tasks'][0]['state'], 'accepted')
             accepted_commit = integrated['integration']['commit']
