@@ -90,7 +90,10 @@ class TaskCleanupTests(unittest.TestCase):
     def test_legacy_calls_keep_their_preceding_catalog_entries(self):
         from ub_execute.tools import catalog
         names = [r['name'] for r in catalog()]
-        self.assertEqual(names[-4:],['workflow_v2_run_check_streams','task_cleanup_enable','task_cleanup_status','task_cleanup_sweep'])
+        self.assertEqual(names[-11:],['workflow_v2_run_check_streams','task_cleanup_enable','task_cleanup_status','task_cleanup_sweep',
+                                  'workflow_v2_context_prepare','workflow_v2_bounded_call','workflow_v2_artifact_read',
+                                  'workflow_v2_usage_record','workflow_v2_usage_report',
+                                  'workflow_v2_native_amendment_prepare','workflow_v2_native_amendment_adopt'])
         for value in (None,True,0,[],{}):
             with self.subTest(value=value), self.assertRaises(WorkflowError):
                 self.runtime.task_cleanup_enable(value,'Invalid run identity.')

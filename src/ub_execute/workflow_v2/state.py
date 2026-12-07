@@ -419,11 +419,19 @@ def _state_view(workflow, path, records, root, *, resolve_adoption=True):
         from .defaults import _apply_context_refresh, _overlay_from_event, effective_state_workflow
         effective = effective_state_workflow(workflow, records, root)
         if effective is not workflow:
-            event = next(row['event'] for row in records if row['event'].get('type') == 'adopt_defaults')
-            overlay = _overlay_from_event(workflow, event, root)
-            for row in records:
-                if row['event'].get('type') == 'refresh_context':
-                    overlay = _apply_context_refresh(workflow, row['event'], root, overlay, records)
+            event = next((row['event'] for row in records if row['event'].get('type') == 'adopt_defaults'), None)
+            overlay = _overlay_from_event(workflow, event, root) if event else None
+            start = next((row['sequence'] for row in records if row['event'].get('type') == 'adopt_defaults'), 0)
+            if overlay is not None:
+                for row in records[start:]:
+                    kind = row['event'].get('type')
+                    if kind == 'amend_native_contracts':
+                        from .defaults import _reference
+                        artifact = _reference(root, row['event']['artifact_ref'], 'Native amendment')
+                        overlay = {**overlay, 'safeguards_profile': artifact['amended_profile'],
+                                   'native_amendment': artifact}
+                    elif kind == 'refresh_context':
+                        overlay = _apply_context_refresh(workflow, row['event'], root, overlay, records)
             return _state_view_effective(effective, path, records, root, overlay)
     return _state_view_effective(workflow, path, records, root)
 
@@ -437,6 +445,8 @@ def _state_view_effective(workflow, path, records, root, overlay=None):
         event = item['event']
         if event.get('type') == 'adopt_defaults':
             adopted_owner = event.get('owner_agent_id')
+        if event.get('type') == 'amend_native_contracts':
+            owner = event.get('owner_agent_id')
         if event.get('type') in {'candidate', 'runtime_rebind'}:
             candidate_event, owner = event, event['owner_agent_id']
     if owner is None:
@@ -649,6 +659,22 @@ def _validate_event_types(event):
         if not isinstance(event.get('artifact_ref'), dict) or set(event['artifact_ref']) != {'path', 'sha256'}:
             raise WorkflowError('Context refresh artifact reference is invalid')
         return
+    if kind == 'amend_native_contracts':
+        required = {'type', 'version', 'base_workflow_hash', 'artifact_ref', 'owner_agent_id', 'expected_head',
+                    'old_profile_sha256', 'new_profile_sha256', 'old_contracts_sha256',
+                    'new_contracts_sha256', 'affected_evidence_sha256'}
+        if (set(event) != required or type(event.get('version')) is not int or event['version'] != 1 or
+                not all(isinstance(event.get(key), str) and event[key].strip()
+                        for key in ('base_workflow_hash', 'owner_agent_id', 'old_profile_sha256',
+                                    'new_profile_sha256', 'old_contracts_sha256', 'new_contracts_sha256',
+                                    'affected_evidence_sha256')) or
+                any(len(event[key]) != 64 or any(c not in '0123456789abcdef' for c in event[key])
+                    for key in ('base_workflow_hash', 'old_profile_sha256', 'new_profile_sha256',
+                                'old_contracts_sha256', 'new_contracts_sha256', 'affected_evidence_sha256')) or
+                event.get('expected_head') is not None and not isinstance(event.get('expected_head'), str) or
+                not isinstance(event.get('artifact_ref'), dict) or set(event['artifact_ref']) != {'path', 'sha256'}):
+            raise WorkflowError('Native amendment transition fields are invalid')
+        return
     if kind == 'proof_evidence':
         if set(event) != {'type', 'evidence'} or not isinstance(event['evidence'], dict):
             raise WorkflowError("Proof evidence event fields are invalid")
@@ -725,6 +751,8 @@ def _validate_transition(workflow, event, records, root):
     owner = view['owner_agent_id']
     if kind == 'adopt_defaults':
         from .defaults import _overlay_from_event
+        if any(record['event'].get('type') == 'amend_native_contracts' for record in records):
+            raise WorkflowError('Defaults cannot be adopted after a native contract amendment')
         if any(record['event'].get('type') == 'adopt_defaults' for record in records):
             raise WorkflowError('Defaults were already adopted for this workflow')
         if event['expected_head'] != _head(records):
@@ -750,6 +778,9 @@ def _validate_transition(workflow, event, records, root):
         if adoption is None or event['expected_head'] != _head(records) or event['base_workflow_hash'] != workflow['workflow_hash']:
             raise WorkflowError('Context refresh needs an adopted workflow and current journal head')
         overlay = _overlay_from_event(workflow, adoption, root)
+        from .defaults import effective_state_workflow
+        active_workflow = effective_state_workflow(workflow, records, root)
+        overlay = {**overlay, 'safeguards_profile': active_workflow['input']['safeguards_profile']}
         refreshed = _apply_context_refresh(workflow, event, root, overlay, records + [{'event': event, 'sequence': len(records) + 1}])
         if event['owner_agent_id'] != view['owner_agent_id']:
             raise WorkflowError('Context refresh must keep the original implementation owner')
@@ -759,6 +790,18 @@ def _validate_transition(workflow, event, records, root):
         if not _retrieval_receipt_current(refreshed['retrieval_receipt'], root,
                                           expected_query=_task_query(workflow, refreshed['task_id'])):
             raise WorkflowError('Context refresh needs valid local retrieval evidence for the current sources and profile')
+        return
+    if kind == 'amend_native_contracts':
+        if event['expected_head'] != _head(records) or event['base_workflow_hash'] != workflow['workflow_hash']:
+            raise WorkflowError('Native amendment needs the current journal head and base workflow')
+        if any(row['event'].get('type') == 'amend_native_contracts' for row in records):
+            raise WorkflowError('Native contracts were already amended for this workflow')
+        if event['owner_agent_id'] != owner:
+            raise WorkflowError('Native amendment must keep the recorded implementation owner')
+        from .native_amendments import _validate_amendment_artifact
+        artifact = _validate_amendment_artifact(workflow, root, event, records)
+        if artifact['expected_head'] != event['expected_head']:
+            raise WorkflowError('Native amendment proposal is stale')
         return
     from .defaults import effective_state_workflow
     effective_workflow = effective_state_workflow(workflow, records, root)
@@ -803,6 +846,17 @@ def _validate_transition(workflow, event, records, root):
         contract = next((item for item in profile.get('proof_contracts', []) if item.get('id') == evidence.get('contract_id')), None)
         native = bool(profile.get('version') == 2 and isinstance(contract, dict) and contract.get('native_runner') is not None)
         expected_schema = 'workflow-v2-native-proof-evidence' if native else 'workflow-v2-proof-evidence'
+        amendment = workflow.get('native_amendment')
+        if native and amendment is not None:
+            from .native_amendments import validate_effective_amendment_metadata
+            amendment_artifact = validate_effective_amendment_metadata(workflow, root)
+            expected_support = {item['path']: item['sha256'] for item in amendment_artifact['support_inputs']}
+            from .native_amendments import verify_amended_support_binding
+            if (evidence.get('support_inputs') != expected_support or
+                    evidence.get('support_inputs_after') != expected_support or
+                    not verify_amended_support_binding(workflow, root, amendment_artifact,
+                                                       evidence.get('support_source_commit'), expected_support)):
+                raise WorkflowError('Native proof must bind all reviewed amendment support files')
         if (contract is None or claimed_hash != digest_json(unhashed) or
                 evidence.get('schema') != expected_schema or type(evidence.get('version')) is not int or evidence.get('version') != 1 or
                 evidence.get('workflow_hash') != workflow['workflow_hash'] or evidence.get('candidate_hash') != current or

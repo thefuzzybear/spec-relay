@@ -382,6 +382,29 @@ WORKFLOW_V2_SCHEMAS = {
         "finding_ids":{"type":"array","items":{"type":"string"}}},
     "workflow_v2_run_check_streams": {"workflow":{"type":"object"},"check_id":{"type":"string"},
                                       "repository_root":{"type":"string"},"log_dir":{"type":["string","null"]}},
+    "workflow_v2_native_amendment_prepare": {"workflow_input":{"type":"object"},"repository_root":{"type":"string"},
+                                                "state_path":{"type":"string"},
+                                                "request":{"type":"object","properties":{
+                                                    "reason":{"type":"string"},
+                                                    "approval":{"type":"object","properties":{
+                                                        "approved":{"type":"boolean"},"approver_id":{"type":"string"},
+                                                        "statement":{"type":"string"}},
+                                                        "required":["approved","approver_id","statement"],"additionalProperties":False},
+                                                    "amended_profile":{"type":"object"},
+                                                    "review_ref":{"type":"object","properties":{"path":{"type":"string"},"sha256":{"type":"string"}},
+                                                                  "required":["path","sha256"],"additionalProperties":False},
+                                                    "support_inputs":{"type":"array","minItems":1,"maxItems":128,
+                                                                      "items":{"type":"object","properties":{"path":{"type":"string"},"sha256":{"type":"string"}},
+                                                                               "required":["path","sha256"],"additionalProperties":False}},
+                                                    "config_path":{"type":"string"}},
+                                                    "required":["reason","approval","amended_profile","review_ref","support_inputs","config_path"],
+                                                    "additionalProperties":False}},
+    "workflow_v2_native_amendment_adopt": {"workflow_input":{"type":"object"},"repository_root":{"type":"string"},
+                                             "state_path":{"type":"string"},
+                                             "proposal_ref":{"type":"object","properties":{"path":{"type":"string"},"sha256":{"type":"string"}},
+                                                             "required":["path","sha256"],"additionalProperties":False},
+                                             "expected_head":{"type":["string","null"]},
+                                             "idempotency_key":{"type":"string"},"owner_agent_id":{"type":"string"}},
 }
 WORKFLOW_V2_OPTIONAL = {
     "workflow_v2_run_check_streams": {"log_dir"},
@@ -432,6 +455,16 @@ def _dispatch_workflow_v2(name, arguments):
         from .workflow_v2 import run_check_streams
         return run_check_streams(arguments["workflow"], arguments["check_id"],
                                  arguments["repository_root"], arguments.get("log_dir"))
+    if name == "workflow_v2_native_amendment_prepare":
+        from .workflow_v2.native_amendments import prepare_native_amendment
+        return prepare_native_amendment(arguments["workflow_input"], arguments["repository_root"],
+                                        arguments["state_path"], arguments["request"])
+    if name == "workflow_v2_native_amendment_adopt":
+        from .workflow_v2.native_amendments import adopt_native_amendment
+        return adopt_native_amendment(arguments["workflow_input"], arguments["repository_root"],
+                                     arguments["state_path"], arguments["proposal_ref"],
+                                     arguments["expected_head"], arguments["idempotency_key"],
+                                     arguments["owner_agent_id"])
     if name == "workflow_v2_proof_run":
         return run_python_proof(arguments["workflow"], arguments["contract_id"], arguments["phase"], arguments["repository_root"])
     if name == "workflow_v2_proof_check":
@@ -503,3 +536,9 @@ DESCRIPTIONS.update(EFFICIENCY_DESCRIPTIONS)
 WORKFLOW_V2_SCHEMAS.update(EFFICIENCY_SCHEMAS)
 WORKFLOW_V2_OPTIONAL.update(EFFICIENCY_OPTIONAL)
 READ_ONLY.add('workflow_v2_artifact_read')
+
+# Append recovery tools after all descriptors from the preceding release.
+DESCRIPTIONS.update({
+    "workflow_v2_native_amendment_prepare": "Prepare a reviewed native proof amendment proposal.",
+    "workflow_v2_native_amendment_adopt": "Adopt a reviewed native proof amendment with an expected journal head.",
+})

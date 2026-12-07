@@ -157,6 +157,19 @@ def main(argv=None):
     native_bound_parser.add_argument('--phase', required=True, choices=['red', 'green', 'known-good', 'known-bad'])
     native_bound_parser.add_argument('--repo-root', required=True)
     native_bound_parser.add_argument('--support-inputs', required=True)
+    amendment_prepare_parser = sub.add_parser('native-amendment-prepare', help='Prepare one approved native proof amendment proposal.')
+    amendment_prepare_parser.add_argument('--input', '--workflow', dest='input', required=True, help='Path to the raw approved base input JSON.')
+    amendment_prepare_parser.add_argument('--repo-root', required=True)
+    amendment_prepare_parser.add_argument('--state', required=True)
+    amendment_prepare_parser.add_argument('--request', required=True)
+    amendment_adopt_parser = sub.add_parser('native-amendment-adopt', help='Adopt one reviewed native proof amendment proposal.')
+    amendment_adopt_parser.add_argument('--input', '--workflow', dest='input', required=True, help='Path to the raw approved base input JSON.')
+    amendment_adopt_parser.add_argument('--repo-root', required=True)
+    amendment_adopt_parser.add_argument('--state', required=True)
+    amendment_adopt_parser.add_argument('--proposal', required=True)
+    amendment_adopt_parser.add_argument('--expected-head', required=True)
+    amendment_adopt_parser.add_argument('--idempotency-key', required=True)
+    amendment_adopt_parser.add_argument('--owner-agent-id', required=True)
     args = parser.parse_args(argv)
     try:
         if args.operation == 'package-compile':
@@ -249,6 +262,14 @@ def main(argv=None):
             from .native_proofs import run_native_proof_bound
             _emit(run_native_proof_bound(_read(args.workflow), args.contract_id, args.phase,
                                          args.repo_root, _read(args.support_inputs)))
+        elif args.operation == 'native-amendment-prepare':
+            from .native_amendments import prepare_native_amendment
+            _emit(prepare_native_amendment(_read(args.input), args.repo_root, args.state, _read(args.request)))
+        elif args.operation == 'native-amendment-adopt':
+            from .native_amendments import adopt_native_amendment
+            _emit(adopt_native_amendment(_read(args.input), args.repo_root, args.state,
+                                         _read(args.proposal), args.expected_head,
+                                         args.idempotency_key, args.owner_agent_id))
         return 0
     except (WorkflowError, OSError) as exc:
         print(str(exc), file=sys.stderr)

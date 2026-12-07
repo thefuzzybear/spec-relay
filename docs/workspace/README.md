@@ -31,8 +31,8 @@ Read [the location registry](locations.json) for exact component identities.
 
 ## Runtime identities
 
-The installed default is `94b9d133b846cd3c403c693c370d3144548a5c86`.
-The previous default `d193712a892477a1c1f7e53d37315bdbc31dc0a2` remains available for rollback and explicit saved pins.
+The installed default is `02ee0a24242f26ec00ee49d186026126eb280a5c`.
+The previous default `94b9d133b846cd3c403c693c370d3144548a5c86` remains available for rollback and explicit saved pins.
 The tested recovery candidate remains `dcb106cb80d44b03fcfd690d2c34b95cf91e2f8b`.
 The development branch is `spec-relay/consolidated`.
 It includes that candidate and this workspace documentation.
@@ -41,9 +41,9 @@ Deployment of the tested source was explicitly authorized after consolidation. E
 Use `bin/workflow-v2` for a run that uses the installed default.
 Use `releases/<SHA>/workflow-v2` when an existing run has an explicit qualified recovery pin.
 Keep that pin consistent for status, proofs, checks, and transitions.
-The project MCP configuration uses the installed release and enables all 19 V2 workflow tools. Legacy MCP configuration remains unchanged.
+The project MCP configuration uses the installed release and enables all 24 V2 workflow tools. Legacy MCP configuration remains unchanged.
 Deployment checks passed MCP initialization, ping, tool discovery, tool invocation, and the 768-dimension local embedding probe.
-An existing loaded chat can retain the previous 11-tool catalog until its MCP connection is refreshed.
+An existing loaded chat can retain the previous 19-tool catalog until its MCP connection is refreshed.
 The live chat refresh remains pending because native app automation is blocked and no running app-server control socket is available.
 Use the app's MCP reconnect control to finish that step. The updated default CLI is available immediately.
 

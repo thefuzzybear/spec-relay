@@ -557,6 +557,17 @@ def _run_native_proof(workflow, contract_id, phase, repository_root, support_inp
         raise WorkflowError('Native proof repository root does not match workflow')
     profile = workflow['input'].get('safeguards_profile')
     validate_native_profile(profile, workflow['input'], root)
+    from .native_amendments import validate_effective_amendment_metadata
+    amendment = validate_effective_amendment_metadata(workflow, root)
+    if amendment is not None:
+        if support_binding is None:
+            raise WorkflowError('Amended native proofs require the reviewed support file set.')
+        expected_support = {item['path']: item['sha256'] for item in amendment['support_inputs']}
+        if support_binding['files'] != expected_support or support_binding['source_commit'] != amendment['source_commit']:
+            from .native_support import verify_support_binding
+            if (support_binding['files'] != expected_support or
+                    not verify_support_binding(workflow, root, amendment['source_commit'], expected_support)):
+                raise WorkflowError('Amended native proof support does not match its reviewed file set.')
     contract = next((c for c in profile['proof_contracts'] if c['id'] == contract_id), None)
     if contract is None or phase not in {'red', 'green', 'known-good', 'known-bad'}:
         raise WorkflowError('Unknown native proof contract or phase')
@@ -735,6 +746,8 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
         raise WorkflowError('Native proof repository root does not match workflow')
     profile = workflow['input'].get('safeguards_profile')
     validate_native_profile(profile, workflow['input'], root)
+    from .native_amendments import validate_effective_amendment_metadata
+    amendment = validate_effective_amendment_metadata(workflow, root)
     if not isinstance(evidence, list): raise WorkflowError('Native proof evidence must be a list')
     blockers, classes = [], {}
     current = candidate_fingerprint(workflow, root)
@@ -769,6 +782,10 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
             support_fields = {'support_source_commit', 'support_inputs', 'support_inputs_after'}
             has_support = support_fields <= set(item)
             fields_valid = set(item) == NATIVE_EVIDENCE_FIELDS or has_support and set(item) == NATIVE_EVIDENCE_FIELDS | support_fields
+            if amendment is not None:
+                expected_support = {entry['path']: entry['sha256'] for entry in amendment['support_inputs']}
+                from .native_amendments import verify_amended_support_binding
+                fields_valid = fields_valid and has_support and item.get('support_inputs') == expected_support and item.get('support_inputs_after') == expected_support and verify_amended_support_binding(workflow, root, amendment, item.get('support_source_commit'), expected_support)
             support_good = True
             if has_support:
                 from .native_support import verify_support_binding

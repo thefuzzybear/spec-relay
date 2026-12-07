@@ -69,6 +69,40 @@ Identify the approved requirement text that supports each oracle observation.
 A test or oracle cannot create a missing requirement.
 A placeholder requirement blocks semantic acceptance even when its tests pass.
 
+## Amend a native proof contract
+
+Use an amendment only to update native selectors or bind reviewed setup and owned target files.
+Keep the raw approved input and journal unchanged during preparation.
+Run `native-amendment-prepare --input` with the raw input, request, repository root, and journal path.
+The `--workflow` alias also reads raw input.
+The MCP tool uses `workflow_input` for the same input.
+
+The request needs a reason, explicit approval, amended profile, independent review reference, support references, and config path.
+The review must bind the current base hash, journal head, owner, and profile hashes.
+It must also bind the change digest, support set, config path, source commit, and test source hashes.
+Keep the reviewer ID different from the owner and approver IDs.
+Keep references exact and use content-addressed artifacts where required.
+
+Change native case selectors only.
+Append only the reviewed `--config` path to a native runner command.
+Add native inputs only from paths that the task already owns.
+Keep assertions, fixtures, fault challenges, profile policy, runner identity, and environment unchanged.
+Preserve Python contracts and every existing native input.
+Use the same support set in all four native proof phases.
+
+Adopt with the current journal head, recorded owner ID, and a unique idempotency key.
+Adoption appends one event and keeps every earlier record and counter.
+It does not create a candidate event.
+An amendment can make earlier evidence stale.
+Keep that evidence and rerun required gates against the effective profile.
+Use `effective_compiled_workflow` from the adoption receipt for proof and check evidence.
+Keep the original input as the base for journal transitions and status.
+`workflow_v2_context` also returns both compiled values.
+Qualify a successor release before you change a saved runtime pin.
+
+Read [native amendment commands and bindings](../../docs/workflow-v2-safeguards.md#cli-operations) for request and review fields.
+Read [the native amendment tests](../../tests/test_workflow_v2_native_amendments.py) for fixture shapes.
+
 ## Check progress
 
 Record each candidate and failure outcome. Keep the full history.

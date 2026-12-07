@@ -80,20 +80,31 @@ def validate_frozen_workflow(workflow):
     allowed_profiles = [expected_input.get('safeguards_profile')]
     for row in records:
         event = row['event']
-        if event.get('type') in {'adopt_defaults', 'refresh_context'}:
+        if event.get('type') in {'adopt_defaults', 'refresh_context', 'amend_native_contracts'}:
             from .defaults import _reference
             artifact = _reference(root, event['artifact_ref'])
-            allowed_profiles.append(artifact.get('safeguards_profile'))
+            allowed_profiles.append(artifact.get('safeguards_profile', artifact.get('amended_profile')))
     proposed = deepcopy(value)
     profile = proposed.pop('safeguards_profile', None)
     expected_input.pop('safeguards_profile', None)
     if proposed != expected_input or profile not in allowed_profiles:
         raise WorkflowError('The frozen view changes the recorded execution contract.')
+    amendment_metadata = None
+    if 'native_amendment' in workflow:
+        amendments = [row['event'] for row in records if row['event'].get('type') == 'amend_native_contracts']
+        reference = workflow['native_amendment'].get('artifact_ref') if isinstance(workflow['native_amendment'], dict) else None
+        if len(amendments) != 1 or reference != amendments[0].get('artifact_ref'):
+            raise WorkflowError('Frozen native amendment metadata does not match the child journal.')
+        from .native_amendments import validate_effective_amendment_metadata
+        validate_effective_amendment_metadata(workflow, root)
+        amendment_metadata = deepcopy(workflow['native_amendment'])
     rebased = deepcopy(value)
     rebased['repository']['root'] = str(root)
     fresh = compile_workflow(rebased, root)
     expected = {**fresh, 'input': value, 'workflow_hash': digest_json(value),
                 'repository_root': base['repository_root']}
+    if amendment_metadata is not None:
+        expected['native_amendment'] = amendment_metadata
     if canonical_bytes(expected) != canonical_bytes(_base_fields(workflow)):
         raise WorkflowError('The frozen compiled definition does not match its source.')
     return root

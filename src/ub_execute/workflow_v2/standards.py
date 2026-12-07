@@ -122,6 +122,16 @@ def validate_profiles(profiles, workflow_input, root):
     return profiles
 
 
+def _native_receipt_contract(check):
+    if (check.get('kind') == 'unittest' and
+            check.get('report', {}).get('format') == 'unittest-text'):
+        return 'legacy'
+    if (check.get('kind') == 'command' and check.get('runner') == 'command' and
+            check.get('report') == {'format': 'exit-zero', 'minimum_tests': 0}):
+        return 'manifest'
+    return None
+
+
 def _validate_native_ts_adapters(profile, checks, root):
     adapters = profile.get('check_adapters')
     refs = profile['checks']
@@ -131,10 +141,9 @@ def _validate_native_ts_adapters(profile, checks, root):
         raise WorkflowError("Version 2 TypeScript checks must share one native repository check")
     check_id = next(iter(check_ids))
     check = checks[check_id]
-    legacy_unittest = check['kind'] == 'unittest' and check['report']['format'] == 'unittest-text'
-    command_runner = (check['kind'] == 'command' and check['runner'] == 'command' and
-                      check['report'] == {'format': 'exit-zero', 'minimum_tests': 0})
-    if not legacy_unittest and not command_runner:
+    contract = _native_receipt_contract(check)
+    command_runner = contract == 'manifest'
+    if contract is None:
         raise WorkflowError("Version 2 TypeScript adapter must bind a pinned repository check")
     if not isinstance(adapters, list) or len(adapters) != 1:
         raise WorkflowError("Version 2 TypeScript profile needs one exact native adapter binding")
@@ -255,8 +264,15 @@ def _native_check_receipt(workflow, check_evidence, binding, root, current):
     if not isinstance(receipt['report_path'], str) or not isinstance(receipt['report_sha256'], str):
         return False
     try:
-        manifest_paths = [item['path'] for item in binding['adapter_files'] if item['path'].endswith('.json')]
-        if len(manifest_paths) > 1:
+        check = next((item for item in workflow['input']['checks'] if item['id'] == binding['check_id']), None)
+        contract = _native_receipt_contract(check) if check is not None else None
+        if contract is None:
+            return False
+        # Legacy adapters may pin ordinary JSON config. Only the validated
+        # command-runner contract gives a JSON file manifest semantics.
+        manifest_paths = ([item['path'] for item in binding['adapter_files'] if item['path'].endswith('.json')]
+                          if contract == 'manifest' else [])
+        if contract == 'manifest' and len(manifest_paths) != 1:
             return False
         report_name = normalized_repo_path(receipt['report_path'], 'Native report path')
         report_path = root / report_name

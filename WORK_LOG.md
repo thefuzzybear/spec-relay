@@ -195,3 +195,17 @@ Seven paired large-context reads measured median serialized MCP result sizes of 
 Median local call time was 23.879 ms for the original read and 29.317 ms for the bounded read. No legacy response path was converted to the new wrapper.
 CLI and STDIO MCP transport checks passed. No paid model, application run, installed release, runtime pin, Keychain, or model service changed.
 Private baseline, qualification tree, tests, transport results, local pilot, and benchmark records are in `.state/efficiency-upgrade-20261208/`.
+
+## 2026-12-08: combined EAW receipt and native-contract recovery release
+
+The EAW receipt validator now uses the validated runner contract to distinguish legacy unittest JSON configuration from modern manifests.
+A regression reproduces the old failure. Genuine legacy check evidence now passes, while changed source, stale hashes, failed commands, and unsafe reports remain blocked.
+The combined release also includes the pending native proof amendment implementation, CLI and MCP transports, reviewed support bindings, frozen replay validation, finite fractional report data, instructions, and regression tests.
+Native amendments preserve original journals, owners, assertions, counters, budgets, and acceptance gates. They require independent review and exact source bindings.
+All 117 preceding tool descriptors remain unchanged. Two amendment tools append after them. Exact catalog tests include the five already released efficiency tools.
+Qualification covered 1,780 runtime cases: 1,744 passed and 36 retained existing platform or opt-in skips. The three vendor suites passed 302 tests.
+Initial bootstrap import failures were rerun with their pinned dependency receipt. The legacy Git archive test ran from the canonical checkout. Corrected catalog assertions and the preserved legacy adoption error passed focused reruns.
+No skip condition or application validation gate changed. Optional model and host qualification remain unchanged.
+The private qualification manifest and original logs are in `.state/combined-release-20261208/`. EAW retained four candidates, three repairs, the original owner, and the unchanged journal hash.
+The user authorized one combined deployment. Existing release directories and explicit run pins remain intact. Runtime migration uses the existing independently reviewed `runtime_rebind` transition.
+Read `docs/workflow-v2-eaw-recovery.md` for the supported transition fields and recovery procedure. Keychain remained closed.

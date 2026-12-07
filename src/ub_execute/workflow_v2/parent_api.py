@@ -1,4 +1,6 @@
 """Explicit parent operations shared by the additive CLI and MCP tools."""
+import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -30,6 +32,38 @@ def parent_status(state_dir):
         return {**parent.status(),'planning_blockers':parent.package['blockers']}
     finally:
         parent.close()
+
+
+
+def _loads_evidence_json(raw):
+    """Parse referenced evidence JSON without the canonical integer-only profile."""
+    try:
+        return json.loads(raw, object_pairs_hook=_evidence_pairs, parse_float=_parse_evidence_float,
+                          parse_constant=_reject_evidence_constant)
+    except WorkflowError:
+        raise
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkflowError("Referenced evidence is not valid JSON") from exc
+
+
+def _evidence_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise WorkflowError("Referenced evidence contains a duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_evidence_constant(value):
+    raise WorkflowError("Referenced evidence contains a non-finite number")
+
+
+def _parse_evidence_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise WorkflowError("Referenced evidence contains a non-finite number")
+    return number
 
 
 def _record_files(root, workflow, state):
@@ -81,7 +115,9 @@ def _record_files(root, workflow, state):
         raw = path.read_bytes()
         found[rel.as_posix()] = raw
         if path.suffix == '.json':
-            pending.append(strict_loads(raw))
+            # Runner reports can contain fractional timing values. These are
+            # valid evidence data, but not valid canonical journal values.
+            pending.append(_loads_evidence_json(raw))
     return found
 
 

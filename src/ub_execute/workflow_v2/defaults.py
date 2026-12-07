@@ -354,29 +354,52 @@ def effective_state_workflow(base, records, root=None):
     adoptions = [row['event'] for row in records if row['event'].get('type') == 'adopt_defaults']
     if len(adoptions) > 1:
         raise WorkflowError('A workflow can adopt defaults only once')
-    if not adoptions:
-        return base
-    event = adoptions[0]
-    artifact = _overlay_from_event(base, event, root)
-    overlay = artifact
-    # The event must follow the exact journal head and candidate that it names.
-    row = next(row for row in records if row['event'] is event or row['event'] == event)
-    prior = records[:row['sequence'] - 1]
-    prior_head = prior[-1]['record_hash'] if prior else None
-    if event['expected_head'] != prior_head:
-        raise WorkflowError('Defaults adoption journal head binding is invalid')
-    owner = next((r['event'].get('owner_agent_id') for r in reversed(prior) if r['event'].get('type') == 'candidate'), None)
-    candidate = next((r['event'].get('candidate_hash') for r in reversed(prior) if r['event'].get('type') == 'candidate'), None)
-    if ((owner is None and candidate is not None) or (owner is not None and event['owner_agent_id'] != owner) or
-            event['candidate_hash'] != candidate):
-        raise WorkflowError('Defaults adoption must bind the current candidate and original owner')
-    for refresh_row in records[row['sequence']:]:
-        if refresh_row['event'].get('type') == 'refresh_context':
+    overlay = None
+    if adoptions:
+        event = adoptions[0]
+        overlay = _overlay_from_event(base, event, root)
+        row = next(row for row in records if row['event'] is event or row['event'] == event)
+        prior = records[:row['sequence'] - 1]
+        prior_head = prior[-1]['record_hash'] if prior else None
+        if event['expected_head'] != prior_head:
+            raise WorkflowError('Defaults adoption journal head binding is invalid')
+        owner = next((r['event'].get('owner_agent_id') for r in reversed(prior) if r['event'].get('type') == 'candidate'), None)
+        candidate = next((r['event'].get('candidate_hash') for r in reversed(prior) if r['event'].get('type') == 'candidate'), None)
+        if ((owner is None and candidate is not None) or (owner is not None and event['owner_agent_id'] != owner) or
+                event['candidate_hash'] != candidate):
+            raise WorkflowError('Defaults adoption must bind the current candidate and original owner')
+        start = row['sequence']
+    else:
+        start = 0
+    amendments = [entry for entry in records[start:] if entry['event'].get('type') == 'amend_native_contracts']
+    if len(amendments) > 1:
+        raise WorkflowError('A workflow can amend native contracts only once')
+    amendment_metadata = None
+    for refresh_row in records[start:]:
+        kind = refresh_row['event'].get('type')
+        if kind == 'amend_native_contracts':
+            from .native_amendments import _validate_amendment_artifact
+            artifact = _validate_amendment_artifact(base, root, refresh_row['event'], records[:refresh_row['sequence'] - 1])
+            overlay = overlay or {'safeguards_profile': base['input'].get('safeguards_profile')}
+            overlay = {**overlay, 'safeguards_profile': artifact['amended_profile']}
+            amendment_metadata = {'artifact_ref': refresh_row['event']['artifact_ref'],
+                                  'base_workflow_hash': base['workflow_hash'],
+                                  'support_inputs': artifact['support_inputs'],
+                                  'config_path': artifact['config_path'],
+                                  'source_commit': artifact['source_commit'],
+                                  'test_sources': artifact['test_sources'],
+                                  'review_ref': artifact['review_ref'],
+                                  'changes_sha256': artifact['changes_sha256']}
+        elif kind == 'refresh_context' and overlay is not None:
             overlay = _apply_context_refresh(base, refresh_row['event'], root, overlay, records)
+    if overlay is None:
+        return base
     value = deepcopy(base['input'])
-    value['safeguards_profile'] = artifact['safeguards_profile']
+    value['safeguards_profile'] = overlay['safeguards_profile']
     from .frozen_workflow import compile_in_read_namespace
     effective = compile_in_read_namespace(value, root, base)
+    if amendment_metadata is not None:
+        effective['native_amendment'] = amendment_metadata
     return effective
 
 
@@ -398,12 +421,14 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
     if task is None:
         raise WorkflowError('Unknown task id')
     state_file = state_path
+    active_profile = base['input'].get('safeguards_profile')
     if state_file.exists():
         from .state import _read
         records = _read(state_file, base['workflow_hash'])
         active = effective_state_workflow(base, records, root)
         if safeguards_profile is None and active is not base:
             safeguards_profile = active['input'].get('safeguards_profile')
+        active_profile = active['input'].get('safeguards_profile')
     profile_path = profile_path or os.environ.get('SPEC_RELAY_V2_PROFILE_PATH')
     parser_cache_dir = parser_cache_dir or os.environ.get('SPEC_RELAY_V2_PARSER_CACHE')
     blockers = []
@@ -416,7 +441,7 @@ def prepare_workflow(workflow_input, repository_root, task_id, state_path, *, sa
             safeguards_profile = base['input']['safeguards_profile']
         else:
             blockers.append({'id': 'safeguards_profile', 'reason': 'No reviewed safeguards profile was supplied. Proof contracts and oracles cannot be inferred safely.'})
-    elif base['input'].get('safeguards_profile') is not None and safeguards_profile != base['input']['safeguards_profile']:
+    elif active_profile is not None and safeguards_profile != active_profile:
         blockers.append({'id': 'safeguards_profile', 'reason': 'Preparation cannot replace safeguards already frozen in the workflow input.'})
     retrieval = None
     if not profile_path:
@@ -570,8 +595,10 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
     artifact = _reference(root, proposal_ref)
     if artifact.get('task_id') != task_id or artifact.get('base_workflow_hash') != base['workflow_hash']:
         raise WorkflowError('Defaults proposal does not bind the requested workflow and task')
-    if (base['input'].get('safeguards_profile') is not None and
-            artifact.get('safeguards_profile') != base['input']['safeguards_profile']):
+    current_profile = base['input'].get('safeguards_profile')
+    if existing_records:
+        current_profile = effective_state_workflow(base, existing_records, root)['input'].get('safeguards_profile')
+    if current_profile is not None and artifact.get('safeguards_profile') != current_profile:
         raise WorkflowError('Adoption cannot weaken or replace safeguards already frozen in the workflow input')
     receipt = artifact.get('retrieval_receipt')
     if not _retrieval_receipt_current(receipt, root, expected_query=_task_query(base, task_id)):
@@ -594,7 +621,8 @@ def adopt_workflow(workflow_input, repository_root, task_id, state_path, *, prop
     adopted = next((record['event'] for record in records if record['event'].get('type') == 'adopt_defaults'), None)
     if adopted is not None:
         existing = _overlay_from_event(base, adopted, root)
-        if artifact['safeguards_profile'] != existing['safeguards_profile']:
+        active = effective_state_workflow(base, records, root)
+        if artifact['safeguards_profile'] != active['input']['safeguards_profile']:
             raise WorkflowError('Context refresh cannot change the adopted safeguards profile')
         event = {'type': 'refresh_context', 'version': 1, 'base_workflow_hash': base['workflow_hash'],
                  'artifact_ref': proposal_ref, 'owner_agent_id': owner, 'expected_head': expected_head}

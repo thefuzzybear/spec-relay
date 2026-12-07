@@ -72,6 +72,12 @@ def _response(runtime, line, state):
     try:
         request = json.loads(line)
         _validate(request)
+        if _is_native_amendment_call(request):
+            from .workflow_v2.contracts import WorkflowError, strict_loads
+            try:
+                strict_loads(line)
+            except WorkflowError as exc:
+                raise RPCError(-32700, str(exc)) from None
         if "id" not in request:
             return None
         return {"jsonrpc": "2.0", "id": request["id"], "result": _dispatch(runtime, request, state)}
@@ -81,6 +87,16 @@ def _response(runtime, line, state):
         error = {"code": exc.code, "message": str(exc)}
     request_id = request.get("id") if isinstance(request, dict) else None
     return {"jsonrpc": "2.0", "id": request_id, "error": error}
+
+
+def _is_native_amendment_call(request):
+    """Return true only for the two calls that need strict JSON validation."""
+    if not isinstance(request, dict) or request.get("method") != "tools/call":
+        return False
+    params = request.get("params")
+    return (isinstance(params, dict) and
+            params.get("name") in {"workflow_v2_native_amendment_prepare",
+                                   "workflow_v2_native_amendment_adopt"})
 
 
 def serve(runtime, source=None, sink=None, *, workflow_v2_defaults=False):

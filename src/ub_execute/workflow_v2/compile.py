@@ -275,7 +275,8 @@ def validate_compiled_workflow(workflow):
     if 'frozen_source' in workflow:
         from .frozen_workflow import validate_frozen_workflow
         return validate_frozen_workflow(workflow)
-    exact_keys(workflow, {'schema', 'version', 'workflow_id', 'revision', 'workflow_hash', 'repository_root', 'input', 'context_contents', 'spec_path'}, 'compiled workflow')
+    fields = {'schema', 'version', 'workflow_id', 'revision', 'workflow_hash', 'repository_root', 'input', 'context_contents', 'spec_path'}
+    exact_keys(workflow, fields, 'compiled workflow', optional={'native_amendment'})
     if workflow.get('schema') != 'spec-relay-workflow-v2-compiled' or type(workflow.get('version')) is not int or workflow.get('version') != 2:
         raise WorkflowError("Compiled workflow envelope is invalid")
     value = workflow.get('input')
@@ -287,4 +288,7 @@ def validate_compiled_workflow(workflow):
                'spec_path': fresh['spec_path'], 'context_contents': fresh['context_contents']}
     if any(workflow.get(key) != expected for key, expected in derived.items()) or Path(filesystem_path(value['repository']['root'], 'Declared repository root')).resolve() != root:
         raise WorkflowError("Compiled workflow fields do not match strict input validation")
+    if 'native_amendment' in workflow:
+        from .native_amendments import validate_effective_amendment_metadata
+        validate_effective_amendment_metadata(workflow, root)
     return root

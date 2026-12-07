@@ -403,6 +403,22 @@ class FrozenAdoptionIntegrationTests(unittest.TestCase):
         frozen_source.write_text('tampered = True\n', encoding='utf-8')
         self.assertFalse(verifier('A', 'test-owner', 'test-child', evidence))
 
+    def test_parent_snapshot_walk_accepts_fractional_evidence_numbers(self):
+        from ub_execute.workflow_v2.parent_api import _loads_evidence_json
+        value = _loads_evidence_json(b'{"duration":86.50374999999997,"endTime":1796671986637.5037}')
+        self.assertAlmostEqual(value['duration'], 86.50374999999997)
+        self.assertAlmostEqual(value['endTime'], 1796671986637.5037)
+        with self.assertRaises(WorkflowError):
+            _loads_evidence_json(b'{"duration":NaN}')
+        with self.assertRaises(WorkflowError):
+            _loads_evidence_json(b'{"duration":1e999}')
+        with self.assertRaises(WorkflowError):
+            _loads_evidence_json(b'{"duration":1,"duration":2}')
+        # The canonical workflow and journal profile remains integer-only.
+        from ub_execute.workflow_v2.contracts import strict_loads
+        with self.assertRaises(WorkflowError):
+            strict_loads(b'{"duration":86.5}')
+
     def test_parent_dispatch_integration_acceptance_retry_and_restart(self):
         if os.environ.get('FROZEN_ADOPTION_TEST_CHILD') != '1':
             project = Path(__file__).resolve().parents[1]

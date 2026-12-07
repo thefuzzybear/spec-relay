@@ -167,7 +167,7 @@ class EfficiencyTests(unittest.TestCase):
         fixture_path=Path(__file__).parent/'fixtures/workflow_v2_pre_defaults_catalog.json'
         expected=json.loads(fixture_path.read_text());self.assertEqual(catalog()[:len(expected)],expected)
         from ub_execute.efficiency_tools import DESCRIPTIONS
-        self.assertEqual([x['name'] for x in catalog()][-5:],list(DESCRIPTIONS))
+        self.assertEqual([x['name'] for x in catalog()][112:117],list(DESCRIPTIONS))
 
     def test_mcp_error_response_is_bounded_and_does_not_echo_underlying_payload(self):
         with patch('ub_execute.workflow_v2.efficiency_context.context_prepare',side_effect=RuntimeError('private-output-'*10000)):

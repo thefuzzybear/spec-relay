@@ -5,7 +5,7 @@
   "development_checkout": "source",
   "shared_git_repository": "repository",
   "installed_cli": "bin/workflow-v2",
-  "installed_release": "94b9d133b846cd3c403c693c370d3144548a5c86",
+  "installed_release": "02ee0a24242f26ec00ee49d186026126eb280a5c",
   "tested_recovery_release": "dcb106cb80d44b03fcfd690d2c34b95cf91e2f8b",
   "feature_implementation": "paused",
   "workflow_skill": "skills/spec-relay-workflow-v2/SKILL.md",
@@ -22,5 +22,5 @@
   "development_branch": "spec-relay/consolidated",
   "application_pilots": "history/application-pilots",
   "legacy_rollouts": "archive/rollouts",
-  "previous_installed_release": "d193712a892477a1c1f7e53d37315bdbc31dc0a2"
+  "previous_installed_release": "94b9d133b846cd3c403c693c370d3144548a5c86"
 }

@@ -460,6 +460,9 @@ class PublicContextBundleTest(unittest.TestCase):
             "workflow_v2_native_proof_bound",
             "workflow_v2_recovery_authorize", "workflow_v2_run_check_streams",
             "task_cleanup_enable", "task_cleanup_status", "task_cleanup_sweep",
+            "workflow_v2_context_prepare", "workflow_v2_bounded_call", "workflow_v2_artifact_read",
+            "workflow_v2_usage_record", "workflow_v2_usage_report",
+            "workflow_v2_native_amendment_prepare", "workflow_v2_native_amendment_adopt",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

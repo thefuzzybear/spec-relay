@@ -51,6 +51,40 @@ class RepositoryCheckTests(unittest.TestCase):
         self.assertIn('lint ran', payload['commands'][0]['output'])
         self.assertIn('typecheck ran', payload['commands'][1]['output'])
 
+    def test_modern_standards_receipt_keeps_manifest_and_command_checks(self):
+        from unittest import mock
+        from ub_execute.workflow_v2.standards import _native_check_receipt
+        result = run_repository_check(self.root, self.manifest_path)
+        receipt = result['receipt']
+        report = self.root / receipt['report_path']
+        original = report.read_bytes()
+        log = self.root / 'receipt.log'
+        evidence = {'check_id': 'core', 'status': 'passed', 'raw_log': {'path': str(log)}}
+        workflow = {'input': {'checks': [{'id': 'core', 'kind': 'command', 'runner': 'command',
+                                         'report': {'format': 'exit-zero', 'minimum_tests': 0}}]}}
+        binding = {'check_id': 'core', 'fingerprint_paths': self.manifest['paths'],
+                   'adapter_files': [{'path': self.manifest_path, 'sha256': sha256(self.manifest_file.read_bytes())}]}
+        def verify(payload):
+            report.write_bytes(canonical_bytes(payload))
+            log.write_text(json.dumps(dict(receipt, report_sha256=sha256(report.read_bytes()))) + '\n')
+            return _native_check_receipt(workflow, evidence, binding, self.root, 'candidate')
+        with mock.patch('ub_execute.workflow_v2.state._check_evidence', return_value=True):
+            payload = json.loads(original)
+            self.assertTrue(verify(payload))
+            for field, invalid in [('manifest_sha256', '0' * 64), ('paths', ['wrong.ts']), ('passed', False)]:
+                with self.subTest(field=field):
+                    self.assertFalse(verify(dict(payload, **{field: invalid})))
+            for field, invalid in [('exit_code', 7), ('timed_out', True), ('output_truncated', True), ('output_sha256', '0' * 64)]:
+                with self.subTest(command_field=field):
+                    changed = json.loads(original)
+                    changed['commands'][0][field] = invalid
+                    self.assertFalse(verify(changed))
+            report.write_text('not a modern report')
+            log.write_text(json.dumps(dict(receipt, report_sha256=sha256(report.read_bytes()))) + '\n')
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root, 'candidate'))
+            binding['adapter_files'] = []
+            self.assertFalse(verify(payload))
+
     def test_nonzero_command_returns_failed_receipt(self):
         self.manifest['commands'][0]['argv'] = [sys.executable, '-c', 'raise SystemExit(7)']
         self.write_manifest()

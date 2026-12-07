@@ -175,52 +175,143 @@ class StandardsProfileTests(unittest.TestCase):
                    'report_sha256': hashlib.sha256(report_path.read_bytes()).hexdigest(),
                    'source_fingerprint_before': source_hash, 'source_fingerprint_after': source_hash}
         log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
-        evidence = {'raw_log': {'path': str(log_path)}, 'status': 'passed'}
+        evidence = {'check_id': 'core', 'raw_log': {'path': str(log_path)}, 'status': 'passed'}
+        workflow = {'input': {'checks': self.value['checks']}}
         with mock.patch('ub_execute.workflow_v2.state._check_evidence', return_value=True):
-            self.assertTrue(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            self.assertTrue(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
             receipt['native_exit_code'] = 1
             log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
-            self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
             receipt['native_exit_code'] = 0
             receipt['source_fingerprint_after'] = 'f' * 64
             log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
-            self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
             receipt['source_fingerprint_after'] = source_hash
             receipt['report_path'] = 'missing-report.txt'
             log_path.write_text(json.dumps(receipt) + '\n', encoding='utf-8')
-            self.assertFalse(_native_check_receipt(None, evidence, binding, self.root.resolve(), 'candidate'))
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
 
-    def test_v2_stream_native_receipt_replays_current_and_frozen_logs(self):
-        from copy import deepcopy
-        from ub_execute.workflow_v2 import candidate_fingerprint, compile_workflow, run_check_streams
+    def test_legacy_json_config_is_not_a_modern_manifest(self):
         from ub_execute.workflow_v2.standards import _native_check_receipt
         profile, fingerprint = self._native_typescript_profile()
         binding = profile['check_adapters'][0]
+        config = self.root / 'runner-config.json'
+        config.write_text('{"task_id":"A"}\n')
+        binding['adapter_files'].append({'path': config.name, 'sha256': hashlib.sha256(config.read_bytes()).hexdigest()})
+        self.value['checks'][0]['inputs'].append(config.name)
+        validate_profiles([profile], self.value, self.root.resolve())
+        config_bytes = config.read_bytes()
+        config.write_text('{"task_id":"changed"}\n')
+        with self.assertRaisesRegex(WorkflowError, 'digest is stale'):
+            validate_profiles([profile], self.value, self.root.resolve())
+        config.write_bytes(config_bytes)
+        report = self.root / 'legacy-report.txt'
+        report.write_text('Actual repository command output\n')
+        report.chmod(0o600)
         source_hash = fingerprint(self.root.resolve(), binding['fingerprint_paths'])
-        report_path = self.root / 'native-report.txt'
-        report_path.write_text('vitest output\n', encoding='utf-8')
-        report_path.chmod(0o600)
-        receipt = {'native_exit_code': 0, 'report_path': 'native-report.txt',
-                   'report_sha256': hashlib.sha256(report_path.read_bytes()).hexdigest(),
+        receipt = {'native_exit_code': 0, 'report_path': report.name,
+                   'report_sha256': hashlib.sha256(report.read_bytes()).hexdigest(),
                    'source_fingerprint_before': source_hash, 'source_fingerprint_after': source_hash}
-        value = fixture(self.root)
-        value['checks'][0].update(kind='command', runner='command',
-                                  report={'format': 'process-exit-and-help-usage', 'minimum_tests': 0},
-                                  argv=['python3', '-c', 'print(' + repr(json.dumps(receipt)) + '); print("usage")'])
+        log = self.root / 'legacy.log'
+        evidence = {'check_id': 'core', 'raw_log': {'path': str(log)}, 'status': 'passed'}
+        workflow = {'input': {'checks': self.value['checks']}}
+        with mock.patch('ub_execute.workflow_v2.state._check_evidence', return_value=True):
+            log.write_text(json.dumps(receipt) + '\n')
+            self.assertTrue(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
+            for field, invalid in [('native_exit_code', 7), ('report_sha256', '0' * 64),
+                                   ('source_fingerprint_after', '0' * 64), ('report_path', 'missing.txt')]:
+                with self.subTest(field=field):
+                    log.write_text(json.dumps(dict(receipt, **{field: invalid})) + '\n')
+                    self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
+            log.write_text(json.dumps(receipt) + '\n')
+            report.chmod(0o644)
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
+            report.chmod(0o600)
+            workflow['input']['checks'][0] = dict(workflow['input']['checks'][0], kind='command', runner='command',
+                                                report={'format': 'exit-zero', 'minimum_tests': 0})
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
+            binding['adapter_files'] = binding['adapter_files'][:1]
+            self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), 'candidate'))
+
+    def test_legacy_json_receipt_passes_with_real_check_evidence(self):
+        from ub_execute.workflow_v2.standards import _native_check_receipt
+        profile, fingerprint = self._native_typescript_profile()
+        binding = profile['check_adapters'][0]
+        config = self.root / 'runner-config.json'
+        config.write_text('{"task_id":"A"}\n')
+        binding['adapter_files'].append({'path': config.name, 'sha256': hashlib.sha256(config.read_bytes()).hexdigest()})
+        self.value['checks'][0]['inputs'].append(config.name)
+        report = self.root / 'legacy-report.txt'
+        report.write_text('Repository checks passed\n')
+        report.chmod(0o600)
+        source_hash = fingerprint(self.root.resolve(), binding['fingerprint_paths'])
+        receipt = {'native_exit_code': 0, 'report_path': report.name,
+                   'report_sha256': hashlib.sha256(report.read_bytes()).hexdigest(),
+                   'source_fingerprint_before': source_hash, 'source_fingerprint_after': source_hash}
+        adapter = self.root / 'test_adapter.py'
+        adapter.write_text('import json, unittest\n'
+                           'class RepositoryTest(unittest.TestCase):\n'
+                           '    def test_repository(self):\n'
+                           '        self.assertEqual(6 * 7, 42)\n'
+                           'print(json.dumps(' + repr(receipt) + '))\n'
+                           'if __name__ == \"__main__\": unittest.main()\n')
+        binding['adapter_files'][0]['sha256'] = hashlib.sha256(adapter.read_bytes()).hexdigest()
+        repository = dict(self.value['checks'][0], id='repository',
+                          argv=['python3', '-m', 'unittest', 'test_adapter'], environment={'PYTHONPATH': '.'})
+        self.value['checks'].append(repository)
+        binding['check_id'] = 'repository'
+        for item in profile['checks']:
+            item['id'] = 'repository'
+        validate_profiles([profile], self.value, self.root.resolve())
+        self.value['safeguards_profile']['version'] = 1
+        workflow = compile_workflow(self.value, self.root)
+        evidence = run_check(workflow, 'repository', self.root)
+        from ub_execute.workflow_v2 import candidate_fingerprint
+        candidate = candidate_fingerprint(workflow, self.root)
+        self.assertEqual(evidence['status'], 'passed')
+        self.assertTrue(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), candidate))
+        (self.root / 'src/example.ts').write_text('const answer: number = 43;\n')
+        self.assertFalse(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), candidate))
+
+    def test_v2_stream_native_receipt_replays_current_and_frozen_logs(self):
+        import sys
+        from copy import deepcopy
+        from ub_execute.workflow_v2 import candidate_fingerprint, compile_workflow, run_check_streams
+        from ub_execute.workflow_v2.repository_check import run_repository_check
+        from ub_execute.workflow_v2.standards import _native_check_receipt
+        profile, _ = self._native_typescript_profile()
+        binding = profile['check_adapters'][0]
+        manifest_path = '.state/check/manifest.json'
+        manifest = self.root / manifest_path
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({'schema': 'workflow-v2-repository-check', 'version': 1,
+                                       'paths': binding['fingerprint_paths'], 'commands': [
+                                           {'role': role, 'argv': [sys.executable, '-c', 'print("checked")'],
+                                            'environment': {}, 'timeout_seconds': 10}
+                                           for role in ('lint', 'typecheck')]}))
+        binding['adapter_files'].append({'path': manifest_path, 'sha256': hashlib.sha256(manifest.read_bytes()).hexdigest()})
+        receipt = run_repository_check(self.root.resolve(), manifest_path)['receipt']
+        value = add_proof_contract(fixture(self.root), self.root)
+        repository_check = dict(value['checks'][0], id='repository', kind='command', runner='command',
+                                report={'format': 'exit-zero', 'minimum_tests': 0},
+                                argv=[sys.executable, '-c', 'print(' + repr(json.dumps(receipt)) + ')'])
+        value['checks'].append(repository_check)
+        binding['check_id'] = 'repository'
         workflow = compile_workflow(value, self.root)
-        evidence = run_check_streams(workflow, 'core', self.root, self.root / 'stream-logs')
+        evidence = run_check_streams(workflow, 'repository', self.root, self.root / 'stream-logs')
         candidate = candidate_fingerprint(workflow, self.root)
         self.assertTrue(_native_check_receipt(workflow, evidence, binding, self.root.resolve(), candidate))
-
         frozen_root = self.root / 'snapshot'
         frozen_root.mkdir()
-        for name in ('src', 'tests', '.specs', 'context.md'):
+        for name in ('src', 'tests', '.specs', 'context.md', '.state/check'):
             source = self.root / name
             if source.is_dir():
                 shutil.copytree(source, frozen_root / name)
             elif source.is_file():
                 shutil.copy2(source, frozen_root / name)
-        shutil.copy2(report_path, frozen_root / 'native-report.txt')
+        report_target = frozen_root / receipt['report_path']
+        report_target.parent.mkdir(parents=True, mode=0o700)
+        shutil.copy2(self.root / receipt['report_path'], report_target)
         for item in evidence['raw_logs'].values():
             source = Path(item['path'])
             target = frozen_root / source.relative_to(self.root.resolve())
