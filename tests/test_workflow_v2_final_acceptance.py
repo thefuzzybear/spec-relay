@@ -10,7 +10,7 @@ from unittest.mock import patch
 from test_workflow_v2_execution_package import ExecutionPackageTests
 from ub_execute.workflow_v2.contracts import WorkflowError, digest_json
 from ub_execute.workflow_v2.final_acceptance import (_final_contract, _review_reports,
-    _validate_review_binding, validate_final_acceptance)
+    _receipt_matches_check, _validate_review_binding, validate_final_acceptance)
 from ub_execute.workflow_v2.parent_coordinator import ParentCoordinator
 from ub_execute.workflow_v2.snapshot_execution import capture_snapshot, run_check
 
@@ -93,14 +93,15 @@ class FinalAcceptanceTests(unittest.TestCase):
         self.addCleanup(package_case.doCleanups)
         with tempfile.TemporaryDirectory() as temp:
             temp_root = Path(temp).resolve()
-            report_text = "import sys; sys.stdout.write('Ran 1 tests in 0.001s\\n\\nOK\\n')"
+            output_file = str(temp_root / 'build-output/result.txt')
             final_contract = {'schema': 'bog-forge-final-acceptance-v1', 'version': 1,
-                              'checks': [{'id': 'core', 'kind': 'unittest',
+                              'checks': [{'id': 'core', 'kind': 'command',
                                           'argv': [sys.executable, '-c',
-                                                   "from pathlib import Path; Path('build-output/result.txt').write_text('synthetic build output'); " + report_text],
+                                                   "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('synthetic build output')",
+                                                   output_file],
                                           'cwd': '.',
                                           'environment': {}, 'timeout_seconds': 30,
-                                          'report': {'format': 'unittest-text', 'minimum_tests': 1},
+                                          'report': {'format': 'exit-zero', 'minimum_tests': 0},
                                           'writable_paths': ['build-output'], 'read_paths': ['src/one.py']}],
                               'review_roles': ['components_workflows', 'data_evidence',
                                                'implementation_resilience', 'intent_requirements',
@@ -135,21 +136,22 @@ class FinalAcceptanceTests(unittest.TestCase):
             manifest = {'schema': 'workflow-v2-check-manifest', 'bindings': bindings,
                         'checks': [{key: check[key] for key in ('id', 'argv', 'cwd', 'environment',
                                                                  'timeout_seconds', 'writable_paths', 'read_paths')} ]}
-            try:
-                checked = run_check(snapshot, 'core', manifest,
-                                    writable_paths=check['writable_paths'], read_paths=check['read_paths'],
-                                    require_sandbox=True)
-            except WorkflowError as exc:
-                if 'cannot enforce a profile' not in str(exc):
-                    raise
-                # The managed host denies sandbox-exec with Operation not permitted.
-                # This test-only host injection keeps the real process, log,
-                # persisted receipt, snapshot, and receipt validation in the test.
-                with patch('ub_execute.workflow_v2.snapshot_execution._sandbox_command',
-                           side_effect=lambda current, argv, cwd, writes, reads, required: (list(argv), cwd)):
-                    checked = run_check(snapshot, 'core', manifest,
-                                        writable_paths=check['writable_paths'],
-                                        read_paths=check['read_paths'], require_sandbox=True)
+            def run_synthetic_check(check_manifest, writable_paths, read_paths):
+                try:
+                    return run_check(snapshot, 'core', check_manifest,
+                                     writable_paths=writable_paths, read_paths=read_paths,
+                                     require_sandbox=True)
+                except WorkflowError as exc:
+                    if 'cannot enforce a profile' not in str(exc):
+                        raise
+                    # Managed-host fallback is test-only; process/log/receipt remain real.
+                    with patch('ub_execute.workflow_v2.snapshot_execution._sandbox_command',
+                               side_effect=lambda current, argv, cwd, writes, reads, required: (list(argv), cwd)):
+                        return run_check(snapshot, 'core', check_manifest,
+                                         writable_paths=writable_paths, read_paths=read_paths,
+                                         require_sandbox=True)
+
+            checked = run_synthetic_check(manifest, check['writable_paths'], check['read_paths'])
             self.assertTrue(checked['passed'], checked)
             self.assertEqual((temp_root / 'build-output/result.txt').read_text(), 'synthetic build output')
             check_info = {'manifest_sha256': digest_json(manifest),
@@ -214,6 +216,55 @@ class FinalAcceptanceTests(unittest.TestCase):
             accepted = validate_final_acceptance(parent, snapshot, manifest, results, reviews, walkthrough)
             self.assertTrue(accepted['full_spec_accepted'], accepted)
             self.assertFalse(accepted['review_evidence']['model_provenance'][0]['model_attested'])
+
+            # A real, successful same-snapshot command receipt cannot be relabeled as this check.
+            different_command_manifest = deepcopy(manifest)
+            different_command_manifest['checks'][0]['argv'] = ['/usr/bin/true']
+            different_command = run_synthetic_check(different_command_manifest,
+                                                    check['writable_paths'], check['read_paths'])
+            self.assertTrue(different_command['passed'])
+            relabeled = deepcopy(results)
+            relabeled[0]['receipt'] = different_command['receipt']
+            self.assertFalse(validate_final_acceptance(parent, snapshot, manifest, relabeled, reviews,
+                                                       walkthrough)['full_spec_accepted'])
+
+            # Valid successful receipts with changed env/cwd are rejected independently.
+            different_env_manifest = deepcopy(manifest)
+            different_env_manifest['checks'][0]['environment'] = {'LANG': 'C'}
+            different_env = run_synthetic_check(different_env_manifest,
+                                                check['writable_paths'], check['read_paths'])
+            relabeled = deepcopy(results)
+            relabeled[0]['receipt'] = different_env['receipt']
+            self.assertTrue(different_env['passed'])
+            self.assertFalse(validate_final_acceptance(parent, snapshot, manifest, relabeled, reviews,
+                                                       walkthrough)['full_spec_accepted'])
+
+            different_cwd_manifest = deepcopy(manifest)
+            different_cwd_manifest['checks'][0]['cwd'] = 'src'
+            absolute_writable = [str(temp_root / 'build-output')]
+            absolute_read = [str(Path(snapshot['workspace']) / 'src/one.py')]
+            different_cwd_manifest['checks'][0]['writable_paths'] = absolute_writable
+            different_cwd_manifest['checks'][0]['read_paths'] = absolute_read
+            different_cwd = run_synthetic_check(different_cwd_manifest, absolute_writable, absolute_read)
+            relabeled = deepcopy(results)
+            relabeled[0]['receipt'] = different_cwd['receipt']
+            self.assertTrue(different_cwd['passed'])
+            self.assertFalse(validate_final_acceptance(parent, snapshot, manifest, relabeled, reviews,
+                                                       walkthrough)['full_spec_accepted'])
+
+            # Also exercise individual hash/path comparisons in isolation.
+            launch = json.loads(Path(checked['receipt']['launch_record']).read_text())
+            policy_check = final_contract['checks'][0]
+            self.assertTrue(_receipt_matches_check(checked['receipt'], snapshot, policy_check))
+            self.assertFalse(_receipt_matches_check({**checked['receipt'],
+                                                     'environment_sha256': digest_json({'PATH': '/bin'})},
+                                                    snapshot, policy_check))
+            launch['cwd'] = str(Path(snapshot['workspace']) / 'src')
+            altered_launch = temp_root / 'altered-launch.json'
+            altered_launch.write_text(json.dumps(launch))
+            self.assertFalse(_receipt_matches_check({**checked['receipt'],
+                                                     'launch_record': str(altered_launch)},
+                                                    snapshot, policy_check))
 
             bad_results = []
             self.assertFalse(validate_final_acceptance(parent, snapshot, manifest, bad_results, reviews,

@@ -14,12 +14,12 @@ from ub_execute import tools
 
 
 class ParentApiTests(unittest.TestCase):
-    def approved_package(self,root):
+    def approved_package(self,root,*,acceptance_refs=None,acceptance=None,baseline_revision=None):
         from ub_execute.workflow_v2.execution_package import _artifact_hashes
         package=root/'.specs/example'
         package.mkdir(parents=True)
-        artifacts={'spec.json':{'requirements':[{'id':'R1','behavior':'Return the doubled integer.','acceptance':['Two returns four.']}],'decisions':[]},
-                   'tasks.json':{'tasks':[{'id':'A','requirementIds':['R1'],'acceptanceRefs':['R1-AC01'],
+        artifacts={'spec.json':{'requirements':[{'id':'R1','behavior':'Return the doubled integer.','acceptance':['Two returns four.'] if acceptance is None else acceptance}],'decisions':[]},
+                   'tasks.json':{'tasks':[{'id':'A','requirementIds':['R1'],'acceptanceRefs':['R1-AC01'] if acceptance_refs is None else acceptance_refs,
                          'dependencies':[],'targetFiles':[{'path':'src/value.py'}]}]},
                    'context.json':{},'context_manifest.json':{},'traceability_matrix.json':{}}
         for name,value in artifacts.items():(package/name).write_text(json.dumps(value))
@@ -27,7 +27,7 @@ class ParentApiTests(unittest.TestCase):
         for args in [['init','-q'],['config','user.name','Fixture'],['config','user.email','fixture@example.invalid'],
                      ['add','.specs','src'],['-c','commit.gpgsign=false','commit','-qm','Initial fixture']]:
             subprocess.run(['git','-C',str(root),*args],check=True,capture_output=True)
-        baseline={'repository_root':str(root),'git_sha':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()}
+        baseline={'repository_root':str(root),'git_sha':baseline_revision or subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()}
         policy={'schema':'bog-forge-execution-policy','version':1,'budgets':{'A':{'max_attempts':3,'max_calls':32}}}
         approval={'schema':'delegation-plan-review','version':1,'authority':'user','decision':'approved',
                   'reviewed_artifacts':{'spec':{'path':'.specs/example/spec.json','sha256':sha256((package/'spec.json').read_bytes())},
@@ -137,6 +137,16 @@ class ParentApiTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):_publish(path,{'replacement':True})
             self.assertEqual(_read(path),{'original':True})
 
+    def test_missing_requirement_or_canonical_criterion_links_prevent_admission(self):
+        for options in ({'acceptance_refs':[]},
+                        {'acceptance':['Two returns four.','Three returns six.']}):
+            with self.subTest(options=options),tempfile.TemporaryDirectory() as folder:
+                root=Path(folder).resolve()
+                package=self.approved_package(root,**options)
+                state=root/'.state/parent'
+                with self.assertRaisesRegex(WorkflowError,'explicit task link'):
+                    parent_action(str(state),'create',{'package':package})
+                self.assertFalse(state.exists())
     def test_deep_parent_graph_does_not_depend_on_python_recursion_limit(self):
         from ub_execute.workflow_v2.parent_coordinator import validate_graph
         graph=[{'id':str(index),'dependencies':[str(index-1)] if index else [],
@@ -145,6 +155,16 @@ class ParentApiTests(unittest.TestCase):
         graph[0]['dependencies']=['4095']
         with self.assertRaisesRegex(WorkflowError,'cycle'):
             validate_graph(graph)
+
+    def test_approved_but_unbound_baseline_cannot_create_parent_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve()
+            package=self.approved_package(root,baseline_revision='f'*40)
+            self.assertTrue(package['approval_verified'])
+            state=root/'.state/parent'
+            with self.assertRaisesRegex(WorkflowError,'baseline'):
+                parent_action(str(state),'create',{'package':package})
+            self.assertFalse(state.exists())
 
     def test_added_tools_have_independent_catalog_objects(self):
         first=tools.catalog()

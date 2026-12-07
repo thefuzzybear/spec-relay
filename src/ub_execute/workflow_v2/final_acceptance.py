@@ -146,6 +146,19 @@ def _resolved_check_path(snapshot, check, path):
     return candidate.resolve(strict=True)
 
 
+def _receipt_matches_check(receipt, snapshot, check):
+    """Bind a valid host receipt to the exact approved argv, env, and cwd."""
+    if (receipt.get('argv_sha256') != digest_json(check['argv'])
+            or receipt.get('environment_sha256') != digest_json(check['environment'])):
+        return False
+    try:
+        launch = strict_loads(Path(receipt['launch_record']).read_text(encoding='utf-8'))
+        return (isinstance(launch, dict)
+                and launch.get('cwd') == str(_check_cwd(snapshot, check)))
+    except (OSError, ValueError, TypeError, KeyError, WorkflowError):
+        return False
+
+
 def _check_manifest(contract, snapshot, check_manifest, check_results):
     if not isinstance(check_manifest, dict) or set(check_manifest) != {'schema', 'bindings', 'checks'}:
         raise WorkflowError('The final check manifest is invalid.')
@@ -204,6 +217,7 @@ def _check_manifest(contract, snapshot, check_manifest, check_results):
                          for path in policy_check['read_paths']]
         if (result['manifest_sha256'] != manifest_sha or result['passed'] is not True
                 or not validate_receipt(snapshot, receipt)
+                or not _receipt_matches_check(receipt, snapshot, policy_check)
                 or receipt.get('sandbox_enforced') is not True
                 or receipt.get('timed_out') is not False or receipt.get('cancelled') is not False
                 or receipt.get('exit_code') != 0 or receipt.get('snapshot_valid') is not True

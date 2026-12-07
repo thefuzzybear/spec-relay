@@ -450,6 +450,13 @@ class PublicContextBundleTest(unittest.TestCase):
             "context_authoring_compile_with_baseline",
             "context_run_create",
             "context_observe_page", "context_observe_source",
+            "context_task_claim", "context_task_state", "context_task_submit", "context_task_accept",
+            "workflow_v2_proof_run", "workflow_v2_proof_check", "workflow_v2_progress_check",
+            "workflow_v2_standards_check", "workflow_v2_context", "workflow_v2_code_index",
+            "workflow_v2_search_code", "workflow_v2_get_code_chunk", "workflow_v2_prepare",
+            "workflow_v2_adopt", "workflow_v2_native_proof_run", "workflow_v2_package_compile",
+            "workflow_v2_parent_status", "workflow_v2_parent_action", "workflow_v2_frozen_status",
+            "workflow_v2_read_source_span",
         ])
 
     def test_capabilities_fail_closed_for_unavailable_backends(self):

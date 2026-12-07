@@ -56,6 +56,18 @@ def _publish(path, value):
         os.unlink(temporary)
 
 
+def _require_acceptance_links(package):
+    blocking = {'task_requirement_acceptance_missing','acceptance_criterion_unlinked'}
+    if (any(item.get('code') in blocking for item in package['blockers']) or
+            any(link.get('acceptance_link_status') != 'linked' or not link.get('acceptance')
+                for task in package['tasks'] for link in task['requirement_links'])):
+        raise WorkflowError('Every canonical acceptance criterion and task requirement needs an explicit task link.')
+    prerequisite_codes = {'repository_baseline_unbound','approved_budget_missing',
+                          'budget_task_set_mismatch','invalid_task_budget','integration_ref_invalid'}
+    if any(item.get('code') in prerequisite_codes for item in package['blockers']):
+        raise WorkflowError('The approved repository baseline and execution budget must be valid.')
+
+
 class ParentRun:
     """Use native Codex owners with a durable graph and immutable evidence.
 
@@ -66,6 +78,7 @@ class ParentRun:
     def create(cls, state_dir, package):
         from .execution_package import validate_execution_package
         validate_execution_package(package)
+        _require_acceptance_links(package)
         directory = _state_directory(state_dir,create=True)
         value = deepcopy(package)
         claimed = value.pop('execution_package_sha256', None)
@@ -242,6 +255,7 @@ class ParentRun:
         return {'child_id':child_id,'binding_sha256':item['binding_sha256'],'registered':True}
 
     def register_prepared_child(self, task_id, child_id, workflow, state_path, owner, contract_review, source_reads):
+        _require_acceptance_links(self.package)
         from .compile import validate_compiled_workflow
         from .state import workflow_status
         from .defaults import effective_state_workflow
@@ -320,6 +334,7 @@ class ParentRun:
         return verify_context_coverage(str(root),source_reads,required)
 
     def dispatch(self, task_id, owner, fence, child_id, resources=None):
+        _require_acceptance_links(self.package)
         from .state import workflow_status
         prepared = self.prepared.get(child_id)
         if prepared is None or prepared['task_id'] != task_id or prepared['owner'] != owner:
