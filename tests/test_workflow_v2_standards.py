@@ -13,6 +13,14 @@ from ub_execute.workflow_v2.contracts import digest_json
 from ub_execute.workflow_v2.standards import check_standards, validate_profiles
 
 
+def existing_node_modules():
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / 'backkr-staging' / 'node_modules'
+        if (candidate / 'typescript/lib/typescript.js').is_file():
+            return candidate
+    return Path('/nonexistent/spec-relay-node-modules')
+
+
 class StandardsProfileTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -78,7 +86,7 @@ class StandardsProfileTests(unittest.TestCase):
             'rule_ids': ['TS.ANY', 'TS.DOUBLE-ASSERTION', 'TS.ASSERTION', 'TS.NON-NULL', 'TS.SUPPRESSION'],
             'checks': [],
             'exceptions': [], 'sql_cases': [], 'proof_contract_ids': [],
-            'parser_module': str(Path(__file__).resolve().parents[4] / 'backkr-staging/node_modules/typescript/lib/typescript.js'),
+            'parser_module': str(existing_node_modules() / 'typescript/lib/typescript.js'),
         })
         profile = value['safeguards_profile']
         profile['profile_revision'] = digest_json({key: item for key, item in profile.items() if key != 'profile_revision'})
@@ -92,7 +100,7 @@ class StandardsProfileTests(unittest.TestCase):
 
     def test_typescript_ast_allows_as_const_and_satisfies(self):
         from ub_execute.workflow_v2.standards import _typescript_violations
-        module = Path(__file__).resolve().parents[4] / 'backkr-staging/node_modules/typescript/lib/typescript.js'
+        module = existing_node_modules() / 'typescript/lib/typescript.js'
         if not module.is_file():
             self.skipTest('Existing TypeScript parser module is unavailable on this host.')
         source = self.root / 'permitted.ts'
@@ -103,7 +111,7 @@ class StandardsProfileTests(unittest.TestCase):
 
     def test_typescript_ast_blocks_any_double_assertion_nonnull_and_suppression(self):
         from ub_execute.workflow_v2.standards import _typescript_violations
-        module = Path(__file__).resolve().parents[4] / 'backkr-staging/node_modules/typescript/lib/typescript.js'
+        module = existing_node_modules() / 'typescript/lib/typescript.js'
         if not module.is_file():
             self.skipTest('Existing TypeScript parser module is unavailable on this host.')
         source = self.root / 'unsafe.ts'
@@ -207,8 +215,7 @@ class StandardsProfileTests(unittest.TestCase):
             self.assertEqual(blocked['check_ids'], ['core'])
 
     def test_configured_typescript_parser_linter_and_typecheck_use_current_evidence(self):
-        source_root = Path(__file__).resolve().parents[4]
-        node_root = source_root / 'backkr-staging/node_modules'
+        node_root = existing_node_modules()
         parser = node_root / 'typescript/lib/typescript.js'
         tsc = node_root / 'typescript/bin/tsc'
         eslint = node_root / 'eslint/bin/eslint.js'
