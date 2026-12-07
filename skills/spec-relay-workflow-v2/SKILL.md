@@ -279,3 +279,16 @@ Report execution acceptance and cleanup completion separately.
 If the runtime cannot safely remove a task checkout yet, report cleanup pending and the missing capability.
 Do not force removal, weaken evidence gates, or patch Spec Relay as a workaround.
 Read [the cleanup policy](/Users/fuzzybear/backkr-coding/spec-relay/worktree-cleanup-policy.md). This user policy authorizes only eligible completed task removal.
+
+### Configure automatic cleanup for new parent runs
+
+Use these operations only on a release that supports them. If unavailable, report cleanup pending. Keep the recorded runtime pin and maintenance authority limits.
+Read [the parent cleanup operations](/Users/fuzzybear/backkr-coding/spec-relay/source/docs/workflow-v2-parent.md#automatic-task-cleanup).
+Configure `task_cleanup_configure` once with the approved aggregate path and reason.
+After registering each prepared child, call `task_cleanup_track` before dispatch with its exact task, owner, fence, and child ID.
+After accepted integration, stop the task's native writers, checks, and services. Call `task_cleanup_release` with that same claim, the coordinator ID, and a release reason.
+Register exact generated outputs with `task_cleanup_artifacts` after their producing operation. Unknown files block cleanup.
+The tool archives and verifies eligible children before automatic removal. Keep branches and all canonical history.
+Poll `task_cleanup_status`. Resolve blockers and use `task_cleanup_sweep` without creating another candidate.
+At spec closeout require cleanup completion separately from all existing acceptance gates. Keep the aggregate.
+Do not infer ownership for historical checkouts. Existing journals and runtime pins remain authoritative.

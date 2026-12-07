@@ -34,7 +34,8 @@ class DefaultsTransportTests(unittest.TestCase):
             'workflow_v2_prepare', 'workflow_v2_adopt', 'workflow_v2_native_proof_run',
             'workflow_v2_package_compile','workflow_v2_parent_status','workflow_v2_parent_action',
             'workflow_v2_frozen_status', 'workflow_v2_read_source_span', 'workflow_v2_native_proof_bound',
-            'workflow_v2_recovery_authorize', 'workflow_v2_run_check_streams'])
+            'workflow_v2_recovery_authorize', 'workflow_v2_run_check_streams',
+            'task_cleanup_enable', 'task_cleanup_status', 'task_cleanup_sweep'])
         current[0]['inputSchema']['properties'].clear()
         self.assertEqual(catalog()[:len(expected)], expected)
 

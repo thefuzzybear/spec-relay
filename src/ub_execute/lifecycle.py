@@ -157,6 +157,7 @@ class Lifecycle:
         for job in jobs:
             if job['status'] not in {'complete', 'blocked'}:
                 manager.resume(job['id'])
+        self._auto_task_cleanup(run_id)
         return [self.cleanup_status(job['id']) for job in jobs]
 
     def artifact_register(self, run_id, resource_id, paths, reason):
@@ -196,9 +197,32 @@ class Lifecycle:
 
     def writer_release(self, run_id, resource_id, agent_id, reason):
         text(reason, 'the writer and service release reason')
-        return CleanupManager(self).release(run_id, resource_id, agent_id, reason)
+        result = CleanupManager(self).release(run_id, resource_id, agent_id, reason)
+        self._auto_task_cleanup(run_id)
+        return result
+
+    def task_cleanup_enable(self, run_id, reason):
+        from .task_cleanup import enable
+        return enable(self, run_id, reason)
+
+    def task_cleanup_status(self, run_id):
+        from .task_cleanup import status
+        return status(self, run_id)
+
+    def task_cleanup_sweep(self, run_id, reason):
+        text(reason, 'the cleanup retry reason')
+        return self._auto_task_cleanup(run_id)
+
+    def _auto_task_cleanup(self, run_id):
+        from .task_cleanup import enqueue
+        return enqueue(self, run_id)
 
     def _auto_cleanup(self, run):
+        from .task_cleanup import policy as task_policy
+        with self.store.read() as db:
+            configured = task_policy(self, db, run['id'])
+        if configured:
+            return self._auto_task_cleanup(run['id'])
         policy = run['bundle'].get('cleanup_policy', {})
         if policy.get('authorized') is not True or policy.get('on_complete') is not True:
             return None

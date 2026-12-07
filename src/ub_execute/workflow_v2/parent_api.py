@@ -227,6 +227,8 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
         if (recorded is None or strict_loads(recorded[0]) != {'child_id':child_id,'child_evidence':result['evidence']} or
                 parent._verify(task_id,owner,child_id,result['evidence']) is not True):
             raise WorkflowError('The accepted integration no longer has current verified evidence.')
+        from .task_cleanup import automatic
+        automatic(parent)
         return {'integration':plan,'child_evidence':result['evidence'],'parent_status':parent.status(),'replayed':True}
     current = _git(root,'rev-parse','--verify',reference).decode().strip()
     if current == expected_old:
@@ -244,6 +246,8 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
         parent.coordinator.reconcile(task_id,owner,fence,'completed',result['evidence'])
     else:
         parent.coordinator.accept(task_id,owner,fence,child_id,result['evidence'])
+    from .task_cleanup import automatic
+    automatic(parent)
     return {'integration':plan,'child_evidence':result['evidence'],'parent_status':parent.status()}
 
 
@@ -378,6 +382,12 @@ _FIELDS = {
     'reconcile':{'task_id':str,'owner':str,'fence':int,'outcome':str,'evidence':dict},
     'retry':{'task_id':str,'owner':str,'fence':int,'diagnosis':dict},
     'integrate':{'task_id':str,'owner':str,'fence':int,'child_id':str,'child_commit':str,'expected_old':str,'dependency_links':dict},
+    'task_cleanup_configure':{'aggregate_worktree':str,'reason':str},
+    'task_cleanup_track':{'task_id':str,'owner':str,'fence':int,'child_id':str},
+    'task_cleanup_artifacts':{'task_id':str,'owner':str,'fence':int,'child_id':str,'paths':list,'reason':str},
+    'task_cleanup_release':{'task_id':str,'owner':str,'fence':int,'child_id':str,'agent_id':str,'reason':str},
+    'task_cleanup_status':{},
+    'task_cleanup_sweep':{},
     'final_snapshot':{'dependency_links':dict,'output_links':dict},
     'final_check':{'snapshot':dict,'check_id':str},
     'finalize':{'snapshot':dict,'check_manifest':dict,'check_results':list,'review_reports':list,'walkthrough':dict},
@@ -400,6 +410,13 @@ def parent_action(state_dir, operation, request):
             parent.close()
     parent = ParentRun(state_dir)
     try:
+        if operation.startswith('task_cleanup_'):
+            from . import task_cleanup
+            name = operation.removeprefix('task_cleanup_')
+            if name == 'sweep':
+                task_cleanup.automatic(parent)
+                return task_cleanup.status(parent)
+            return getattr(task_cleanup, name)(parent, **request)
         if operation == 'claim':
             return parent.coordinator.claim(**request)
         if operation == 'scaffold_planned':

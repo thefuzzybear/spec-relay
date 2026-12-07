@@ -98,7 +98,7 @@ class CheckTests(unittest.TestCase):
     def test_launch_preserves_virtualenv_symlink_identity(self):
         venv_python = Path('/Users/fuzzybear/backkr-coding/ub-execute/.venv/bin/python')
         self.assertTrue(venv_python.is_symlink())
-        expected_prefix = str(venv_python.parents[1])
+        expected_prefix = str(venv_python.parents[1].resolve())
         code = f'import sys; assert sys.prefix == {expected_prefix!r}; print("Ran 1 test in 0.001s\\n\\nOK")'
         self.value['checks'][0]['argv'] = [str(venv_python), '-c', code]
         workflow = compile_workflow(self.value, self.root)

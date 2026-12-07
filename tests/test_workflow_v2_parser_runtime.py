@@ -180,7 +180,7 @@ print(json.dumps({'chunks': 320, 'unsupported': 4, 'iterations': 3}))
         def embed(*args):
             nonlocal changed
             changed = True
-            return {}, {}, 0, 'unavailable'
+            return {}, {}, 0, 'unavailable', 'embedding_not_requested'
 
         with patch.object(code_context, '_parser_identity', side_effect=identity), \
                 patch.object(code_context, '_embed_chunks', side_effect=embed):

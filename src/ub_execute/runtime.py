@@ -936,6 +936,8 @@ class Runtime(AgentPolicy, Lifecycle):
         need(phase in {"red", "green", "quality", "final"}, "Unknown check phase.")
         with self.store.transaction() as db:
             run = self._run(db, run_id, active=True)
+            from .task_cleanup import guard_attempt
+            guard_attempt(self, db, run_id, attempt_id)
             check = qualification.resolve_check(self, db, run, check_id, attempt_id)
             tree, task = self._check_target(db, run, check_id, phase, attempt_id)
             qualification.validate_registration(self, db, run, task)
@@ -1250,7 +1252,8 @@ class Runtime(AgentPolicy, Lifecycle):
             self.store.put(db, "run", run)
             self.store.put(db, "task", task)
             self.store.event(db, run_id, "integration_reconciled", reason, {"task_id": task_id, "commit": head, "status": task["status"]})
-            return task
+        self._auto_task_cleanup(run_id)
+        return task
 
     def task_abandon(self, run_id, attempt_id, reason):
         with self.store.transaction() as db:

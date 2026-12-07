@@ -1,10 +1,28 @@
-# Completed run cleanup
+# Worktree cleanup
 
 Cleanup removes only recorded, completed, owned worktrees.
 Execution completion and cleanup completion remain separate states.
 A blocked cleanup does not reverse the completed result.
 
-## Enable cleanup
+## Automatic task cleanup with aggregate retention
+
+Call `task_cleanup_enable(run_id, reason)` once for an active or completed legacy run.
+This separate policy changes cleanup scheduling only. It does not rewrite the execution bundle or acceptance rules.
+For new runs under the workspace policy, enable it immediately after run creation.
+Accepted integration and `writer_release` trigger automatic task cleanup. Recovery retries eligible released tasks.
+Call `task_cleanup_status(run_id)` to inspect retained and removed paths, archive references, jobs, and `cleanup_complete`.
+Call `task_cleanup_sweep(run_id, reason)` after resolving a cleanup blocker.
+The aggregate is protected even if the old bundle also enables on-complete cleanup.
+Only integrated, accepted, owned tasks with released writers are eligible while the run remains active.
+Task-local checks and command locks must be idle. Work on another task can continue.
+All archive, identity, service, inventory, lease, and restoration checks still apply.
+Final checks and final review still run against the retained aggregate.
+Abandoned, superseded, and unknown work remain protected and are reported as pending cleanup.
+
+For V2 parent runs, use the separate parent operations in [approved package execution](workflow-v2-parent.md#automatic-task-cleanup).
+Do not call legacy run tools on the V2 bridge store.
+
+## Existing on-complete cleanup
 
 Authorize automatic cleanup in the execution bundle:
 
@@ -52,7 +70,7 @@ Use `artifact_register` for exact generated files after a recorded producing ope
 Registration records their current hashes. Unknown untracked files block cleanup.
 Changed registered files also block cleanup. Filename patterns alone do not authorize removal.
 
-Dirty, staged, conflicted, abandoned, cancelled, active, foreign, and legacy worktrees remain protected.
+Dirty, staged, conflicted, abandoned, cancelled, foreign, and unowned legacy worktrees remain protected. Active task attempts remain protected. The explicit task cleanup policy permits released integrated tasks within an active run.
 Git index flags that can hide tracked edits block cleanup.
 Unsupported ACLs, file flags, special files, nested repositories, submodules, and external Git storage also block cleanup.
 Supported extended attributes, executable modes, timestamps, empty directories, binary data, and symlink targets survive restoration.

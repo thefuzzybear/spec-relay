@@ -312,7 +312,7 @@ Read [the cleanup policy](/Users/fuzzybear/backkr-coding/spec-relay/worktree-cle
 ## Release completed worktrees
 
 Read [cleanup operations](../../docs/cleanup-operations.md) before enabling cleanup.
-For new runs under this user policy, enable authorized on-complete cleanup and retain the approved aggregate parent.
+For new runs under this user policy, call `task_cleanup_enable` immediately after run creation. Retain the aggregate. Accepted integration and writer release then trigger task cleanup.
 The cleanup policy authorizes only resources that meet every supported eligibility check.
 Otherwise, present the exact cleanup plan and obtain the required authorization before `cleanup_authorize`.
 
@@ -320,7 +320,7 @@ Check actual native worker and reviewer completion. Stop owned child services an
 Call `writer_release` for each exact resource revision after those actors finish.
 Record generated outputs through `artifact_register` after the producing operation. Do not adopt unknown files by filename pattern.
 
-After `run_complete`, inspect the separate cleanup result. Use `cleanup_status` or `run_recover` to continue unfinished cleanup.
+After each task release, inspect `task_cleanup_status`. Resolve blockers and call `task_cleanup_sweep`. At closeout, finish all existing aggregate gates and require cleanup completion separately. Use `run_recover` after interruption.
 Report removed resources, blocked resources, retained branches, and private archive references.
 The runtime never removes a borrowed prepared parent or its database. The parent PR workflow owns their retention.
 

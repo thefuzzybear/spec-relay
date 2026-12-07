@@ -24,7 +24,7 @@ def _load_pinned_context_overlay():
     if hashlib.sha256(receipt_path.read_bytes()).hexdigest() != "fe2602db5857257e3a4dd1315d011eb17c177108f122d4d001cf29eee9e6e465":
         raise RuntimeError("The pinned JCS overlay receipt changed.")
     receipt = json.loads(receipt_path.read_text())
-    if receipt.get("overlay") != str(overlay) or receipt.get("wheel_sha256") != "520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48":
+    if Path(receipt.get("overlay", "")).resolve(strict=True) != overlay or receipt.get("wheel_sha256") != "520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48":
         raise RuntimeError("The JCS overlay does not match its approved receipt.")
     actual = {}
     for path in overlay.rglob("*"):

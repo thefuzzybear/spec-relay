@@ -118,9 +118,13 @@ DESCRIPTIONS = {
     "workflow_v2_native_proof_bound": "Run one native proof with explicit tracked support files. Bind those files across all proof phases.",
     "workflow_v2_recovery_authorize": "Record a diagnosed second recovery within the existing hard limits. Preserve the original owner and journal.",
     "workflow_v2_run_check_streams": "Run one declared check with separate bounded stdout and stderr evidence.",
+    "task_cleanup_enable": "Authorize automatic integrated task cleanup and retain the aggregate worktree.",
+    "task_cleanup_status": "Read retained aggregate and task cleanup progress without removing worktrees.",
+    "task_cleanup_sweep": "Retry authorized task cleanup without changing task acceptance.",
 }
 READ_ONLY = {"agent_requirements", "plan_validate", "run_status", "run_events", "task_context", "workspace_context", "tool_timing_report", "performance_report", "bundle_advice", "task_readiness", "workflow_report", "workflow_status", "task_dispatch_ready", "context_bundle_capabilities", "context_bundle_validate", "context_authoring_inspect", "context_authoring_compile", "context_source_read", "context_task_delivery_readiness", "context_frozen_bundle_identity", "context_frozen_bundle_get", "context_planning_state", "context_retrieve", "context_retrieve_user_managed", "context_retrieve_partitions_user_managed", "context_task_page_with_advisory", "context_task_page", "context_task_readiness"}
 READ_ONLY.add("context_authoring_compile_with_baseline")
+READ_ONLY.add("task_cleanup_status")
 READ_ONLY.add("context_task_state")
 READ_ONLY.update({"workflow_v2_proof_check", "workflow_v2_progress_check", "workflow_v2_standards_check", "workflow_v2_context"})
 READ_ONLY.update({"workflow_v2_search_code", "workflow_v2_get_code_chunk"})
@@ -266,7 +270,7 @@ def _build_definition(name):
     required = [key for key, value in parameters.items() if value.default is inspect.Parameter.empty]
     return {"name": name, "description": DESCRIPTIONS[name],
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False},
-            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend", "task_attempt_extend", "task_qualification_configure", "context_task_claim", "context_task_submit", "context_task_accept"},
+            "annotations": {"readOnlyHint": name in READ_ONLY, "destructiveHint": name in {"task_cleanup_enable", "task_cleanup_sweep", "run_control", "task_integrate", "job_cancel", "task_abandon", "task_escalate", "cleanup_apply", "cleanup_authorize", "task_scope_amend", "task_attempt_extend", "task_qualification_configure", "context_task_claim", "context_task_submit", "context_task_accept"},
                             "openWorldHint": name in {"run_create", "check_start", "workspace_attach", "cleanup_apply", "cleanup_restore", "coordination_batch"}}}
 
 

@@ -334,6 +334,13 @@ class ParentRun:
         prepared = self.prepared.get(child_id)
         if prepared is None or prepared['task_id'] != task_id or prepared['owner'] != owner:
             raise WorkflowError('The dispatch has no matching prepared child and owner.')
+        from .task_cleanup import _config, _runtime, _run_id
+        if _config(self) is not None:
+            runtime = _runtime(self)
+            with runtime.store.read() as db:
+                owned = runtime.store.list(db, 'attempt', _run_id(self))
+            if not any(x.get('v2_binding') == {'task_id':task_id,'owner':owner,'fence':fence,'child_id':child_id} for x in owned):
+                raise WorkflowError('Register task cleanup ownership before dispatch.')
         status = workflow_status(prepared['workflow'],prepared['state_path'])
         if status['owner_agent_id'] != owner or status['required_gates'].get('retrieval_pass') is not True:
             raise WorkflowError('The prepared child is no longer current for dispatch.')

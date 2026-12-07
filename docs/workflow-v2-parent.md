@@ -121,3 +121,23 @@ Submit these records through `finalize`.
 The parent checks them again before reporting full acceptance.
 `parent-status` opens the database read-only and checks saved final acceptance.
 Focused tests or accepted child counts do not establish full specification completion.
+
+## Automatic task cleanup
+
+For new parent runs, use the additive `parent-action` cleanup operations:
+
+1. Call `task_cleanup_configure` once with `aggregate_worktree` and `reason`. Use a separate registered branch worktree in the same repository. Its branch must differ from the integration ref. Keep the parent state outside all task checkouts.
+2. After `register_prepared`, call `task_cleanup_track` with the current `task_id`, `owner`, `fence`, and `child_id`. Record ownership before `dispatch`. Configured parents reject dispatch without this manifest.
+3. Complete every original proof, check, review, walkthrough, and integration gate. Integration can advance the aggregate with a clean fast-forward. It never resets local edits.
+4. Wait for the task owner, reviewers, and checks to finish. Stop owned services. Call `task_cleanup_release` with the same claim fields, plus `agent_id` and `reason`. This declaration records release; it does not stop processes.
+5. Register exact generated files with `task_cleanup_artifacts` after their producing operation. Supply the current claim fields, `paths`, and `reason`. Unknown files and changed registered bytes block removal. Never adopt files by a filename pattern.
+6. Cleanup starts automatically when accepted integration and writer release both exist. Use `task_cleanup_status` with an empty request to inspect it. Use `task_cleanup_sweep` with an empty request to retry after resolving a blocker.
+
+These operations use the existing generic CLI and MCP parent action. Preserve the original parent directory, child journal, owner, fence, counters, and runtime pin.
+The cleanup bridge records policy, ownership, release, archives, and jobs in private parent state. It does not replace acceptance evidence.
+Before each removal it rechecks the current accepted claim, frozen evidence, aggregate identity, commit reachability, child inventory, releases, and cleanup lease.
+It verifies a complete archive and Git bundle through restoration before ordinary Git worktree removal. Branches remain retained.
+
+Check `cleanup_complete` separately from spec acceptance. It requires every parent task accepted, every prepared child tracked, every tracked checkout removed, all cleanup jobs settled, and the aggregate present.
+Dirty, abandoned, superseded, unmerged, unknown, or active checkouts remain preserved and can prevent cleanup completion. Resolve their disposition separately. Do not force removal.
+An existing run without this policy keeps its original behavior. Do not reconstruct historical ownership or change a saved run silently.

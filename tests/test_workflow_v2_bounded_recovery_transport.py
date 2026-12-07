@@ -18,4 +18,4 @@ class RecoveryTransportTests(unittest.TestCase):
             with patch('ub_execute.workflow_v2.recovery.authorize_recovery',return_value={'head':'d'*64}) as authorize:
                 self.assertEqual(call(Runtime(directory),'workflow_v2_recovery_authorize',request),{'head':'d'*64})
                 authorize.assert_called_once_with(**request)
-        self.assertEqual(catalog()[-2]['name'],'workflow_v2_recovery_authorize')
+        self.assertEqual(catalog()[[x['name'] for x in catalog()].index('workflow_v2_run_check_streams')-1]['name'],'workflow_v2_recovery_authorize')

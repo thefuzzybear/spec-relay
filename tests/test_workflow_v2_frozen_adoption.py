@@ -172,7 +172,11 @@ class FrozenAdoptionIntegrationTests(unittest.TestCase):
         self.git('branch', 'parent-integration', baseline_sha)
         value['repository']['base_revision'] = baseline_sha
         self.value = value
-        workflow = compile_workflow(self.value, self.root)
+        child_root = getattr(self, 'cleanup_child_root', self.root)
+        if child_root != self.root:
+            subprocess.run(['git','-C',str(child_root),'merge','--ff-only',baseline_sha],check=True,capture_output=True)
+            value['repository']['root'] = str(child_root)
+        workflow = compile_workflow(self.value, child_root)
         self.workflow = workflow
         package_hashes = _artifact_hashes(package_dir)
         approval['reviewed_artifacts']['package'] = {
@@ -419,8 +423,17 @@ class FrozenAdoptionIntegrationTests(unittest.TestCase):
         parser_marker = self.parser_cache / '.fixture-cache'
         parser_marker.write_text('unit fixture parser cache\n', encoding='utf-8')
         package, baseline_sha = self._approved_parent_package(self.value)
+        if hasattr(self, 'cleanup_child_root'):
+            main_root = self.root
+            self.root = self.cleanup_child_root
+            self.state = self.root / '.state/original-child.jsonl'
+            # Preserve generated evidence through the existing archive path.
+            exclude = Path(self.git('rev-parse','--git-path','info/exclude').strip())
+            if not exclude.is_absolute(): exclude = self.root/exclude
+            exclude.parent.mkdir(parents=True,exist_ok=True)
+            exclude.write_text('.state/\n__pycache__/\n')
         self.workflow = compile_workflow(self.value, self.root)
-        parent_state = self.root / '.state/parent'
+        parent_state = getattr(self,'cleanup_parent_state',self.root / '.state/parent')
         parent = ParentRun.create(str(parent_state), package)
         try:
             claim = parent.coordinator.claim('A', 'test-owner', 'parent-claim-A')
@@ -447,6 +460,23 @@ class FrozenAdoptionIntegrationTests(unittest.TestCase):
                 'A', 'unit-child-A', self.workflow, str(self.state), 'test-owner', contract_review, [],
             )
             self.assertEqual(registered['current_status']['required_gates']['retrieval_pass'], True)
+            if hasattr(self,'cleanup_aggregate'):
+                from ub_execute.workflow_v2 import task_cleanup
+                from ub_execute.workflow_v2.parent_api import parent_action
+                parent_action(str(parent_state),'task_cleanup_configure',
+                    {'aggregate_worktree':str(self.cleanup_aggregate),'reason':'Authorize the fixture task cleanup.'})
+                with self.assertRaisesRegex(WorkflowError,'cleanup ownership'):
+                    parent.dispatch('A','test-owner',claim['fence'],'unit-child-A')
+                with self.assertRaises(WorkflowError):
+                    task_cleanup.track(parent,'A','another-owner',claim['fence'],'unit-child-A')
+                parent_action(str(parent_state),'task_cleanup_track',
+                    {'task_id':'A','owner':'test-owner','fence':claim['fence'],'child_id':'unit-child-A'})
+                output = self.root/'.state/owner.log'
+                output.parent.mkdir(exist_ok=True)
+                output.write_text('Retain the task diagnostic output.\n')
+                parent_action(str(parent_state),'task_cleanup_artifacts',
+                    {'task_id':'A','owner':'test-owner','fence':claim['fence'],'child_id':'unit-child-A',
+                     'paths':['.state/owner.log'],'reason':'Register the exact output after its producing operation.'})
             dispatch = parent.dispatch('A', 'test-owner', claim['fence'], 'unit-child-A')
             self.assertEqual(dispatch['state'], 'dispatching')
             self.assertEqual(parent.coordinator.status()[0]['state'], 'dispatching')
@@ -592,8 +622,48 @@ class FrozenAdoptionIntegrationTests(unittest.TestCase):
             self.assertEqual(after_working_copy_edit['tasks'][0]['state'], 'accepted')
             self.assertEqual(json.loads(parent.coordinator.db.execute(
                 "SELECT evidence FROM parent_tasks WHERE id='A'").fetchone()[0]), original_evidence)
+            if hasattr(self,'cleanup_aggregate'):
+                from ub_execute.workflow_v2 import task_cleanup
+                import time
+                with self.assertRaises(WorkflowError):
+                    task_cleanup.release(parent,'A','test-owner',claim['fence'],'unit-child-A',
+                                         'fixture-coordinator','The changed child must remain protected.')
+                self.assertTrue(self.root.exists())
+                self.git('reset','--soft',child_commit)
+                self.git('checkout','--','src/one.py')
+                before_status = parent.status()
+                parent_action(str(parent_state),'task_cleanup_release',
+                    {'task_id':'A','owner':'test-owner','fence':claim['fence'],'child_id':'unit-child-A',
+                     'agent_id':'fixture-coordinator','reason':'All fixture writers have stopped.'})
+                for _ in range(300):
+                    cleanup = task_cleanup.status(parent)
+                    if cleanup['cleanup_complete']: break
+                    time.sleep(.03)
+                self.assertTrue(cleanup['cleanup_complete'],cleanup)
+                self.assertTrue(parent_action(str(parent_state),'task_cleanup_status',{})['cleanup_complete'])
+                self.assertFalse(self.root.exists())
+                self.assertEqual(task_cleanup.release(parent,'A','test-owner',claim['fence'],'unit-child-A',
+                    'fixture-coordinator','Replay the completed release.')['removed'],cleanup['removed'])
+                self.assertTrue(self.cleanup_aggregate.is_dir())
+                self.assertEqual(parent.status(),before_status)
+                parent.close()
+                parent = ParentRun(str(parent_state))
+                self.assertEqual(parent.status(),before_status)
+                self.assertTrue(parent._verify('A','test-owner','unit-child-A',persisted_evidence['child_evidence']))
+                from ub_execute.workflow_v2.parent_api import final_snapshot
+                snapshot = final_snapshot(parent,{}, {})
+                self.assertEqual(snapshot['source']['commit'],subprocess.check_output(
+                    ['git','-C',str(self.cleanup_aggregate),'rev-parse','HEAD'],text=True).strip())
         finally:
             parent.coordinator.close()
+
+    def test_real_adopted_child_cleanup_preserves_every_frozen_gate(self):
+        self.cleanup_child_root = self.root.parent/'task-child'
+        self.cleanup_aggregate = self.root.parent/'aggregate'
+        self.cleanup_parent_state = self.root/'.state/parent'
+        self.git('worktree','add','-b','cleanup-child',str(self.cleanup_child_root))
+        self.git('worktree','add','-b','cleanup-aggregate',str(self.cleanup_aggregate))
+        self.test_parent_dispatch_integration_acceptance_retry_and_restart()
 
 
 if __name__ == '__main__':

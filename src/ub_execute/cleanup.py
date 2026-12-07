@@ -48,9 +48,11 @@ class CleanupManager:
 
     def _writers(self, db, run, resource, head):
         self._require_revision_release(db, run, resource, head)
-        self._require_idle_jobs(db, run)
+        from .task_cleanup import policy
+        scoped = resource.get('attempt_id') and policy(self.runtime, db, run['id']) is not None
+        self._require_idle_jobs(db, run, resource if scoped else None)
         directory = self.store.root / 'runs' / run['id']
-        if is_locked(directory / 'controller.lock'):
+        if not scoped and is_locked(directory / 'controller.lock'):
             raise WorkflowError('A supervisor controller still owns this run.')
         self._require_service_release(db, run, resource)
 
@@ -59,8 +61,10 @@ class CleanupManager:
         if not any(item['resource_id'] == resource['id'] and item['head'] == head for item in releases):
             raise WorkflowError('The coordinator did not release writers and owned services for this revision.')
 
-    def _require_idle_jobs(self, db, run):
+    def _require_idle_jobs(self, db, run, resource=None):
         for job in self.store.list(db, 'job', run['id']):
+            if resource is not None and job.get('attempt_id') != resource['attempt_id'] and job.get('worktree') != resource['path']:
+                continue
             directory = Path(job['directory'])
             if job['status'] in {'queued', 'running'} or any(is_locked(directory / name) for name in ('worker.lock', 'command.lock')):
                 raise WorkflowError('A detached check or command still owns this run.')
@@ -78,7 +82,9 @@ class CleanupManager:
         return result
 
     def _inspect(self, db, run, resource, cleanup_id=None):
-        if run['status'] != 'complete':
+        from .task_cleanup import permission
+        scoped = permission(self, db, run, resource)
+        if not scoped and run['status'] != 'complete':
             raise WorkflowError('Only complete runs permit cleanup.')
         if resource.get('ownership') != 'owned':
             raise WorkflowError('The runtime does not own this worktree.')
@@ -207,6 +213,11 @@ class CleanupManager:
     def _require_authorization(self, db, run, plan):
         policy = run['bundle'].get('cleanup_policy', {})
         authorized = policy.get('authorized') is True and policy.get('on_complete') is True
+        from .task_cleanup import policy as task_policy
+        configured = task_policy(self.runtime, db, run['id'])
+        if configured and plan['candidates']:
+            owned_tasks = {r['id'] for r in self._resources(db, run) if r.get('attempt_id')}
+            authorized = authorized or all(c['resource_id'] in owned_tasks for c in plan['candidates'])
         approvals = self.store.list(db, 'cleanup_authorization', run['id'])
         if not authorized and not any(item['id'] == plan['id'] and item['digest'] == plan['digest'] for item in approvals):
             raise WorkflowError('Cleanup requires policy authorization or approval of this exact plan.')

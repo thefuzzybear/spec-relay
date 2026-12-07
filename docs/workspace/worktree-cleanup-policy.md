@@ -67,3 +67,12 @@ A clean ancestor is only a review candidate until the other removal conditions a
 Preserve dirty and unmerged work and present its exact disposition to the user.
 Historical worktrees without creation manifests require a separate reviewed cleanup disposition.
 This policy does not authorize a blanket deletion of the existing archive.
+
+## Supported task cleanup
+
+The source implementation supports automatic cleanup after each accepted integration and writer release.
+Use V2 parent operations `task_cleanup_configure`, `task_cleanup_track`, and `task_cleanup_release`.
+For legacy runs use the separate `task_cleanup_enable` policy and existing `writer_release`.
+Read [cleanup operations](../cleanup-operations.md) for exact arguments and preservation rules.
+An older installed runtime can lack these additive operations. Check its catalog and recorded release before use.
+Source implementation does not authorize deployment or changes to a run's runtime pin.

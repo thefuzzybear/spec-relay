@@ -250,3 +250,15 @@ The skill validator passed. The new instructions and documentation passed the ST
 The installed Codex App Server passed a real initialization handshake. The supervisor transport and continuation policy passed offline tests. The installed server's exported schema includes the required thread, turn, and Goal methods.
 
 An unattended desktop resumption exercise did not run. Native Goal continuation remains the first execution path. The optional supervisor requires an existing thread ID and an active controller process.
+
+## Automatic task cleanup, 2026-12-08
+
+Final verification: 52 tests passed. The new cases cover two sequential task checkouts, final aggregate checks, complete archive restoration, concurrent sweeps, active command locks, dirty work, stale aggregates, and malformed V2 policy records.
+The real adopted V2 fixture uses the generic parent action API. It preserves every frozen gate and its original acceptance record after checkout removal and restart. Final snapshot creation also succeeds.
+The 1,744-case runtime run had no unresolved failures after targeted permission-correct reruns and corrected test expectations. Initial logs and every rerun remain preserved.
+The environment could not initialize Chrome's renderer under the required network sandbox; that browser test remains skipped. Other historical opt-in tests keep their existing conditions. No live application walkthrough or model qualification is claimed for this maintenance change.
+All 20 disposable PostgreSQL tests passed. Crapper passed 146 tests, Dryer passed 80, and Mutator passed 76.
+A direct catalog comparison confirms that all 109 preceding definitions remain unchanged, with three cleanup tools appended. Both workflow skill copies and the legacy skill validate.
+Read [cleanup operations](cleanup-operations.md) and [the V2 parent operations](workflow-v2-parent.md#automatic-task-cleanup) for activation.
+The private evidence manifest is `.state/task-cleanup-validation-20261208/manifest.json` in the consolidated source checkout.
+The installed default release remains unchanged. Implementation does not grant deployment authority.

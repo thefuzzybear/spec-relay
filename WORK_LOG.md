@@ -140,3 +140,26 @@ Original coding tasks retain source-change and red/green gates. Existing profile
 Updated the skill to preserve attempts during ordinary review repairs and use supported same-run recovery operations.
 The complete runtime suite passed 284 tests and 52 subtests without skips. All 47 existing tool definitions remain unchanged.
 All 33 new recovery functions score below CRAP 10. Independent review findings received repairs and regression coverage.
+
+### 2026-12-08: Automatic task cleanup with aggregate retention
+
+Added an explicit task cleanup policy without changing saved bundles or existing tool definitions.
+Accepted integration and writer release schedule task cleanup while the specification remains active.
+The aggregate remains protected, including for standalone runs with an older on-complete policy.
+V2 parent operations record aggregate identity, fenced child ownership, exact generated outputs, and writer release.
+Each removal rechecks frozen acceptance, commit reachability, identities, files, services, locks, and leases.
+The existing archive, self-contained Git bundle, restoration check, ordinary Git removal, and crash recovery remain required.
+Cleanup status cannot report completion if the aggregate has changed or task resources remain.
+Updated workflow instructions and planning handoff guidance. Existing runs retain their runtime pins and policies.
+
+The final verification passed 52 tests. It includes real TDD, acceptance, integration, per-task removal, archive restore, and final aggregate validation.
+The V2 exercise retains all adopted gates after child removal and restart, and creates a final aggregate snapshot through the existing API.
+The broad runtime discovery ran 1,744 cases. Targeted reruns resolved every observed failure.
+Socket and OS sandbox tests required execution outside the outer filesystem sandbox.
+Corrected stale test expectations for appended catalogs, consolidated path aliases, and the embedding helper's existing fifth return value.
+A source-fingerprint invalidation during concurrent maintenance passed on a fresh rerun. Its rejection rule remains unchanged.
+One Chrome renderer sandbox test remains an explicit environment skip. Historical opt-in qualification tests retain their skip conditions.
+All 20 disposable PostgreSQL tests and all 302 vendor tests passed. The owned test container was removed.
+All 109 preceding MCP definitions remain identical to the recovery release. Three cleanup tools are appended.
+Detailed private logs, source hashes, instruction snapshots, and the resolution manifest are in `.state/task-cleanup-validation-20261208/`.
+No installed runtime, application journal, existing worktree, release pin, or Keychain configuration changed.
