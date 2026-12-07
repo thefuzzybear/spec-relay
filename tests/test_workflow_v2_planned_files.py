@@ -61,7 +61,7 @@ class PlannedFilesTests(unittest.TestCase):
     def test_failure_after_creation_resumes_from_persisted_intent(self):
         from ub_execute.workflow_v2.planned_files import _git
         def interrupted(root, *args):
-            if args[:2] == ('add','--intent-to-add'):
+            if '--intent-to-add' in args:
                 raise WorkflowError('Simulated index failure.')
             return _git(root,*args)
         with patch('ub_execute.workflow_v2.planned_files._git',side_effect=interrupted):
@@ -81,6 +81,22 @@ class PlannedFilesTests(unittest.TestCase):
             self.run_setup()
         self.assertFalse(path.exists())
         self.assertEqual(before,subprocess.check_output(['git','-C',str(self.root),'diff','--cached']))
+
+    def test_magic_looking_paths_do_not_stage_an_unrelated_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            literal = ':(icase)foo'
+            package = fixtures.ParentApiTests().approved_package(root, planned_paths=[literal])
+            state = str(root/'.state/parent')
+            parent_action(state,'create',{'package':package})
+            claim = parent_action(state,'claim',{'task_id':'A','owner':'owner','claim_key':'claim'})
+            (root/'Foo').write_text('unrelated content')
+            parent_action(state,'scaffold_planned',{'task_id':'A','owner':'owner','fence':claim['fence'],
+                                                   'repository_root':str(root),'paths':[literal]})
+            indexed = subprocess.check_output(['git','-C',str(root),'ls-files'],text=True).splitlines()
+            self.assertIn(literal,indexed)
+            self.assertNotIn('Foo',indexed)
+            self.assertEqual((root/'Foo').read_text(),'unrelated content')
 
 
 if __name__ == '__main__':

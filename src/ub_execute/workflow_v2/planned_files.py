@@ -93,9 +93,9 @@ def scaffold_planned(parent, task_id, owner, fence, repository_root, paths):
                     raise WorkflowError('A planned file path contains a symlink.')
             if current.exists() and (not existing or not current.is_file() or current.stat().st_size != 0):
                 raise WorkflowError('A planned file already exists or changed.')
-            if _git(str(root), 'ls-tree', '-z', head, '--', path):
+            if _git(str(root), '--literal-pathspecs', 'ls-tree', '-z', head, '--', path):
                 raise WorkflowError('A planned file already exists in the candidate commit.')
-            index = _git(str(root), 'ls-files', '--stage', '-z', '--', path)
+            index = _git(str(root), '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', path)
             empty_entry = b'100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\t' + path.encode() + b'\0'
             if index and (not existing or index != empty_entry):
                 raise WorkflowError('A planned file already has unrelated staged content.')
@@ -125,7 +125,7 @@ def scaffold_planned(parent, task_id, owner, fence, repository_root, paths):
                 os.fsync(directory)
             finally:
                 os.close(directory)
-        _git(str(root), 'add', '--intent-to-add', '--', *sorted(paths))
+        _git(str(root), '--literal-pathspecs', 'add', '--intent-to-add', '--', *sorted(paths))
         result = {'schema':'workflow-v2-planned-files','version':1,'request':request,
                   'files':[{'path':path,'sha256':sha256(b''),'bytes':0} for path in sorted(paths)],
                   'execution_ready':False,'acceptance_evidence':False}
