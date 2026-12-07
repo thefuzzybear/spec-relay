@@ -7,12 +7,13 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 from pathlib import Path, PurePosixPath
-from functools import lru_cache
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import time
 
 from .contracts import WorkflowError
@@ -194,18 +195,37 @@ def _policy_sha(max_chunk_bytes):
                              "embedding_frame": _EMBEDDING_FRAME}))
 
 
-@lru_cache(maxsize=8)
 def _parser_identity(language, parser_cache_dir):
     if language == "python":
         return f"stdlib-ast-python-{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     try:
         from importlib.metadata import version
+        binding_version = version("tree-sitter")
+        if binding_version == "0.26.0":
+            raise WorkflowError("Tree-sitter 0.26.0 corrupts Point references. Install the corrected pinned binding.")
+        import tree_sitter
+        from tree_sitter import _binding
+        from tree_sitter_language_pack import _native
+        if tree_sitter.__version__ != binding_version:
+            raise WorkflowError("The loaded Tree-sitter binding differs from its installed version. Please restart this process.")
         package_version = version("tree-sitter-language-pack")
         suffix = "tsx" if language == "tsx" else "typescript" if language == "typescript" else "javascript"
-        library = Path(parser_cache_dir) / "tree-sitter-language-pack" / f"v{version('tree-sitter-language-pack')}" / "libs" / f"libtree_sitter_{suffix}.dylib"
+        library = Path(parser_cache_dir) / "tree-sitter-language-pack" / f"v{package_version}" / "libs" / f"libtree_sitter_{suffix}.dylib"
         if not library.is_file():
             library = Path(parser_cache_dir) / "tree-sitter-language-pack" / f"v{package_version}" / "libs" / f"libtree_sitter_{suffix}.so"
-        return f"tree-sitter-language-pack-{package_version}:{_sha(library.read_bytes())}"
+        identity = {
+            "version": 2, "language": language,
+            "binding_version": binding_version, "binding_sha256": _sha(Path(_binding.__file__).read_bytes()),
+            "language_pack_version": package_version, "language_pack_sha256": _sha(Path(_native.__file__).read_bytes()),
+            "grammar_sha256": _sha(library.read_bytes()),
+            "interpreter": {"implementation": sys.implementation.name,
+                            "version": list(sys.version_info[:3]), "cache_tag": sys.implementation.cache_tag,
+                            "abi": sysconfig.get_config_var("SOABI")},
+            "platform": {"system": platform.system(), "machine": platform.machine()},
+        }
+        return "tree-sitter-runtime-v2:" + _sha(_json_bytes(identity))
+    except WorkflowError:
+        raise
     except (OSError, ValueError, ImportError):
         return "parser-unavailable"
 
@@ -284,7 +304,8 @@ def _python_chunks(path, raw, source_sha, max_chunk_bytes, policy_sha):
 def _tree_chunks(path, raw, source_sha, language, parser_cache_dir, max_chunk_bytes, policy_sha):
     if not isinstance(parser_cache_dir, str) or not parser_cache_dir:
         return [], "parser-unavailable", []
-    if _parser_identity(language, parser_cache_dir) == "parser-unavailable":
+    parser_identity = _parser_identity(language, parser_cache_dir)
+    if parser_identity == "parser-unavailable":
         return [], "parser-unavailable", []
     try:
         from tree_sitter_language_pack import PackConfig, configure, downloaded_languages, get_parser
@@ -323,7 +344,7 @@ def _tree_chunks(path, raw, source_sha, language, parser_cache_dir, max_chunk_by
                 fragment = raw[start:end]
                 found.append(_chunk(path, ".".join(qualified), name, language, fragment, start, end,
                                     span_node.start_point.row + 1, span_node.end_point.row + 1, source_sha,
-                                    _parser_identity(language, parser_cache_dir), policy_sha))
+                                    parser_identity, policy_sha))
             elif end > start:
                 unsupported.append({"path": path, "symbol": ".".join(qualified),
                                     "start_line": span_node.start_point.row + 1,
@@ -584,6 +605,16 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
         raise WorkflowError("Selected paths exceed max_files.")
     deadline = time.monotonic() + bounds["timeout_seconds"]
     files, chunks, parser_states, skipped, unsupported_chunks = [], [], {}, [], []
+    parser_pins = {}
+
+    def verify_inputs():
+        _verify_snapshot(root, selected, tracked, files, requested, deadline)
+        for language, identity in parser_pins.items():
+            if _parser_identity(language, parser_cache_dir) != identity:
+                raise WorkflowError("Parser identity changed before generation publication.")
+        if time.monotonic() > deadline:
+            raise WorkflowError("Code indexing exceeded its time limit.")
+
     policy_sha = _policy_sha(bounds["max_chunk_bytes"])
     total_bytes = 0
     for relpath in selected:
@@ -606,6 +637,10 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
         if total_bytes > bounds["max_total_bytes"]:
             raise WorkflowError("Selected source exceeds max_total_bytes.")
         source_sha = _sha(raw)
+        parser_identity = _parser_identity(language, parser_cache_dir)
+        if language in parser_pins and parser_pins[language] != parser_identity:
+            raise WorkflowError("Parser identity changed during source parsing.")
+        parser_pins[language] = parser_identity
         if language == "python":
             records, parse_state, unsupported = _python_chunks(relpath, raw, source_sha,
                                                                bounds["max_chunk_bytes"], policy_sha)
@@ -616,12 +651,14 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
         if time.monotonic() > deadline:
             raise WorkflowError("Code indexing exceeded its time limit.")
         files.append({"path": relpath, "source_sha256": source_sha, "language": language,
-                      "parser_state": parse_state, "parser_version": _parser_identity(language, parser_cache_dir)})
+                      "parser_state": parse_state, "parser_version": parser_identity})
         unsupported_chunks.extend(unsupported)
         chunks.extend(records)
         if parse_state != "parsed" and not parse_state.startswith("cached-"):
             skipped.append({"path": relpath, "status": parse_state})
         for record in records:
+            if record["parser_version"] != parser_identity:
+                raise WorkflowError("Parser identity changed during source parsing.")
             if len(record["text"].encode("utf-8")) > bounds["max_chunk_bytes"]:
                 raise WorkflowError("Parser returned a syntax chunk beyond max_chunk_bytes.")
     if len(chunks) > bounds["max_chunks"]:
@@ -637,7 +674,7 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
     if time.monotonic() > deadline:
         raise WorkflowError("Code indexing exceeded its time limit.")
     # Recheck every selected source and the tracked inventory before publication.
-    _verify_snapshot(root, selected, tracked, files, requested, deadline)
+    verify_inputs()
     metadata = {"generation_sha256": generation, "profile_sha256": profile_sha,
                 "ranking_policy": _RANKING, "chunking_policy": _POLICY,
                 "tracked_file_count": len(tracked), "selected_file_count": len(files),
@@ -663,7 +700,7 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
             if exists:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("INSERT OR REPLACE INTO active_generation(singleton,generation_sha256) VALUES(1,?)", (generation,))
-                _verify_snapshot(root, selected, tracked, files, requested, deadline)
+                verify_inputs()
                 connection.commit()
         if (active and active[0] == generation) or exists:
             is_existing = True
@@ -672,7 +709,7 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
     finally:
         connection.close()
     if is_existing:
-        _verify_snapshot(root, selected, tracked, files, requested, deadline)
+        verify_inputs()
         return {**metadata, "reused_chunks": True, "embedding_requests": embedding_requests,
                 "semantic_state": semantic_state}
     connection = _database(database_path)
@@ -695,7 +732,7 @@ def code_index(repository_root, state_dir, profile_path=None, parser_cache_dir=N
                                (generation, chunk_id, record["path"], record["symbol"],
                                 record["qualified_symbol"], record["embedding_context"] + "\n" + record["text"]))
         _store_embeddings(connection, generation, chunks, vectors, cache_keys, profile_sha)
-        _verify_snapshot(root, selected, tracked, files, requested, deadline)
+        verify_inputs()
         connection.execute("INSERT OR REPLACE INTO active_generation(singleton,generation_sha256) VALUES(1,?)", (generation,))
         connection.commit()
         os.chmod(database_path, 0o600)

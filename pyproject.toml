@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-quality = ["tree-sitter==0.26.0", "tree-sitter-language-pack==1.23.1", "coverage==7.17.0", "pytest==9.2.0"]
+quality = ["tree-sitter==0.26.1", "tree-sitter-language-pack==1.23.1", "coverage==7.17.0", "pytest==9.2.0"]
 dev = ["PyYAML==6.0.3"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 context = ["rfc8785==0.1.4"]
