@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ub_execute.workflow_v2.contracts import WorkflowError,digest_json,sha256
 from ub_execute.workflow_v2.parent_api import parent_action,parent_status,package_compile
@@ -123,6 +124,18 @@ class ParentApiTests(unittest.TestCase):
             with self.assertRaisesRegex(WorkflowError,'private'):
                 parent_action(str(state),'create',{'package':package})
             self.assertFalse((state/'execution-package.json').exists())
+
+    def test_parent_publication_never_exposes_partial_json_or_replaces_a_record(self):
+        from ub_execute.workflow_v2.parent_run import _publish,_read
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'record.json'
+            with patch('ub_execute.workflow_v2.parent_run.os.link',side_effect=OSError('simulated interruption')):
+                with self.assertRaises(OSError):_publish(path,{'original':True})
+            self.assertFalse(path.exists())
+            _publish(path,{'original':True})
+            self.assertEqual(_read(path),{'original':True})
+            with self.assertRaises(FileExistsError):_publish(path,{'replacement':True})
+            self.assertEqual(_read(path),{'original':True})
 
     def test_deep_parent_graph_does_not_depend_on_python_recursion_limit(self):
         from ub_execute.workflow_v2.parent_coordinator import validate_graph

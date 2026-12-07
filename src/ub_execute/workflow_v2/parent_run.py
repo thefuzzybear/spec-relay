@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import tempfile
 
 from .contracts import WorkflowError, canonical_bytes, digest_json, strict_loads
 from .parent_coordinator import ParentCoordinator
@@ -38,11 +39,21 @@ def _read(path):
 
 def _publish(path, value):
     raw = canonical_bytes(value) + b'\n'
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    with os.fdopen(fd, 'wb') as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
+    fd,temporary = tempfile.mkstemp(prefix='.parent-publish-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Publish complete bytes without replacing an immutable prior record.
+        os.link(temporary,path,follow_symlinks=False)
+        directory = os.open(path.parent,os.O_RDONLY | getattr(os,'O_DIRECTORY',0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        os.unlink(temporary)
 
 
 class ParentRun:
