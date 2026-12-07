@@ -5,6 +5,15 @@ description: Execute bounded Luna tasks with default local embeddings, required 
 
 # Delegation workflow v2
 
+## Tool maintenance boundary
+
+Application implementation does not authorize Spec Relay maintenance.
+If a tool edit is needed, pause the affected specification and report the reason and evidence to the user.
+Preserve its original owner, journal, budgets, counters, and release pin. Wait for explicit maintenance authorization.
+Do not create patched copies or change configuration to bypass this boundary.
+Pass this restriction to every delegated agent. Normal documented runtime state writes remain permitted.
+Read [the maintenance policy](../../docs/workspace/tool-change-policy.md) before diagnosing a tool blocker.
+
 ## Execute an approved Bog Forge package
 
 Use the parent commands only when the selected runtime exposes them.

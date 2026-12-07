@@ -5,6 +5,15 @@ description: Prepare and enforce workflow v2 proof, progress, and code standards
 
 # Workflow v2 safeguards
 
+## Tool maintenance boundary
+
+Application implementation does not authorize Spec Relay maintenance.
+If a tool edit is needed, pause the affected specification and report the reason and evidence to the user.
+Preserve its original owner, journal, budgets, counters, and release pin. Wait for explicit maintenance authorization.
+Do not create patched copies or change configuration to bypass this boundary.
+Pass this restriction to every delegated agent. Normal documented runtime state writes remain permitted.
+Read [the maintenance policy](../../docs/workspace/tool-change-policy.md) before diagnosing a tool blocker.
+
 Use safeguards by default for new V2 work.
 An existing saved input can adopt them through a separate audited profile.
 Keep that input and its journal history unchanged.

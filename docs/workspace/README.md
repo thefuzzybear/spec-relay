@@ -7,7 +7,7 @@ Feature implementation remains paused. This consolidation does not accept or res
 
 | Location | Purpose |
 | --- | --- |
-| `source/` | The current development checkout. Make new Spec Relay code changes here. |
+| `source/` | The current development checkout. Use only for explicitly authorized tool maintenance. |
 | `repository/` | Shared Git storage, the legacy main checkout, and its preserved private state. |
 | `bin/workflow-v2` | The existing installed CLI. Its release remains unchanged. |
 | `runtime/` | Installed launchers, model profile, MCP state, and installation records. |
@@ -22,7 +22,9 @@ Feature implementation remains paused. This consolidation does not accept or res
 | `archive/` | Older tool checkouts, rollout records, and planning reviews. See `pending-work.md` for unmerged edits. |
 | `management/consolidation-20261208/` | Before/after inventories, file hashes, moves, and verification results. |
 
-Read [the workspace rules](AGENTS.md) before changing tool code.
+Read [the maintenance authority policy](tool-change-policy.md) before proposing a tool change.
+Application agents must pause an affected spec and report a tool blocker. They cannot authorize their own repair.
+Read [the workspace rules](AGENTS.md) before authorized maintenance.
 Read [the pending work list](pending-work.md) before selecting work from an older branch.
 Read [the location registry](locations.json) for exact component identities.
 
