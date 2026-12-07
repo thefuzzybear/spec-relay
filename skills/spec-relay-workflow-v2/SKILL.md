@@ -158,6 +158,15 @@ Before coding, state the acceptance journey from the first task step to the user
 
 ## Build packets and check state
 
+On a release with the efficiency tools, read [local context and bounded results](../../docs/workflow-v2-efficiency.md).
+Prefer `workflow_v2_context_prepare` before model assignment. It runs the existing embedding and safeguard preflight locally and returns exact contract references.
+Read every required artifact page. Use a fresh agent context with `fork_turns="none"` where supported. Send the common contract first, then the role instructions and current delta. Do not copy the orchestration transcript.
+Resume the original implementation owner for repairs. Keep five review identities independent and keep every required review gate.
+Honor blocked assignment actions. Use `workflow_v2_bounded_call` for supported read results and `workflow_v2_artifact_read` for exact pages. Never treat an unread reference as delivered context or acceptance evidence.
+Use the separate usage report for local time, bytes, and reported hosted counters. Record per-operation deltas with an exact retry ID. Keep unknown usage unknown. Do not infer subscription charges from API token prices.
+The host must apply clean spawn settings. The MCP does not attest native context isolation or provider cache hits.
+Older pinned runs keep their original operations and history. Do not change a pin or repair tooling to obtain these features without authorization.
+
 Get the current candidate hash from the status result.
 The status operation does not change the journal.
 

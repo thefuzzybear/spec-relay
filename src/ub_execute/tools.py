@@ -312,6 +312,9 @@ def _dispatch_call(runtime, name, arguments, run_id, span_id):
                                    correlation_id=span_id if isinstance(span_id, str) else None,
                                    tool=name) if recorder else _empty_span()
     with operation_span:
+        if name in EFFICIENCY_SCHEMAS:
+            from .workflow_v2.efficiency import dispatch
+            return dispatch(name, arguments)
         if name in WORKFLOW_V2_SCHEMAS:
             return _dispatch_workflow_v2(name, arguments)
         return getattr(runtime, name)(**arguments)
@@ -492,3 +495,11 @@ def _validate_value(key, value, kind):
 def _empty_span():
     from contextlib import nullcontext
     return nullcontext()
+
+
+# Additive tools leave every preceding descriptor and dispatch route intact.
+from .efficiency_tools import DESCRIPTIONS as EFFICIENCY_DESCRIPTIONS, SCHEMAS as EFFICIENCY_SCHEMAS, OPTIONAL as EFFICIENCY_OPTIONAL
+DESCRIPTIONS.update(EFFICIENCY_DESCRIPTIONS)
+WORKFLOW_V2_SCHEMAS.update(EFFICIENCY_SCHEMAS)
+WORKFLOW_V2_OPTIONAL.update(EFFICIENCY_OPTIONAL)
+READ_ONLY.add('workflow_v2_artifact_read')

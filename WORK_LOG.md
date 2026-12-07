@@ -177,3 +177,21 @@ The existing local MLX service returned 768 dimensions. Its profile, qualificati
 Existing application histories and explicit release pins remain unchanged. Keychain stayed closed.
 Live chat reconnection remains pending. Native app automation is prohibited, and the documented app-server control socket has no running listener. Do not claim the chat's cached catalog has refreshed.
 Private deployment evidence and rollback files are in `.state/task-cleanup-deployment-20261208/`.
+
+### 2026-12-08: Local context, bounded responses, and separate usage records
+
+Added five separate V2 operations for local role context, bounded reads, verified artifact pages, usage deltas, and paginated usage reports.
+Existing tool arguments, definitions, responses, journals, owners, counters, budgets, and acceptance gates remain unchanged.
+New-agent requests use clean contexts. Repair requests retain the original owner and leave its model and session unchanged.
+The host must apply spawn settings. The MCP does not claim to attest native context isolation.
+Preparation reuses the existing local embedding and safeguard preflight. It does not adopt defaults, grant dispatch, or append journal events.
+Exact normative contracts and complete results remain in private SHA-256 artifacts. Errors and successful responses are bounded, including both MCP result representations.
+Separate local telemetry records monotonic duration, serialized result bytes, and local artifact reuse. External token and credit data requires explicit per-operation reports. Unknown values remain unknown.
+Running, failed, blocked, completed, estimated, and reported measurements remain separate. No API token price is converted into subscription deductions.
+The exact isolated Git tree passed 164 regressions, including the complete original frozen workflow with the new local preparation path. All 112 installed tool definitions remain identical.
+The isolated tree excludes concurrent GEO amendment work. Earlier shared-tree tests recorded runtime invalidation while that separate maintenance continued; no freshness gate was weakened.
+A real existing-MLX fixture preflight returned dense retrieval, no blockers, and an unchanged journal. Model qualification remains unchanged.
+Seven paired large-context reads measured median serialized MCP result sizes of 932642 bytes for the original response and 836 bytes for the bounded response. Complete results remained readable. This is not a subscription savings measurement.
+Median local call time was 23.879 ms for the original read and 29.317 ms for the bounded read. No legacy response path was converted to the new wrapper.
+CLI and STDIO MCP transport checks passed. No paid model, application run, installed release, runtime pin, Keychain, or model service changed.
+Private baseline, qualification tree, tests, transport results, local pilot, and benchmark records are in `.state/efficiency-upgrade-20261208/`.
