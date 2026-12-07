@@ -25,6 +25,7 @@ Feature implementation remains paused. This consolidation does not accept or res
 Read [the maintenance authority policy](tool-change-policy.md) before proposing a tool change.
 Application agents must pause an affected spec and report a tool blocker. They cannot authorize their own repair.
 Read [the workspace rules](AGENTS.md) before authorized maintenance.
+Read [the task worktree lifecycle](worktree-cleanup-policy.md) for temporary checkout removal and aggregate retention.
 Read [the pending work list](pending-work.md) before selecting work from an older branch.
 Read [the location registry](locations.json) for exact component identities.
 

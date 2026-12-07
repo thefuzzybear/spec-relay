@@ -16,4 +16,6 @@
 - Keep private evidence and environment files out of commits.
 - Keep Keychain closed and use the existing user-managed embedding service.
 - Feature implementation remains paused until the user resumes it.
-- Ask before deleting a worktree, branch, canonical history, or preserved work.
+- Follow `source/docs/workspace/worktree-cleanup-policy.md` for routine authorized removal of completed owned task worktrees.
+- Retain one aggregate worktree per spec. Verify integration, writer release, and retained evidence before task cleanup.
+- Ask before other deletion of worktrees, branches, canonical history, or preserved work.

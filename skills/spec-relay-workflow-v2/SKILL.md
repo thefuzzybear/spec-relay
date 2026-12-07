@@ -265,3 +265,17 @@ Use `run-check-streams` when structured stdout must remain separate from diagnos
 Keep the exact saved command. Preserve both streams in private immutable logs.
 A truncated stream, failed command, or malformed report blocks acceptance.
 The preceding `run-check` command keeps its existing combined-output behavior.
+
+
+## Task worktree lifecycle
+
+Use one aggregate worktree for the specification. Task worktrees are temporary.
+After accepted integration, release writers and remove eligible task worktrees through supported cleanup.
+Keep journals, sealed evidence, recovery material, and cleanup records outside removed checkouts.
+Verify the exact task commit is reachable from the aggregate revision.
+A clean checkout alone does not authorize removal. Preserve dirty, unmerged, active, and uncertain work.
+At closeout, retain one aggregate checkout containing all accepted task changes.
+Report execution acceptance and cleanup completion separately.
+If the runtime cannot safely remove a task checkout yet, report cleanup pending and the missing capability.
+Do not force removal, weaken evidence gates, or patch Spec Relay as a workaround.
+Read [the cleanup policy](/Users/fuzzybear/backkr-coding/spec-relay/worktree-cleanup-policy.md). This user policy authorizes only eligible completed task removal.

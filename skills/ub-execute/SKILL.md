@@ -295,10 +295,25 @@ Use concise progress updates required by the host.
 Report completed milestones, blockers, material decisions, and the next verification step.
 Do not narrate routine tool calls or agent routing.
 
+
+## Task worktree lifecycle
+
+Use one aggregate worktree for the specification. Task worktrees are temporary.
+After accepted integration, release writers and remove eligible task worktrees through supported cleanup.
+Keep journals, sealed evidence, recovery material, and cleanup records outside removed checkouts.
+Verify the exact task commit is reachable from the aggregate revision.
+A clean checkout alone does not authorize removal. Preserve dirty, unmerged, active, and uncertain work.
+At closeout, retain one aggregate checkout containing all accepted task changes.
+Report execution acceptance and cleanup completion separately.
+If the runtime cannot safely remove a task checkout yet, report cleanup pending and the missing capability.
+Do not force removal, weaken evidence gates, or patch Spec Relay as a workaround.
+Read [the cleanup policy](/Users/fuzzybear/backkr-coding/spec-relay/worktree-cleanup-policy.md). This user policy authorizes only eligible completed task removal.
+
 ## Release completed worktrees
 
 Read [cleanup operations](../../docs/cleanup-operations.md) before enabling cleanup.
-Include an authorized `cleanup_policy` only when the user's instructions permit completed managed worktree removal.
+For new runs under this user policy, enable authorized on-complete cleanup and retain the approved aggregate parent.
+The cleanup policy authorizes only resources that meet every supported eligibility check.
 Otherwise, present the exact cleanup plan and obtain the required authorization before `cleanup_authorize`.
 
 Check actual native worker and reviewer completion. Stop owned child services and release their leases.
