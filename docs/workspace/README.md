@@ -9,7 +9,7 @@ Feature implementation remains paused. This consolidation does not accept or res
 | --- | --- |
 | `source/` | The current development checkout. Use only for explicitly authorized tool maintenance. |
 | `repository/` | Shared Git storage, the legacy main checkout, and its preserved private state. |
-| `bin/workflow-v2` | The existing installed CLI. Its release remains unchanged. |
+| `bin/workflow-v2` | The default CLI for the installed release recorded below. |
 | `runtime/` | Installed launchers, model profile, MCP state, and installation records. |
 | `releases/<SHA>/` | Exact release directories. Keep their contents unchanged. |
 | `skills/` | The discoverable workflow skill and the safeguards instructions. |
@@ -31,16 +31,21 @@ Read [the location registry](locations.json) for exact component identities.
 
 ## Runtime identities
 
-The installed default remains `d193712a892477a1c1f7e53d37315bdbc31dc0a2`.
+The installed default is `94b9d133b846cd3c403c693c370d3144548a5c86`.
+The previous default `d193712a892477a1c1f7e53d37315bdbc31dc0a2` remains available for rollback and explicit saved pins.
 The tested recovery candidate remains `dcb106cb80d44b03fcfd690d2c34b95cf91e2f8b`.
 The development branch is `spec-relay/consolidated`.
 It includes that candidate and this workspace documentation.
-A directory move does not promote the candidate or change the MCP catalog.
+Deployment of the tested source was explicitly authorized after consolidation. Exact saved release pins remain authoritative.
 
 Use `bin/workflow-v2` for a run that uses the installed default.
 Use `releases/<SHA>/workflow-v2` when an existing run has an explicit qualified recovery pin.
 Keep that pin consistent for status, proofs, checks, and transitions.
-The project MCP configuration retains its existing command, environment, and release.
+The project MCP configuration uses the installed release and enables all 19 V2 workflow tools. Legacy MCP configuration remains unchanged.
+Deployment checks passed MCP initialization, ping, tool discovery, tool invocation, and the 768-dimension local embedding probe.
+An existing loaded chat can retain the previous 11-tool catalog until its MCP connection is refreshed.
+The live chat refresh remains pending because native app automation is blocked and no running app-server control socket is available.
+Use the app's MCP reconnect control to finish that step. The updated default CLI is available immediately.
 
 ## Preserved paths and application boundaries
 

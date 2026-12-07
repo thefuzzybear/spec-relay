@@ -163,3 +163,17 @@ All 20 disposable PostgreSQL tests and all 302 vendor tests passed. The owned te
 All 109 preceding MCP definitions remain identical to the recovery release. Three cleanup tools are appended.
 Detailed private logs, source hashes, instruction snapshots, and the resolution manifest are in `.state/task-cleanup-validation-20261208/`.
 No installed runtime, application journal, existing worktree, release pin, or Keychain configuration changed.
+
+### 2026-12-08: Deploy the tested Spec Relay release
+
+Installed immutable release `94b9d133b846cd3c403c693c370d3144548a5c86` after explicit deployment authorization.
+Preserved the previous release, private SQLite state backups, launcher, skill wrapper, and project configuration for rollback.
+No active check workers or queued jobs existed at the deployment boundary.
+The staged release passed nine cleanup and frozen-evidence regressions.
+A fresh MCP process passed initialization, catalog discovery, parent status, and the new cleanup parent operation.
+The activated project configuration enables all 19 V2 workflow tools. It preserves unrelated configuration and the legacy MCP connection.
+A fresh process using the exact installed configuration loaded the correct release, exposed 112 catalog entries, and passed ping and a read-only tool call.
+The existing local MLX service returned 768 dimensions. Its profile, qualification status, and process remain unchanged.
+Existing application histories and explicit release pins remain unchanged. Keychain stayed closed.
+Live chat reconnection remains pending. Native app automation is prohibited, and the documented app-server control socket has no running listener. Do not claim the chat's cached catalog has refreshed.
+Private deployment evidence and rollback files are in `.state/task-cleanup-deployment-20261208/`.
