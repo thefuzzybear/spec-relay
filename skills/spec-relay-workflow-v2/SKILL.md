@@ -232,6 +232,9 @@ Do not place credentials in workflow inputs.
 Keep credentials and raw command output out of packets and reports.
 Keep exact nonsecret check arguments and environment values in private worker packets.
 Keep raw command arguments out of telemetry.
+Compare hashes that use the same algorithm and input format.
+Native proof `test_source_sha256` uses the path-bound fingerprint from `checks._hash_path`.
+It is different from the SHA-256 of raw file bytes.
 Do not change retry limits, resource ceilings, task scope, or historical records.
 Adopt or refresh context only through the audited V2 operations.
 Do not add host services or invoke legacy execution.
