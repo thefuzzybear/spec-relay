@@ -517,8 +517,27 @@ def _parse_json_report(data, case_id, target_paths, coverage_data, run_root=None
 
 def run_native_proof(workflow, contract_id, phase, repository_root='.'):
     """Run one Vitest case with JSON output and V8 coverage in a private snapshot."""
+    return _run_native_proof(workflow, contract_id, phase, repository_root, None)
+
+
+def run_native_proof_bound(workflow, contract_id, phase, repository_root='.', support_inputs=None):
+    """Run one native proof with exact Git-bound read-only support files."""
+    if support_inputs is None:
+        raise WorkflowError('Bound native proofs need an explicit support file list.')
+    if isinstance(workflow, dict) and 'frozen_source' in workflow:
+        raise WorkflowError('A frozen workflow is a read-only evidence view.')
+    return _run_native_proof(workflow, contract_id, phase, repository_root, support_inputs)
+
+
+def _run_native_proof(workflow, contract_id, phase, repository_root, support_inputs):
+    """Run a native proof, with optional exact support file bindings."""
     if 'frozen_source' in workflow:
         raise WorkflowError('A frozen workflow is a read-only evidence view.')
+    if support_inputs is not None:
+        from .native_support import validate_support_files
+        support_binding = validate_support_files(workflow, repository_root, support_inputs)
+    else:
+        support_binding = None
     from .compile import validate_compiled_workflow
     from .checks import candidate_fingerprint, _hash_path, _runtime_digest
     root = validate_compiled_workflow(workflow)
@@ -530,6 +549,8 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
     if contract is None or phase not in {'red', 'green', 'known-good', 'known-bad'}:
         raise WorkflowError('Unknown native proof contract or phase')
     if 'native_runner' not in contract:
+        if support_binding is not None:
+            raise WorkflowError('Bound support files require a native proof contract.')
         from .proofs import run_python_proof
         return run_python_proof(workflow, contract_id, phase, root)
     check = next(c for c in workflow['input']['checks'] if c['id'] == contract['runner_check_id'])
@@ -555,6 +576,14 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
         if remaining <= 0:
             raise WorkflowError('Native proof snapshot exceeded the runner timeout')
         _copy_inputs(root, inputs, runroot, remaining)
+        if support_binding is not None:
+            for relative, data in support_binding['contents'].items():
+                target = runroot / relative
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    raise WorkflowError('Native support path overlaps a copied proof input.')
+                target.write_bytes(data)
+                target.chmod(0o400)
         installed_root = (root / 'node_modules').resolve()
         installed_entry = Path(native['argv'][1])
         if not installed_entry.is_absolute():
@@ -641,7 +670,21 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
             timed_out = True
         test_after = _hash_path(root / test_path, root)
         target_after = {p: _hash_path(root / p, root) for p in contract['target_paths']}
-        stable = before == after and test_sha == test_after and target_hashes == target_after
+        if support_binding is not None:
+            from .native_support import validate_support_files
+            support_after = validate_support_files(workflow, root, list(support_binding['files']))
+            copied_support_after = {}
+            for relative in support_binding['files']:
+                copied = runroot / relative
+                copied_support_after[relative] = (sha256(copied.read_bytes())
+                    if copied.is_file() and not copied.is_symlink() and copied.stat().st_size <= MAX_ARTIFACT else None)
+        else:
+            support_after = None
+            copied_support_after = None
+        stable = (before == after and test_sha == test_after and target_hashes == target_after and
+                  (support_binding is None or support_binding['files'] == support_after['files'] and
+                   support_binding['source_commit'] == support_after['source_commit'] and
+                   copied_support_after == support_binding['files']))
         duration = time.monotonic_ns() - started
         timed_out = timed_out or duration > check['timeout_seconds'] * 1_000_000_000
         expect_red = phase in {'red', 'known-bad'}
@@ -663,6 +706,10 @@ def run_native_proof(workflow, contract_id, phase, repository_root='.'):
             'artifacts': refs, 'case_status': status, 'test_count': 1, 'target_hits': hits, 'exit_code': process.returncode, 'timed_out': timed_out, 'output_truncated': overflow,
             'duration_ns': duration, 'isolated_challenge': isolated, 'challenged_target_source_sha256': challenge_sha, 'status': 'passed' if valid else 'blocked',
             'classification': 'semantic_red' if status == 'failed' and hits else 'green' if status == 'passed' and hits else 'invalid_proof', 'evidence_hash': None}
+        if support_binding is not None:
+            evidence.update({'support_source_commit': support_binding['source_commit'],
+                             'support_inputs': support_binding['files'],
+                             'support_inputs_after': support_after['files']})
         evidence['evidence_hash'] = digest_json({k:v for k,v in evidence.items() if k != 'evidence_hash'})
         return evidence
 
@@ -702,11 +749,25 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
             runner_pin_cache[runner_key] = _native_runtime_pins(native, root, invocation, executable)
         runtime_pins = runner_pin_cache[runner_key]
         expected_runner = digest_json({'check_id': check['id'], 'argv': native['argv'], 'node_path': str(invocation), 'node_sha256': _hash_path(executable), 'environment_sha256': digest_json(environment), 'runtime_pins': runtime_pins})
+        phase_support_binding = None
         for phase, vals in by_phase.items():
             item = vals[0]
             expected_status = 'failed' if phase in {'red','known-bad'} else 'passed'
             claimed = dict(item); digest = claimed.pop('evidence_hash', None)
-            good = (set(item) == NATIVE_EVIDENCE_FIELDS and item.get('schema') == NATIVE_PROOF_SCHEMA and type(item.get('version')) is int and item.get('version') == 1 and digest == digest_json(claimed) and item.get('status') == 'passed' and item.get('phase') == phase and
+            support_fields = {'support_source_commit', 'support_inputs', 'support_inputs_after'}
+            has_support = support_fields <= set(item)
+            fields_valid = set(item) == NATIVE_EVIDENCE_FIELDS or has_support and set(item) == NATIVE_EVIDENCE_FIELDS | support_fields
+            support_good = True
+            if has_support:
+                from .native_support import verify_support_binding
+                support_good = (item.get('support_inputs') == item.get('support_inputs_after') and
+                                verify_support_binding(workflow, root, item.get('support_source_commit'), item.get('support_inputs')))
+                current_binding = item.get('support_inputs')
+                if phase_support_binding is None:
+                    phase_support_binding = current_binding
+                elif phase_support_binding != current_binding:
+                    support_good = False
+            good = (fields_valid and support_good and item.get('schema') == NATIVE_PROOF_SCHEMA and type(item.get('version')) is int and item.get('version') == 1 and digest == digest_json(claimed) and item.get('status') == 'passed' and item.get('phase') == phase and
                 item.get('workflow_hash') == workflow['workflow_hash'] and item.get('profile_revision') == profile['profile_revision'] and item.get('candidate_hash') == item.get('candidate_hash_after') and
                 item.get('runtime_sha256') == item.get('runtime_sha256_after') == digest_json(_runtime_digest(root)) and item.get('runtime_pins') == item.get('runtime_pins_after') == runtime_pins and
                 item.get('test_source_sha256') == item.get('test_source_sha256_after') and item.get('test_source_sha256') == _hash_path(root/test_path, root) and
@@ -756,5 +817,7 @@ def validate_native_proof_evidence(workflow, evidence, repository_root):
         red, green = by_phase['red'][0], by_phase['green'][0]
         if red.get('test_source_sha256') != green.get('test_source_sha256') or red.get('runner_sha256') != green.get('runner_sha256') or red.get('oracle_sha256') != green.get('oracle_sha256'):
             blockers.append(f'Native proof {contract["id"]} red and green bindings differ.')
+        if any(item.get('support_inputs') != red.get('support_inputs') for item in rows):
+            blockers.append(f'Native proof {contract["id"]} phases have different support file bindings.')
         classes[contract['id']] = 'behavioral-proof' if not any(contract['id'] in b for b in blockers) else 'invalid-proof'
     return {'schema':'workflow-v2-native-proof-check','version':1,'valid':not blockers,'semantics_require_independent_review':True,'classifications':classes,'blockers':blockers}

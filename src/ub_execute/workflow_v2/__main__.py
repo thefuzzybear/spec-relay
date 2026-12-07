@@ -142,6 +142,12 @@ def main(argv=None):
     native_parser.add_argument('--contract-id', required=True)
     native_parser.add_argument('--phase', required=True, choices=['red', 'green', 'known-good', 'known-bad'])
     native_parser.add_argument('--repo-root', required=True)
+    native_bound_parser = sub.add_parser('native-proof-bound', help='Run one native proof phase with exact Git-bound support files.')
+    native_bound_parser.add_argument('--workflow', required=True)
+    native_bound_parser.add_argument('--contract-id', required=True)
+    native_bound_parser.add_argument('--phase', required=True, choices=['red', 'green', 'known-good', 'known-bad'])
+    native_bound_parser.add_argument('--repo-root', required=True)
+    native_bound_parser.add_argument('--support-inputs', required=True)
     args = parser.parse_args(argv)
     try:
         if args.operation == 'package-compile':
@@ -222,6 +228,10 @@ def main(argv=None):
         elif args.operation == 'native-proof-run':
             from .native_proofs import run_native_proof
             _emit(run_native_proof(_read(args.workflow), args.contract_id, args.phase, args.repo_root))
+        elif args.operation == 'native-proof-bound':
+            from .native_proofs import run_native_proof_bound
+            _emit(run_native_proof_bound(_read(args.workflow), args.contract_id, args.phase,
+                                         args.repo_root, _read(args.support_inputs)))
         return 0
     except (WorkflowError, OSError) as exc:
         print(str(exc), file=sys.stderr)

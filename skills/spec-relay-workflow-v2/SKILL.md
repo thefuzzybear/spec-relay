@@ -35,6 +35,11 @@ Use this skill only for the opt-in local workflow v2. Do not start a legacy UB r
 Use the default preparation and adoption steps for every new task.
 Read the [safeguards skill](../workflow-v2-safeguards/SKILL.md).
 Send the prepared proof contracts, standards rules, and code context to the owner before implementation.
+Check native setup files and local imports before the first proof run.
+Finish the required test matrix and safe test typing before the first candidate.
+Use `native-proof-bound` for omitted read-only support files in a frozen contract.
+Bind the same tracked support files across all four proof phases.
+Preserve the original input, owner, journal, counters, and proof assertions.
 Require affected checks before review. Require every declared check before Terra.
 
 ## Prepare defaults before implementation
@@ -170,6 +175,11 @@ Do not replace an exact check with a shell command.
 7. Send consolidated findings to the same implementation owner.
 8. Before repair, record the full Git base SHA and a content snapshot of the failing candidate.
 9. Re-run affected checks and all six reviews after any candidate change.
+
+Record the repair transition before editing candidate files.
+If a transition response is unclear, read the journal before retrying.
+Reuse the same idempotency key only for the exact same request.
+Do not create another repair record to recover a lost success response.
 
 For an application spec, run the walkthrough against the running app and its acceptance criteria. Set `walkthrough.required` to `true`. Record evidence for every acceptance criterion before closure. Run all required project checks on the combined revision.
 

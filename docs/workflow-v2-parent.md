@@ -59,6 +59,12 @@ Unknown measurements remain unknown.
 
 Use the original V2 proof, check, standards, review, and transition commands for child work.
 Keep all nine adopted gates. Keep the required application walkthrough.
+If a native runner needs omitted setup files, use the separate `native-proof-bound` command.
+Supply exact tracked support files through `--support-inputs`.
+Keep the original workflow, runner, cases, and journal.
+Use the same support files for red, green, known-good, and known-bad phases.
+The verifier must reject changed support files and inconsistent phase bindings.
+An import or collection error is not a semantic red result.
 Commit only the task's permitted source paths.
 
 Use the parent `integrate` operation with the exact task claim, child commit, and expected integration commit.
