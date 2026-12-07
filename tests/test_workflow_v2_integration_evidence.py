@@ -45,6 +45,14 @@ class IntegrationEvidenceTests(unittest.TestCase):
         args.extend(['-m', message])
         return self.git(*args)
 
+    def test_scope_paths_include_both_sides_of_a_detected_rename(self):
+        from ub_execute.workflow_v2.integration_evidence import _changed_paths
+        self.git('config','diff.renames','true')
+        self.git('mv','src/one.py','src/inside.py')
+        renamed=self.commit_tree('rename into permitted destination',self.baseline)
+        self.assertEqual(_changed_paths(str(self.root),self.baseline,renamed),
+                         {'src/one.py','src/inside.py'})
+
     def make_parent(self, *, advance_ref=True):
         (self.root / 'src/one.py').write_text('after = 2\n')
         self.git('add', 'src/one.py')

@@ -164,7 +164,7 @@ def integrate_child(parent, task_id, owner, fence, child_id, child_commit, expec
     root = parent.package['repository_root']
     task = next(item for item in parent.package['tasks'] if item['id']==task_id)
     base = prepared['workflow']['input']['repository']['base_revision']
-    changes = _git(root,'diff','--name-only','-z',base,child_commit).split(b'\0')
+    changes = _git(root,'diff','--no-renames','--name-only','-z',base,child_commit).split(b'\0')
     try:
         outside_scope = any(name.decode('utf-8') not in task['scope'] for name in changes if name)
     except UnicodeDecodeError as exc:
@@ -368,6 +368,7 @@ def run_final_check(parent,snapshot,check_id):
 _FIELDS = {
     'create':{'package':dict},
     'claim':{'task_id':str,'owner':str,'claim_key':str},
+    'scaffold_planned':{'task_id':str,'owner':str,'fence':int,'repository_root':str,'paths':list},
     'reserve_call':{'task_id':str,'call_key':str,'role':str,'agent_id':str,'requested_model':str,'resources':dict},
     'register_prepared':{'task_id':str,'child_id':str,'workflow':dict,'state_path':str,'owner':str,'contract_review':dict,'source_reads':list},
     'dispatch':{'task_id':str,'owner':str,'fence':int,'child_id':str},
@@ -401,6 +402,9 @@ def parent_action(state_dir, operation, request):
     try:
         if operation == 'claim':
             return parent.coordinator.claim(**request)
+        if operation == 'scaffold_planned':
+            from .planned_files import scaffold_planned
+            return scaffold_planned(parent,**request)
         if operation == 'reserve_call':
             return parent.reserve_call(**request)
         if operation == 'register_prepared':

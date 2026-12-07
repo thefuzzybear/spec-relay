@@ -25,6 +25,12 @@ Do not use a task branch as the integration ref.
 ## Prepare and dispatch a child
 
 1. Claim a dependency-ready task through the parent `claim` operation.
+   If preparation needs missing paths, use `scaffold_planned` before preparation.
+   Supply `task_id`, `owner`, `fence`, `repository_root`, and `paths`.
+   Each path must have status `planned` in the approved task and be absent.
+   The operation creates audited empty files and adds Git intent-to-add entries.
+   It does not create tests, implement behavior, or satisfy an acceptance gate.
+   An exact retry can recover unchanged empty files from its durable intent.
 2. Prepare the exact bounded input through the existing `prepare` command.
 3. Resolve all preparation blockers. Retain successful dense retrieval as discovery evidence only.
 4. Read every unsupported parser span through `source-span`.

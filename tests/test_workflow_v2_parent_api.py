@@ -14,7 +14,7 @@ from ub_execute import tools
 
 
 class ParentApiTests(unittest.TestCase):
-    def approved_package(self,root,*,acceptance_refs=None,acceptance=None,baseline_revision=None):
+    def approved_package(self,root,*,acceptance_refs=None,acceptance=None,baseline_revision=None,planned_paths=()):
         from ub_execute.workflow_v2.execution_package import _artifact_hashes
         package=root/'.specs/example'
         package.mkdir(parents=True)
@@ -22,6 +22,8 @@ class ParentApiTests(unittest.TestCase):
                    'tasks.json':{'tasks':[{'id':'A','requirementIds':['R1'],'acceptanceRefs':['R1-AC01'] if acceptance_refs is None else acceptance_refs,
                          'dependencies':[],'targetFiles':[{'path':'src/value.py'}]}]},
                    'context.json':{},'context_manifest.json':{},'traceability_matrix.json':{}}
+        artifacts['tasks.json']['tasks'][0]['targetFiles'].extend(
+            {'path':path,'status':'planned'} for path in planned_paths)
         for name,value in artifacts.items():(package/name).write_text(json.dumps(value))
         (root/'src').mkdir();(root/'src/value.py').write_text('def double(value):\n    return value * 2\n')
         for args in [['init','-q'],['config','user.name','Fixture'],['config','user.email','fixture@example.invalid'],

@@ -207,7 +207,7 @@ def _safe_plan(parent, plan, *, reject_checked_out=False, require_integrated=Tru
 
 
 def _changed_paths(root, before, after):
-    raw = _git(root, 'diff', '--name-only', '-z', before, after)
+    raw = _git(root, 'diff', '--no-renames', '--name-only', '-z', before, after)
     paths = set()
     for item in raw.split(b'\0'):
         if item:

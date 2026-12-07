@@ -14,6 +14,8 @@ Preserve the original package files and approval record.
 Create one parent execution for the canonical task graph.
 Keep each bounded task's original input, owner, journal, and counters.
 Register its prepared child before product dispatch.
+Create missing approved planned paths through `scaffold_planned` before preparation.
+This operation creates audited empty files. It does not satisfy a test or acceptance gate.
 Resolve partial parser spans with current source-span receipts.
 Require an independent requirement-to-oracle review before registration.
 Reserve every host assignment before dispatch or reviewer creation.
