@@ -20,6 +20,9 @@ def _emit(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='python -m ub_execute.workflow_v2', description='Run the local delegation workflow v2.')
     sub = parser.add_subparsers(dest='operation', required=True)
+    package_parser = sub.add_parser('package-readiness', help='Inspect a Bog Forge package without changing state.')
+    package_parser.add_argument('--package-dir', required=True)
+    package_parser.add_argument('--repo-root')
     compile_parser = sub.add_parser('compile', help='Validate and compile workflow input.')
     compile_parser.add_argument('--input', required=True)
     compile_parser.add_argument('--repo-root', required=True)
@@ -143,6 +146,9 @@ def main(argv=None):
         elif args.operation == 'standards-check':
             evidence = _read(args.check_evidence) if args.check_evidence else []
             _emit(check_standards(_read(args.workflow), args.task_id, args.repo_root, evidence, args.candidate_cycle))
+        elif args.operation == 'package-readiness':
+            from .package_readiness import inspect_package
+            _emit(inspect_package(args.package_dir, args.repo_root))
         elif args.operation == 'code-index':
             from .code_context import code_index
             limits = {key: value for key, value in {
